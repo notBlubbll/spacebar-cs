@@ -1,0 +1,380 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace Spacebar.Server;
+
+public static partial class ChatEndpoints
+{
+    // fb69198a src/api/util/handlers/Message.ts and routes/channels/#channel_id/messages/{index,#message_id/index,bulk-delete}.ts.
+    private static void CheckMessageFeatures(JsonObject body, bool edit)
+    {
+        foreach (var key in new[] { "interaction", "interaction_metadata", "file", "thread_name", "avatar_url" })
+            if (body[key] != null) throw Unsupported(key);
+        if (edit && body["poll"] != null) throw Invalid("A poll cannot be added during an edit");
+        if (ArrayField(body,"applied_tags").Count > 0 || edit && body.ContainsKey("applied_tags")) throw Unsupported("applied_tags changes");
+        if (edit && body["message_reference"] != null) throw Invalid("A message reference cannot be changed");
+        if (body["allowed_mentions"] is not (null or JsonObject)) throw Invalid("allowed_mentions must be an object");
+    }
+    private static JsonArray Embeds(Request r, JsonObject body, JsonObject? original = null)
+    {
+        var embeds = body.ContainsKey("embeds") || body.ContainsKey("embed") ? ArrayField(body,"embeds").DeepClone().AsArray()
+            : original?["embeds"]?.DeepClone().AsArray() ?? [];
+        if (body["embed"] != null) embeds.Add(body["embed"]!.DeepClone());
+        if (embeds.Count > r.Policy.Number("limits_message_maxEmbeds",20)) throw Invalid("Too many embeds");
+        foreach (var entry in embeds)
+        {
+            if (entry is not JsonObject embed) throw Invalid("Each embed must be an object");
+            embed["type"] ??= "rich";
+        }
+        return embeds;
+    }
+    private static List<long> StickerIds(JsonObject body) => ArrayField(body,"sticker_ids").Select(x => Snowflake(x?.ToString(),"sticker_ids")).Distinct().ToList();
+    private static void ValidateContent(Request r, string content, bool hasMedia)
+    {
+        if (content.Length > r.Policy.Number("limits_message_maxCharacters",1048576)) throw Invalid("Content length exceeds the message limit");
+        if (content.Length == 0 && !hasMedia) throw new ChatError(400,50006,"Cannot send an empty message");
+    }
+    private static int Flags(JsonObject body,int previous = 0,bool forwarding = false)
+    {
+        if (!body.ContainsKey("flags")) return previous;
+        var flags = Integer(body,"flags");
+        const int clientFlags = 4 | 4096 | ComponentsV2;
+        if (forwarding) flags &= ~HasSnapshot; // Only the server-generated snapshot can set this bit.
+        if ((flags & ~clientFlags) != (previous & ~clientFlags) && (flags & ~clientFlags) != 0)
+            throw Invalid("Unsupported message flags");
+        return (previous & ~clientFlags) | (flags & clientFlags);
+    }
+    private static async Task SetStickers(Request r, long id, List<long> stickers)
+    {
+        await r.Execute("DELETE dbo.message_stickers WHERE message_id=@m",("@m",id));
+        if (stickers.Count == 0) return;
+        var count = await r.Execute("""
+            INSERT dbo.message_stickers(message_id,sticker_id) SELECT @m,s.id FROM dbo.stickers s
+            JOIN OPENJSON(@ids) WITH (id bigint '$') j ON j.id=s.id
+            """,("@m",id),("@ids",Ids(stickers)));
+        if (count != stickers.Count) throw Invalid("Unknown sticker");
+    }
+    private static async Task<long> Cooldown(Request r, Channel ch)
+    {
+        if (ch.Slowmode <= 0) return 0;
+        var delay = LongValue(await r.Scalar("""
+            SELECT CAST(@seconds AS bigint)*1000-DATEDIFF_BIG(millisecond,MAX([timestamp]),SYSUTCDATETIME())
+            FROM dbo.messages WHERE channel_id=@c AND author_id=@u
+            """,("@c",ch.Id),("@u",r.User),("@seconds",ch.Slowmode))) ?? 0;
+        if (delay <= 0 || await r.Has(ch,Manage) || await r.Has(ch,1UL<<4) || await r.Has(ch,1UL<<52)) return 0;
+        return delay;
+    }
+    private static async Task<JsonObject?> Member(Request r, Channel ch, long user)
+    {
+        if (ch.Guild == null) return null;
+        return (await r.Rows($"""
+            SELECT m.nick,m.joined_at,m.deaf,m.mute,m.pending,m.avatar,m.flags,
+              (SELECT CONVERT(varchar(20),role_id) AS id FROM dbo.member_roles WHERE [index]=m.[index] AND role_id<>m.guild_id FOR JSON PATH),
+              (SELECT {UserFields} FROM dbo.users u WHERE u.id=m.id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER)
+            FROM dbo.members m WHERE m.guild_id=@g AND m.id=@u
+            """,row =>
+        {
+            var roles = new JsonArray();
+            foreach (var role in Node(row,7)?.AsArray() ?? []) roles.Add(role?["id"]?.ToString());
+            return new JsonObject { ["nick"]=Str(row,0),["joined_at"]=Utc(row,1),["deaf"]=row.GetBoolean(2),
+                ["mute"]=row.GetBoolean(3),["pending"]=row.GetBoolean(4),["avatar"]=Str(row,5),["flags"]=Convert.ToInt32(row.GetValue(6)),
+                ["roles"]=roles,["user"]=Node(row,8) };
+        },("@g",ch.Guild),("@u",user))).SingleOrDefault();
+    }
+    private static JsonObject EventIds(Channel ch,long? message = null)
+    {
+        var data = new JsonObject { ["channel_id"]=Id(ch.Id) };
+        if (ch.Guild != null) data["guild_id"] = Id(ch.Guild.Value);
+        if (message != null) data["message_id"] = Id(message.Value);
+        return data;
+    }
+    private static async Task<IResult> Typing(Request r)
+    {
+        var ch = await r.GetChannel();
+        await r.Require(ch,ch.IsThread ? ThreadSend : Send);
+        var delay = await Cooldown(r,ch);
+        if (delay > 0) return Results.Json(new { message_send_cooldown_ms=delay });
+        var data = EventIds(ch);
+        data["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        data["user_id"] = Id(r.User);
+        if (await Member(r,ch,r.User) is {} member) data["member"] = member;
+        r.Notify(ch,"TYPING_START",data);
+        return Results.NoContent();
+    }
+    private static async Task<IResult> SendMessage(Request r)
+    {
+        var ch = await r.GetChannel();
+        await r.Right(RightSend);
+        await r.Require(ch,ch.IsThread ? ThreadSend : Send);
+        var body = await r.Body();
+        if (ch.Locked) throw new ChatError(403,160005,"Thread is locked");
+        if (ch.Type is 4 or 13) throw Invalid("Cannot send messages to this channel type");
+        var backfill = r.Method == "PUT";
+        if (backfill) await r.Right(RightBackdate);
+        if (ch.Type == 1 && await r.Scalar("""
+            SELECT 1 FROM dbo.recipients rc JOIN dbo.relationships rel ON
+                (rel.from_id=rc.user_id AND rel.to_id=@u OR rel.to_id=rc.user_id AND rel.from_id=@u)
+            WHERE rc.channel_id=@c AND rel.type=2
+            """,("@c",ch.Id),("@u",r.User)) != null) throw new ChatError(403,50007,"Cannot send messages to this user");
+        var nonce = body["nonce"] switch
+        {
+            null => null, JsonValue v when v.TryGetValue<string>(out var text) => text,
+            JsonValue v when v.TryGetValue<long>(out var number) => Id(number), _ => throw Invalid("Invalid nonce")
+        };
+        if (!backfill && !string.IsNullOrEmpty(nonce))
+        {
+            var found = LongValue(await r.Scalar($"SELECT TOP(1) m.id FROM dbo.messages m WHERE channel_id=@c AND author_id=@u AND nonce=@n AND {VisibleMessage} ORDER BY m.id DESC",
+                ("@c",ch.Id),("@u",r.User),("@n",nonce)));
+            if (found != null) return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
+        }
+        CheckMessageFeatures(body,false);
+        var content = (Text(body,"content") ?? "").Trim();
+        var embeds = Embeds(r,body);
+        var stickers = StickerIds(body);
+        bool greeting = r.Http.Request.Path.Value?.EndsWith("/greet",StringComparison.OrdinalIgnoreCase) == true;
+        if (greeting && (stickers.Count != 1 || body["message_reference"] == null)) throw Invalid("A greeting requires one sticker and a message reference");
+        var requestedReference = body["message_reference"] as JsonObject;
+        bool forward = requestedReference != null && Integer(requestedReference,"type") == 1;
+        var flags = Flags(body,forwarding:forward);
+        var components = Components(r,body,flags);
+        var tts = Bool(body,"tts");
+        if (tts) await r.Require(ch,Tts);
+        var date = DateTime.UtcNow;
+        var id = backfill ? r.MessageId : r.Next();
+        if (backfill)
+        {
+            date = DateTimeOffset.FromUnixTimeMilliseconds((id >> 22) + Epoch).UtcDateTime;
+            if (date > DateTime.UtcNow) throw Invalid("Cannot backfill a future message");
+            if (await r.Scalar("SELECT 1 FROM dbo.messages WITH (UPDLOCK,HOLDLOCK) WHERE id=@m",("@m",id)) != null)
+                throw Invalid("Cannot replace an existing message by backfill");
+        }
+        var poll = body["poll"] == null ? null : await CreatePoll(r,ch,body["poll"],date);
+        if (await Cooldown(r,ch) > 0) throw new ChatError(429,20016,"You are being rate limited by channel slowmode");
+        long? parent = null;
+        JsonObject? reference = null;
+        var snapshots = new JsonArray();
+        if (body["message_reference"] != null)
+        {
+            var req = body["message_reference"] as JsonObject ?? throw Invalid("Invalid message_reference");
+            if (Integer(req,"type") is not (0 or 1) || greeting && forward) throw Invalid("Invalid reference type");
+            await r.Require(ch,History);
+            parent = Snowflake(Text(req,"message_id"),"message_reference.message_id");
+            var sourceId = req["channel_id"] == null ? ch.Id : Snowflake(Text(req,"channel_id"),"channel_id");
+            if (!forward && sourceId != ch.Id) throw Invalid("Only same-channel replies are supported");
+            var source = sourceId == ch.Id ? ch : await r.GetChannel(sourceId);
+            await r.Require(source,History);
+            if (req["guild_id"] != null && Snowflake(Text(req,"guild_id"),"guild_id") != source.Guild) throw MissingMessage();
+            var original = await OneMessage(r,source.Id,parent.Value,false);
+            if (greeting && !ch.Dm && Integer(original,"type") != 7) throw Invalid("Guild greetings can reference only a member join message");
+            reference = EventIds(source,parent);
+            if (forward)
+            {
+                reference["type"] = 1;
+                var snapshot = Snapshot(await ForViewer(r,original,r.User,false));
+                snapshots.Add(new JsonObject { ["message"]=snapshot });
+                flags |= HasSnapshot;
+            }
+        }
+        if (!backfill && r.Policy.Flag("limits_absoluteRate_sendMessage_enabled",true) && !await r.HasRight(1L<<9))
+        {
+            var count = await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.messages WHERE channel_id=@c AND [timestamp]>DATEADD(millisecond,-@window,SYSUTCDATETIME())",
+                ("@c",ch.Id),("@window",r.Policy.Number("limits_absoluteRate_sendMessage_window",60000)));
+            if (Convert.ToInt64(count) >= r.Policy.Number("limits_absoluteRate_sendMessage_limit",200)) throw new ChatError(429,0,"Too many messages");
+        }
+        bool attachments = ArrayField(body,"attachments").Count > 0 || r.Uploads.Count > 0;
+        if (attachments) await r.Require(ch,1UL<<15);
+        ValidateContent(r,content,embeds.Count != 0 || stickers.Count != 0 || attachments || poll != null || components.Count != 0 || forward);
+        await r.Execute("""
+            INSERT dbo.messages (id,channel_id,guild_id,author_id,member_id,content,[timestamp],tts,mention_everyone,embeds,
+                reactions,nonce,type,flags,message_reference,message_reference_id,message_snapshots,poll,components)
+            VALUES(@m,@c,@g,@u,@member,@content,@date,@tts,0,@embeds,N'[]',@nonce,@type,@flags,@reference,@parent,@snapshots,@poll,@components);
+            UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@m THEN last_message_id ELSE @m END,
+              message_count=CASE WHEN type IN (10,11,12) THEN ISNULL(message_count,0)+1 ELSE message_count END,
+              total_message_sent=CASE WHEN type IN (10,11,12) THEN ISNULL(total_message_sent,0)+1 ELSE total_message_sent END WHERE id=@c;
+            """,("@m",id),("@c",ch.Id),("@g",ch.Guild),("@u",r.User),("@member",ch.Guild != null ? r.User : (long?)null),
+            ("@content",content),("@date",date),("@tts",tts),("@embeds",embeds.ToJsonString()),("@nonce",nonce),
+            ("@type",parent == null || forward ? 0 : 19),("@flags",flags),("@reference",reference?.ToJsonString()),("@parent",parent),("@poll",poll?.ToJsonString()),
+            ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()));
+        if (ch.IsThread) await JoinThread(r,ch);
+        if (ch.Dm) await ReopenDms(r,ch);
+        if (stickers.Count > 0) await SetStickers(r,id,stickers);
+        if (attachments) await AttachFiles(r,ch,id,body,null);
+        if (embeds.Count > 0 || components.Count > 0) await BindMedia(r,ch,id,embeds,components);
+        await SaveMentions(r,ch,id,r.User,content,forward ? null : parent,body["allowed_mentions"] as JsonObject,!backfill);
+        if (!backfill)
+        {
+            await SaveReadState(r,ch.Id,r.User,id);
+            if (ch.Guild != null) await r.Execute("UPDATE dbo.members SET last_message_id=@m WHERE guild_id=@g AND id=@u",("@m",id),("@g",ch.Guild),("@u",r.User));
+        }
+        var saved = await OneMessage(r,ch.Id,id);
+        if (await Member(r,ch,r.User) is {} member) saved["member"] = member;
+        r.Notify(ch,"MESSAGE_CREATE",saved,true);
+        if (content.Length != 0) await r.PreparePreview(ch,id,r.User,content);
+        return Results.Json(await ForViewer(r,saved,r.User));
+    }
+    private static async Task JoinThread(Request r, Channel ch)
+    {
+        var count = await r.Execute("""
+            INSERT dbo.thread_members(id,member_idx,join_timestamp,muted,flags)
+            SELECT @c,m.[index],SYSUTCDATETIME(),0,2 FROM dbo.members m WHERE m.guild_id=@g AND m.id=@u
+            AND NOT EXISTS (SELECT 1 FROM dbo.thread_members t WHERE t.id=@c AND t.member_idx=m.[index])
+            """,("@c",ch.Id),("@g",ch.Guild),("@u",r.User));
+        if (count == 0) return;
+        var n = await r.Scalar("UPDATE dbo.channels SET member_count=ISNULL(member_count,0)+1 OUTPUT inserted.member_count WHERE id=@c",("@c",ch.Id));
+        r.Notify(ch,"THREAD_MEMBERS_UPDATE",new { guild_id=Id(ch.Guild!.Value),id=Id(ch.Id),member_count=n,
+            added_members=new[] { new { user_id=Id(r.User),id=Id(ch.Id),join_timestamp=DateTime.UtcNow,flags=2 } } });
+    }
+
+    private static async Task SaveMentions(Request r, Channel ch,long id,long author,string content,long? parent,JsonObject? allowed,bool notify)
+    {
+        // Ignore code spans. Use bounded, linear scans even at the upstream 1 MiB message limit.
+        var plain = Regex.Replace(content,"`[^`]*`","",RegexOptions.NonBacktracking);
+        static HashSet<long> Matches(string text,string regex) => Regex.Matches(text,regex,RegexOptions.NonBacktracking)
+            .Select(m => long.TryParse(m.Groups[1].Value,out var n) ? n : 0).Where(n => n > 0).ToHashSet();
+        var users = Matches(plain,@"<@!?(\d{1,19})>");
+        var roles = Matches(plain,@"<@&(\d{1,19})>");
+        var parse = allowed == null ? null : ArrayField(allowed,"parse").Select(n => n?.ToString()).ToHashSet();
+        if (allowed != null && !parse!.Contains("users")) users.IntersectWith(ArrayField(allowed,"users").Select(n => Snowflake(n?.ToString(),"users")));
+        if (allowed != null && !parse!.Contains("roles")) roles.IntersectWith(ArrayField(allowed,"roles").Select(n => Snowflake(n?.ToString(),"roles")));
+        if (parent != null && (allowed == null || Bool(allowed,"replied_user",true)) && LongValue(await r.Scalar("SELECT author_id FROM dbo.messages WHERE id=@m AND channel_id=@c",("@m",parent),("@c",ch.Id))) is long replied && replied != author)
+            users.Add(replied);
+        bool mass = (parse == null || parse.Contains("everyone")) && (plain.Contains("@everyone") || plain.Contains("@here")) &&
+            (ch.Dm || await r.Has(ch,MentionEveryone,author));
+        bool everyone = mass && plain.Contains("@everyone");
+        bool here = mass && plain.Contains("@here");
+        await r.Execute("""
+            DELETE dbo.message_user_mentions WHERE message_id=@m;
+            DELETE dbo.message_role_mentions WHERE message_id=@m;
+            UPDATE dbo.messages SET mention_everyone=@everyone WHERE id=@m;
+            INSERT dbo.message_user_mentions(message_id,user_id)
+              SELECT @m,u.id FROM dbo.users u JOIN OPENJSON(@users) WITH (id bigint '$') j ON u.id=j.id;
+            INSERT dbo.message_role_mentions(message_id,role_id)
+              SELECT @m,rl.id FROM dbo.roles rl JOIN OPENJSON(@roles) WITH (id bigint '$') j ON rl.id=j.id
+              WHERE rl.guild_id=@g AND (rl.mentionable=1 OR @manage=1);
+            """,("@m",id),("@everyone",everyone),("@users",Ids(users)),("@roles",Ids(roles)),("@g",ch.Guild),
+            ("@manage",roles.Count != 0 && await r.Has(ch,ManageRoles,author)));
+        if (!notify || !(everyone || here || users.Count != 0 || roles.Count != 0)) return;
+        var pinged = everyone ? await r.Audience(ch) : await r.Rows("""
+            SELECT user_id FROM dbo.message_user_mentions WHERE message_id=@m UNION
+            SELECT m.id FROM dbo.members m JOIN dbo.member_roles rr ON rr.[index]=m.[index]
+            JOIN dbo.message_role_mentions mr ON mr.role_id=rr.role_id WHERE mr.message_id=@m AND m.guild_id=@g UNION
+            SELECT m.id FROM dbo.members m WHERE @here=1 AND m.guild_id=@g AND EXISTS(SELECT 1 FROM dbo.sessions WHERE user_id=m.id)
+            """,row => row.GetInt64(0),("@m",id),("@g",ch.Guild),("@here",here));
+        foreach (var target in pinged.Where(u => u != author).Order())
+            if (everyone || await r.Has(ch,View,target)) await SaveReadState(r,ch.Id,target,null);
+    }
+
+    private static async Task<IResult> EditMessage(Request r)
+    {
+        var ch = await r.GetChannel();
+        await r.Require(ch,ch.IsThread ? ThreadSend : Send);
+        await r.Right(RightSend);
+        var id = r.MessageId;
+        var m = await OneMessage(r,ch.Id,id);
+        var author = LongValue(await r.Scalar("SELECT author_id FROM dbo.messages WHERE id=@m",("@m",id)));
+        bool moderation = author != r.User && !await r.HasRight(RightManage);
+        if (author == r.User) await r.Right(RightEdit);
+        else
+        {
+            if (moderation) await r.Require(ch,Manage);
+            await r.Require(ch,History); // a successful edit returns the complete existing message
+        }
+        var body = await r.Body();
+        if (m["poll"] != null) throw new ChatError(400,520003,"Cannot edit a poll message");
+        if ((Integer(m,"flags") & 2) != 0) throw Invalid("Edit the original announcement instead of a published copy");
+        if (moderation)
+        {
+            if (!body.ContainsKey("flags") || body.Any(p => p.Key != "flags") || (Integer(body,"flags") & ~4) != (Integer(m,"flags") & ~4) && (Integer(body,"flags") & ~4) != 0) throw Denied();
+            await r.Execute("UPDATE dbo.messages SET flags=(flags & ~4) | @flag,edited_timestamp=SYSUTCDATETIME() WHERE id=@m",
+                ("@flag",Integer(body,"flags") & 4),("@m",id));
+        }
+        else
+        {
+            CheckMessageFeatures(body,true);
+            var content = body.ContainsKey("content") ? (Text(body,"content") ?? "").Trim() : Text(m,"content") ?? "";
+            var embeds = Embeds(r,body,m);
+            var flags = Flags(body,Integer(m,"flags"));
+            var components = body.ContainsKey("components") ? Components(r,body,flags) : ArrayField(m,"components");
+            if ((flags & ComponentsV2) == 0 && components.OfType<JsonObject>().Any(c => Integer(c,"type") != 1)) throw Invalid("Must be comp v2");
+            if ((Integer(m,"flags") & 1) != 0 && components.Count > 0) throw Invalid("Published announcements cannot contain components");
+            var stickers = body.ContainsKey("sticker_ids") ? StickerIds(body) : null;
+            bool changeFiles = body.ContainsKey("attachments") || r.Uploads.Count > 0;
+            if (changeFiles)
+            {
+                if (ArrayField(body,"attachments").Count > 0 || r.Uploads.Count > 0) await r.Require(ch,1UL<<15);
+                await AttachFiles(r,ch,id,body,ArrayField(m,"attachments"));
+            }
+            bool hasFiles = changeFiles ? await r.Scalar("SELECT 1 FROM dbo.attachments WHERE message_id=@m",("@m",id)) != null : ArrayField(m,"attachments").Count > 0;
+            ValidateContent(r,content,embeds.Count > 0 || (stickers?.Count ?? ArrayField(m,"sticker_items").Count) > 0 || hasFiles || components.Count > 0 || ArrayField(m,"message_snapshots").Count > 0);
+            var tts = Bool(body,"tts",Bool(m,"tts"));
+            if (body.ContainsKey("tts") && tts) await r.Require(ch,Tts);
+            await r.Execute("UPDATE dbo.messages SET content=@text,embeds=@embeds,components=@components,tts=@tts,flags=@flags,edited_timestamp=SYSUTCDATETIME() WHERE id=@m AND channel_id=@c",
+                ("@text",content),("@embeds",embeds.ToJsonString()),("@components",components.ToJsonString()),("@tts",tts),("@flags",flags),("@m",id),("@c",ch.Id));
+            if (body.ContainsKey("components") || body.ContainsKey("embeds") || body.ContainsKey("embed")) await BindMedia(r,ch,id,embeds,components);
+            if (stickers != null) await SetStickers(r,id,stickers);
+            if (body.ContainsKey("content") || body.ContainsKey("allowed_mentions"))
+            {
+                long? parent = Integer(m,"type") == 19 && long.TryParse(m["message_reference"]?["message_id"]?.ToString(),out var parentId) ? parentId : null;
+                await SaveMentions(r,ch,id,author ?? r.User,content,parent,body["allowed_mentions"] as JsonObject,false);
+            }
+        }
+        var updated = await OneMessage(r,ch.Id,id,await r.Has(ch,History));
+        if ((Integer(m,"flags") & 1) != 0) await UpdateCrossposts(r,ch,[id],false,body.ContainsKey("attachments") || r.Uploads.Count > 0);
+        var eventData = updated.DeepClone().AsObject();
+        eventData.Remove("nonce");
+        r.Notify(ch,"MESSAGE_UPDATE",eventData,true);
+        if (!moderation && body.ContainsKey("content") && author != null) await r.PreparePreview(ch,id,author.Value,Text(updated,"content") ?? "");
+        return Results.Json(await ForViewer(r,updated,r.User));
+    }
+
+    private static async Task<IResult> DeleteMessages(Request r)
+    {
+        var ch = await r.GetChannel();
+        var bulk = r.Method == "POST";
+        bool purge = r.Http.Request.Path.Value?.EndsWith("/purge",StringComparison.OrdinalIgnoreCase) == true;
+        List<long> ids;
+        if (purge)
+        {
+            if (ch.Dm) throw Invalid("Cannot purge DM channels");
+            if (!await r.HasRight(RightManage)) await r.Require(ch,Manage | (1UL<<4));
+            var body = await r.Body();
+            long before = Snowflake(Text(body,"before"),"before"), after = Snowflake(Text(body,"after"),"after",true);
+            ids = await r.Rows($"SELECT m.id FROM dbo.messages m WHERE channel_id=@c AND id BETWEEN @after AND @before AND (@self=1 OR author_id<>@u) AND {VisibleMessage} ORDER BY m.id",
+                row => row.GetInt64(0),("@c",ch.Id),("@after",after),("@before",before),("@u",r.User),("@self",await r.HasRight(RightDelete)));
+            if (ids.Count == 0) return Results.StatusCode(304);
+        }
+        else if (bulk)
+        {
+            if (ch.Dm) throw Invalid("Cannot bulk delete DM channel messages");
+            await r.Right(RightDelete);
+            bool instance = await r.HasRight(RightManage);
+            if (!instance) await r.Require(ch,Manage);
+            var items = ArrayField(await r.Body(),"messages");
+            if (items.Count == 0 || !instance && items.Count > r.Policy.Number("limits_message_maxBulkDelete",1000)) throw Invalid("Invalid bulk delete size");
+            ids = items.Select(x => Snowflake(x?.ToString(),"messages")).Distinct().ToList();
+        }
+        else
+        {
+            var message = await OneMessage(r,ch.Id,r.MessageId,false);
+            if (message["author"]?["id"]?.ToString() == Id(r.User)) await r.Right(RightDelete);
+            else if (!await r.HasRight(RightManage)) await r.Require(ch,Manage);
+            ids = [r.MessageId];
+        }
+        var deleted = await r.Rows($"SELECT m.id FROM dbo.messages m JOIN OPENJSON(@ids) WITH (id bigint '$') j ON j.id=m.id WHERE m.channel_id=@c AND {VisibleMessage}",
+            row => row.GetInt64(0),("@ids",Ids(ids)),("@c",ch.Id));
+        var blobs = await r.Rows("SELECT id,filename FROM dbo.attachments WHERE message_id IN (SELECT id FROM OPENJSON(@ids) WITH (id bigint '$'))",
+            row => (Id:row.GetInt64(0),Name:row.GetString(1)),("@ids",Ids(deleted)));
+        r.RetiredBlobs.AddRange(blobs.Where(b => MediaStore.Safe(b.Name)).Select(b => $"attachments/{ch.Id}/{b.Id}/{b.Name}"));
+        await UpdateCrossposts(r,ch,deleted,true);
+        await r.Execute("""
+            DELETE dbo.messages WHERE channel_id=@c AND id IN (SELECT id FROM OPENJSON(@ids) WITH (id bigint '$'));
+            UPDATE dbo.channels SET last_message_id=(SELECT MAX(id) FROM dbo.messages m WHERE channel_id=@c AND (m.flags & 64)=0),
+               message_count=CASE WHEN type NOT IN (10,11,12) THEN message_count WHEN message_count>@count THEN message_count-@count ELSE 0 END
+            WHERE id=@c;
+            """,("@ids",Ids(deleted)),("@count",deleted.Count),("@c",ch.Id));
+        var data = EventIds(ch);
+        if (bulk) data["ids"] = JsonNode.Parse(Ids(deleted)); else data["id"] = Id(r.MessageId);
+        r.Notify(ch,bulk ? "MESSAGE_DELETE_BULK" : "MESSAGE_DELETE",data);
+        return Results.NoContent();
+    }
+}

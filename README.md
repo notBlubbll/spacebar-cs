@@ -1,0 +1,33 @@
+# spacebar-cs
+
+Native C# port of [Spacebar](https://github.com/spacebarchat/server) (`fb69198a`), targeting SQL Server / T-SQL.
+
+## Status
+
+Work in progress. This is a snapshot of the port work — not production-ready.
+
+| Component | State |
+|-----------|-------|
+| Database (SQL Server) | 54 tables, 569 columns, 86 upstream migrations replayed |
+| Accounts | Complete (login, register, sessions, WebAuthn, TOTP, relationships) |
+| Guilds | Complete (58 routes) |
+| Chat | Complete (39 routes, polls, crosspost, link previews) |
+| Community | Complete (threads, search, automod) |
+| Gateway | Complete (concurrent IDENTIFY fix landed) |
+| Media | Complete (CDN, S3, two-party Opus) |
+| Applications | Complete (101 HTTP assertions) |
+| Validation | Complete (2,911 Ajv schema comparisons) |
+| Operations | Complete (rate limits, metrics) |
+| Pion SFU | In progress |
+
+## Build
+
+Requires .NET 11.0 SDK and SQL Server (dev/prod) or LocalDB (tests).
+
+```powershell
+dotnet build Server/Spacebar.Server/Spacebar.Server.csproj
+```
+
+## License
+
+AGPL-3.0-or-later (same as upstream Spacebar).

@@ -1,0 +1,357 @@
+{
+  "/api/ping": {
+    "status": 200,
+    "body": {
+      "ping": "pong!",
+      "instance": {
+        "id": "9007199254740993",
+        "name": "Spacebar Instance",
+        "description": "This is a Spacebar instance made in the pre-release days",
+        "image": null,
+        "correspondenceEmail": null,
+        "correspondenceUserID": null,
+        "frontPage": null,
+        "tosPage": null
+      }
+    }
+  },
+  "/api/v6/ping": {
+    "status": 200,
+    "body": {
+      "ping": "pong!",
+      "instance": {
+        "id": "9007199254740993",
+        "name": "Spacebar Instance",
+        "description": "This is a Spacebar instance made in the pre-release days",
+        "image": null,
+        "correspondenceEmail": null,
+        "correspondenceUserID": null,
+        "frontPage": null,
+        "tosPage": null
+      }
+    }
+  },
+  "/api/v10/ping": {
+    "status": 200,
+    "body": {
+      "ping": "pong!",
+      "instance": {
+        "id": "9007199254740993",
+        "name": "Spacebar Instance",
+        "description": "This is a Spacebar instance made in the pre-release days",
+        "image": null,
+        "correspondenceEmail": null,
+        "correspondenceUserID": null,
+        "frontPage": null,
+        "tosPage": null
+      }
+    }
+  },
+  "/.well-known/spacebar": {
+    "status": 200,
+    "body": {
+      "api": "http://reference.invalid/api/v9/api/"
+    }
+  },
+  "/.well-known/spacebar/client": {
+    "status": 200,
+    "body": {
+      "api": {
+        "baseUrl": "http://reference.invalid",
+        "apiVersions": {
+          "default": "9",
+          "active": [
+            "6",
+            "7",
+            "8",
+            "9"
+          ]
+        }
+      },
+      "cdn": {
+        "baseUrl": "http://reference.invalid/cdn"
+      },
+      "gateway": {
+        "baseUrl": "ws://reference.invalid/gateway",
+        "encoding": [
+          "etf",
+          "json"
+        ],
+        "compression": [
+          "zstd-stream",
+          "zlib-stream",
+          null
+        ]
+      }
+    }
+  },
+  "/api/policies/instance": {
+    "status": 200,
+    "body": {
+      "instanceName": "Spacebar Instance",
+      "serverName": "localhost",
+      "instanceDescription": "This is a Spacebar instance made in the pre-release days",
+      "frontPage": null,
+      "tosPage": null,
+      "correspondenceEmail": null,
+      "correspondenceUserID": null,
+      "image": null,
+      "instanceId": "9007199254740993",
+      "autoCreateBotUsers": false
+    }
+  },
+  "/api/policies/instance/domains": {
+    "status": 200,
+    "body": {
+      "admin": null,
+      "api": "http://reference.invalid/api/v9/api/",
+      "apiEndpoint": "http://reference.invalid/api/v9",
+      "cdn": "http://reference.invalid/cdn",
+      "defaultApiVersion": "9",
+      "gateway": "ws://reference.invalid/gateway"
+    }
+  },
+  "/api/gateway": {
+    "status": 200,
+    "body": {
+      "url": "ws://reference.invalid/gateway"
+    }
+  },
+  "/api/gateway/bot": {
+    "status": 200,
+    "body": {
+      "url": "ws://reference.invalid/gateway",
+      "shards": 1,
+      "session_start_limit": {
+        "total": 1000,
+        "remaining": 999,
+        "reset_after": 14400000,
+        "max_concurrency": 1
+      }
+    }
+  },
+  "/api/experiments": {
+    "status": 200,
+    "body": {
+      "fingerprint": "",
+      "assignments": [],
+      "guild_experiments": []
+    }
+  },
+  "/api/scheduled-maintenances/upcoming.json": {
+    "status": 200,
+    "body": {
+      "page": {},
+      "scheduled_maintenances": {}
+    }
+  },
+  "/api/policies/stats": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/policies/stats"
+    }
+  },
+  "/api/download": {
+    "status": 400,
+    "body": {
+      "code": 50035,
+      "message": "Invalid Form Body",
+      "errors": {
+        "platform": {
+          "_errors": [
+            {
+              "message": "This field is required",
+              "code": "BASE_TYPE_REQUIRED"
+            }
+          ]
+        }
+      },
+      "request": "GET /api/download"
+    }
+  },
+  "/api/no-such-route": {
+    "status": 404,
+    "body": {
+      "message": "Endpoint not found",
+      "code": 404,
+      "request": "GET /"
+    }
+  },
+  "/api/v9/users/@me": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/users/@me"
+    }
+  },
+  "/api/v9/users/@me/channels": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/users/@me/channels"
+    }
+  },
+  "/api/v9/guilds/1": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/guilds/1"
+    }
+  },
+  "/api/v9/channels/1/messages": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/channels/1/messages"
+    }
+  },
+  "/api/v9/auth/whoami": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/auth/whoami"
+    }
+  },
+  "/api/v9/connections": {
+    "status": 400,
+    "body": {
+      "code": 40001,
+      "message": "Unauthorized. Provide a valid token and try again",
+      "request": "GET /api/v9/connections"
+    }
+  },
+  "/api/v9/webhooks/1/x": {
+    "status": 404,
+    "body": {
+      "code": 10015,
+      "message": "Unknown webhook",
+      "request": "GET /api/v9/webhooks/1/x"
+    }
+  },
+  "/api/v9/policies/instance/config": {
+    "status": 200,
+    "body": {
+      "limits_user_maxGuilds": 1048576,
+      "limits_user_maxBio": 190,
+      "limits_guild_maxEmojis": 2000,
+      "limits_guild_maxRoles": 1000,
+      "limits_message_maxCharacters": 1048576,
+      "limits_message_maxAttachmentSize": 1073741824,
+      "limits_message_maxEmbedDownloadSize": 5242880,
+      "limits_channel_maxWebhooks": 100,
+      "register_dateOfBirth_required": true,
+      "register_password_required": false,
+      "register_disabled": false,
+      "register_requireInvite": false,
+      "register_allowNewRegistration": true,
+      "register_allowMultipleAccounts": true,
+      "guild_autoJoin_canLeave": true,
+      "guild_autoJoin_guilds_x": [],
+      "register_email_required": false,
+      "can_recover_account": false
+    }
+  },
+  "/api/v9/policies/instance/limits": {
+    "status": 200,
+    "body": {
+      "application": {
+        "maxEmojis": 1000,
+        "maxTesters": 50,
+        "commandLimits": {
+          "maxNameLength": 32
+        }
+      },
+      "user": {
+        "maxGuilds": 1048576,
+        "maxUsername": 32,
+        "maxFriends": 5000,
+        "maxBio": 190,
+        "maxPronouns": 40
+      },
+      "guild": {
+        "maxRoles": 1000,
+        "maxEmojis": 2000,
+        "maxStickers": 500,
+        "maxMembers": 25000000,
+        "maxChannels": 65535,
+        "maxBulkBanUsers": 200,
+        "maxChannelsInCategory": 65535
+      },
+      "message": {
+        "maxCharacters": 1048576,
+        "maxTTSCharacters": 160,
+        "maxReactions": 2048,
+        "maxAttachments": 15,
+        "maxAttachmentSize": 1073741824,
+        "maxBulkDelete": 1000,
+        "maxEmbedDownloadSize": 5242880,
+        "maxPreloadCount": 100,
+        "maxEmbeds": 20
+      },
+      "channel": {
+        "maxPins": 500,
+        "maxTopic": 1024,
+        "maxWebhooks": 100,
+        "maxName": 32
+      },
+      "rate": {
+        "enabled": false,
+        "ip": {
+          "count": 500,
+          "window": 5
+        },
+        "global": {
+          "count": 250,
+          "window": 5
+        },
+        "error": {
+          "count": 10,
+          "window": 5
+        },
+        "routes": {
+          "guild": {
+            "count": 5,
+            "window": 5
+          },
+          "webhook": {
+            "count": 10,
+            "window": 5
+          },
+          "channel": {
+            "count": 10,
+            "window": 5
+          },
+          "auth": {
+            "login": {
+              "count": 5,
+              "window": 60
+            },
+            "register": {
+              "count": 2,
+              "window": 43200
+            }
+          }
+        }
+      },
+      "absoluteRate": {
+        "register": {
+          "limit": 25,
+          "window": 3600000,
+          "enabled": true
+        },
+        "sendMessage": {
+          "limit": 200,
+          "window": 60000,
+          "enabled": true
+        }
+      }
+    }
+  }
+}

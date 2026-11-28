@@ -1,0 +1,7 @@
+<Project>
+  <ItemGroup>
+    <PackageReference Include="JsonSchema.Net" Version="8.0.5" />
+    <Compile Remove="Validation/Tests/**/*.cs" />
+    <Content Remove="Validation/Tests/**/*" />
+  </ItemGroup>
+</Project>

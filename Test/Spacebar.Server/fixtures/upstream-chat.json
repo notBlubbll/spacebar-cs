@@ -1,0 +1,66 @@
+{
+  "alice.register": {
+    "status": 200
+  },
+  "alice.whoami": {
+    "status": 200,
+    "id_is_string": true,
+    "has_device": true
+  },
+  "bob.register": {
+    "status": 200
+  },
+  "bob.whoami": {
+    "status": 200,
+    "id_is_string": true,
+    "has_device": true
+  },
+  "create_dm": {
+    "status": 200,
+    "type": 1,
+    "has_peer": true
+  },
+  "send": {
+    "status": 200,
+    "channel_ok": true,
+    "author_ok": true,
+    "message_ok": true,
+    "content": "Spacebar contract message",
+    "type": 0,
+    "attachment_count": 0,
+    "embed_count": 0
+  },
+  "recipient_read": {
+    "status": 200,
+    "channel_ok": true,
+    "author_ok": true,
+    "message_ok": true,
+    "content": "Spacebar contract message",
+    "type": 0,
+    "attachment_count": 0,
+    "embed_count": 0
+  },
+  "author_edit": {
+    "status": 200,
+    "channel_ok": true,
+    "author_ok": true,
+    "message_ok": true,
+    "content": "Edited contract message",
+    "type": 0,
+    "attachment_count": 0,
+    "embed_count": 0
+  },
+  "recipient_history": {
+    "status": 200,
+    "count": 1,
+    "newest": {
+      "channel_ok": true,
+      "author_ok": true,
+      "message_ok": true,
+      "content": "Edited contract message",
+      "type": 0,
+      "attachment_count": 0,
+      "embed_count": 0
+    }
+  }
+}

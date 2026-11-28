@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// dotnet run --project LegacySessions.csproj (Windows, SQL Server LocalDB).
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Data.SqlClient;
+using Spacebar.Server;
+
+var name = "SpacebarLegacy_" + Guid.NewGuid().ToString("N");
+var options = new SqlConnectionStringBuilder {
+    DataSource = @"(localdb)\MSSQLLocalDB", InitialCatalog = "master", IntegratedSecurity = true,
+    Encrypt = SqlConnectionEncryptOption.Optional, Pooling = false
+};
+await using var admin = new SqlConnection(options.ConnectionString);
+await admin.OpenAsync();
+await using (var create = new SqlCommand($"CREATE DATABASE [{name}]", admin)) await create.ExecuteNonQueryAsync();
+var temp = Directory.CreateTempSubdirectory("SpacebarLegacy_");
+var keyFile = Path.Combine(temp.FullName, "native.key");
+var publicFile = Path.Combine(temp.FullName, "imported.pub");
+var configFile = Path.Combine(temp.FullName, "upstream.json");
+int checks = 0;
+try
+{
+    using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+    using var oldSigner = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+    File.WriteAllText(keyFile, signer.ExportECPrivateKeyPem());
+    File.WriteAllText(publicFile, oldSigner.ExportSubjectPublicKeyInfoPem());
+    options.InitialCatalog = name;
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = temp.FullName });
+    builder.Configuration.Sources.Clear();
+    var config = builder.Configuration;
+    config.AddInMemoryCollection();
+    config["ConnectionStrings:Spacebar"] = options.ConnectionString;
+    config["Spacebar:Auth:PrivateKeyPath"] = keyFile;
+    config["Spacebar:Auth:LegacyPublicKeyPath"] = publicFile;
+    var database = new SpacebarDatabase(config);
+    await DatabaseMigrations.ApplyAsync(database, default);
+    await using var db = await database.OpenAsync(default);
+    async Task Sql(string sql, params (string, object?)[] args)
+    {
+        await using var cmd = AccountSql.Command(db, sql, null, args);
+        await cmd.ExecuteNonQueryAsync();
+    }
+    async Task<int> SessionCount()
+    {
+        await using var cmd = new SqlCommand("SELECT COUNT(*) FROM dbo.sessions WHERE session_id LIKE N'legacy[_]%';", db);
+        return (int)(await cmd.ExecuteScalarAsync())!;
+    }
+    void Check(bool ok, string label)
+    {
+        if (!ok) throw new InvalidOperationException(label);
+        checks++;
+    }
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var cutoff = DateTimeOffset.FromUnixTimeSeconds(now - 1000).ToString("O");
+    await Sql("""
+        INSERT dbo.users(id,username,discriminator,desktop,mobile,premium,premium_type,bot,bio,system,nsfw_allowed,mfa_enabled,
+            created_at,verified,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,rights,data,fingerprints)
+        SELECT id, N'fixture', N'0001',0,0,0,0,bot,N'',0,0,0,SYSUTCDATETIME(),1,0,0,17,0,0,0,27,@data,N'[]'
+        FROM (VALUES(1,0),(2,1)) fixtures(id,bot);
+        """, ("data", JsonSerializer.Serialize(new { valid_tokens_since = cutoff })));
+
+    static string Sign(string alg, object claims, Func<byte[],byte[]> sign)
+    {
+        var input = WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new { alg, typ = "JWT" })) + "." +
+            WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(claims));
+        return input + "." + WebEncoders.Base64UrlEncode(sign(Encoding.ASCII.GetBytes(input)));
+    }
+    var secret = " é " + Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) + " \n";
+    string Hs(object claims, string key) => Sign("HS256", claims, data => HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), data));
+    string Es(object claims, ECDsa key) => Sign("ES512", claims, data => key.SignData(data, HashAlgorithmName.SHA512, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
+    var userClaims = new { id = "1", iat = now };
+    var botClaims = new { id = "2", iat = now, kid = "imported" };
+    string user = Hs(userClaims, secret), bot = Es(botClaims, oldSigner);
+    await Sql("INSERT dbo.config([key],[value]) VALUES(N'security_jwtSecret',@json);", ("json", JsonSerializer.Serialize(secret)));
+
+    using var disabled = new SpacebarSessions(database, config, builder.Environment);
+    Check(await disabled.FindUserAsync(user, default) is null && await disabled.FindUserAsync(bot, default) is null, "Legacy auth must be off by default.");
+    config["Spacebar:Auth:AllowLegacyTokens"] = "true";
+    using var sessions = new SpacebarSessions(database, config, builder.Environment);
+    Task<SpacebarSessions.Identity?> Auth(string jwt, string? ip = null, string? fp = null) => sessions.AuthenticateAsync(jwt, ip, fp, default);
+    Task<(long UserId, long Rights, bool Bot)?> Inspect(string jwt) => sessions.InspectForRateLimitAsync(jwt, null, null, default);
+    Check(await Inspect(user) is null && await Inspect(bot) is null && await SessionCount() == 0,
+        "Rate inspection cannot enroll unseen legacy credentials or grant their rights before enrollment.");
+    Check(await Auth(Hs(userClaims, secret.Trim())) is null, "Whitespace is significant in the imported JSON string.");
+    Check(await Auth(Hs(userClaims, signer.ExportSubjectPublicKeyInfoPem())) is null && await Auth(Es(botClaims, signer)) is null, "Keys are isolated by algorithm and version.");
+    Check(await Auth(Es(new { id = "2", iat = now, ver = 1 }, oldSigner)) is null && await Auth(Hs(new { id = "1", iat = now, ver = 2 }, secret)) is null, "Version and algorithm must agree.");
+    Check(await Auth(Es(new { id = "2", iat = now, did = "ABCDEFGHIJ" }, oldSigner)) is null, "An unversioned device token must not acquire a new session.");
+    Check(await Auth(Es(new { id = "2", iat = now, scopes = Array.Empty<string>() }, oldSigner)) is null &&
+        await Auth(Hs(new { id = "1", iat = now, is_admin_session = true }, secret)) is null, "Scoped and administrative credentials cannot become ordinary sessions.");
+    Check(await Auth(Hs(new { id = "1", iat = now, exp = now + 100 }, secret)) is null &&
+        await Auth(Es(new { id = "2", iat = now, aud = "other" }, oldSigner)) is null, "Other JWT classes are rejected.");
+    Check(await Auth(Hs(new { id = "1", iat = now - 1001 }, secret)) is null && await Auth(Es(new { id = "2", iat = now + 1000 }, oldSigner)) is null,
+        "Imported cutoff and future-issue bounds apply before enrollment.");
+    foreach (var invalid in new[] { "null", "42", "\"\"", JsonSerializer.Serialize(signer.ExportSubjectPublicKeyInfoPem()) })
+    {
+        await Sql("UPDATE dbo.config SET [value]=@value WHERE [key]=N'security_jwtSecret';", ("value", invalid));
+        Check(await Auth(user) is null && await Auth(Hs(userClaims, signer.ExportSubjectPublicKeyInfoPem())) is null, "Non-secret configuration must not authorize HS256.");
+    }
+    await Sql("UPDATE dbo.config SET [value]=@value WHERE [key]=N'security_jwtSecret';", ("value", JsonSerializer.Serialize(secret)));
+    await Sql("INSERT dbo.instance_bans(id,reason,ip_address,fingerprint) VALUES(1,N'test',N'127.0.0.1',N'blocked');");
+    Check(await Auth(user, "127.0.0.1") is null && await Auth(bot, null, "blocked") is null, "IP and fingerprint checks precede first use.");
+    var http = new DefaultHttpContext();
+    http.Request.Headers["X-Fingerprint"] = "blocked";
+    await SpacebarSessions.CaptureOrigin(http, async _ => Check(await sessions.FindUserAsync(user, default) is null, "Shared HTTP lookup enforces request fingerprint."));
+    await Sql("DELETE dbo.instance_bans WHERE id=1; UPDATE dbo.users SET disabled=1 WHERE id=1; UPDATE dbo.users SET deleted=1 WHERE id=2;");
+    Check(await Auth(user) is null && await Auth(bot) is null, "Disabled and deleted users are rejected.");
+    Check(await SessionCount() == 0, "Rejected credentials must leave no usable session.");
+    await Sql("UPDATE dbo.users SET disabled=0,deleted=0;");
+
+    var simultaneous = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Auth("Bearer " + user)));
+    var first = simultaneous[0];
+    Check(first is { UserId: 1, Flags: 17, Rights: 27 } && simultaneous.All(x => x == first) && await SessionCount() == 1,
+        "Concurrent first use must return the same persisted device.");
+    var second = await Auth("Bot " + bot);
+    Check(second?.UserId == 2 && await SessionCount() == 2, "ES512 must work with the imported public key and a bot identity.");
+    await Sql("UPDATE dbo.sessions SET last_seen=NULL,last_seen_ip=NULL WHERE user_id=2;");
+    Check(await Inspect(user) == (1L, 27L, false) && await sessions.InspectForRateLimitAsync(bot, "127.0.0.1", null, default) == (2L, 27L, true),
+        "Rate projection reads authoritative rights and bot status for both formats.");
+    await using (var untouched = new SqlCommand("SELECT COUNT(*) FROM dbo.sessions WHERE user_id=2 AND last_seen IS NULL AND last_seen_ip IS NULL;", db))
+        Check((int)(await untouched.ExecuteScalarAsync())! == 1, "Rate inspection must not touch last_seen or record the request IP.");
+    Check(await Inspect(Es(botClaims, signer)) is null, "Rate inspection must reject an untrusted signature on an existing identity.");
+    await Sql("INSERT dbo.instance_bans(id,reason,user_id) VALUES(2,N'test',2);");
+    Check(await Auth(bot) is null && await Inspect(bot) is null, "Account ban must also invalidate an existing session and its rate projection.");
+    await Sql("DELETE dbo.instance_bans WHERE id=2; UPDATE dbo.sessions SET is_admin_session=1 WHERE user_id=2;");
+    Check(await Auth(bot) is null, "An admin-marked row is never accepted.");
+    await Sql("DELETE dbo.sessions WHERE session_id=@device;", ("device", second!.DeviceId));
+    using var restarted = new SpacebarSessions(database, config, builder.Environment);
+    Check(await restarted.FindUserAsync(Es(botClaims, oldSigner), default) is null && await Inspect(bot) is null, "Logout survives restart and a new ES512 signature on the same input.");
+
+    string native;
+    await using (var tx = (SqlTransaction)await db.BeginTransactionAsync())
+    {
+        native = await sessions.IssueAsync(db, tx, 1, null, default);
+        await tx.CommitAsync();
+    }
+    await Sql("UPDATE dbo.users SET data=JSON_MODIFY(data,'$.legacy_disabled',CAST(1 AS bit)) WHERE id=1;");
+    Check(await Auth(user) is null && await Auth(Hs(new { id = "1", iat = now - 1 }, secret)) is null, "Account-wide invalidation covers already-seen and previously unseen credentials.");
+    Check(await restarted.FindUserAsync(native, default) == 1 && await Inspect(native) == (1L, 27L, false), "The legacy cutoff must not invalidate a normal v3 device.");
+    var missingKey = Path.Combine(temp.FullName, "not-provisioned.key");
+    config["Spacebar:Auth:PrivateKeyPath"] = missingKey;
+    using var unprovisioned = new SpacebarSessions(database, config, builder.Environment);
+    Check(await unprovisioned.InspectForRateLimitAsync(native, null, null, default) is null && !File.Exists(missingKey),
+        "Read-only inspection cannot provision a missing signing key.");
+    config["Spacebar:Auth:PrivateKeyPath"] = keyFile;
+
+    config["Spacebar:ConfigFile"] = configFile;
+    var fileKey = " " + Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) + " ";
+    File.WriteAllText(configFile, JsonSerializer.Serialize(new { security = new { jwtSecret = fileKey } }));
+    using var fromFile = new SpacebarSessions(database, config, builder.Environment);
+    Check(await fromFile.FindUserAsync(Hs(botClaims, secret), default) is null && await fromFile.FindUserAsync(Hs(botClaims, fileKey), default) == 2,
+        "Explicit upstream file mode takes its exact secret from typed JSON instead of the database.");
+    File.WriteAllText(configFile, """{"security":{"jwtSecret":42}}""");
+    using var invalidFile = new SpacebarSessions(database, config, builder.Environment);
+    Check(await invalidFile.FindUserAsync(Hs(botClaims, "42"), default) is null && await invalidFile.FindUserAsync(Hs(botClaims, secret), default) is null,
+        "An invalid or unset file secret must not fall back to a stale DB key.");
+    config["Spacebar:Auth:LegacyPublicKeyPath"] = null;
+    using var reusedKey = new SpacebarSessions(database, config, builder.Environment);
+    Check(await reusedKey.FindUserAsync(Es(new { id = "2", iat = now - 2 }, signer), default) == 2,
+        "A migrated P-521 signing key also verifies v2 when no separate public key is set.");
+
+    var backupKey = sessions.DeriveBackupProtectionKey();
+    var scalar = signer.ExportParameters(true).D!;
+    var expected = new byte[32];
+    HKDF.DeriveKey(HashAlgorithmName.SHA256, scalar, expected, salt: default, info: "Spacebar/Accounts/backup-code-display/v1"u8);
+    Check(backupKey.Length == 32 && expected.SequenceEqual(backupKey) && restarted.DeriveBackupProtectionKey().SequenceEqual(expected),
+        "Backup protection uses the native private scalar, the agreed purpose, and stable restart semantics.");
+    CryptographicOperations.ZeroMemory(scalar);
+    CryptographicOperations.ZeroMemory(expected);
+    CryptographicOperations.ZeroMemory(backupKey);
+}
+finally
+{
+    File.Delete(keyFile);
+    File.Delete(publicFile);
+    File.Delete(configFile);
+    temp.Delete();
+    await using var drop = new SqlCommand($"ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{name}];", admin);
+    await drop.ExecuteNonQueryAsync();
+}
+Console.WriteLine($"Passed {checks} legacy credential checks on SQL Server LocalDB.");

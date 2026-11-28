@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="LegacySessions.fixture;../../SpacebarSessions.cs;../../AccountSql.cs;../../../SpacebarDatabase.cs;../../../Database/DatabaseMigrations.cs" />
+    <EmbeddedResource Include="../../../Database/*.sql" LogicalName="Spacebar.Server.Database.%(Filename)%(Extension)" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultContentItems>false</EnableDefaultContentItems>
+  </PropertyGroup>
+  <Import Project="../Validation.props" />
+  <ItemGroup>
+    <Compile Include="Program.cs;../*.cs" />
+    <Compile Include="../../Protocol/ApiVersionPath.cs;../../Protocol/SpacebarHttp.cs;../../Accounts/SpacebarSessions.cs;../../Accounts/AccountSql.cs;../../SpacebarDatabase.cs" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+    <EmbeddedResource Include="../../Protocol/Assets/openapi.json;../../Protocol/Assets/schemas.json" LogicalName="Spacebar.Server.Protocol.Assets.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

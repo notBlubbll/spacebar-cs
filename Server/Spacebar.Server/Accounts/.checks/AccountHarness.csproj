@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Spacebar.Server</RootNamespace><EnableDefaultItems>false</EnableDefaultItems><NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(USERPROFILE)\.nuget\packages</RestoreSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <!--
+      Deliberately self-contained: every type Accounts/** needs from outside this subtree
+      (SpacebarEvents, GuildEndpoints, InstanceSettings, MediaStore, CdnPolicy) is a minimal
+      harness-local stand-in declared in HarnessDoubles.fixture, matching only the call
+      signatures actually used under Accounts/**. This isolates verification of this subtree
+      from unrelated, concurrently-edited files elsewhere in the solution (Guilds, Gateway,
+      Media, Protocol). Media/MediaContent.cs has no such external dependency and is compiled
+      directly so image-format detection is exercised for real.
+    -->
+    <Compile Include="HarnessDoubles.fixture;Startup.fixture;../*.cs;../Lifecycle/*.cs;../WebAuthn/*.cs;../LegacySessions/*.cs;../../SpacebarDatabase.cs;../../SpacebarSnowflake.cs;../../Database/DatabaseMigrations.cs;../../Protocol/ApiVersionPath.cs;../../Protocol/SpacebarHttp.cs;../../Media/MediaContent.cs" />
+    <EmbeddedResource Include="../../Database/*.sql" LogicalName="Spacebar.Server.Database.%(Filename)%(Extension)" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+    <PackageReference Include="BCrypt.Net-Next" Version="4.2.1" />
+  </ItemGroup>
+</Project>

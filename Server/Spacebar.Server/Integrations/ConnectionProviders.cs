@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Provider protocols: Copyright (C) Spacebar and Spacebar Contributors.
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
+
+namespace Spacebar.Server;
+
+internal sealed record ExternalIdentity(string Id, string Name, bool Verified = true);
+internal sealed record ExternalConnection(ExternalIdentity Identity, string? TokenData);
+
+internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string TokenUrl, string ProfileUrl, string Scope)
+{
+    internal string AuthorizationUrl(string state, ConnectionGrant grant)
+    {
+        var query = new Dictionary<string, string?>
+        {
+            ["client_id"] = grant.ClientId, ["redirect_uri"] = grant.RedirectUri, ["scope"] = Scope, ["state"] = state
+        };
+        if (Id != "github") query.Add("response_type", "code");
+        switch (Id)
+        {
+            case "facebook": query.Add("display", "popup"); break;
+            case "discord": query.Add("consent", "none"); break;
+            case "xbox": query.Add("approval_prompt", "auto"); break;
+            case "twitter":
+                query.Add("code_challenge_method", "S256");
+                query.Add("code_challenge", WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(grant.Verifier!))));
+                break;
+        }
+        return QueryHelpers.AddQueryString(AuthorizeUrl, query);
+    }
+
+    internal async Task<ExternalConnection> ConnectAsync(HttpClient client, ConnectionGrant grant, string secret, string code, CancellationToken ct)
+    {
+        using var request = TokenRequest(grant, secret, code);
+        var token = await ProviderHttp.ReadAsync(client, request, ct);
+        var accessToken = token.Text("access_token");
+        if (accessToken.Any(c => c is < '!' or > '~')) throw new ProviderResponseException();
+        var identity = Id == "xbox" ? await XboxIdentityAsync(client, accessToken, ct) : await IdentityAsync(client, grant.ClientId, accessToken, token, ct);
+
+        string? tokenData = null;
+        if (Id is "spotify" or "twitch" or "twitter" or "xbox" or "youtube")
+        {
+            var data = new Dictionary<string, object?> { ["access_token"] = accessToken, ["fetched_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            foreach (var key in new[] { "refresh_token", "token_type", "scope", "expires_in", "expires_at" })
+                if (token.TryGetProperty(key, out var value)) data[key] = value;
+            tokenData = JsonSerializer.Serialize(data);
+        }
+        return new(identity, tokenData);
+    }
+
+    private HttpRequestMessage TokenRequest(ConnectionGrant grant, string secret, string code)
+    {
+        if (Id == "facebook")
+            return new(HttpMethod.Get, QueryHelpers.AddQueryString(TokenUrl, new Dictionary<string, string?>
+            {
+                ["client_id"] = grant.ClientId, ["client_secret"] = secret, ["code"] = code, ["redirect_uri"] = grant.RedirectUri
+            }));
+
+        var form = new Dictionary<string, string> { ["code"] = code };
+        var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl);
+        if (Id != "github") form.Add("grant_type", "authorization_code");
+        if (Id != "epicgames") form.Add("redirect_uri", grant.RedirectUri);
+        if (Id is "epicgames" or "reddit" or "spotify" or "twitter" or "xbox")
+            request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(grant.ClientId + ":" + secret)));
+        else form.Add("client_secret", secret);
+        if (Id is not ("epicgames" or "reddit" or "spotify")) form.Add("client_id", grant.ClientId);
+        if (Id == "twitter") form.Add("code_verifier", grant.Verifier!);
+        if (Id == "xbox") form.Add("scope", Scope);
+        request.Content = new FormUrlEncodedContent(form);
+        return request;
+    }
+
+    private async Task<ExternalIdentity> IdentityAsync(HttpClient client, string clientId, string accessToken, JsonElement token, CancellationToken ct)
+    {
+        var url = ProfileUrl;
+        string? accountId = null;
+        if (Id == "epicgames")
+        {
+            accountId = EpicAccountId(token, accessToken);
+            url = QueryHelpers.AddQueryString(url, "accountId", accountId);
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        if (Id == "twitch") request.Headers.Add("Client-Id", clientId);
+        var user = await ProviderHttp.ReadAsync(client, request, ct);
+        switch (Id)
+        {
+            case "epicgames":
+                user = user.FirstItem();
+                if (user.Identifier("accountId") != accountId) throw new ProviderResponseException();
+                return new(accountId!, user.Text("displayName", 255));
+            case "youtube":
+                user = user.Field("items").FirstItem();
+                return new(user.Identifier("id"), user.Field("snippet").Text("title", 255));
+            case "twitch": user = user.Field("data").FirstItem(); break;
+            case "twitter": user = user.Field("data"); break;
+        }
+        var name = Id switch
+        {
+            "battlenet" => user.Text("battletag", 255),
+            "discord" => user.Text("username", 240) + "#" + user.Text("discriminator", 14),
+            "github" => user.Text("login", 255),
+            "spotify" or "twitch" => user.Text("display_name", 255),
+            _ => user.Text("name", 255)
+        };
+        var verified = Id != "reddit" || user.Field("has_verified_email").ValueKind == JsonValueKind.True;
+        return new(user.Identifier("id"), name, verified);
+    }
+
+    private static string EpicAccountId(JsonElement token, string accessToken)
+    {
+        if (token.TryGetProperty("account_id", out _)) return token.Text("account_id", 255);
+        // Older Epic responses expose the account ID only in the token they just issued.
+        var parts = accessToken.Split('.');
+        if (parts.Length != 3) throw new ProviderResponseException();
+        try
+        {
+            using var payload = JsonDocument.Parse(WebEncoders.Base64UrlDecode(parts[1]));
+            return payload.RootElement.Text("sub", 255);
+        }
+        catch (Exception e) when (e is FormatException or JsonException) { throw new ProviderResponseException(); }
+    }
+
+    private async Task<ExternalIdentity> XboxIdentityAsync(HttpClient client, string token, CancellationToken ct)
+    {
+        const string userAuth = "https://user.auth.xboxlive.com/user/authenticate";
+        var userToken = await XboxPostAsync(client, userAuth, new
+        {
+            RelyingParty = "http://auth.xboxlive.com", TokenType = "JWT",
+            Properties = new { AuthMethod = "RPS", SiteName = "user.auth.xboxlive.com", RpsTicket = "d=" + token }
+        }, ct);
+        var claims = await XboxPostAsync(client, ProfileUrl, new
+        {
+            RelyingParty = "http://xboxlive.com", TokenType = "JWT",
+            Properties = new { UserTokens = new[] { userToken.Text("Token") }, SandboxId = "RETAIL" }
+        }, ct);
+        var account = claims.Field("DisplayClaims").Field("xui").FirstItem();
+        return new(account.Identifier("xid"), account.Text("gtg", 255));
+    }
+
+    private static async Task<JsonElement> XboxPostAsync(HttpClient client, string url, object body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body, options: JsonSerializerOptions.Default) };
+        request.Headers.Add("x-xbl-contract-version", "3");
+        return await ProviderHttp.ReadAsync(client, request, ct);
+    }
+}
+
+internal static class ConnectionProviders
+{
+    // Only these pinned endpoints may receive Spacebar's OAuth credentials or a provider's bearer token.
+    internal static readonly IReadOnlyDictionary<string, ConnectionProvider> All = new ConnectionProvider[]
+    {
+        new("battlenet", "https://oauth.battle.net/authorize", "https://oauth.battle.net/token", "https://us.battle.net/oauth/userinfo", ""),
+        new("discord", "https://discord.com/api/oauth2/authorize", "https://discord.com/api/oauth2/token", "https://discord.com/api/users/@me", "identify"),
+        new("epicgames", "https://www.epicgames.com/id/authorize", "https://api.epicgames.dev/epic/oauth/v1/token", "https://api.epicgames.dev/epic/id/v1/accounts", "basic profile"),
+        new("facebook", "https://www.facebook.com/v14.0/dialog/oauth", "https://graph.facebook.com/v14.0/oauth/access_token", "https://graph.facebook.com/v14.0/me", "public_profile"),
+        new("github", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", "read:user"),
+        new("reddit", "https://www.reddit.com/api/v1/authorize", "https://www.reddit.com/api/v1/access_token", "https://oauth.reddit.com/api/v1/me", "identity"),
+        new("spotify", "https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1/me", "user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing"),
+        new("twitch", "https://id.twitch.tv/oauth2/authorize", "https://id.twitch.tv/oauth2/token", "https://api.twitch.tv/helix/users", "channel_subscriptions channel_check_subscription channel:read:subscriptions"),
+        new("twitter", "https://twitter.com/i/oauth2/authorize", "https://api.twitter.com/2/oauth2/token", "https://api.twitter.com/2/users/me?user.fields=created_at%2Cdescription%2Cid%2Cname%2Cusername%2Cverified%2Clocation%2Curl", "users.read tweet.read"),
+        new("xbox", "https://login.live.com/oauth20_authorize.srf", "https://login.live.com/oauth20_token.srf", "https://xsts.auth.xboxlive.com/xsts/authorize", "Xboxlive.signin Xboxlive.offline_access"),
+        new("youtube", "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/youtube/v3/channels?mine=true&part=snippet", "https://www.googleapis.com/auth/youtube.readonly")
+    }.ToDictionary(provider => provider.Id, StringComparer.Ordinal);
+}

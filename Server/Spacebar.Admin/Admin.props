@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs;$(MSBuildThisFileDirectory)Models/*.cs" LinkBase="Admin" />
+  </ItemGroup>
+</Project>

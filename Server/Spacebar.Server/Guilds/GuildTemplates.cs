@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Adapted from Spacebar fb69198a src/api/routes/guilds/{templates,#guild_id/templates}.
+using System.Net;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using static Spacebar.Server.GuildInput;
+
+namespace Spacebar.Server;
+
+public static partial class GuildEndpoints
+{
+    private const string TemplateFields = "SELECT id,code,name,description,usage_count,creator_id,created_at,updated_at,source_guild_id,serialized_source_guild AS snapshot FROM dbo.templates";
+    private static readonly HttpClient DiscordTemplates = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 1_048_576 };
+    private static void MapTemplates(WebApplication app)
+    {
+        const string templates = GuildPath + "/templates";
+        Map(app, "GET", templates, ListTemplates);
+        Map(app, "POST", templates, ChangeTemplate);
+        Map(app, "PATCH", templates + "/{code}", ChangeTemplate);
+        Map(app, "PUT", templates + "/{code}", ChangeTemplate);
+        Map(app, "DELETE", templates + "/{code}", ChangeTemplate);
+        Map(app, "GET", "/api/guilds/templates/{code}", UseTemplate);
+        Map(app, "POST", "/api/guilds/templates/{code}", UseTemplate);
+    }
+
+    private static GuildError UnknownTemplate() => new(404, 10057, "Unknown guild template");
+    private static GuildRow TemplateProjection(GuildRow row)
+    {
+        row["serialized_source_guild"] = JsonSerializer.Deserialize<JsonElement>((string)row["snapshot"]!);
+        row.Remove("snapshot");
+        return row;
+    }
+
+    private static async Task<IResult> ListTemplates(GuildRequest r)
+    {
+        await r.Authority(r.Guild);
+        var rows = await r.Db.Rows(TemplateFields + " WHERE source_guild_id=@g ORDER BY id", ("g", r.Guild));
+        return Results.Json(rows.Select(TemplateProjection).ToList());
+    }
+
+    private static async Task<string> TemplateSnapshot(GuildRequest r, long gid)
+    {
+        var guild = (await r.Db.Rows("""
+            SELECT id,name,description,region,verification_level,default_message_notifications,explicit_content_filter,
+              preferred_locale,afk_timeout,afk_channel_id,system_channel_id,system_channel_flags,rules_channel_id,icon FROM dbo.guilds WHERE id=@g
+            """, ("g", gid))).Single();
+        guild["roles"] = (await RoleRows(r, gid)).Where(role => !(bool)role["managed"]!).ToList();
+        guild["channels"] = (await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g AND c.type IN (0,2,4,5,13,15,16) ORDER BY position,c.id", ("g", gid)));
+        return JsonSerializer.Serialize(guild);
+    }
+
+    private static async Task<IResult> ChangeTemplate(GuildRequest r)
+    {
+        long gid = r.Guild;
+        await r.Authority(gid, GuildPerm.Guild);
+        bool create = HttpMethods.IsPost(r.Http.Request.Method);
+        if (create && (!await Setting(r, "templates_enabled", true) || !await Setting(r, "templates_allowTemplateCreation", true))) throw GuildError.Denied();
+        string code = create ? RandomNumberGenerator.GetString("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 12) : r.Route("code");
+        var key = new (string, object?)[] { ("g", gid), ("code", code) };
+        const string where = " WHERE source_guild_id=@g AND code=@code";
+        if (!create)
+        {
+            var old = (await r.Db.Rows(TemplateFields + where, key)).SingleOrDefault() ?? throw UnknownTemplate();
+            if (HttpMethods.IsDelete(r.Http.Request.Method))
+            {
+                await r.Db.Write("DELETE FROM dbo.templates" + where, key);
+                return Results.Json(TemplateProjection(old));
+            }
+        }
+        if (HttpMethods.IsPut(r.Http.Request.Method))
+            await r.Db.Write("UPDATE dbo.templates SET serialized_source_guild=@snapshot,updated_at=SYSUTCDATETIME()" + where,
+                ("snapshot", await TemplateSnapshot(r, gid)), ("g", gid), ("code", code));
+        else
+        {
+            var body = await r.Body();
+            Only(body, "name", "description");
+            var fields = new Dictionary<string, object?>();
+            if (body.TryGetProperty("name", out var name)) fields["name"] = String(name, "name", 1, 100);
+            if (body.TryGetProperty("description", out var desc)) fields["description"] = desc.ValueKind == JsonValueKind.Null ? null : String(desc, "description", 0, 120);
+            if (create)
+            {
+                if (!fields.ContainsKey("name")) throw GuildError.Invalid("name");
+                if (await r.Db.Scalar("SELECT 1 FROM dbo.templates WITH(UPDLOCK,HOLDLOCK) WHERE source_guild_id=@g", ("g", gid)) != null) throw new GuildError(400, 30031, "Template already exists");
+                await r.Db.Write("""
+                    INSERT dbo.templates(id,code,name,description,usage_count,creator_id,created_at,updated_at,source_guild_id,serialized_source_guild)
+                    VALUES(@id,@code,@n,@d,0,@u,SYSUTCDATETIME(),SYSUTCDATETIME(),@g,@s)
+                    """, ("id", r.Next()), ("code", code), ("n", fields["name"]), ("d", fields.GetValueOrDefault("description")), ("u", r.User), ("g", gid), ("s", await TemplateSnapshot(r, gid)));
+            }
+            else
+            {
+                await r.Db.Update("templates", fields, "source_guild_id=@g AND code=@code", key);
+                await r.Db.Write("UPDATE dbo.templates SET updated_at=SYSUTCDATETIME()" + where, key);
+            }
+        }
+        return Results.Json(TemplateProjection((await r.Db.Rows(TemplateFields + where, key)).Single()));
+    }
+
+    private static async Task<JsonElement> ResolveTemplate(GuildRequest r, string code)
+    {
+        if (!await Setting(r, "templates_enabled", true)) throw GuildError.Denied();
+        if (code.StartsWith("discord:", StringComparison.Ordinal))
+        {
+            if (!await Setting(r, "templates_allowDiscordTemplates", true)) throw GuildError.Denied();
+            string key = code[8..];
+            if (key.Length is < 1 or > 128 || key.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-'))) throw UnknownTemplate();
+            try
+            {
+                using var response = await DiscordTemplates.GetAsync("https://discord.com/api/v9/guilds/templates/" + key, r.Http.RequestAborted);
+                if (response.StatusCode == HttpStatusCode.NotFound) throw UnknownTemplate();
+                if (!response.IsSuccessStatusCode) throw new GuildError(502, 0, "Template provider unavailable");
+                return JsonSerializer.Deserialize<JsonElement>(await response.Content.ReadAsByteArrayAsync(r.Http.RequestAborted));
+            }
+            catch (HttpRequestException) { throw new GuildError(502, 0, "Template provider unavailable"); }
+            catch (OperationCanceledException) when (!r.Http.RequestAborted.IsCancellationRequested) { throw new GuildError(502, 0, "Template provider timed out"); }
+        }
+        if (code.StartsWith("external:", StringComparison.Ordinal))
+        {
+            if (!await Setting(r, "templates_allowRaws", true)) throw GuildError.Denied();
+            // The upstream GET returns the literal text, not a fetched URL.
+            return JsonSerializer.SerializeToElement(code[9..]);
+        }
+        var row = (await r.Db.Rows(TemplateFields + " WHERE code=@code", ("code", code))).SingleOrDefault() ?? throw UnknownTemplate();
+        return JsonSerializer.SerializeToElement(TemplateProjection(row));
+    }
+
+    private static async Task<IResult> UseTemplate(GuildRequest r)
+    {
+        string code = r.Route("code");
+        var template = await ResolveTemplate(r, code);
+        if (HttpMethods.IsGet(r.Http.Request.Method)) return Results.Json(template);
+        var body = await r.Body();
+        Only(body, "name", "icon");
+        if (!body.TryGetProperty("name", out var name)) throw GuildError.Invalid("name");
+        if (template.ValueKind == JsonValueKind.String) template = JsonSerializer.Deserialize<JsonElement>(template.GetString()!);
+        if (template.ValueKind != JsonValueKind.Object || !template.TryGetProperty("serialized_source_guild", out var source) || source.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("serialized_source_guild");
+        string? sourceId = template.TryGetProperty("source_guild_id", out var gid) ? gid.ToString() : source.TryGetProperty("id", out var old) ? old.ToString() : null;
+        var definition = new JsonObject { ["name"] = String(name, "name", 1, 100) };
+        if (body.TryGetProperty("icon", out var icon)) definition["icon"] = JsonNode.Parse(icon.GetRawText());
+        if (source.TryGetProperty("region", out var region) && region.ValueKind == JsonValueKind.String) definition["region"] = region.GetString();
+        var roles = new JsonArray();
+        var roleIds = new HashSet<string> { "0" };
+        if (source.TryGetProperty("roles", out var sourceRoles) && sourceRoles.ValueKind == JsonValueKind.Array)
+        foreach (var role in sourceRoles.EnumerateArray())
+        {
+            if (role.TryGetProperty("managed", out var managed) && managed.ValueKind == JsonValueKind.True) continue;
+            var copy = Pick(role, "id", "name", "permissions", "color", "colors", "hoist", "mentionable", "unicode_emoji", "position");
+            if (copy["id"]?.ToString() == sourceId || copy["name"]?.ToString() == "@everyone") copy["id"] = "0";
+            if (copy["id"] is JsonValue roleId) roleIds.Add(roleId.ToString());
+            roles.Add(copy);
+        }
+        definition["roles"] = roles;
+        var channels = new JsonArray();
+        if (source.TryGetProperty("channels", out var sourceChannels) && sourceChannels.ValueKind == JsonValueKind.Array)
+        foreach (var ch in sourceChannels.EnumerateArray())
+        {
+            if (!ch.TryGetProperty("type", out var type) || type.GetInt32() is not (0 or 2 or 4 or 5 or 13 or 15 or 16)) continue;
+            var copy = Pick(ch, "id", "type", "name", "position", "parent_id", "topic", "bitrate", "user_limit", "nsfw", "rate_limit_per_user", "default_auto_archive_duration", "flags");
+            if (copy["position"] is JsonValue pos && pos.TryGetValue<int>(out var number) && number < 0) copy.Remove("position");
+            var acl = new JsonArray();
+            if (ch.TryGetProperty("permission_overwrites", out var entries) && entries.ValueKind == JsonValueKind.Array)
+            foreach (var entry in entries.EnumerateArray())
+            {
+                var id = entry.GetProperty("id").ToString();
+                if (id == sourceId) id = "0";
+                if (entry.GetProperty("type").GetInt32() != 0 || !roleIds.Contains(id)) continue;
+                var overwrite = Pick(entry, "type", "allow", "deny"); overwrite["id"] = id; acl.Add(overwrite);
+            }
+            copy["permission_overwrites"] = acl;
+            channels.Add(copy);
+        }
+        definition["channels"] = channels;
+        foreach (string key in new[] { "system_channel_id", "rules_channel_id" })
+            if (source.TryGetProperty(key, out var channelId) && channelId.ValueKind != JsonValueKind.Null) definition[key] = channelId.ToString();
+        var created = await CreateGuildFrom(r, JsonSerializer.SerializeToElement(definition));
+        if (!code.Contains(':')) await r.Db.Write("UPDATE dbo.templates SET usage_count=COALESCE(usage_count,0)+1 WHERE code=@code", ("code", code));
+        return Results.Json(new { id = created["id"] }, statusCode: 201);
+    }
+
+    private static JsonObject Pick(JsonElement row, params string[] keys)
+    {
+        if (row.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("template entry");
+        var result = new JsonObject();
+        foreach (var key in keys)
+            if (row.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) result[key] = JsonNode.Parse(value.GetRawText());
+        return result;
+    }
+}

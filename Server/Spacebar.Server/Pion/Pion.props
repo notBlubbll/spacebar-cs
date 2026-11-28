@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    Unlike Spacebar.Admin (a sibling project directory pulled in via an explicit Compile
+    Include), Pion/*.cs already lives inside Spacebar.Server's own project tree, so the SDK's
+    default item glob compiles it with no entry needed here. This file exists so Program.cs's
+    one-line hook (see Pion/README.md) has a stable, symmetrical import to add if Pion ever
+    needs its own PackageReference, matching Gateway.props/Media.props's role for their folders.
+    Pion/tests/** is already excluded by Spacebar.Server.csproj's own
+    "**/tests/**" DefaultItemExcludes entry, so its separate harness project is unaffected.
+  -->
+</Project>

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Tests/**" />
+    <InternalsVisibleTo Include="Smoke" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Using Include="Microsoft.Extensions.Configuration" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+    <!-- Apply and fingerprint exactly the same scripts the native server will check on first use. -->
+    <Compile Include="../Spacebar.Server/SpacebarDatabase.cs;../Spacebar.Server/Database/DatabaseMigrations.cs" />
+    <EmbeddedResource Include="../Spacebar.Server/Database/*.sql" LogicalName="Spacebar.Server.Database.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="PinnedHistory.tsv;Legacy.sql;*.catalog" />
+  </ItemGroup>
+</Project>

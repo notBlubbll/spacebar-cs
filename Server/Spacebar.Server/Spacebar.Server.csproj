@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+    <!-- User-uploaded files and nested verification projects are never server source or publish content. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);files/**;**/.check-*/**;**/.checks/**;**/.verify/**;**/tests/**;**/Tests/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+    <PackageReference Include="BCrypt.Net-Next" Version="4.2.1" />
+    <EmbeddedResource Include="Database/*.sql" />
+    <EmbeddedResource Include="Protocol/Assets/**/*" />
+    <Content Remove="Protocol/Assets/**/*" />
+  </ItemGroup>
+  <Import Project="Gateway/Gateway.props" />
+  <Import Project="Media/Media.props" />
+  <Import Project="Validation/Validation.props" />
+  <Import Project="SettingsProto/SettingsProto.props" />
+  <Import Project="../Spacebar.Admin/Admin.props" />
+  <Import Project="Previews/Previews.props" />
+</Project>

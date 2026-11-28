@@ -1,0 +1,136 @@
+using System.Text.Json.Nodes;
+
+namespace Spacebar.Server;
+
+public static partial class ChatEndpoints
+{
+    // fb69198a's crosspost.ts returns a hard-coded empty message; followers.ts has no handler.
+    // Implement Discord's Follow Announcement Channel / Crosspost Message contracts using the
+    // upstream type-2 webhooks' source_channel_id,source_guild_id → channel_id,guild_id relation.
+    private static async Task<IResult> FollowAnnouncements(Request r)
+    {
+        var source = await r.GetChannel();
+        if (source.Type != 5 || source.Guild == null) throw Invalid("Only announcement channels can be followed");
+        var body = await r.Body();
+        var dest = await r.GetChannel(Snowflake(body["webhook_channel_id"]?.ToString(),"webhook_channel_id"));
+        if (dest.Guild == null || dest.Id == source.Id || dest.Type is not (0 or 5)) throw Invalid("Invalid follower destination");
+        await r.Require(dest,1UL<<29); // MANAGE_WEBHOOKS in the destination, not the source.
+        var hook = LongValue(await r.Scalar("SELECT TOP(1) id FROM dbo.webhooks WHERE type=2 AND source_channel_id=@s AND channel_id=@c ORDER BY id",("@s",source.Id),("@c",dest.Id)));
+        if (hook == null)
+        {
+            var max = r.Policy.Number("limits_channel_maxWebhooks",100);
+            if (max > 0 && Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.webhooks WHERE channel_id=@c",("@c",dest.Id))) >= max)
+                throw new ChatError(400,30007,"Maximum number of webhooks reached");
+            hook = r.Next();
+            await r.Execute("""
+                INSERT dbo.webhooks(id,type,name,channel_id,guild_id,source_channel_id,source_guild_id,user_id)
+                SELECT @id,2,CONCAT(g.name,N' #',s.name),@c,@g,s.id,s.guild_id,@u FROM dbo.channels s JOIN dbo.guilds g ON g.id=s.guild_id WHERE s.id=@s;
+                """,("@id",hook),("@c",dest.Id),("@g",dest.Guild),("@s",source.Id),("@u",r.User));
+            var notice = r.Next();
+            await r.Execute("""
+                INSERT dbo.messages(id,channel_id,guild_id,author_id,type,embeds,reactions,message_reference)
+                VALUES(@m,@c,@g,@u,12,N'[]',N'[]',@ref);
+                UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@m THEN last_message_id ELSE @m END WHERE id=@c;
+                """,("@m",notice),("@c",dest.Id),("@g",dest.Guild),("@u",r.User),("@ref",EventIds(source).ToJsonString()));
+            r.Notify(dest,"WEBHOOKS_UPDATE",EventIds(dest));
+            r.Notify(dest,"MESSAGE_CREATE",await OneMessage(r,dest.Id,notice,false),true);
+        }
+        return Results.Json(new {channel_id=Id(source.Id),webhook_id=Id(hook.Value)});
+    }
+
+    private static async Task<IResult> Crosspost(Request r)
+    {
+        var source = await r.GetChannel();
+        if (source.Type != 5 || source.Guild == null) throw Invalid("Crossposts require an announcement channel");
+        await r.Require(source,Send);
+        var msg = await OneMessage(r,source.Id,r.MessageId,false);
+        if (msg["author"]?["id"]?.ToString() != Id(r.User)) await r.Require(source,Manage | History);
+        var flags = Integer(msg,"flags");
+        if ((flags & 1) != 0) throw new ChatError(400,40033,"This message has already been crossposted");
+        if (Integer(msg,"type") != 0 || (flags & (2|64|16384)) != 0 || msg["poll"] != null || ArrayField(msg,"components").Count != 0)
+            throw Invalid("This message type cannot be published");
+        var followers = await r.Rows("""
+            SELECT MIN(w.id),w.channel_id,w.guild_id FROM dbo.webhooks w WITH (HOLDLOCK) JOIN dbo.channels c ON c.id=w.channel_id AND c.guild_id=w.guild_id
+            WHERE w.type=2 AND w.source_channel_id=@s AND w.source_guild_id=@g AND w.channel_id<>@s AND c.type IN(0,5)
+            GROUP BY w.channel_id,w.guild_id ORDER BY w.channel_id
+            """,row => (Hook:row.GetInt64(0),Channel:row.GetInt64(1),Guild:row.GetInt64(2)),("@s",source.Id),("@g",source.Guild));
+        var reference = EventIds(source,r.MessageId);
+        reference["type"] = 0;
+        foreach (var follower in followers)
+        {
+            var dest = await r.FindChannel(follower.Channel);
+            if (dest == null || dest.Guild != follower.Guild || dest.Type is not (0 or 5)) continue;
+            long id = r.Next();
+            await r.Execute("""
+                INSERT dbo.messages(id,channel_id,guild_id,author_id,webhook_id,username,avatar,content,type,flags,embeds,reactions,tts,mention_everyone,
+                    message_reference,message_reference_id)
+                SELECT @id,@c,@g,author_id,@hook,username,avatar,content,0,(flags & 4)|2,embeds,N'[]',0,0,@ref,id FROM dbo.messages WHERE id=@m AND channel_id=@s;
+                UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@id THEN last_message_id ELSE @id END WHERE id=@c;
+                INSERT dbo.message_stickers(message_id,sticker_id) SELECT @id,sticker_id FROM dbo.message_stickers WHERE message_id=@m;
+                """,("@id",id),("@c",dest.Id),("@g",dest.Guild),("@hook",follower.Hook),("@ref",reference.ToJsonString()),("@m",r.MessageId),("@s",source.Id));
+            await CopyAttachments(r,source.Id,r.MessageId,dest.Id,id);
+            r.Notify(dest,"MESSAGE_CREATE",await OneMessage(r,dest.Id,id,false),true);
+        }
+        await r.Execute("UPDATE dbo.messages SET flags=flags|1 WHERE id=@m AND channel_id=@s",("@m",r.MessageId),("@s",source.Id));
+        var published = await OneMessage(r,source.Id,r.MessageId,false);
+        r.Notify(source,"MESSAGE_UPDATE",published,true);
+        return Results.Json(await ForViewer(r,published,r.User));
+    }
+
+    private static async Task CopyAttachments(Request r,long sourceChannel,long source,long destChannel,long dest)
+    {
+        var files = await r.Rows("SELECT id,filename FROM dbo.attachments WHERE message_id=@m AND (channel_id=@c OR channel_id IS NULL)",
+            row => (Id:row.GetInt64(0),Name:row.GetString(1)),("@m",source),("@c",sourceChannel));
+        foreach (var file in files)
+        {
+            if (!MediaStore.Safe(file.Name)) throw new ChatError(409,0,"Cannot publish an unavailable attachment");
+            await using var stream = await r.Store.OpenAsync($"attachments/{sourceChannel}/{file.Id}/{file.Name}",false,r.Ct)
+                ?? await r.Store.OpenAsync($"attachments/{sourceChannel}/{source}/{file.Name}",false,r.Ct)
+                ?? throw new ChatError(409,0,"Cannot publish an unavailable attachment");
+            long id = r.Next();
+            await r.Execute("""
+                INSERT dbo.attachments(id,channel_id,message_id,filename,size,height,width,content_type,description,flags,content_scan_version,
+                    placeholder_version,placeholder,duration_secs,waveform,title,clip_created_at)
+                SELECT @id,@c,@m,filename,size,height,width,content_type,description,flags,content_scan_version,placeholder_version,placeholder,
+                    duration_secs,waveform,title,clip_created_at FROM dbo.attachments WHERE id=@src AND message_id=@source
+                """,("@id",id),("@c",destChannel),("@m",dest),("@src",file.Id),("@source",source));
+            var path = $"attachments/{destChannel}/{id}/{file.Name}";
+            r.CreatedBlobs.Add(path);
+            await r.Store.Write(path,await MediaStore.ReadBounded(stream,r.FileLimit,r.Ct),r.Ct);
+        }
+    }
+
+    private static async Task UpdateCrossposts(Request r,Channel source,IReadOnlyCollection<long> sources,bool deleted,bool changeFiles = false)
+    {
+        if (source.Type != 5 || sources.Count == 0) return;
+        var copies = await r.Rows("""
+            SELECT m.channel_id,m.id,m.message_reference_id FROM dbo.messages m JOIN OPENJSON(@ids) WITH(id bigint '$') ids ON ids.id=m.message_reference_id
+            WHERE (m.flags & 2)<>0 AND JSON_VALUE(m.message_reference,'$.channel_id')=CONVERT(varchar(20),@source) AND m.channel_id<>@source
+            ORDER BY m.channel_id,m.id
+            """,row => (Channel:row.GetInt64(0),Id:row.GetInt64(1),Source:row.GetInt64(2)),("@ids",Ids(sources)),("@source",source.Id));
+        foreach (var copy in copies)
+        {
+            var dest = await r.FindChannel(copy.Channel);
+            if (dest == null || dest.Guild == null) continue;
+            if (deleted)
+                await r.Execute("UPDATE dbo.messages SET flags=flags|8 WHERE id=@id AND channel_id=@c",("@id",copy.Id),("@c",dest.Id));
+            else
+            {
+                await r.Execute("""
+                    UPDATE m SET content=s.content,embeds=s.embeds,edited_timestamp=s.edited_timestamp,flags=(m.flags & ~4)|(s.flags & 4)
+                    FROM dbo.messages m JOIN dbo.messages s ON s.id=m.message_reference_id WHERE m.id=@id AND s.id=@src AND s.channel_id=@source;
+                    DELETE dbo.message_stickers WHERE message_id=@id;
+                    INSERT dbo.message_stickers(message_id,sticker_id) SELECT @id,sticker_id FROM dbo.message_stickers WHERE message_id=@src;
+                    """,("@id",copy.Id),("@src",copy.Source),("@source",source.Id));
+                if (changeFiles)
+                {
+                    var old = await r.Rows("SELECT id,filename FROM dbo.attachments WHERE message_id=@m",row => (Id:row.GetInt64(0),Name:row.GetString(1)),("@m",copy.Id));
+                    r.RetiredBlobs.AddRange(old.Where(f => MediaStore.Safe(f.Name)).Select(f => $"attachments/{dest.Id}/{f.Id}/{f.Name}"));
+                    await r.Execute("DELETE dbo.attachments WHERE message_id=@m",("@m",copy.Id));
+                    await CopyAttachments(r,source.Id,copy.Source,dest.Id,copy.Id);
+                }
+            }
+            r.Notify(dest,"MESSAGE_UPDATE",await OneMessage(r,dest.Id,copy.Id,false),true);
+        }
+    }
+}

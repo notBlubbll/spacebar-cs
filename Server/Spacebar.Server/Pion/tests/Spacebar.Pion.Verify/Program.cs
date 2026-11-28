@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// NDJSON stdin/stdout harness over the real Pion adapter (PionIpcClient +
+// PionSignalingAdapter), for local, disposable, operator-launched verification only. This
+// program is never shipped with or started by the Spacebar.Server host; see ../Verify.ps1 and
+// ../README.md for what each verification tier actually proves.
+//
+// Commands (one JSON object per stdin line), echoing an optional "id":
+//   {"cmd":"join","room":"r1","user":"u1","type":"guild-voice"} -> {"clientId":"..."}
+//   {"cmd":"offer","clientId":"...","sdp":"<real SDP>","codecs":[{"name":"opus","payloadType":111}]}
+//       -> {"sdp":"<compact ICE/SDP answer>","selectedVideoCodec":"H264"}
+//   {"cmd":"publish","clientId":"...","trackType":"audio","audioSsrc":123} -> {"ok":true}
+//   {"cmd":"subscribe","clientId":"...","publisherUserId":"u2","trackType":"audio"} -> {"ssrc":123}
+//   {"cmd":"unsubscribe", same shape as subscribe} -> {"ok":true}
+//   {"cmd":"waitConnected","clientId":"...","timeoutMs":5000} -> {"connected":true}
+//   {"cmd":"state"} -> {"ipcState":"Connected"}
+//   {"cmd":"leave","clientId":"..."} -> {"ok":true}
+// Unsolicited output: {"event":"connected","clientId":"..."}
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging.Abstractions;
+using Spacebar.Server.Pion;
+
+if (args.Length < 3) { await Console.Error.WriteLineAsync("usage: Spacebar.Pion.Verify <unix-socket-path> <publicIp> <port>"); return 2; }
+var endpoint = new PionIpcEndpoint(PionIpcTransport.UnixSocket, args[0]);
+await using var ipc = new PionIpcClient(endpoint, NullLogger.Instance);
+await using var adapter = new PionSignalingAdapter(ipc, args[1], int.Parse(args[2]), NullLogger.Instance, TimeSpan.FromSeconds(8));
+var clients = new Dictionary<string, PionClient>();
+var stdout = Console.OpenStandardOutput();
+var writeLock = new SemaphoreSlim(1, 1);
+
+async Task EmitAsync(JsonObject body)
+{
+    await writeLock.WaitAsync();
+    try { await stdout.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(body)); await stdout.WriteAsync("\n"u8.ToArray()); await stdout.FlushAsync(); }
+    finally { writeLock.Release(); }
+}
+
+ipc.ClientConnected += uniqueId => _ = EmitAsync(new JsonObject { ["event"] = "connected", ["clientId"] = uniqueId });
+
+using var cts = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+string? line;
+while ((line = await Console.In.ReadLineAsync(cts.Token)) is not null)
+{
+    JsonObject? request;
+    try { request = JsonNode.Parse(line)?.AsObject(); } catch (JsonException) { continue; }
+    if (request is null) continue;
+    var reply = new JsonObject();
+    if (request.TryGetPropertyValue("id", out var id)) reply["id"] = id?.DeepClone();
+    try
+    {
+        switch ((string?)request["cmd"])
+        {
+            case "join":
+            {
+                var type = (string?)request["type"] switch { "dm-voice" => PionRoomType.DmVoice, "stream" => PionRoomType.Stream, _ => PionRoomType.GuildVoice };
+                var client = await adapter.JoinAsync((string)request["room"]!, (string)request["user"]!, type, cts.Token);
+                clients[client.UniqueId] = client;
+                reply["clientId"] = client.UniqueId;
+                break;
+            }
+            case "offer":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var codecs = (request["codecs"]?.AsArray() ?? []).Select(c => new PionCodec((string)c!["name"]!, (int)c["payloadType"]!, (int?)c["rtxPayloadType"])).ToList();
+                var (sdp, videoCodec) = await adapter.OnOfferAsync(client, (string)request["sdp"]!, codecs, cts.Token);
+                reply["sdp"] = sdp; reply["selectedVideoCodec"] = videoCodec;
+                break;
+            }
+            case "publish":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var type = (string)request["trackType"]! == "audio" ? PionTrackType.Audio : PionTrackType.Video;
+                var ssrcs = new PionSsrcs((uint?)request["audioSsrc"], (uint?)request["videoSsrc"], (uint?)request["rtxSsrc"]);
+                await adapter.PublishTrackAsync(client, type, ssrcs, cts.Token);
+                reply["ok"] = true;
+                break;
+            }
+            case "stop-publish":
+            {
+                var client = clients[(string)request["clientId"]!];
+                await adapter.StopPublishingTrackAsync(client, (string)request["trackType"]! == "audio" ? PionTrackType.Audio : PionTrackType.Video, cts.Token);
+                reply["ok"] = true;
+                break;
+            }
+            case "subscribe":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var type = (string)request["trackType"]! == "audio" ? PionTrackType.Audio : PionTrackType.Video;
+                reply["ssrc"] = await adapter.SubscribeToTrackAsync(client, (string)request["publisherUserId"]!, type, cts.Token);
+                break;
+            }
+            case "unsubscribe":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var type = (string)request["trackType"]! == "audio" ? PionTrackType.Audio : PionTrackType.Video;
+                await adapter.UnsubscribeFromTrackAsync(client, (string)request["publisherUserId"]!, type, cts.Token);
+                reply["ok"] = true;
+                break;
+            }
+            case "waitConnected":
+            {
+                var client = clients[(string)request["clientId"]!];
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds((int?)request["timeoutMs"] ?? 5000));
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeout.Token);
+                try { await client.WhenConnectedAsync().WaitAsync(linked.Token); reply["connected"] = true; }
+                catch (OperationCanceledException) { reply["connected"] = false; }
+                break;
+            }
+            case "state":
+                reply["ipcState"] = ipc.State.ToString();
+                break;
+            case "leave":
+            {
+                var client = clients[(string)request["clientId"]!];
+                await adapter.OnClientCloseAsync(client, cts.Token);
+                clients.Remove(client.UniqueId);
+                reply["ok"] = true;
+                break;
+            }
+            default:
+                reply["error"] = "unknown command";
+                break;
+        }
+    }
+    catch (Exception e) { reply["error"] = e.GetType().Name + ": " + e.Message; }
+    await EmitAsync(reply);
+}
+return 0;

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>Spacebar.Pion.Verify</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!--
+      Source-linked directly against the real adapter files, not a project reference to
+      Spacebar.Server.csproj: this harness drives the exact same Pion/*.cs the host runs,
+      without pulling in the web app, EF/SQL, or gateway dependencies it doesn't need.
+    -->
+    <Compile Include="../../PionIpcClient.cs" LinkBase="Pion" />
+    <Compile Include="../../PionSignalingAdapter.cs" LinkBase="Pion" />
+    <Compile Include="../../PionSfuProcess.cs" LinkBase="Pion" />
+    <Compile Include="../../PionRegistration.cs" LinkBase="Pion" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="11.0.0" />
+  </ItemGroup>
+</Project>

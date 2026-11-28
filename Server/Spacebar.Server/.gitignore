@@ -1,0 +1,8 @@
+# Runtime storage and credentials, not server source.
+/files/
+/.env
+/jwt.key
+/jwt.key.pub
+*.credential.xml
+.check-*/
+.verify/

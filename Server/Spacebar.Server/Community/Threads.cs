@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Pinned Spacebar src/api/routes/channels/#channel_id/{threads,thread-members,post-data,tags}.ts.
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace Spacebar.Server;
+
+public static partial class ChatEndpoints
+{
+    private const ulong CreatePublicThread = 1UL << 35, CreatePrivateThread = 1UL << 36;
+    private const string ThreadRoute = "/api/channels/{channelId:long}";
+
+    internal static void MapThreadRoutes(WebApplication app)
+    {
+        // Use the normal chat transaction, upload cleanup and post-commit gateway audience checks.
+        void Map(string method, string suffix, Func<Request, Task<IResult>> handler) =>
+            app.MapMethods(ThreadRoute + suffix, [method], (Func<HttpContext, Task<IResult>>)(async http =>
+            {
+                try
+                {
+                    var result = await Run(http, handler);
+                    return result is IStatusCodeHttpResult { StatusCode: 401 } ? SpacebarHttp.Unauthenticated(http.Request) : result;
+                }
+                catch (GuildError error) { return error.Result; }
+            }));
+        Map("POST", "/threads", r => CreateThread(r, fromMessage: false));
+        Map("POST", "/messages/{messageId:long}/threads", r => CreateThread(r, fromMessage: true));
+        Map("GET", "/threads", SearchThreads);
+        Map("GET", "/threads/search", SearchThreads);
+        Map("POST", "/post-data", ThreadPostData);
+        Map("GET", "/thread-members", ListThreadMembers);
+        Map("POST", "/thread-members/{userId}", r => ChangeThreadMember(r, join: true));
+        Map("DELETE", "/thread-members/{userId}", r => ChangeThreadMember(r, join: false));
+        Map("PATCH", "/thread-members/@me/settings", ThreadSettings);
+        Map("GET", "/tags", ReadForumTags);
+        Map("POST", "/tags", r => ChangeForumTag(r, "create"));
+        Map("PUT", "/tags/{tagId:long}", r => ChangeForumTag(r, "update"));
+        Map("DELETE", "/tags/{tagId:long}", r => ChangeForumTag(r, "delete"));
+    }
+
+    private sealed partial class Request
+    {
+        public GuildRequest ThreadGuild => new(Http, new GuildStore(db, null, Ct), User, Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+    }
+
+    private static async Task<Channel> ThreadParent(Request r, bool forumOnly = false)
+    {
+        var ch = await r.GetChannel();
+        if (ch.Guild is null || ch.Type is not (0 or 5 or 15 or 16) || forumOnly && ch.Type is not (15 or 16))
+            throw Invalid("Invalid thread parent channel type");
+        return ch;
+    }
+
+    private static async Task<Channel> ExistingThread(Request r)
+    {
+        var thread = await r.GetChannel();
+        if (thread.Guild == null || !thread.IsThread) throw Invalid("Expected a thread channel");
+        return thread;
+    }
+
+    private static async Task<IResult> CreateThread(Request r, bool fromMessage)
+    {
+        var parent = await ThreadParent(r);
+        var guild = parent.Guild!.Value;
+        await r.Require(parent, CreatePublicThread);
+        var data = await r.Body();
+        string name = Text(data, "name")?.Trim() ?? "";
+        if (name.Length is < 1 or > 100 || name.Any(char.IsControl)) throw Invalid("Invalid thread name");
+
+        bool forum = parent.Type is 15 or 16;
+        int type = fromMessage ? (parent.Type == 5 ? 10 : 11) : Integer(data, "type", forum ? 11 : 12);
+        if (fromMessage && forum || !fromMessage && (type is not (11 or 12) || type == 12 && parent.Type != 0)) throw Invalid("Invalid thread type for parent");
+        if (type == 12) await r.Require(parent, CreatePrivateThread);
+        var parentRow = await GuildEndpoints.ThreadChannel(r.ThreadGuild, parent.Id);
+        int duration = Integer(data, "auto_archive_duration", parentRow["default_auto_archive_duration"] == null ? 4320 : parentRow.Int("default_auto_archive_duration"));
+        int slowmode = Integer(data, "rate_limit_per_user", 0);
+        if (duration is not (60 or 1440 or 4320 or 10080) || slowmode is < 0 or > 21600) throw Invalid("Invalid auto-archive duration or slowmode");
+        string[] tags = await AppliedTags(r, parent, data, parentRow.Int("flags"));
+        var starter = data["message"] as JsonObject;
+        if (data["message"] != null && starter == null || !fromMessage && forum && starter == null || r.Uploads.Count != 0 && starter == null) throw Invalid("A forum post requires a starter message");
+        long id = fromMessage ? r.MessageId : r.Next();
+        if (fromMessage)
+        {
+            await r.Require(parent, History);
+            var previous = await r.Rows($"SELECT thread_id FROM dbo.messages m WITH (UPDLOCK,HOLDLOCK) WHERE id=@m AND channel_id=@c AND {VisibleMessage}",
+                row => Long(row, 0), ("@m", id), ("@c", parent.Id));
+            if (previous.Count == 0) throw MissingMessage();
+            if (previous[0] != null || await r.Scalar("SELECT 1 FROM dbo.channels WITH (UPDLOCK,HOLDLOCK) WHERE id=@m", ("@m", id)) != null)
+                throw new ChatError(400, 160004, "A thread has already been created for this message");
+        }
+        var time = DateTime.UtcNow;
+        var metadata = new JsonObject { ["archived"] = false, ["locked"] = false, ["auto_archive_duration"] = duration,
+            ["archive_timestamp"] = time, ["create_timestamp"] = time };
+        if (type == 12) metadata["invitable"] = Bool(data, "invitable", true);
+        // The owner must already be a thread member when access is first evaluated (especially for private threads).
+        await r.Execute("""
+            INSERT dbo.channels (id,guild_id,parent_id,owner_id,type,name,created_at,nsfw,flags,permission_overwrites,rate_limit_per_user,
+                thread_metadata,applied_tags,member_count,message_count,total_message_sent)
+            VALUES (@id,@g,@c,@u,@type,@name,@time,@nsfw,0,N'[]',@slow,@meta,@tags,1,0,0);
+            INSERT dbo.thread_members (id,member_idx,join_timestamp,muted,flags)
+            SELECT @id,m.[index],@time,0,2 FROM dbo.members m WHERE m.guild_id=@g AND m.id=@u;
+            """, ("@id", id), ("@g", guild), ("@c", parent.Id), ("@u", r.User), ("@type", type), ("@name", name),
+            ("@time", time), ("@slow", slowmode), ("@nsfw", parentRow["nsfw"]), ("@tags", JsonSerializer.Serialize(tags)), ("@meta", metadata.ToJsonString()));
+        await GuildEndpoints.OrderNewThread(r.ThreadGuild, guild, id);
+        var thread = await r.GetChannel(id);
+        // Dispatch thread creation before the starter message so a new thread is known by the client.
+        // The payload can be completed after writing its messages; FlushEvents runs after commit.
+        var announcement = new Dictionary<string, object?> { ["newly_created"] = true };
+        r.Notify(thread, "THREAD_CREATE", announcement);
+        if (fromMessage)
+        {
+            await r.Execute("UPDATE dbo.messages SET thread_id=@id, flags=(flags | 32) WHERE id=@id AND channel_id=@parent", ("@id", id), ("@parent", parent.Id));
+            await ThreadSystemMessage(r, thread, 21, "", EventIds(parent, id));
+        }
+        if (!forum && type != 12) await ThreadSystemMessage(r, parent, 18, name, EventIds(thread));
+        if (starter != null) await ForumStarter(r, parent, thread, starter);
+        var result = await GuildEndpoints.ThreadChannel(r.ThreadGuild, id);
+        foreach (var field in result) announcement[field.Key] = field.Value;
+        if (fromMessage)
+        {
+            var original = await OneMessage(r, parent.Id, id);
+            original["thread"] = JsonSerializer.SerializeToNode(result);
+            r.Notify(parent, "MESSAGE_UPDATE", original, true);
+        }
+        return Results.Json(result);
+    }
+
+    private static async Task<string[]> AppliedTags(Request r, Channel parent, JsonObject body, int flags)
+    {
+        var ids = ArrayField(body, "applied_tags").Select(t => Id(Snowflake(t?.ToString(), "applied_tags"))).Distinct().ToArray();
+        if (ids.Length > 5 || (flags & 16) != 0 && ids.Length == 0) throw Invalid("Invalid number of applied tags");
+        if (ids.Length == 0) return ids;
+        var tags = await r.Rows("SELECT moderated FROM dbo.tags WHERE channel_id=@c AND id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
+            row => row.GetBoolean(0), ("@c", parent.Id), ("@ids", JsonSerializer.Serialize(ids)));
+        if (tags.Count != ids.Length) throw Invalid("Unknown forum tag");
+        if (tags.Contains(true)) await r.Require(parent, GuildPerm.Threads);
+        return ids;
+    }
+}
+
+public static partial class GuildEndpoints
+{
+    internal static Task<GuildRow> ThreadChannel(GuildRequest r, long id) => ChannelRow(r, id);
+    internal static async Task<Dictionary<long, GuildRow>> ThreadMemberRows(GuildRequest r, long guild, IEnumerable<long> users)
+    {
+        var ids = users.Distinct().ToArray();
+        if (ids.Length == 0) return [];
+        var rows = await r.Db.Rows(MemberSelect + " AND m.id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
+            ("g", guild), ("ids", JsonSerializer.Serialize(ids)), ("limit", ids.Length));
+        return rows.ToDictionary(m => m.Id());
+    }
+    internal static async Task OrderNewThread(GuildRequest r, long guild, long id)
+    {
+        var order = await ChannelOrder(r, guild);
+        if (order.Count >= await Setting(r, "limits_guild_maxChannels", 65535)) throw new GuildError(400, 30013, "Maximum number of guild channels reached");
+        order.Insert(0, GuildInput.Snow(id));
+        await SaveOrder(r, guild, order);
+    }
+}
