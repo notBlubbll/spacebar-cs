@@ -19,7 +19,8 @@ internal sealed record ReplicationEnvelope(string Id, string Name, JsonElement D
         string target = item.Session ?? AccountSql.Id(item.User);
         var payload = new Dictionary<string, object?> { ["event"] = item.Name, ["data"] = item.Data,
             ["transaction_id"] = Guid.NewGuid().ToString("N"), ["origin"] = "NATIVE_GATEWAY" };
-        payload[item.Session == null ? "user_id" : "session_id"] = target;
+        if (item.Scope == "guild") payload["guild_id"] = target;
+        else payload[item.Session == null ? "user_id" : "session_id"] = target;
         return JsonSerializer.SerializeToUtf8Bytes(new { id = target, @event = payload, spacebar_native = new { v = 1, source, scope = item.Scope, recipient = AccountSql.Id(item.User) } });
     }
 
@@ -45,6 +46,8 @@ internal sealed record ReplicationEnvelope(string Id, string Name, JsonElement D
                 "recipient" => guild == null && channel == null && session == null && user != null && owner == user,
                 "presence" => name == "PRESENCE_UPDATE" && guild == null && channel == null && session == null && user != null && owner == user,
                 "device" => guild == null && channel == null && user == null && session != null && owner != null,
+                // A guild publication carries guild_id only; the fan-out audience is recomputed per receiver.
+                "guild" => guild != null && channel == null && session == null && user == null && owner != null && owner == guild,
                 _ => false };
             if (!valid) return null;
         }

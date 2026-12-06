@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -11,27 +12,22 @@ public static partial class AccountEndpoints
     {
         var me = Me(http);
         await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db,"DELETE FROM dbo.sessions WHERE user_id=@id AND session_id=@device;",null,("id",me.UserId),("device",me.DeviceId));
-        if (await cmd.ExecuteNonQueryAsync(ct) > 0)
+        // Single-statement autocommit DELETE reusing the opened connection (no ambient scope, no OUTPUT).
+        await using var ef = EfAccountReads.Bound(db);
+        if (await ef.Sessions.Where(s => s.UserId == me.UserId && s.SessionId == me.DeviceId).ExecuteDeleteAsync(ct) > 0)
             http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToSession(me.UserId, me.DeviceId, "SB_SESSION_REMOVE", new { });
         return Results.NoContent();
     }
 
-    private static async Task<IResult> ListSessions(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> ListSessions(HttpContext http, CancellationToken ct)
     {
         bool extended = bool.TryParse(http.Request.Query["extended"],out var value) && value;
-        await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db,"""
-            SELECT session_id AS id,status,activities,client_status,client_info,last_seen,last_seen_ip,last_seen_location,last_seen_location_info,session_nickname
-            FROM dbo.sessions WHERE user_id=@id AND is_admin_session=0 ORDER BY created_at,session_id;
-            """,null,("id",Me(http).UserId));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        var rows = new List<object>();
-        while (await reader.ReadAsync(ct))
+        var rows = await EfAccountReads.Sessions(http,Me(http).UserId,ct);
+        var sessions = new List<object>();
+        foreach (var row in rows)
         {
-            var row = AccountSql.Row(reader,"activities","client_status","last_seen_location_info");
-            var client = JsonSerializer.Deserialize<Dictionary<string,JsonElement>>(reader.GetString(4)) ?? [];
-            string id = reader.GetString(0);
+            var client = JsonSerializer.Deserialize<Dictionary<string,JsonElement>>((string)row["client_info"]!) ?? [];
+            string id = (string)row["id"]!;
             string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(id)));
             object last = row["last_seen"] ?? DateTimeOffset.UnixEpoch;
             object? location = row["last_seen_location"];
@@ -43,17 +39,17 @@ public static partial class AccountEndpoints
                 row["client_info"] = info;
                 row["id_hash"] = hash;
                 row["approx_last_used_time"] = last;
-                rows.Add(row);
+                sessions.Add(row);
             }
             else
             {
                 var platform = client.TryGetValue("platform",out var p) ? p.ToString() : "";
                 if (client.TryGetValue("version",out var v)) platform += " " + v;
                 if (row["session_nickname"] is string nickname) platform += " (" + nickname + ")";
-                rows.Add(new { id_hash=hash, approx_last_used_time=last, client_info=new { os=client.TryGetValue("os",out var os) ? os.ToString() : null, platform, location } });
+                sessions.Add(new { id_hash=hash, approx_last_used_time=last, client_info=new { os=client.TryGetValue("os",out var os) ? os.ToString() : null, platform, location } });
             }
         }
-        return Results.Json(new { user_sessions=rows });
+        return Results.Json(new { user_sessions=sessions });
     }
 
     private static async Task<IResult> RevokeSessions(JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)

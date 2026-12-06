@@ -23,6 +23,11 @@ internal sealed record GuildAuthority(bool Owner, long MemberIndex, int Highest,
     internal ulong Bits => Base & Restriction;
 }
 
+internal static class ChannelProbe
+{
+    internal const string Sql = "SELECT id, guild_id, owner_id, type, parent_id, permission_overwrites AS acl FROM dbo.channels WHERE id=@c";
+}
+
 internal sealed record GuildOverwrite([property: JsonPropertyName("id")] string Id, [property: JsonPropertyName("type")] int Type,
     [property: JsonPropertyName("allow")] string Allow, [property: JsonPropertyName("deny")] string Deny)
 {
@@ -40,9 +45,34 @@ internal sealed record GuildOverwrite([property: JsonPropertyName("id")] string 
 
 public static class ChannelAccess
 {
+    // A loop-scoped BitsAsync memo. Callers sweep ONE channel's audience or ONE guild's channel
+    // list with no writes between iterations, so the repeated dbo.channels probe (and, for a
+    // fixed caller+guild sweep, the member/roles authority) is identical on every iteration.
+    // Instances never outlive their loop, so there is no invalidation to miss.
+    internal sealed class LoopCache
+    {
+        internal readonly Dictionary<long, GuildRow?> Rows = [];
+        internal readonly Dictionary<(long User, long Guild), GuildAuthority?> Authorities = [];
+        internal GuildStore? Store;
+    }
+
+    internal static async Task<GuildRow?> ProbeAsync(GuildStore db, long channelId, LoopCache? memo)
+    {
+        if (memo is null) return (await db.Rows(ChannelProbe.Sql, ("c", channelId))).FirstOrDefault();
+        if (!memo.Rows.TryGetValue(channelId, out var row)) memo.Rows[channelId] = row = (await db.Rows(ChannelProbe.Sql, ("c", channelId))).FirstOrDefault();
+        return row;
+    }
+
     public static async Task<bool> HasAsync(SqlConnection connection, long userId, long channelId, ulong permission, CancellationToken cancellationToken)
     {
         var bits = await BitsAsync(new GuildStore(connection, null, cancellationToken), userId, channelId);
+        var required = permission | GuildPerm.View;
+        return (bits & required) == required;
+    }
+
+    internal static async Task<bool> HasAsync(GuildStore db, long userId, long channelId, ulong permission, LoopCache? memo = null)
+    {
+        var bits = await BitsAsync(db, userId, channelId, memo);
         var required = permission | GuildPerm.View;
         return (bits & required) == required;
     }
@@ -81,10 +111,9 @@ public static class ChannelAccess
         return new(owner, first.Id("member_index"), highest, roles, bits, restriction);
     }
 
-    internal static async Task<ulong> BitsAsync(GuildStore db, long userId, long channelId)
+    internal static async Task<ulong> BitsAsync(GuildStore db, long userId, long channelId, LoopCache? memo = null)
     {
-        const string fields = "SELECT id, guild_id, owner_id, type, parent_id, permission_overwrites AS acl FROM dbo.channels WHERE id=@c";
-        var row = (await db.Rows(fields, ("c", channelId))).FirstOrDefault();
+        var row = memo is null ? (await db.Rows(ChannelProbe.Sql, ("c", channelId))).FirstOrDefault() : await ProbeAsync(db, channelId, memo);
         if (row == null) return 0;
         int type = row.Int("type");
         if (row["guild_id"] == null)
@@ -96,18 +125,24 @@ public static class ChannelAccess
         }
         if (type is 1 or 3) return 0;
         long guildId = row.Id("guild_id");
-        var auth = await GuildAsync(db, userId, guildId);
+        var auth = memo is null ? await GuildAsync(db, userId, guildId) : await CachedAsync(db, userId, guildId, memo);
         if (auth == null) return 0;
         if (type is 10 or 11 or 12)
         {
             if (row["parent_id"] == null) return 0;
-            row = (await db.Rows(fields, ("c", row.Id("parent_id")))).FirstOrDefault();
+            row = await ProbeAsync(db, row.Id("parent_id"), memo);
             if (row == null || row["guild_id"] == null || row.Id("guild_id") != guildId || row.Int("type") is not (0 or 5 or 15 or 16)) return 0;
         }
         var bits = ApplyOverwrites(auth, guildId, userId, row["acl"] as string);
         if (type == 12 && (bits & GuildPerm.Threads) == 0 &&
             await db.Scalar("SELECT 1 FROM dbo.thread_members WHERE id=@c AND member_idx=@i", ("c", channelId), ("i", auth.MemberIndex)) == null) return 0;
         return bits;
+    }
+
+    private static async Task<GuildAuthority?> CachedAsync(GuildStore db, long userId, long guildId, LoopCache memo)
+    {
+        if (!memo.Authorities.TryGetValue((userId, guildId), out var auth)) memo.Authorities[(userId, guildId)] = auth = await GuildAsync(db, userId, guildId);
+        return auth;
     }
 
     private static ulong ApplyOverwrites(GuildAuthority auth, long guildId, long userId, string? json)

@@ -17,13 +17,13 @@
 // Unsolicited output: {"event":"connected","clientId":"..."}
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.Extensions.Logging.Abstractions;
 using Spacebar.Server.Pion;
 
 if (args.Length < 3) { await Console.Error.WriteLineAsync("usage: Spacebar.Pion.Verify <unix-socket-path> <publicIp> <port>"); return 2; }
 var endpoint = new PionIpcEndpoint(PionIpcTransport.UnixSocket, args[0]);
-await using var ipc = new PionIpcClient(endpoint, NullLogger.Instance);
-await using var adapter = new PionSignalingAdapter(ipc, args[1], int.Parse(args[2]), NullLogger.Instance, TimeSpan.FromSeconds(8));
+PionLogger stderrLog = (level, message, ex) => Console.Error.WriteLine($"[{level}] {message}{(ex is null ? "" : " :: " + ex)}");
+await using var ipc = new PionIpcClient(endpoint, stderrLog);
+await using var adapter = new PionSignalingAdapter(ipc, args[1], int.Parse(args[2]), stderrLog, TimeSpan.FromSeconds(8));
 var clients = new Dictionary<string, PionClient>();
 var stdout = Console.OpenStandardOutput();
 var writeLock = new SemaphoreSlim(1, 1);

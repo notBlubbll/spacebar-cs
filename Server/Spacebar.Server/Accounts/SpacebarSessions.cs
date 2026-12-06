@@ -9,7 +9,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public sealed class SpacebarSessions : IDisposable
+public sealed partial class SpacebarSessions : IDisposable
 {
     internal sealed record Identity(long UserId, string DeviceId, DateTimeOffset IssuedAt, long Flags, long Rights);
 
@@ -100,9 +100,10 @@ public sealed class SpacebarSessions : IDisposable
 
     private async Task<(Identity Identity, bool Bot)?> LookupAsync(string? authorization, string? ip, string? fingerprint, bool readOnly, CancellationToken ct)
     {
-        var token = ParseCredential(authorization);
+        var compact = ParseVerifiedRemoteCredential(authorization);
+        var token = compact ?? ParseCredential(authorization);
         if (token is null) return null;
-        if (token.Version != 1)
+        if (compact is null && token.Version != 1)
         {
             var key = token.Version == 2 && legacyPublicKey is not null ? legacyPublicKey.Value : GetSigningKey(forSigning: false)?.Key;
             if (key is null) return null;
@@ -138,15 +139,20 @@ public sealed class SpacebarSessions : IDisposable
         return result;
     }
 
-    internal async Task<string> IssueAsync(SqlConnection connection, SqlTransaction transaction, long userId, string? ip, CancellationToken ct)
+    private static async Task<(string Device, DateTimeOffset Created)> CreateDeviceAsync(SqlConnection connection, SqlTransaction transaction, long userId, string? ip, CancellationToken ct)
     {
-        var key = GetSigningKey(forSigning: true)!;
         string device = RandomNumberGenerator.GetString("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 10);
         await using var command = AccountSql.Command(connection, """
             INSERT INTO dbo.sessions (session_id,user_id,activities,client_info,client_status,status,is_admin_session,created_at,last_seen,last_seen_ip)
             OUTPUT inserted.created_at VALUES (@device,@id,N'[]',N'{}',N'{}',N'offline',0,SYSUTCDATETIME(),SYSUTCDATETIME(),@ip);
             """, transaction, ("id", userId), ("device", device), ("ip", ip));
-        var now = AccountSql.Utc(await command.ExecuteScalarAsync(ct));
+        return (device, AccountSql.Utc(await command.ExecuteScalarAsync(ct)));
+    }
+
+    internal async Task<string> IssueAsync(SqlConnection connection, SqlTransaction transaction, long userId, string? ip, CancellationToken ct)
+    {
+        var key = GetSigningKey(forSigning: true)!;
+        var (device, now) = await CreateDeviceAsync(connection, transaction, userId, ip, ct);
         var header = WebEncoders.Base64UrlEncode("{\"alg\":\"ES512\",\"typ\":\"JWT\"}"u8.ToArray());
         var payload = WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new {
             id = userId.ToString(CultureInfo.InvariantCulture), iat = now.ToUnixTimeSeconds(), kid = key.Fingerprint, ver = 3, did = device

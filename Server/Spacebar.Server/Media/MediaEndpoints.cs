@@ -35,6 +35,8 @@ public static class MediaEndpoints
             foreach (var kind in new[] { "avatars", "banners" })
                 MapImage(routes, store, "/guilds/{guild}/users/{id}/" + kind, kind, false, guild: true);
             routes.MapMethods("/badge-icons/{id}", ReadMethods, async (HttpContext ctx, string id) => await MediaContent.Serve(ctx, await store.OpenAsync($"badge-icons/{id}",false,ctx.RequestAborted)));
+            // Custom instance badges: clients always request <icon>.png whatever the real format (upstream badge-icons POST).
+            routes.MapPost("/badge-icons", (Func<HttpContext, Task<IResult>>)(ctx => SaveBadge(ctx, store)));
             routes.MapMethods("/avatar-decoration-presets/{id}", ReadMethods, async (HttpContext ctx, string id, SpacebarDatabase database) => {
                 var file = await store.OpenAsync($"avatar-decoration-presets/{id}",false,ctx.RequestAborted);
                 if (file == null)
@@ -51,6 +53,15 @@ public static class MediaEndpoints
                 routes.MapMethods(route, ReadMethods, async (HttpContext ctx, string id) => await MediaContent.Serve(ctx, await store.OpenAsync($"collectibles-shop/{id}/{kind}",false,ctx.RequestAborted) ?? await store.OpenAsync($"collectibles-shop/{id}/{(kind == "static" ? "animated" : "static")}",false,ctx.RequestAborted)));
                 routes.MapPost(route, (HttpContext ctx, string id) => SaveImage(ctx, store, $"collectibles-shop/{id}/{kind}", false, "collectible", kind));
             }
+            // Any other art slot under a SKU (nameplate videos, frame layers, admin-panel uploads): upstream /*path.
+            routes.MapMethods("/media/v1/collectibles-shop/{**path}", ReadMethods, async (HttpContext ctx, string path) => await CollectibleAsset(ctx, store, path));
+            routes.MapPost("/media/v1/collectibles-shop/{**path}", (HttpContext ctx, string path) => SaveCollectibleAsset(ctx, store, path));
+            routes.MapDelete("/media/v1/collectibles-shop/{**path}", async (HttpContext ctx, string path) => {
+                if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);
+                if (!ValidAssetPath(path)) return Results.BadRequest(new { message = "Invalid asset path" });
+                await store.DeleteAsync("collectibles-shop/" + path, ctx.RequestAborted);
+                return Results.Json(new { success = true });
+            });
             foreach (var (path, hashes) in new[] { ("avatars", Avatars), ("group-avatars", Groups) })
                 routes.MapMethods($"/embed/{path}/{{id}}", ReadMethods, (HttpContext ctx, string id) => {
                     var index = Original(id);
@@ -59,11 +70,63 @@ public static class MediaEndpoints
                     return MediaContent.Serve(ctx, stream);
                 });
             MediaAttachments.MapCdn(routes, store);
+            CdnAssetRoutes.Map(routes, store);
+            CdnCatalogRoutes.Map(routes, store);
         }
         MediaAttachments.MapApi(app.MapGroup("/api").AddEndpointFilter(ErrorResult), store);
         AttachmentIndex.Map(app);
         StageVoice.Map(app);
         VoiceEndpoint.Map(app);
+    }
+
+    // Upstream validAssetPath: at most four segments, each [a-z0-9_-]{1,64}; no dots, slashes or separators.
+    private static bool ValidAssetPath(string path) => path.Split('/') is { Length: > 0 and <= 4 } segments &&
+        segments.All(x => x.Length is > 0 and <= 64 && x.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
+
+    // GET /*path: storage first, otherwise the upstream Discord art cache (upstream sendUpstream).
+    private static async Task<IResult> CollectibleAsset(HttpContext ctx, MediaStore store, string path)
+    {
+        if (!ValidAssetPath(path)) return MediaContent.NotFound(ctx);
+        var file = await store.OpenAsync("collectibles-shop/" + path, false, ctx.RequestAborted);
+        if (file != null) return await ServeAssetBytes(ctx, file, path);
+        return await CdnAssetRoutes.UpstreamAsset(ctx, store, "collectibles-shop-upstream/" + path, "https://cdn.discordapp.com/media/v1/collectibles-shop/" + path, path);
+    }
+
+    private static async Task<IResult> ServeAssetBytes(HttpContext ctx, Stream file, string name)
+    {
+        var data = await MediaStore.ReadBounded(file, int.MaxValue, ctx.RequestAborted);
+        await file.DisposeAsync();
+        ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        ctx.Response.Headers.ContentSecurityPolicy = MediaContent.CdnContentSecurityPolicy;
+        // Upstream sends the sniffed type directly here (not the "safe" subset), defaulting to octet-stream.
+        string mime = MediaContent.Detect(data).Mime;
+        return Results.Bytes(data, mime == "application/octet-stream" ? CdnAssetRoutes.AssetMime(data, name) : mime);
+    }
+
+    // POST /*path (the admin panel's store uploads): at least two segments, any art slot, image or video types.
+    private static async Task<IResult> SaveCollectibleAsset(HttpContext ctx, MediaStore store, string path)
+    {
+        if (!ValidAssetPath(path) || path.Split('/').Length < 2) return Results.BadRequest(new { message = "Invalid asset path" });
+        var policy = await CdnPolicy.Load(ctx);
+        if (!policy.Internal(ctx.Request)) return Results.StatusCode(403);
+        var (_, data) = await MediaStore.Multipart(ctx.Request, policy.Max, ctx.RequestAborted);
+        var info = MediaContent.Detect(data);
+        if (!info.Mime.StartsWith("image/", StringComparison.Ordinal) && info.Mime is not ("video/webm" or "video/mp4")) return Results.BadRequest(new { message = "Invalid file type" });
+        await store.Write("collectibles-shop/" + path, data, ctx.RequestAborted);
+        return Results.Json(new { id = path, hash = Convert.ToHexStringLower(MD5.HashData(data)), content_type = info.Mime, size = data.Length });
+    }
+
+    private static async Task<IResult> SaveBadge(HttpContext ctx, MediaStore store)
+    {
+        var policy = await CdnPolicy.Load(ctx);
+        if (!policy.Internal(ctx.Request)) return Results.StatusCode(403);
+        var (_, data) = await MediaStore.Multipart(ctx.Request, policy.Max, ctx.RequestAborted);
+        var info = MediaContent.Detect(data);
+        if (info.Mime is not ("image/png" or "image/jpeg" or "image/webp" or "image/avif" or "image/gif")) return Results.BadRequest(new { message = "Invalid file type" });
+        string hash = Convert.ToHexStringLower(MD5.HashData(data));
+        await store.Write("badge-icons/" + hash + ".png", data, ctx.RequestAborted);
+        return Results.Json(new { id = hash, content_type = info.Mime, size = data.Length, url = policy.Endpoint(ctx) + ctx.Request.PathBase + "/" + hash + ".png" });
     }
 
     internal static async ValueTask<object?> ErrorResult(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
@@ -91,6 +154,8 @@ public static class MediaEndpoints
         routes.MapPost(route, (Func<HttpContext,Task<IResult>>)(ctx => SaveImage(ctx, store, Key(ctx), !flat, category)));
         routes.MapMethods(route, ReadMethods, (Func<HttpContext,Task<IResult>>)(async ctx => await MediaContent.Serve(ctx, await store.OpenAsync(Key(ctx), !flat,ctx.RequestAborted))));
         if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, async (HttpContext ctx, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
+        // Upstream avatars.ts also serves /:user_id/archived/:avatar_id/:hash from the same objects.
+        if (category == "avatars" && !guild) routes.MapMethods(route + "/archived/{avatarId}/{hash}", ReadMethods, async (HttpContext ctx, string avatarId, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
         routes.MapDelete(flat ? route : route + "/{hash}", async (HttpContext ctx) => {
             if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);
             await store.DeleteAsync(flat ? Key(ctx) : ObjectKey(ctx, (string)ctx.Request.RouteValues["hash"]!),ctx.RequestAborted);

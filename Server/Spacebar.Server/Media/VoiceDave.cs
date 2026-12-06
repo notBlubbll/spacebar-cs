@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Port of discord-oss 5ca66ac src/webrtc/dave/{DaveSession,Mls,Tls}.ts and opcodes/Dave.ts.
+//
+// DAVE (Discord Audio Video Encryption) is an MLS (RFC 9420) group keyed per voice channel. The
+// voice gateway is an *external sender*: it never decrypts media (the SFU relays ciphertext, and
+// each client holds the group secrets) but it does broker group membership — it proposes adds and
+// removes, validates client commits, announces transitions and tracks epochs.
+//
+// Crypto boundary (see .opencode-findings/voice-implementation.md): everything the pinned gateway
+// does is ported, including the one signature it makes — an ECDSA P-256 signature over each
+// external proposal's FramedContentTBS — using System.Security.Cryptography.ECDsa (the same
+// prime256v1 curve and SHA-256 digest Node's crypto.sign produces). What this does NOT contain is
+// an MLS *client*: tree hashing, HPKE welcome encryption and per-epoch key derivation are done by
+// the clients. Upstream does not verify commit signatures either (readCommitMessage is structural),
+// so parity holds; see "Where DAVE handling stops" in the findings file.
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Security.Cryptography;
+
+namespace Spacebar.Server;
+
+/// <summary>Port of dave/Tls.ts: a big-endian TLS-variant reader and the matching writers.</summary>
+internal sealed class MlsReader(ReadOnlyMemory<byte> buffer)
+{
+    internal int Offset;
+    internal ReadOnlyMemory<byte> Buffer { get; } = buffer;
+    internal int Remaining => Buffer.Length - Offset;
+
+    internal ReadOnlyMemory<byte> Bytes(int length)
+    {
+        if (length < 0 || Offset + length > Buffer.Length) throw new InvalidDataException("TLS read out of bounds");
+        var out_ = Buffer.Slice(Offset, length);
+        Offset += length;
+        return out_;
+    }
+    internal byte U8() => Bytes(1).Span[0];
+    internal ushort U16() => BinaryPrimitives.ReadUInt16BigEndian(Bytes(2).Span);
+    internal uint U32() => BinaryPrimitives.ReadUInt32BigEndian(Bytes(4).Span);
+    internal ulong U64() => BinaryPrimitives.ReadUInt64BigEndian(Bytes(8).Span);
+    internal ulong Varint()
+    {
+        if (Offset >= Buffer.Length) throw new InvalidDataException("TLS read out of bounds");
+        int prefix = Buffer.Span[Offset] >> 6;
+        if (prefix == 0) return (ulong)(U8() & 0x3f);
+        if (prefix == 1) return (ulong)(U16() & 0x3fff);
+        if (prefix == 2) return U32() & 0x3fffffffu;
+        throw new InvalidDataException("Invalid MLS varint prefix");
+    }
+    internal ReadOnlyMemory<byte> Opaque() => Bytes(checked((int)Varint()));
+    internal T[] Vector<T>(Func<MlsReader, T> read)
+    {
+        var reader = new MlsReader(Opaque());
+        var items = new List<T>();
+        while (reader.Remaining > 0) items.Add(read(reader));
+        return [.. items];
+    }
+    internal byte[] Since(int start) => Buffer.Slice(start, Offset - start).ToArray();
+}
+
+internal static class MlsTls
+{
+    internal static byte[] U8(byte value) => [value];
+    internal static byte[] U16(ushort value) { var o = new byte[2]; BinaryPrimitives.WriteUInt16BigEndian(o, value); return o; }
+    internal static byte[] U32(uint value) { var o = new byte[4]; BinaryPrimitives.WriteUInt32BigEndian(o, value); return o; }
+    internal static byte[] U64(ulong value) { var o = new byte[8]; BinaryPrimitives.WriteUInt64BigEndian(o, value); return o; }
+    internal static byte[] Varint(int value) =>
+        value < 0x40 ? [(byte)value] : value < 0x4000 ? U16((ushort)(value | 0x4000)) : value < 0x40000000 ? U32((uint)(value | 0x80000000)) : throw new InvalidDataException("Value too large for an MLS varint");
+    internal static byte[] Opaque(byte[] data) => [.. Varint(data.Length), .. data];
+    internal static byte[] Opaque(string data) => Opaque(System.Text.Encoding.UTF8.GetBytes(data));
+    internal static byte[] Vector(params byte[][] items) => Opaque([.. items.SelectMany(i => i)]);
+    internal static byte[] Concat(params byte[][] parts) => [.. parts.SelectMany(p => p)];
+}
+
+/// <summary>Port of dave/Mls.ts constants and the two structural parsers. No signature verification:
+/// the pinned gateway reads a commit's structure only (readCommitMessage) and so does this.</summary>
+internal static class Mls
+{
+    internal const ushort MlsVersion10 = 1;
+    internal const ushort CipherSuiteP256Aes128GcmSha256P256 = 2;
+    internal const ushort WireFormatPublicMessage = 1, WireFormatWelcome = 3, WireFormatKeyPackage = 5;
+    internal const byte SenderTypeMember = 1, SenderTypeExternal = 2;
+    internal const byte ContentTypeProposal = 2, ContentTypeCommit = 3;
+    internal const ushort ProposalTypeAdd = 1, ProposalTypeRemove = 3;
+
+    internal sealed record KeyPackage(byte[] Raw, ushort CipherSuite, byte[] Identity, byte[] SignatureKey);
+
+    private static (byte[] signatureKey, byte[] identity) ReadLeafNode(MlsReader reader)
+    {
+        reader.Opaque();
+        var signatureKey = reader.Opaque().ToArray();
+        if (reader.U16() != 1) throw new InvalidDataException("Unsupported MLS credential type");
+        var identity = reader.Opaque().ToArray();
+        for (int i = 0; i < 5; i++) reader.Opaque();
+        byte source = reader.U8();
+        if (source == 1) reader.Bytes(16);
+        else if (source == 3) reader.Opaque();
+        else if (source != 2) throw new InvalidDataException("Invalid leaf node source " + source);
+        reader.Opaque();
+        reader.Opaque();
+        return (signatureKey, identity);
+    }
+
+    private static KeyPackage ReadKeyPackage(MlsReader reader)
+    {
+        int start = reader.Offset;
+        if (reader.U16() != MlsVersion10) throw new InvalidDataException("Unsupported MLS version");
+        var cipherSuite = reader.U16();
+        reader.Opaque();
+        var (signatureKey, identity) = ReadLeafNode(reader);
+        reader.Opaque();
+        reader.Opaque();
+        return new(reader.Since(start), cipherSuite, identity, signatureKey);
+    }
+
+    /// <summary>parseKeyPackageMessage: a bare KeyPackage or a framed one (version+wire-format header).</summary>
+    internal static KeyPackage ParseKeyPackageMessage(byte[] data)
+    {
+        var reader = new MlsReader(data);
+        if (data.Length >= 4 && BinaryPrimitives.ReadUInt16BigEndian(data) == MlsVersion10 && BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2)) == WireFormatKeyPackage) reader.Bytes(4);
+        return ReadKeyPackage(reader);
+    }
+
+    internal sealed record CommitMessage(byte[] Raw, byte[] GroupId, ulong Epoch, byte SenderType, int SenderIndex, byte[][] ProposalRefs, int InlineProposals);
+
+    private static (byte[]? reference, ushort inline) ReadProposalOrRef(MlsReader reader)
+    {
+        byte type = reader.U8();
+        if (type == 2) return (reader.Opaque().ToArray(), 0);
+        if (type != 1) throw new InvalidDataException("Invalid ProposalOrRef type " + type);
+        var proposalType = reader.U16();
+        if (proposalType == ProposalTypeAdd) ReadKeyPackage(reader);
+        else if (proposalType == ProposalTypeRemove) reader.U32();
+        else throw new InvalidDataException("Unsupported inline proposal type " + proposalType);
+        return (null, proposalType);
+    }
+
+    internal static CommitMessage ReadCommitMessage(MlsReader reader)
+    {
+        int start = reader.Offset;
+        if (reader.U16() != MlsVersion10) throw new InvalidDataException("Commit must be an MLS 1.0 PublicMessage");
+        if (reader.U16() != WireFormatPublicMessage) throw new InvalidDataException("Commit must be an MLS 1.0 PublicMessage");
+        var groupId = reader.Opaque().ToArray();
+        var epoch = reader.U64();
+        var senderType = reader.U8();
+        var senderIndex = senderType is SenderTypeMember or SenderTypeExternal ? (int)reader.U32() : -1;
+        reader.Opaque();
+        if (reader.U8() != ContentTypeCommit) throw new InvalidDataException("Expected a commit");
+        var proposals = reader.Vector(ReadProposalOrRef);
+        if (reader.U8() == 1) { ReadLeafNode(reader); reader.Opaque(); }
+        reader.Opaque();
+        reader.Opaque();
+        if (senderType == SenderTypeMember) reader.Opaque();
+        return new(reader.Since(start), groupId, epoch, senderType, senderIndex,
+            [.. proposals.Where(p => p.reference is not null).Select(p => p.reference!)], proposals.Count(p => p.inline != 0));
+    }
+
+    // refHash: SHA-256 over opaque(label) || opaque(value)
+    private static byte[] RefHash(string label, byte[] value) => SHA256.HashData(MlsTls.Concat(MlsTls.Opaque(label), MlsTls.Opaque(value)));
+    internal static byte[] KeyPackageRef(byte[] keyPackage) => RefHash("MLS 1.0 KeyPackage Reference", keyPackage);
+    internal static byte[] ProposalRef(byte[] wireFormat, byte[] content, byte[] auth) => RefHash("MLS 1.0 Proposal Reference", MlsTls.Concat(wireFormat, content, auth));
+}
+
+/// <summary>Port of ExternalSender (Mls.ts): the gateway's own P-256 identity, which signs every
+/// external proposal. One per process, like upstream's module-level instance.</summary>
+internal sealed class MlsExternalSender
+{
+    private readonly ECDsa privateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    internal byte[] PublicKey { get; }
+    internal byte[] Identity { get; } = System.Text.Encoding.UTF8.GetBytes("spacebar-voice-gateway");
+
+    internal MlsExternalSender()
+    {
+        // Uncompressed point: 0x04 || X || Y, exactly what Node's jwk x/y export concatenates to.
+        var parameters = privateKey.ExportParameters(false);
+        PublicKey = [0x04, .. parameters.Q.X!, .. parameters.Q.Y!];
+    }
+
+    internal byte[] Package => MlsTls.Concat(MlsTls.Opaque(PublicKey), MlsTls.U16(1), MlsTls.Opaque(Identity));
+
+    private byte[] Sign(string label, byte[] content) =>
+        privateKey.SignData(MlsTls.Concat(MlsTls.Opaque("MLS 1.0 " + label), MlsTls.Opaque(content)), HashAlgorithmName.SHA256);
+
+    /// <summary>Builds one external proposal and its reference hash. Signature format is raw r||s
+    /// (IEEE P1363), which is what Node's crypto.sign produces for EC keys.</summary>
+    private (byte[] Message, byte[] Ref) Proposal(byte[] groupId, ulong epoch, byte[] proposal)
+    {
+        var content = MlsTls.Concat(MlsTls.Opaque(groupId), MlsTls.U64(epoch), MlsTls.U8(Mls.SenderTypeExternal), MlsTls.U32(0),
+            MlsTls.Opaque(Array.Empty<byte>()), MlsTls.U8(Mls.ContentTypeProposal), proposal);
+        var wireFormat = MlsTls.U16(Mls.WireFormatPublicMessage);
+        var auth = MlsTls.Opaque(Sign("FramedContentTBS", MlsTls.Concat(MlsTls.U16(Mls.MlsVersion10), wireFormat, content)));
+        return (MlsTls.Concat(MlsTls.U16(Mls.MlsVersion10), wireFormat, content, auth), Mls.ProposalRef(wireFormat, content, auth));
+    }
+
+    internal (byte[] Message, byte[] Ref) Add(byte[] groupId, ulong epoch, byte[] keyPackage) =>
+        Proposal(groupId, epoch, MlsTls.Concat(MlsTls.U16(Mls.ProposalTypeAdd), keyPackage));
+
+    internal (byte[] Message, byte[] Ref) Remove(byte[] groupId, ulong epoch, int leafIndex) =>
+        Proposal(groupId, epoch, MlsTls.Concat(MlsTls.U16(Mls.ProposalTypeRemove), MlsTls.U32((uint)leafIndex)));
+}
+
+/// <summary>A pending add/remove proposal the gateway has issued and the clients it has been sent to.</summary>
+internal sealed record MlsPendingProposal(byte[] Reference, byte[] Message, string UserId, bool IsAdd, int? Leaf, HashSet<string> SentTo);
+
+internal sealed partial class VoiceEndpoint
+{
+    private const int DaveProtocolVersion = 1;
+    private const int TransitionTimeoutMs = 3000;
+
+    /// <summary>Port of DaveSession.ts: one per voice room (channel), created only once a session
+    /// negotiates dave_protocol_version &gt; 0, discarded when the last member leaves.</summary>
+    private sealed class DaveSession
+    {
+        internal readonly byte[] GroupId;
+        internal readonly string RoomId;
+        private readonly Dictionary<string, VoiceSession> sockets = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, byte[]> keyPackages = new(StringComparer.Ordinal);
+        private readonly List<string?> leaves = [];
+        private ulong epoch;
+        private bool established;
+        private readonly List<MlsPendingProposal> proposals = [];
+        private readonly Dictionary<int, HashSet<string>> transitions = [];
+        private int nextTransitionId = 1;
+        internal readonly VoiceEndpoint Endpoint;
+        internal readonly MlsExternalSender ExternalSender;
+
+        internal DaveSession(VoiceEndpoint endpoint, string roomId, string channelId, MlsExternalSender externalSender)
+        { Endpoint = endpoint; RoomId = roomId; GroupId = MlsTls.U64((ulong)long.Parse(channelId, System.Globalization.CultureInfo.InvariantCulture)); ExternalSender = externalSender; }
+
+        internal int MemberCount => Members().Length;
+        private string[] Members()
+        {
+            var list = new List<string>();
+            foreach (var userId in leaves) if (userId is not null && sockets.ContainsKey(userId)) list.Add(userId);
+            return [.. list];
+        }
+
+        private Task Send(string userId, int op, byte[] payload) => sockets.TryGetValue(userId, out var s) ? Endpoint.SendBinary(s, op, payload, CancellationToken.None) : Task.CompletedTask;
+        private Task SendJson(string userId, int op, object d) => sockets.TryGetValue(userId, out var s) ? Endpoint.Notify(s, op, d, CancellationToken.None) : Task.CompletedTask;
+
+        /// <summary>Announce (SelectProtocol.ts): register the socket, then send the gateway's external
+        /// sender package (opcode 25, binary) so clients can verify our proposals.</summary>
+        internal async Task Join(VoiceSession socket)
+        {
+            sockets[socket.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture)] = socket;
+            await Endpoint.SendBinary(socket, 25, ExternalSender.Package, CancellationToken.None);
+        }
+
+        internal void Rebind(string userId, VoiceSession from, VoiceSession to)
+        {
+            if (sockets.TryGetValue(userId, out var current) && ReferenceEquals(current, from)) sockets[userId] = to;
+        }
+
+        /// <summary>VoiceSessions.end -> leave: drop the member, revoke its pending add, and when the
+        /// group becomes empty delete it; otherwise re-propose for the remaining members.</summary>
+        internal async Task Leave(string userId, VoiceSession? socket)
+        {
+            if (socket is not null && sockets.TryGetValue(userId, out var current) && !ReferenceEquals(current, socket)) return;
+            sockets.Remove(userId);
+            keyPackages.Remove(userId);
+            foreach (var waiting in transitions.Values) waiting.Remove(userId);
+            FlushTransitions();
+            if (sockets.Count == 0)
+            {
+                foreach (var id in transitions.Keys) Execute(id);
+                Endpoint.daveSessions.Remove(RoomId);
+                return;
+            }
+            var revoked = proposals.Where(p => p.IsAdd && p.UserId == userId).ToArray();
+            foreach (var p in revoked) proposals.Remove(p);
+            await Revoke(revoked);
+            if (!established) return;
+            if (Members().Length <= 1) await Reset();
+            await Update();
+        }
+
+        /// <summary>Only one member left: start a fresh epoch so it re-keys alone (reset).</summary>
+        private async Task Reset()
+        {
+            var sole = Members().FirstOrDefault();
+            established = false; epoch = 0; leaves.Clear(); proposals.Clear();
+            if (sole is null) return;
+            keyPackages.Remove(sole);
+            await SendJson(sole, 24, new { protocol_version = DaveProtocolVersion, epoch = 1 });
+            await SendJson(sole, 21, new { protocol_version = DaveProtocolVersion, transition_id = 0 });
+        }
+
+        /// <summary>onKeyPackage: validate the structure the pinned gateway validates (ciphersuite,
+        /// leaf identity == authenticated user), store it and propose the member's addition.</summary>
+        internal async Task OnKeyPackage(VoiceSession socket, byte[] data)
+        {
+            var keyPackage = Mls.ParseKeyPackageMessage(data);
+            if (keyPackage.CipherSuite != Mls.CipherSuiteP256Aes128GcmSha256P256) throw new InvalidDataException($"Unexpected ciphersuite {keyPackage.CipherSuite}");
+            string userId = socket.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (keyPackage.Identity.Length != 8 || BinaryPrimitives.ReadUInt64BigEndian(keyPackage.Identity).ToString(System.Globalization.CultureInfo.InvariantCulture) != userId)
+                throw new InvalidDataException("Key package identity does not match the authenticated user");
+            sockets[userId] = socket;
+            keyPackages[userId] = keyPackage.Raw;
+            var stale = proposals.Where(p => p.IsAdd && p.UserId == userId).ToArray();
+            foreach (var p in stale) proposals.Remove(p);
+            await Revoke(stale);
+            await Update();
+        }
+
+        /// <summary>update: propose every pending key package not yet proposed; before the group is
+        /// established each proposal goes to every *other* key holder, after it to all members.</summary>
+        private async Task Update()
+        {
+            if (!established)
+            {
+                var proposed = new HashSet<string>(proposals.Select(p => p.UserId), StringComparer.Ordinal);
+                foreach (var (userId, keyPackage) in keyPackages)
+                    if (!proposed.Contains(userId))
+                    {
+                        var (message, reference) = ExternalSender.Add(GroupId, epoch, keyPackage);
+                        proposals.Add(new(reference, message, userId, true, null, []));
+                    }
+                foreach (var recipient in keyPackages.Keys.ToArray())
+                {
+                    var unsent = proposals.Where(p => p.UserId != recipient && !p.SentTo.Contains(recipient)).ToArray();
+                    if (unsent.Length == 0) continue;
+                    foreach (var p in unsent) p.SentTo.Add(recipient);
+                    await Send(recipient, 27, EncodeAppend(unsent));
+                }
+                return;
+            }
+            var fresh = new List<MlsPendingProposal>();
+            var proposedRemovals = new HashSet<int?>(proposals.Where(p => !p.IsAdd).Select(p => p.Leaf));
+            var proposedAdds = new HashSet<string>(proposals.Where(p => p.IsAdd).Select(p => p.UserId), StringComparer.Ordinal);
+            foreach (var (userId, leafIndex) in leaves.Select((u, i) => (u, i)))
+            {
+                if (userId is null || proposedRemovals.Contains(leafIndex)) continue;
+                if (sockets.ContainsKey(userId) && !keyPackages.ContainsKey(userId)) continue;
+                var (message, reference) = ExternalSender.Remove(GroupId, epoch, leafIndex);
+                fresh.Add(new(reference, message, userId, false, leafIndex, []));
+            }
+            foreach (var (userId, keyPackage) in keyPackages)
+            {
+                if (proposedAdds.Contains(userId)) continue;
+                var (message, reference) = ExternalSender.Add(GroupId, epoch, keyPackage);
+                fresh.Add(new(reference, message, userId, true, null, []));
+            }
+            if (fresh.Count == 0) return;
+            proposals.AddRange(fresh);
+            var recipients = Members();
+            foreach (var p in fresh) foreach (var r in recipients) p.SentTo.Add(r);
+            await Broadcast(recipients, EncodeAppend(fresh));
+        }
+
+        /// <summary>onCommitWelcome: the structural validation the pinned gateway performs before
+        /// accepting a client's commit: group, epoch, sender index, no inline proposals, and every
+        /// referenced proposal must be one we issued.</summary>
+        internal async Task OnCommitWelcome(VoiceSession socket, byte[] data)
+        {
+            var reader = new MlsReader(data);
+            var commit = Mls.ReadCommitMessage(reader);
+            var welcome = reader.Buffer.Slice(reader.Offset).ToArray();
+            string userId = socket.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!commit.GroupId.AsSpan().SequenceEqual(GroupId)) throw new InvalidDataException("Commit is for another group");
+            if (commit.Epoch != epoch) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} for epoch {commit.Epoch}, current epoch is {epoch}"); return; }
+            if (commit.SenderType != Mls.SenderTypeMember) throw new InvalidDataException("Commit sender must be a member");
+            if (established ? leaves[commit.SenderIndex] != userId : commit.SenderIndex != 0)
+                throw new InvalidDataException("Commit sender does not match the authenticated user");
+            if (commit.InlineProposals > 0) throw new InvalidDataException("Commit contains inline proposals");
+            if (!established && leaves.Count == 0 && !keyPackages.ContainsKey(userId)) throw new InvalidDataException("Committer has no pending group");
+
+            var applied = commit.ProposalRefs.Select(reference => proposals.FirstOrDefault(p => p.Reference.AsSpan().SequenceEqual(reference))).ToArray();
+            if (applied.Length == 0 || applied.Any(p => p is null)) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} with unknown proposals"); return; }
+            var previousMembers = established ? Members() : [userId];
+            var nextLeaves = established ? new List<string?>(this.leaves) : [userId];
+            foreach (var p in applied) if (p is { IsAdd: false }) nextLeaves[p.Leaf!.Value] = null;
+            var added = new List<string>();
+            foreach (var p in applied)
+            {
+                if (p is not { IsAdd: true }) continue;
+                int blank = nextLeaves.IndexOf(null);
+                if (blank == -1) nextLeaves.Add(p.UserId); else nextLeaves[blank] = p.UserId;
+                added.Add(p.UserId);
+                keyPackages.Remove(p.UserId);
+            }
+            while (nextLeaves.Count > 0 && nextLeaves[^1] is null) nextLeaves.RemoveAt(nextLeaves.Count - 1);
+            if (!established) keyPackages.Remove(userId);
+            this.leaves.Clear(); this.leaves.AddRange(nextLeaves);
+            epoch += 1; established = true; proposals.Clear();
+
+            int transitionId = nextTransitionId;
+            nextTransitionId = (nextTransitionId % 0xffff) + 1;
+            transitions[transitionId] = [.. Members()];
+            _ = ExecuteAfter(transitionId, TransitionTimeoutMs);
+            await Broadcast(previousMembers.Where(id => sockets.ContainsKey(id) && !added.Contains(id)), MlsTls.Concat(MlsTls.U16((ushort)transitionId), commit.Raw), 29);
+            if (welcome.Length > 0) await Broadcast(added, MlsTls.Concat(MlsTls.U16((ushort)transitionId), welcome), 30);
+            await Update();
+        }
+
+        /// <summary>onReadyForTransition (opcode 23).</summary>
+        internal void OnReadyForTransition(string userId, int transitionId)
+        {
+            if (!transitions.TryGetValue(transitionId, out var waiting)) return;
+            waiting.Remove(userId);
+            FlushTransitions();
+        }
+
+        /// <summary>onInvalidCommitWelcome (opcode 31): the client could not process the welcome, so
+        /// drop its key package and, in an established group, propose its removal.</summary>
+        internal async Task OnInvalidCommitWelcome(string userId, int transitionId)
+        {
+            keyPackages.Remove(userId);
+            if (!established) return;
+            int leaf = leaves.IndexOf(userId);
+            if (leaf < 0) return;
+            if (proposals.Any(p => !p.IsAdd && p.Leaf == leaf)) return;
+            var (message, reference) = ExternalSender.Remove(GroupId, epoch, leaf);
+            var proposal = new MlsPendingProposal(reference, message, userId, false, leaf, []);
+            proposals.Add(proposal);
+            await Broadcast(Members().Where(id => id != userId).ToArray(), EncodeAppend([proposal]));
+        }
+
+        private void FlushTransitions()
+        {
+            foreach (var id in transitions.Where(kv => kv.Value.Count == 0).Select(kv => kv.Key).ToArray()) Execute(id);
+        }
+
+        /// <summary>execute: once every member is ready (or the timeout fires) tell all of them to
+        /// switch epochs (opcode 22), then fire the transition listeners (keyframe refresh).</summary>
+        private void Execute(int transitionId)
+        {
+            if (!transitions.Remove(transitionId)) return;
+            foreach (var userId in Members()) SendJson(userId, 22, new { transition_id = transitionId });
+            Endpoint.OnTransitionExecuted?.Invoke(RoomId);
+        }
+
+        private async Task ExecuteAfter(int transitionId, int delay)
+        {
+            try { await Task.Delay(delay); } catch { return; }
+            Execute(transitionId);
+        }
+
+        private byte[] EncodeAppend(IReadOnlyList<MlsPendingProposal> items) => MlsTls.Concat(MlsTls.U8(0), MlsTls.Vector([.. items.Select(p => p.Message)]));
+        private byte[] EncodeRevoke(byte[][] refs) => MlsTls.Concat(MlsTls.U8(1), MlsTls.Vector([.. refs.Select(MlsTls.Opaque)]));
+
+        private async Task Revoke(MlsPendingProposal[] items)
+        {
+            foreach (var p in items)
+                foreach (var recipient in p.SentTo)
+                    await Send(recipient, 27, EncodeRevoke([p.Reference]));
+        }
+
+        private async Task Broadcast(IEnumerable<string> userIds, byte[] payload, int op = 27)
+        {
+            foreach (var userId in userIds) await Send(userId, op, payload);
+        }
+    }
+
+    // One DAVE group per voice room; a P-256 external sender shared by all of them.
+    private readonly Dictionary<string, DaveSession> daveSessions = new(StringComparer.Ordinal);
+    private readonly MlsExternalSender externalSender = new();
+    internal event Action<string>? OnTransitionExecuted;
+
+    /// <summary>The endpoint's DAVE facade (DaveSession.get/find + per-session entry points).</summary>
+    private sealed class DaveFacade(VoiceEndpoint endpoint)
+    {
+        private VoiceEndpoint.DaveSession? Find(VoiceSession s) => s.DaveVersion > 0 && s.PionClient is not null ? endpoint.FindDave(s.PionClient.RoomId) : null;
+
+        /// <summary>SelectProtocol.ts announce: `if (daveVersion > 0) DaveSession.get(voiceRoomId, channelId).join(socket)`.</summary>
+        internal Task Join(VoiceSession s)
+        {
+            if (s.DaveVersion <= 0 || s.PionClient is null) return Task.CompletedTask;
+            var room = s.PionClient.RoomId;
+            if (!endpoint.daveSessions.TryGetValue(room, out var session)) endpoint.daveSessions[room] = session = new(endpoint, room, s.ChannelId.ToString(System.Globalization.CultureInfo.InvariantCulture), endpoint.externalSender);
+            return session.Join(s);
+        }
+        internal void Rebind(VoiceSession from, VoiceSession to)
+        {
+            if (to.PionClient is null || !endpoint.daveSessions.TryGetValue(to.PionClient.RoomId, out var session)) return;
+            session.Rebind(from.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), from, to);
+        }
+        internal Task Leave(VoiceSession s) => Find(s) is { } session ? session.Leave(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), s) : Task.CompletedTask;
+        internal Task OnKeyPackage(VoiceSession s, byte[] data) => Find(s) is { } session ? session.OnKeyPackage(s, data) : Task.CompletedTask;
+        internal Task OnCommitWelcome(VoiceSession s, byte[] data) => Find(s) is { } session ? session.OnCommitWelcome(s, data) : Task.CompletedTask;
+        internal void OnReadyForTransition(VoiceSession s, int transitionId) => Find(s)?.OnReadyForTransition(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), transitionId);
+        internal void OnInvalidCommitWelcome(VoiceSession s, int transitionId) => _ = Find(s)?.OnInvalidCommitWelcome(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), transitionId);
+    }
+    private VoiceEndpoint.DaveSession? FindDave(string roomId) => daveSessions.GetValueOrDefault(roomId);
+    private readonly DaveFacade voiceDave;
+}

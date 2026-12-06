@@ -161,7 +161,7 @@ public static partial class ChatEndpoints
             if (key is not ("url" or "proxy_url" or "icon_url" or "proxy_icon_url") || value is not JsonValue v || !v.TryGetValue<string>(out var url)) continue;
             if (url.StartsWith("attachment:",StringComparison.OrdinalIgnoreCase)) return false;
             if (!Uri.TryCreate(url,UriKind.Absolute,out var uri) || uri.Scheme is not ("http" or "https")) continue;
-            var cdn = new Uri(r.Cdn);
+            var cdn = r.CdnUri;
             if (Uri.Compare(cdn,uri,UriComponents.SchemeAndServer,UriFormat.SafeUnescaped,StringComparison.OrdinalIgnoreCase) != 0) continue;
             var path = Uri.UnescapeDataString(uri.AbsolutePath);
             int start = path.IndexOf("/attachments/",StringComparison.OrdinalIgnoreCase);

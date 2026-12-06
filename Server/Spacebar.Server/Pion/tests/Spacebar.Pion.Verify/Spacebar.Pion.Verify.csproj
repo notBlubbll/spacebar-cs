@@ -13,12 +13,14 @@
       Spacebar.Server.csproj: this harness drives the exact same Pion/*.cs the host runs,
       without pulling in the web app, EF/SQL, or gateway dependencies it doesn't need.
     -->
+    <!--
+      Only the two dependency-free core files (see PionIpcClient.cs's PionLogger seam).
+      PionRegistration.cs/PionSfuProcess.cs are DI/process-lifecycle glue around
+      Microsoft.Extensions.Hosting and are exercised by building the real Spacebar.Server
+      host instead (see ../Verify.ps1); they add nothing to the join/offer/publish/subscribe
+      wire lifecycle this harness drives.
+    -->
     <Compile Include="../../PionIpcClient.cs" LinkBase="Pion" />
     <Compile Include="../../PionSignalingAdapter.cs" LinkBase="Pion" />
-    <Compile Include="../../PionSfuProcess.cs" LinkBase="Pion" />
-    <Compile Include="../../PionRegistration.cs" LinkBase="Pion" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="11.0.0" />
   </ItemGroup>
 </Project>

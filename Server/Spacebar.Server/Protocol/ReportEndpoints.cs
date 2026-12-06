@@ -9,8 +9,8 @@ internal static class ReportEndpoints
     private static readonly Dictionary<string, string[]> Fields = new()
     {
         ["guild"] = ["guild_id"], ["guild_discovery"] = ["guild_id"], ["guild_directory_entry"] = ["guild_id", "channel_id"],
-        ["guild_scheduled_event"] = ["guild_id", "scheduled_event_id"], ["message"] = ["channel_id", "message_id"],
-        ["stage_channel"] = ["channel_id", "guild_id", "stage_instance_id"], ["first_dm"] = ["user_id", "channel_id"],
+        ["guild_scheduled_event"] = ["guild_id", "guild_scheduled_event_id"], ["message"] = ["channel_id", "message_id"],
+        ["stage_channel"] = ["channel_id", "guild_id", "stage_instance_id"], ["first_dm"] = ["channel_id", "message_id"],
         ["user"] = ["reported_user_id"], ["application"] = ["application_id"], ["widget"] = ["user_id", "widget_id"]
     };
 
@@ -24,11 +24,13 @@ internal static class ReportEndpoints
                 ?? throw new InvalidDataException($"Missing report menu: {type}");
             var menu = JsonSerializer.Deserialize<JsonElement>(stream);
             reports.MapGet($"/menu/{type}", () => menu);
-            reports.MapPost($"/{type}", (JsonElement body, HttpRequest request) => Validate(type, required, menu, body, request));
+            reports.MapPost($"/{type}", async (JsonElement body, HttpRequest request, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, IConfiguration configuration, CancellationToken ct) =>
+                Validate(type, required, menu, body, request) ?? await ReportIntake.Create(http, type, menu, body, database, snowflakes, configuration, ct));
         }
     }
 
-    private static IResult Validate(string type, string[] required, JsonElement menu, JsonElement body, HttpRequest request)
+    // Returns the error result for an invalid submission, or null when the report may be created.
+    private static IResult? Validate(string type, string[] required, JsonElement menu, JsonElement body, HttpRequest request)
     {
         IResult Invalid(string field, string code, string message) => Results.BadRequest(new
         {
@@ -61,8 +63,6 @@ internal static class ReportEndpoints
         }
         foreach (var field in required)
             if (!body.TryGetProperty(field, out _)) return Invalid(field, "MISSING_FIELD", $"Missing required field {field}.");
-
-        // The TS endpoint validates, then deliberately returns 418. It never submits a report.
-        return Results.Json(new { code = 418, message = "Error: Validation success - implementation TODO", request = SpacebarHttp.RequestLine(request) }, statusCode: 418);
+        return null;
     }
 }

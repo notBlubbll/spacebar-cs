@@ -26,8 +26,6 @@ internal static class UserClientEndpoints
         users.MapGet("/affinities/guilds", () => new { guild_affinities = Array.Empty<object>() });
         users.MapGet("/affinities/users", () => new { user_affinities = Array.Empty<object>(), inverse_user_affinities = Array.Empty<object>() });
         users.MapGet("/collectibles-marketing", () => new { marketings = new { } });
-        users.MapGet("/email-settings", () => new { categories = new { social = true, communication = true, tips = false,
-            updates_and_announcements = false, recommendations_and_events = false }, initialized = false });
         users.MapPost("/devices", () => Results.NoContent());
         foreach (var path in new[] { "/billing/country-code", "/billing/location-info" })
             users.MapGet(path, (HttpContext http, CountryLookup lookup) => lookup.GetAsync(http));

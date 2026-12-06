@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Globalization;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -40,7 +42,12 @@ public static partial class CommunityEndpoints
             """ + (after.HasValue ? " ASC" : " DESC"),("g",Id(r.Guild)),("limit",limit),("before",before),("after",after),("u",Filter("user_id")),("t",Filter("target_id")),
             ("a",r.Query("action_type") is null ? (int?)null : r.QueryInt("action_type",0,0,int.MaxValue)));
         var ids = entries.SelectMany(e => new[]{e["user_id"],e["target_id"]}).OfType<string>().Distinct();
-        var users = await r.Rows($"SELECT {PublicUserFields} FROM dbo.users u WHERE id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids))",("ids",JsonSerializer.Serialize(ids)));
+        // EF twin of the users probe (ids INTO OPENJSON TRY_CONVERT bigint): unparsable strings skip
+        // exactly like TRY_CONVERT NULLs would; the JSON-heavy audit projection itself stays raw.
+        var targets = ids.Select(v => long.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : 0)
+            .Where(n => n > 0).Distinct().ToArray();
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        var users = await EfCommunityReads.PublicUsers(ctx, targets, r.Ct);
         var empty = Array.Empty<object>();
         return Results.Json(new { audit_log_entries=entries,users,integrations=empty,webhooks=empty,guild_scheduled_events=empty,threads=empty,application_commands=empty,auto_moderation_rules=empty });
     }
@@ -74,6 +81,7 @@ public static partial class CommunityEndpoints
         if (ids.Length==0) throw Invalid("user_ids is required");
         var store = new GuildStore(r.Db,r.Tx,r.Ct);
         var me = (await ChannelAccess.GuildAsync(store,r.User,r.Guild))!;
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
         var failed = new List<string>();
         var banned = new List<BannedUser>();
         foreach (string value in ids)
@@ -87,9 +95,11 @@ public static partial class CommunityEndpoints
             }
             if (await r.Scalar("SELECT 1 FROM dbo.bans WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND user_id=@u",("g",r.Guild),("u",target)) != null)
             { if (bulk) failed.Add(value); continue; }
-            var user = (await r.Rows($"SELECT {PublicUserFields} FROM dbo.users u WHERE id=@u",("u",target))).SingleOrDefault();
+            var user = await EfCommunityReads.PublicUser(ctx, target, r.Ct);
             if (user == null) { if (!bulk) throw Missing(10013,"User"); failed.Add(value); continue; }
-            await r.Execute("INSERT dbo.bans (id,guild_id,user_id,executor_id,reason) VALUES (@id,@g,@t,@u,@reason)",("id",r.Next()),("g",r.Guild),("t",target),("u",r.User),("reason",reason));
+            // Single-statement INSERT on the shared connection inside the serializable transaction.
+            ctx.Bans.Add(new Data.Entities.Ban { Id = r.Next(), GuildId = r.Guild, UserId = target, ExecutorId = r.User, Reason = reason });
+            await ctx.SaveChangesAsync(r.Ct);
             bool removed = await RemoveCommunityMember(r,target);
             if (target != r.User) await r.Audit(r.Guild,target,22,reason);
             banned.Add(new(target,user,removed));
@@ -105,9 +115,13 @@ public static partial class CommunityEndpoints
     }
     private static async Task<bool> RemoveCommunityMember(Request r,long target)
     {
-        int n = await r.Execute("DELETE FROM dbo.members WHERE id=@u AND guild_id=@g",("u",target),("g",r.Guild));
+        // Two single statements over the shared connection (uncommitted serializable state stays
+        // observable); the conditional decrement matches the raw CASE WHEN member_count>0 form.
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        int n = await ctx.Members.Where(m => m.Id == target && m.GuildId == r.Guild).ExecuteDeleteAsync(r.Ct);
         if (n<=0) return false;
-        await r.Execute("UPDATE dbo.guilds SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END WHERE id=@g",("g",r.Guild));
+        await ctx.Guilds.Where(g => g.Id == r.Guild)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.MemberCount, x => x.MemberCount > 0 ? x.MemberCount - 1 : 0), r.Ct);
         return true;
     }
     private static async Task MemberRemovalEvent(Request r,long target,Dictionary<string,object?> user)
@@ -120,8 +134,11 @@ public static partial class CommunityEndpoints
         long target = r.Key("user_id");
         await r.Begin();
         await r.GuildPermission(r.Guild,Ban);
-        if (await r.Execute("DELETE FROM dbo.bans WHERE guild_id=@g AND user_id=@u AND (executor_id IS NULL OR executor_id<>user_id)",("g",r.Guild),("u",target))==0) throw Missing(10026,"Ban");
-        var user = (await r.Rows($"SELECT {PublicUserFields} FROM dbo.users u WHERE id=@u",("u",target))).Single();
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        // Single-statement DELETE over the shared connection; rowcount gates the Unknown Ban error.
+        if (await ctx.Bans.Where(b => b.GuildId == r.Guild && b.UserId == target && (b.ExecutorId == null || b.ExecutorId != b.UserId))
+            .ExecuteDeleteAsync(r.Ct)==0) throw Missing(10026,"Ban");
+        var user = (await EfCommunityReads.PublicUsers(ctx, [target], r.Ct)).Single();
         await r.Audit(r.Guild,target,23);
         await r.Commit();
         await r.Publish(r.Guild,"GUILD_BAN_REMOVE",new { guild_id=Id(r.Guild),user },Ban);

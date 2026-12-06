@@ -128,8 +128,10 @@ internal sealed class GuildRequest(HttpContext http, GuildStore store, long user
     {
         var members = await Db.Rows("SELECT id FROM dbo.members WHERE guild_id=@g", ("g", guildId));
         var result = new List<long>(members.Count);
+        // Same channel swept for every member: the identical dbo.channels row repeats per member.
+        var memo = new ChannelAccess.LoopCache();
         foreach (var member in members)
-            if (channel == null || (await ChannelAccess.BitsAsync(Db, member.Id(), channel.Value) & GuildPerm.View) != 0)
+            if (channel == null || (await ChannelAccess.BitsAsync(Db, member.Id(), channel.Value, memo) & GuildPerm.View) != 0)
                 result.Add(member.Id());
         return result;
     }

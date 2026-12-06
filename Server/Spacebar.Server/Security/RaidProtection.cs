@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Raid protection for join raids and DM raids.
+// Ported from discord-oss automod raid detection.
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+
+namespace Spacebar.Server;
+
+/// <summary>
+/// Raid protection with automatic detection and response:
+/// - Join raid: 15 joins in 120s → pause invites 60min
+/// - DM raid: 10 DMs in 300s → pause DMs 60min
+/// - Auto-resume after timeout
+/// </summary>
+public sealed class RaidProtection
+{
+    public const string TypeJoinRaid = "join_raid";
+    public const string TypeDmRaid = "dm_raid";
+    public const string TypeMentionRaid = "mention_raid";
+    public const string TypeSpamWave = "spam_wave";
+
+    public const string StatusActive = "active";
+    public const string StatusResolved = "resolved";
+    public const string StatusDismissed = "dismissed";
+
+    private readonly SpacebarDatabase _database;
+    private readonly SpacebarSnowflake _snowflakes;
+    private readonly SpacebarEvents _events;
+    private readonly ILogger<RaidProtection> _logger;
+
+    // Per-guild tracking
+    private readonly ConcurrentDictionary<long, GuildRaidState> _guildStates = new();
+
+    // Configuration (can be overridden from DB)
+    private RaidConfig _config = RaidConfig.Default;
+    private DateTime _configLoaded = DateTime.MinValue;
+
+    public RaidProtection(SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, ILogger<RaidProtection> logger)
+    {
+        _database = database;
+        _snowflakes = snowflakes;
+        _events = events;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Track a guild join and check for join raids.
+    /// </summary>
+    public async Task<RaidCheckResult> OnGuildJoinAsync(long guildId, long userId, DateTime accountCreatedAt, SqlConnection db, CancellationToken ct)
+    {
+        await EnsureConfigAsync(db, ct);
+
+        var now = DateTime.UtcNow;
+        var state = _guildStates.GetOrAdd(guildId, _ => new GuildRaidState());
+
+        // Check if invites are currently paused
+        if (state.InvitesPausedUntil.HasValue && now < state.InvitesPausedUntil.Value)
+        {
+            return new RaidCheckResult(false, true, state.InvitesPausedUntil.Value);
+        }
+
+        lock (state)
+        {
+            // Prune old joins
+            var joinCutoff = now.AddSeconds(-_config.JoinWindowSeconds);
+            state.RecentJoins.RemoveAll(j => j.Time < joinCutoff);
+
+            // Add this join
+            var isNewAccount = (now - accountCreatedAt).TotalHours < _config.NewAccountHours;
+            state.RecentJoins.Add((userId, now, isNewAccount));
+
+            // Check thresholds
+            var totalJoins = state.RecentJoins.Count;
+            var newAccountJoins = state.RecentJoins.Count(j => j.IsNew);
+
+            bool isRaid = false;
+            string? reason = null;
+
+            if (_config.JoinThreshold > 0 && totalJoins >= _config.JoinThreshold)
+            {
+                isRaid = true;
+                reason = $"{totalJoins} joins in {_config.JoinWindowSeconds}s";
+            }
+            else if (_config.NewAccountJoinThreshold > 0 && newAccountJoins >= _config.NewAccountJoinThreshold)
+            {
+                isRaid = true;
+                reason = $"{newAccountJoins} new account joins in {_config.JoinWindowSeconds}s";
+            }
+
+            if (isRaid && _config.PauseInvitesMinutes > 0)
+            {
+                state.InvitesPausedUntil = now.AddMinutes(_config.PauseInvitesMinutes);
+                state.RecentJoins.Clear();
+
+                // Log the incident
+                _ = LogRaidIncidentAsync(db, guildId, TypeJoinRaid, state.RecentJoins.Select(j => j.UserId).ToList(), reason!, state.InvitesPausedUntil.Value, ct);
+
+                // Emit event to guild
+                _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
+                {
+                    guild_id = guildId.ToString(),
+                    raid_type = TypeJoinRaid,
+                    invites_paused_until = state.InvitesPausedUntil.Value.ToString("O"),
+                    reason
+                });
+
+                _logger.LogWarning("Join raid detected in guild {GuildId}: {Reason}. Invites paused until {Until}",
+                    guildId, reason, state.InvitesPausedUntil.Value);
+
+                return new RaidCheckResult(true, true, state.InvitesPausedUntil.Value);
+            }
+        }
+
+        return new RaidCheckResult(false, false, null);
+    }
+
+    /// <summary>
+    /// Track DM activity in a guild context and check for DM raids.
+    /// </summary>
+    public async Task<RaidCheckResult> OnDmSentAsync(long guildId, long senderUserId, long recipientUserId, SqlConnection db, CancellationToken ct)
+    {
+        await EnsureConfigAsync(db, ct);
+        if (_config.DmRaidThreshold <= 0) return new RaidCheckResult(false, false, null);
+
+        var now = DateTime.UtcNow;
+        var state = _guildStates.GetOrAdd(guildId, _ => new GuildRaidState());
+
+        // Check if DMs are currently paused
+        if (state.DmsPausedUntil.HasValue && now < state.DmsPausedUntil.Value)
+        {
+            return new RaidCheckResult(false, true, state.DmsPausedUntil.Value);
+        }
+
+        lock (state)
+        {
+            // Prune old DMs
+            var dmCutoff = now.AddSeconds(-_config.DmWindowSeconds);
+            state.RecentDms.RemoveAll(d => d.Time < dmCutoff);
+
+            // Add this DM (track unique senders)
+            if (!state.RecentDms.Any(d => d.UserId == senderUserId))
+            {
+                state.RecentDms.Add((senderUserId, now));
+            }
+
+            var uniqueSenders = state.RecentDms.Count;
+
+            if (uniqueSenders >= _config.DmRaidThreshold && _config.PauseDmsMinutes > 0)
+            {
+                state.DmsPausedUntil = now.AddMinutes(_config.PauseDmsMinutes);
+                var affectedUsers = state.RecentDms.Select(d => d.UserId).ToList();
+                state.RecentDms.Clear();
+
+                var reason = $"{uniqueSenders} members starting DMs in {_config.DmWindowSeconds}s";
+
+                // Log the incident
+                _ = LogRaidIncidentAsync(db, guildId, TypeDmRaid, affectedUsers, reason, state.DmsPausedUntil.Value, ct);
+
+                // Emit event to guild
+                _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
+                {
+                    guild_id = guildId.ToString(),
+                    raid_type = TypeDmRaid,
+                    dms_paused_until = state.DmsPausedUntil.Value.ToString("O"),
+                    reason
+                });
+
+                _logger.LogWarning("DM raid detected in guild {GuildId}: {Reason}. DMs paused until {Until}",
+                    guildId, reason, state.DmsPausedUntil.Value);
+
+                return new RaidCheckResult(true, true, state.DmsPausedUntil.Value);
+            }
+        }
+
+        return new RaidCheckResult(false, false, null);
+    }
+
+    /// <summary>
+    /// Check if invites are paused for a guild.
+    /// </summary>
+    public bool AreInvitesPaused(long guildId)
+    {
+        if (!_guildStates.TryGetValue(guildId, out var state)) return false;
+        return state.InvitesPausedUntil.HasValue && DateTime.UtcNow < state.InvitesPausedUntil.Value;
+    }
+
+    /// <summary>
+    /// Check if DMs are paused for a guild.
+    /// </summary>
+    public bool AreDmsPaused(long guildId)
+    {
+        if (!_guildStates.TryGetValue(guildId, out var state)) return false;
+        return state.DmsPausedUntil.HasValue && DateTime.UtcNow < state.DmsPausedUntil.Value;
+    }
+
+    /// <summary>
+    /// Manually resume invites for a guild (e.g., by guild owner).
+    /// </summary>
+    public void ResumeInvites(long guildId)
+    {
+        if (_guildStates.TryGetValue(guildId, out var state))
+        {
+            lock (state) { state.InvitesPausedUntil = null; }
+            _events.PublishToGuild(guildId, "GUILD_RAID_ALERT_CLEARED", new { guild_id = guildId.ToString(), cleared = "invites" });
+        }
+    }
+
+    /// <summary>
+    /// Manually resume DMs for a guild.
+    /// </summary>
+    public void ResumeDms(long guildId)
+    {
+        if (_guildStates.TryGetValue(guildId, out var state))
+        {
+            lock (state) { state.DmsPausedUntil = null; }
+            _events.PublishToGuild(guildId, "GUILD_RAID_ALERT_CLEARED", new { guild_id = guildId.ToString(), cleared = "dms" });
+        }
+    }
+
+    /// <summary>
+    /// Get current raid state for a guild.
+    /// </summary>
+    public GuildRaidStatus GetGuildStatus(long guildId)
+    {
+        var now = DateTime.UtcNow;
+        if (!_guildStates.TryGetValue(guildId, out var state))
+        {
+            return new GuildRaidStatus(false, false, null, null);
+        }
+
+        return new GuildRaidStatus(
+            state.InvitesPausedUntil.HasValue && now < state.InvitesPausedUntil.Value,
+            state.DmsPausedUntil.HasValue && now < state.DmsPausedUntil.Value,
+            state.InvitesPausedUntil,
+            state.DmsPausedUntil
+        );
+    }
+
+    /// <summary>
+    /// Clean up expired state periodically.
+    /// </summary>
+    public void CleanupExpiredState()
+    {
+        var now = DateTime.UtcNow;
+        var expiredThreshold = now.AddHours(-2);
+
+        var toRemove = new List<long>();
+        foreach (var (guildId, state) in _guildStates)
+        {
+            lock (state)
+            {
+                // Clear expired pauses
+                if (state.InvitesPausedUntil.HasValue && now > state.InvitesPausedUntil.Value)
+                {
+                    state.InvitesPausedUntil = null;
+                    _events.PublishToGuild(guildId, "GUILD_RAID_ALERT_CLEARED", new { guild_id = guildId.ToString(), cleared = "invites" });
+                }
+
+                if (state.DmsPausedUntil.HasValue && now > state.DmsPausedUntil.Value)
+                {
+                    state.DmsPausedUntil = null;
+                    _events.PublishToGuild(guildId, "GUILD_RAID_ALERT_CLEARED", new { guild_id = guildId.ToString(), cleared = "dms" });
+                }
+
+                // Remove guild from tracking if no recent activity and no active pauses
+                if (!state.InvitesPausedUntil.HasValue && !state.DmsPausedUntil.HasValue &&
+                    state.RecentJoins.Count == 0 && state.RecentDms.Count == 0)
+                {
+                    if (state.LastActivity < expiredThreshold)
+                        toRemove.Add(guildId);
+                }
+            }
+        }
+
+        foreach (var guildId in toRemove)
+        {
+            _guildStates.TryRemove(guildId, out _);
+        }
+    }
+
+    // ========================================================================
+    // Private Helpers
+    // ========================================================================
+
+    private async Task EnsureConfigAsync(SqlConnection db, CancellationToken ct)
+    {
+        if ((DateTime.UtcNow - _configLoaded).TotalMinutes < 5) return;
+
+        try
+        {
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT settings FROM dbo.instance_automod_config WHERE id = 1";
+            var json = await cmd.ExecuteScalarAsync(ct) as string;
+
+            if (!string.IsNullOrEmpty(json))
+            {
+                var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("raids", out var raids))
+                {
+                    _config = JsonSerializer.Deserialize<RaidConfig>(raids.GetRawText()) ?? RaidConfig.Default;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to load raid protection config, using defaults");
+        }
+
+        _configLoaded = DateTime.UtcNow;
+    }
+
+    private async Task LogRaidIncidentAsync(SqlConnection db, long guildId, string type, List<long> affectedUsers, string reason, DateTime pausedUntil, CancellationToken ct)
+    {
+        try
+        {
+            var id = _snowflakes.Next();
+            var usersJson = JsonSerializer.Serialize(affectedUsers.Select(u => u.ToString()));
+            var metadata = JsonSerializer.Serialize(new { reason, paused_until = pausedUntil.ToString("O") });
+
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO dbo.raid_incidents
+                    (id, guild_id, type, status, started_at, paused_until, affected_users, metadata)
+                VALUES
+                    (@id, @guildId, @type, @status, SYSUTCDATETIME(), @pausedUntil, @users, @metadata)
+            """;
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.Parameters.AddWithValue("@guildId", guildId);
+            cmd.Parameters.AddWithValue("@type", type);
+            cmd.Parameters.AddWithValue("@status", StatusActive);
+            cmd.Parameters.AddWithValue("@pausedUntil", pausedUntil);
+            cmd.Parameters.AddWithValue("@users", usersJson);
+            cmd.Parameters.AddWithValue("@metadata", metadata);
+            await cmd.ExecuteNonQueryAsync(ct);
+
+            // Also update guild_raid_state
+            await using var stateCmd = db.CreateCommand();
+            stateCmd.CommandText = """
+                MERGE dbo.guild_raid_state AS target
+                USING (SELECT @guildId AS guild_id) AS source
+                ON target.guild_id = source.guild_id
+                WHEN MATCHED THEN
+                    UPDATE SET invites_paused_until = CASE WHEN @type = 'join_raid' THEN @pausedUntil ELSE invites_paused_until END,
+                               dms_paused_until = CASE WHEN @type = 'dm_raid' THEN @pausedUntil ELSE dms_paused_until END
+                WHEN NOT MATCHED THEN
+                    INSERT (guild_id, invites_paused_until, dms_paused_until)
+                    VALUES (@guildId,
+                            CASE WHEN @type = 'join_raid' THEN @pausedUntil ELSE NULL END,
+                            CASE WHEN @type = 'dm_raid' THEN @pausedUntil ELSE NULL END);
+            """;
+            stateCmd.Parameters.AddWithValue("@guildId", guildId);
+            stateCmd.Parameters.AddWithValue("@type", type);
+            stateCmd.Parameters.AddWithValue("@pausedUntil", pausedUntil);
+            await stateCmd.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to log raid incident for guild {GuildId}", guildId);
+        }
+    }
+
+    // ========================================================================
+    // State Classes
+    // ========================================================================
+
+    private sealed class GuildRaidState
+    {
+        public DateTime? InvitesPausedUntil { get; set; }
+        public DateTime? DmsPausedUntil { get; set; }
+        public List<(long UserId, DateTime Time, bool IsNew)> RecentJoins { get; } = new();
+        public List<(long UserId, DateTime Time)> RecentDms { get; } = new();
+        public DateTime LastActivity { get; set; } = DateTime.UtcNow;
+    }
+
+    // ========================================================================
+    // Result and Config Classes
+    // ========================================================================
+
+    public sealed record RaidCheckResult(bool IsRaid, bool IsPaused, DateTime? PausedUntil);
+
+    public sealed record GuildRaidStatus(bool InvitesPaused, bool DmsPaused, DateTime? InvitesPausedUntil, DateTime? DmsPausedUntil);
+
+    public sealed class RaidConfig
+    {
+        // Join raid settings
+        public int JoinThreshold { get; set; } = 15;
+        public int JoinWindowSeconds { get; set; } = 120;
+        public int NewAccountJoinThreshold { get; set; } = 10;
+        public int NewAccountHours { get; set; } = 24;
+        public int InviteJoinThreshold { get; set; } = 20;
+        public int PauseInvitesMinutes { get; set; } = 60;
+
+        // DM raid settings
+        public int DmRaidThreshold { get; set; } = 10;
+        public int DmWindowSeconds { get; set; } = 300;
+        public int PauseDmsMinutes { get; set; } = 60;
+
+        // Mention raid settings
+        public int MentionRaidThreshold { get; set; } = 5;
+        public int MentionWindowSeconds { get; set; } = 300;
+
+        public static RaidConfig Default => new();
+    }
+}
+
+/// <summary>
+/// Background service to periodically clean up expired raid states.
+/// </summary>
+public sealed class RaidProtectionCleanupService : BackgroundService
+{
+    private readonly RaidProtection _raidProtection;
+    private readonly ILogger<RaidProtectionCleanupService> _logger;
+
+    public RaidProtectionCleanupService(RaidProtection raidProtection, ILogger<RaidProtectionCleanupService> logger)
+    {
+        _raidProtection = raidProtection;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
+                _raidProtection.CleanupExpiredState();
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error in raid protection cleanup");
+            }
+        }
+    }
+}

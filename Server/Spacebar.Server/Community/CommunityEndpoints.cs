@@ -3,6 +3,7 @@ using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -20,6 +21,7 @@ public static partial class CommunityEndpoints
         MapModeration(api);
         MapDiscovery(api);
         MapExpressions(api);
+        MapSoundboard(api);
         ChatEndpoints.MapThreadRoutes(app);
     }
 
@@ -146,8 +148,12 @@ public static partial class CommunityEndpoints
         }
         public async Task Right(int bit)
         {
-            var data = await Scalar("SELECT rights FROM dbo.users WHERE id=@u", ("u",user));
-            if (!ulong.TryParse(data?.ToString(), out var rights) || (rights & (1UL | 1UL << bit)) == 0) throw Forbidden();
+            // EF twin of the raw rights probe (SELECT rights FROM dbo.users WHERE id=@u);
+            // Bound shares the request's connection and joins its pending SqlTransaction if any.
+            await using var ctx = EfCommunityReads.Bound(Db, Tx);
+            var data = await ctx.Users.Where(u => u.Id == user).Select(u => u.Rights).FirstOrDefaultAsync(Ct);
+            // Same ulong parse as the raw probe: a stored negative/oversized value stays Forbidden.
+            if (!ulong.TryParse(data.ToString(CultureInfo.InvariantCulture), out var rights) || (rights & (1UL | 1UL << bit)) == 0) throw Forbidden();
         }
         public async Task<T> Setting<T>(string key, T fallback)
         {
@@ -170,10 +176,13 @@ public static partial class CommunityEndpoints
         }
         public async Task Publish(long guild, string name, object payload, long permission = 0, long? channel = null)
         {
-            var recipients = await Rows("SELECT id FROM dbo.members WHERE guild_id=@g", ("g",guild));
-            foreach (var row in recipients)
+            // EF twin of the raw recipient probe (SELECT id FROM dbo.members WHERE guild_id=@g);
+            // the join permission re-checks stay raw. Bound reuses the request connection and
+            // observes its pending transaction (all current callers publish after Commit).
+            await using var ctx = EfCommunityReads.Bound(Db, Tx);
+            var recipients = await ctx.Members.Where(m => m.GuildId == guild).Select(m => m.Id).ToListAsync(Ct);
+            foreach (long recipient in recipients)
             {
-                long recipient = ParseId((string)row["id"]!, "id");
                 if (permission != 0 && !(channel.HasValue ? await ChannelAccess.HasAsync(db,recipient,channel.Value,(ulong)permission,Ct) : await HasGuild(guild,recipient,permission))) continue;
                 Events.PublishToUser(recipient, name, payload);
             }

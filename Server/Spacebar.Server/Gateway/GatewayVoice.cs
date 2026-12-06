@@ -93,21 +93,31 @@ internal sealed partial class GatewayState
         if ((await ChannelAccess.BitsAsync(store, User, channel) & required) != required) throw new GatewayError(4000, "Voice channel unavailable");
     }
 
-    private async Task<List<long>> VoiceAudience(long channel, long? guild)
+    // Explicit-store form so a server-initiated move (MoveToAfk, which has no gateway connection)
+    // reaches exactly the audience an opcode-4 move reaches.
+    private static async Task<List<long>> VoiceAudience(GuildStore store, long channel, long? guild)
     {
         var candidates = guild == null
             ? await store.Rows("SELECT user_id id FROM dbo.recipients WHERE channel_id=@c", ("c", channel))
             : await store.Rows("SELECT id FROM dbo.members WHERE guild_id=@g", ("g", guild));
-        var allowed = new List<long>();
+        var allowed = new List<long>(candidates.Count);
+        // One channel swept for the whole audience: the identical dbo.channels row repeats per member.
+        var memo = new ChannelAccess.LoopCache();
         foreach (var candidate in candidates)
-            if ((await ChannelAccess.BitsAsync(store, candidate.Id(), channel) & GuildPerm.View) != 0) allowed.Add(candidate.Id());
+            if ((await ChannelAccess.BitsAsync(store, candidate.Id(), channel, memo) & GuildPerm.View) != 0) allowed.Add(candidate.Id());
         return allowed;
     }
 
     private async Task VoiceEvent(long channel, long? guild, JsonObject state, List<VoiceNotification> changes)
     {
         if (guild is long g) state["member"] = (await Members(g, [User], null, 0, 1)).FirstOrDefault()?.Member;
-        foreach (long user in await VoiceAudience(channel, guild)) changes.Add(new(user, "VOICE_STATE_UPDATE", state));
+        await VoiceEvent(store, channel, guild, state, changes);
+    }
+
+    // Audience fan-out only; the member projection is attached by the caller.
+    private static async Task VoiceEvent(GuildStore store, long channel, long? guild, JsonObject state, List<VoiceNotification> changes)
+    {
+        foreach (long user in await VoiceAudience(store, channel, guild)) changes.Add(new(user, "VOICE_STATE_UPDATE", state));
     }
 
     private async Task UpdateVoice(JsonElement data, List<VoiceNotification> changes)
@@ -159,9 +169,63 @@ internal sealed partial class GatewayState
         }
     }
 
-    private async Task UpdateStream(int op, JsonElement data, List<VoiceNotification> changes)
+    // =============================================================================================
+    // AFK mover entry point (src/database/voice/VoiceChannels.ts move, called by webrtc/util/AfkMover).
+    // A server-initiated move behaves exactly like the member sending opcode 4 for the AFK channel:
+    // the voice state row moves, a fresh voice token is minted, VOICE_STATE_UPDATE reaches everyone who
+    // can see the channel and the member's own gateway session gets VOICE_SERVER_UPDATE so the client
+    // reconnects to voice in the new channel.
+    // =============================================================================================
+    internal static async Task<bool> MoveToAfk(SqlConnection db, IServiceProvider services, long userId, long guildId, long channelId, CancellationToken ct)
     {
-        string key;
+        await using var transaction = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        var store = new GuildStore(db, transaction, ct);
+        var current = (await store.Rows("SELECT channel_id FROM dbo.voice_states WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND guild_id=@g", ("u", userId), ("g", guildId))).SingleOrDefault();
+        if (current is null || current["channel_id"] is null || GatewayInput.Id(current["channel_id"]!.ToString()!) == channelId) { await transaction.CommitAsync(ct); return false; }
+        // VoiceChannels.move: the target must be a guild voice/stage channel of this guild.
+        var target = (await store.Rows("SELECT type FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", channelId), ("g", guildId))).SingleOrDefault();
+        if (target is null || Convert.ToInt32(target["type"]!, System.Globalization.CultureInfo.InvariantCulture) is not (2 or 13)) { await transaction.CommitAsync(ct); return false; }
+        bool stage = Convert.ToInt32(target["type"]!, System.Globalization.CultureInfo.InvariantCulture) == 13;
+        string token = Ticket();
+        await store.Write("UPDATE dbo.voice_states SET channel_id=@c,token=@token,self_stream=0,suppress=@suppress WHERE user_id=@u AND guild_id=@g",
+            ("c", channelId), ("token", token), ("u", userId), ("g", guildId), ("suppress", stage));
+        var voice = (await store.Rows($"SELECT {VoiceFields} FROM dbo.voice_states WHERE user_id=@u AND guild_id=@g", ("u", userId), ("g", guildId))).Single();
+
+        // Same packets an opcode-4 move produces: the public voice state to everyone who can see the
+        // channel, and VOICE_SERVER_UPDATE with the fresh token to the member's own gateway session.
+        var state = new JsonObject
+        {
+            ["guild_id"] = AccountSql.Id(guildId), ["channel_id"] = AccountSql.Id(channelId), ["user_id"] = AccountSql.Id(userId),
+            ["session_id"] = voice["session_id"]!.ToString(), ["deaf"] = Convert.ToBoolean(voice["deaf"]!), ["mute"] = Convert.ToBoolean(voice["mute"]!),
+            ["self_deaf"] = Convert.ToBoolean(voice["self_deaf"]!), ["self_mute"] = Convert.ToBoolean(voice["self_mute"]!),
+            ["self_video"] = Convert.ToBoolean(voice["self_video"]!), ["self_stream"] = false, ["suppress"] = Convert.ToBoolean(voice["suppress"]!),
+            ["request_to_speak_timestamp"] = null,
+        };
+        var changes = new List<VoiceNotification>();
+        await VoiceEvent(store, channelId, guildId, state, changes);
+        // VoiceChannels.publish attaches the member projection exactly as an opcode-4 move does.
+        // Members() needs only the connection/transaction and the caller's id, never the HttpContext.
+        string sessionId = voice["session_id"]!.ToString();
+        var memberState = new GatewayState(db, transaction, null!, new SpacebarSessions.Identity(userId, sessionId, DateTimeOffset.UtcNow, 0, 0), ct);
+        state["member"] = (await memberState.Members(guildId, [userId], null, 0, 1)).FirstOrDefault()?.Member;
+        // VoiceChannels.move emits the default region's endpoint for the new channel.
+        string endpoint = (await store.Scalar("SELECT [value] FROM dbo.config WHERE [key]=N'regions_default'"))?.ToString() is { Length: > 0 } defaultRegion
+            && (await store.Rows("SELECT [value] FROM dbo.config WHERE [key]=N'regions_available_0_endpoint'")).SingleOrDefault()?["value"] is string configured
+            ? JsonSerializer.Deserialize<string>(configured) ?? "" : "";
+        var config = services.GetRequiredService<IConfiguration>();
+        if (endpoint.Length == 0)
+        {
+            var origin = new Uri(services.GetRequiredService<InstanceSettings>().PublicOrigin);
+            endpoint = origin.Authority + origin.AbsolutePath.TrimEnd('/') + "/voice";
+        }
+        changes.Add(new(userId, "VOICE_SERVER_UPDATE", new Dictionary<string, object?> { ["guild_id"] = AccountSql.Id(guildId), ["token"] = token, ["endpoint"] = endpoint }, sessionId));
+        await transaction.CommitAsync(ct);
+        PublishVoiceEvents(services.GetRequiredService<SpacebarEvents>(), changes);
+        return true;
+    }
+
+    private async Task UpdateStream(int op, JsonElement data, List<VoiceNotification> changes)
+    {        string key;
         long channel, owner;
         long? guild;
         if (op == 18)
@@ -195,7 +259,7 @@ internal sealed partial class GatewayState
         if (op == 19)
         {
             await store.Write("DELETE dbo.streams WHERE id=@id; UPDATE dbo.voice_states SET self_stream=0 WHERE user_id=@u AND channel_id=@c", ("id", stream!.Id()), ("u", User), ("c", channel));
-            foreach (long recipient in await VoiceAudience(channel, guild)) changes.Add(new(recipient, "STREAM_DELETE", new { stream_key = key }));
+            foreach (long recipient in await VoiceAudience(store, channel, guild)) changes.Add(new(recipient, "STREAM_DELETE", new { stream_key = key }));
         }
         else
         {
@@ -212,7 +276,7 @@ internal sealed partial class GatewayState
             if (op == 18) await store.Write("UPDATE dbo.voice_states SET self_stream=1 WHERE user_id=@u AND channel_id=@c", ("u", User), ("c", channel));
             var viewers = await store.Rows("SELECT DISTINCT user_id id FROM dbo.stream_sessions WHERE stream_id=@id AND used=1 AND user_id<>@owner", ("id", streamId), ("owner", owner));
             var created = new { stream_key = key, rtc_server_id = AccountSql.Id(streamId), viewer_ids = viewers.Select(v => v["id"]), region = region.Name, paused = false };
-            var audience = op == 20 ? await VoiceAudience(channel, guild) : [User];
+            var audience = op == 20 ? await VoiceAudience(store, channel, guild) : [User];
             foreach (long recipient in audience) changes.Add(new(recipient, "STREAM_CREATE", created));
             changes.Add(new(User, "STREAM_SERVER_UPDATE", new { token, stream_key = key, guild_id = (string?)null, endpoint = region.Endpoint }, identity.DeviceId));
         }

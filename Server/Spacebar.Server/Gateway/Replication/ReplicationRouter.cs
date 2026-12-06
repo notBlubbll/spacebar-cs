@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Routing restrictions adapted from fb69198a src/gateway/listener/listener.ts:85–144,193–231,300–352.
+// Routing restrictions adapted from fb69198a src/gateway/listener/listener.ts:85-144,193-231,300-352,
+// per-event audience from discord-oss 5ca66ac listener.ts:426-443,493-609,617-706 (see GuildAudience.cs).
 using System.Text.Json;
 
 namespace Spacebar.Server;
 
-internal sealed record RemoteAccess(long? Guild, long? Channel, ulong Required)
+// Which sessions may receive one event. Every guild/channel resource event carries one of these from
+// the moment it is queued (or replayed) until it is delivered, and the receiver is re-checked against
+// CURRENT membership and permissions at delivery, as upstream re-reads this.permissions[guild_id].
+internal sealed record RemoteAccess(long? Guild, long? Channel, ulong Required, AudienceKind Kind = AudienceKind.Members)
 {
+    internal static RemoteAccess Unrestricted { get; } = new(null, null, 0, AudienceKind.Unrestricted);
+
+    // True for every event name that names a guild or channel resource and is therefore filtered by
+    // an access rule. Unknown names are NOT resource events: upstream's default branch sends them,
+    // so they are delivered to the addressed recipient without a guild test.
     internal static bool ResourceEvent(string name) => name.StartsWith("MESSAGE_",StringComparison.Ordinal) || name.StartsWith("GUILD_",StringComparison.Ordinal) ||
         name.StartsWith("CHANNEL_",StringComparison.Ordinal) || name.StartsWith("THREAD_",StringComparison.Ordinal) ||
-        name is "TYPING_START" or "VOICE_STATE_UPDATE" or "INVITE_CREATE" or "INVITE_DELETE" or "WEBHOOKS_UPDATE";
+        name is "TYPING_START" or "VOICE_STATE_UPDATE" or "INVITE_CREATE" or "INVITE_DELETE" or "WEBHOOKS_UPDATE" or
+        "VOICE_CHANNEL_EFFECT_SEND" or "FORUM_UNREADS" or "SOUNDBOARD_SOUNDS" or "VOICE_CHANNEL_STATUS_UPDATE" or
+        "VOICE_CHANNEL_START_TIME_UPDATE" or "STAGE_INSTANCE_CREATE" or "STAGE_INSTANCE_UPDATE" or "STAGE_INSTANCE_DELETE" or
+        "AUTO_MODERATION_RULE_CREATE" or "AUTO_MODERATION_RULE_UPDATE" or "AUTO_MODERATION_RULE_DELETE" or
+        "AUTO_MODERATION_ACTION_EXECUTION" or "AUTO_MODERATION_MENTION_RAID_DETECTION";
 
     internal async Task<bool> Allows(GuildStore db, long user)
     {
-        if (Channel is long channel)
+        if (Channel is long channel && (Kind is AudienceKind.ChannelViewers))
         {
             if (Guild is long g && await db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c",channel),("g",g)) == null) return false;
             if (Guild == null && await db.Scalar("""
@@ -22,41 +35,80 @@ internal sealed record RemoteAccess(long? Guild, long? Channel, ulong Required)
             ulong needed = GuildPerm.View | Required;
             return (await ChannelAccess.BitsAsync(db,user,channel) & needed) == needed;
         }
-        if (Guild is not long guild) return false;
-        return await ChannelAccess.GuildAsync(db,user,guild) is { } auth && (auth.Bits & Required) == Required;
+        // Guild-wide rules are the ported upstream ones (GuildAudience.Allows).
+        return await new AudienceRule(Kind,Guild,Channel,Required).Allows(db,user);
     }
 
-    // User-specific, unknown and internal event types never fall through to guild-wide fanout.
+    /// <summary>The access rule for a guild or channel resource event. Null means "this frame is not
+    /// deliverable": its address is missing or self-contradictory. Null is never an error - the frame
+    /// is skipped and the session carrying it stays usable.</summary>
     internal static RemoteAccess? From(ReplicationEnvelope e)
     {
-        long? dataGuild = ReplicationEnvelope.Snow(e.Data,"guild_id"), dataChannel = ReplicationEnvelope.Snow(e.Data,"channel_id");
-        if (e.Guild.HasValue && dataGuild.HasValue && dataGuild != e.Guild || e.Channel.HasValue && dataChannel.HasValue && e.Channel != dataChannel) return null;
-        long? guild = e.Guild ?? dataGuild, channel = e.Channel ?? dataChannel;
+        if (AudienceRule.Address(e) is not var (guild, channel)) return null;
+        bool addressedToGuild = e.Guild.HasValue;
         switch (e.Name)
         {
             case "CHANNEL_CREATE": case "CHANNEL_UPDATE": case "CHANNEL_DELETE":
             case "THREAD_CREATE": case "THREAD_UPDATE": case "THREAD_DELETE":
+            case "THREAD_MEMBERS_UPDATE":
+            {
                 var target = ReplicationEnvelope.Snow(e.Data,"id");
-                if (target == null || channel.HasValue && channel != target) return null;
-                return new(guild,target,0);
+                if (target == null) return null;
+                // The event names the channel itself; an explicit channel address must agree with it.
+                if (channel.HasValue && channel != target) return null;
+                return new(guild,target,0,AudienceKind.ResourceViewers);
+            }
             case "MESSAGE_CREATE": case "MESSAGE_UPDATE": case "MESSAGE_DELETE": case "MESSAGE_DELETE_BULK":
             case "MESSAGE_REACTION_ADD": case "MESSAGE_REACTION_REMOVE": case "MESSAGE_REACTION_REMOVE_ALL": case "MESSAGE_REACTION_REMOVE_EMOJI":
-            case "CHANNEL_PINS_UPDATE": case "TYPING_START": case "VOICE_STATE_UPDATE":
-                return channel == null ? null : new(guild,channel,0);
+            case "CHANNEL_PINS_UPDATE": case "TYPING_START": case "VOICE_STATE_UPDATE": case "VOICE_CHANNEL_EFFECT_SEND":
+                return channel == null ? null : new(guild,channel,0,AudienceKind.ChannelViewers);
+            case "FORUM_UNREADS":
+                // Op 28 (RequestForumUnreads) echoes guild_id/channel_id of the forum itself; replaying it
+                // after a membership/permission change re-checks VIEW_CHANNEL (always included by Allows)
+                // plus READ_MESSAGE_HISTORY, matching the live request-time check in GatewayForumSoundboard.cs.
+                return guild == null || channel == null ? null : new(guild,channel,GuildPerm.History,AudienceKind.ChannelViewers);
+            case "SOUNDBOARD_SOUNDS":
+                // Op 31 (RequestSoundboardSounds) is guild-scoped only (no channel_id in its payload).
+                return guild == null ? null : new(guild,null,0,AudienceKind.Members);
             case "INVITE_CREATE": case "INVITE_DELETE": case "GUILD_INTEGRATIONS_UPDATE":
-                return guild == null ? null : new(guild,channel,1UL << 5);
-            case "WEBHOOKS_UPDATE": return guild == null ? null : new(guild,channel,1UL << 29);
-            case "GUILD_BAN_ADD": case "GUILD_BAN_REMOVE": return guild == null ? null : new(guild,channel,1UL << 2);
-            case "GUILD_UPDATE": case "GUILD_CREATE": case "GUILD_DELETE":
+                return guild == null ? null : new(guild,channel,GuildPerm.Guild,AudienceKind.MembersWithRight);
+            case "WEBHOOKS_UPDATE":
+                return guild == null ? null : new(guild,channel,1UL << 29,AudienceKind.MembersWithRight);
+            case "GUILD_BAN_ADD": case "GUILD_BAN_REMOVE":
+                return guild == null ? null : new(guild,channel,1UL << 2,AudienceKind.MembersWithRight);
+            case "GUILD_JOIN_REQUEST_CREATE": case "GUILD_JOIN_REQUEST_UPDATE": case "GUILD_JOIN_REQUEST_DELETE":
+                // Upstream gates on KICK_MEMBERS only when the event was addressed with opts.guild_id.
+                return guild == null ? null : addressedToGuild
+                    ? new(guild,channel,1UL << 1,AudienceKind.JoinRequests) : new(guild,channel,0,AudienceKind.Members);
+            case "VOICE_CHANNEL_STATUS_UPDATE": case "VOICE_CHANNEL_START_TIME_UPDATE":
+                // `if (!guild_id || !canSee(this, guild_id, data?.id)) return;`
+                if (guild == null) return null;
+                return new(guild,ReplicationEnvelope.Snow(e.Data,"id") ?? channel,0,AudienceKind.ResourceViewers);
+            case "GUILD_CREATE": case "GUILD_UPDATE": case "GUILD_DELETE":
+            {
                 var guildId = ReplicationEnvelope.Snow(e.Data,"id");
                 if (guildId == null || guild != null && guild != guildId || channel != null) return null;
-                return new(guildId,null,0);
+                return new(guildId,null,0,AudienceKind.Members);
+            }
             case "GUILD_ROLE_CREATE": case "GUILD_ROLE_DELETE": case "GUILD_ROLE_UPDATE":
             case "GUILD_MEMBER_ADD": case "GUILD_MEMBER_REMOVE": case "GUILD_MEMBER_UPDATE": case "GUILD_EMOJIS_UPDATE": case "GUILD_STICKERS_UPDATE":
             case "APPLICATION_COMMAND_CREATE": case "APPLICATION_COMMAND_DELETE": case "APPLICATION_COMMAND_UPDATE": case "PRESENCE_UPDATE":
-                return guild == null ? null : new(guild,channel,0);
-            default: return null;
+                return guild == null ? null : new(guild,channel,0,AudienceKind.Members);
+            default:
+                // Any other guild resource name follows the ported switch ( GuildAudience.For ):
+                // a right, a visible channel, or plain membership.
+                if (!ResourceEvent(e.Name)) return null;
+                var rule = AudienceRule.For(e.Name,e.Data,guild,channel,addressedToGuild);
+                return rule.Kind == AudienceKind.Unrestricted || rule.Kind == AudienceKind.Unaddressed ? null
+                    : new(rule.Guild,rule.Channel,rule.Required,rule.Kind);
         }
+    }
+
+    internal static RemoteAccess? FromDispatch(string name, JsonElement data)
+    {
+        var envelope = new ReplicationEnvelope("", name, data, ReplicationEnvelope.Snow(data,"guild_id"),
+            ReplicationEnvelope.Snow(data,"channel_id"), null, null, null, null, null, null, 0);
+        return From(envelope);
     }
 }
 
@@ -82,13 +134,15 @@ internal sealed class ReplicationRouter(SpacebarEvents events, SpacebarDatabase 
         bool control = e.Name is "SB_SESSION_CLOSE" or "SB_SESSION_REMOVE";
         if (control) message = message with { Data = JsonSerializer.SerializeToElement(e.ReconnectDelay), SessionControl = true };
 
-        if (e.NativeScope is "recipient" or "device")
+        if (e.NativeScope is "recipient" or "device" or "guild")
         {
-            // A native HTTP writer already computed the exact post-commit audience. A delete/removal may no longer have a SQL row.
+            // recipient/device: a native HTTP writer already computed the exact post-commit audience, and a
+            // delete/removal may no longer have a SQL row. Guild: the publishing process resolved nothing -
+            // each process fans out to its own connected members and re-checks their rights (below).
+            if (e.NativeScope == "guild") { await GuildFanout(e, message, connected, ct); return; }
             events.Deliver(e.DeviceOwner!.Value, e.Session, message);
             return;
         }
-
         if (e.Guild == null && e.Channel == null && e.Session != null && e.User == null)
         {
             await using var db = await database.OpenAsync(ct);
@@ -116,7 +170,7 @@ internal sealed class ReplicationRouter(SpacebarEvents events, SpacebarDatabase 
         }
         if (control || e.NativeScope != null || ReplicationEnvelope.HasPrivateData(e.Data)) return;
         var access = RemoteAccess.From(e);
-        if (access == null) return;
+        if (access == null) return; // Recognised scope with no provable address, or an unknown broad event: skip, never deliver.
         if (e.Name == "PRESENCE_UPDATE")
         {
             var subject = ReplicationEnvelope.Snow(GatewayInput.Property(e.Data,"user"),"id");
@@ -130,6 +184,19 @@ internal sealed class ReplicationRouter(SpacebarEvents events, SpacebarDatabase 
             await permissions.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u",("g",guild),("u",from)) == null) return;
         foreach (long user in connected)
             if (await access.Allows(permissions,user)) events.Deliver(user,null,message);
+    }
+
+    // A native guild publication (SpacebarEvents.PublishToGuild). Every process that receives it fans
+    // out to its own connected members; the per-event audience rule is applied per receiver.
+    private async Task GuildFanout(ReplicationEnvelope e, SpacebarEvents.Dispatch message, long[] connected, CancellationToken ct)
+    {
+        await using var db = await database.OpenAsync(ct);
+        var store = new GuildStore(db,null,ct);
+        var access = RemoteAccess.From(e);
+        if (access == null) return;
+        var rule = new AudienceRule(access.Kind, access.Guild, access.Channel, access.Required);
+        foreach (long user in await AudienceRule.Receivers(store, rule, connected))
+            events.Deliver(user, null, message with { Access = access });
     }
 
     private async Task Direct(ReplicationEnvelope e, long user, SpacebarEvents.Dispatch message, CancellationToken ct)

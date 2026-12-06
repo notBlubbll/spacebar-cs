@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Spacebar protocol: Copyright (C) Spacebar and Spacebar Contributors.
+// discord-oss 5ca66ac39edc4083cf2c20243ae1d5972e2a2577 src/api/routes/unique-username/* +
+// src/api/routes/users/@me/{pomelo,pomelo-attempt}.ts + src/database/entities/User.ts's
+// isValidPomeloUsername/isUsernameTaken/suggestUsername/assertUsernameAllowed. "Pomelo" is
+// Discord's discriminator-less username migration: claiming one sets discriminator to "0" and the
+// username becomes globally unique (case-insensitively, among non-bot accounts) instead of only
+// unique per discriminator. These routes let a client check availability before/without a full
+// profile PATCH, both logged in (pomelo/pomelo-attempt) and signed out (unique-username/*-unauthed,
+// used on the registration screen).
+using System.Data;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
+
+namespace Spacebar.Server;
+
+public static partial class AccountEndpoints
+{
+    public static void MapUsernameAvailability(this WebApplication app)
+    {
+        var api = app.MapGroup("/api");
+        api.AddEndpointFilter(async (context, next) => {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            try { return await next(context); }
+            catch (AccountError e) { return e.Result; }
+        });
+        api.MapGet("/unique-username/username-suggestions-unauthed", SuggestUsernameUnauthed);
+        api.MapPost("/unique-username/username-attempt-unauthed", AttemptUsernameUnauthed);
+
+        var auth = api.MapGroup("");
+        auth.AddEndpointFilter(async (context, next) => {
+            var http = context.HttpContext;
+            var sessions = http.RequestServices.GetRequiredService<SpacebarSessions>();
+            var identity = await sessions.AuthenticateAsync(http.Request.Headers.Authorization.ToString(), Ip(http), Fingerprint(http), http.RequestAborted);
+            if (identity is null) return SpacebarHttp.Unauthenticated(http.Request);
+            http.Items[typeof(SpacebarSessions.Identity)] = identity;
+            return await next(context);
+        });
+        auth.MapPost("/users/@me/pomelo", ClaimPomeloUsername);
+        auth.MapPost("/users/@me/pomelo-attempt", AttemptPomeloUsername);
+        auth.MapGet("/users/@me/pomelo-suggestions", SuggestPomeloUsername);
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9_.]{2,32}$")]
+    private static partial Regex PomeloUsernameShape();
+    [GeneratedRegex(@"\.{2,}")]
+    private static partial Regex CollapseDots();
+
+    private static bool IsValidPomeloUsername(string username) =>
+        PomeloUsernameShape().IsMatch(username) && !username.Contains("..", StringComparison.Ordinal);
+
+    private static AccountError UsernameBlacklisted(string username) =>
+        Field("username", "USERNAME_BLACKLISTED", $"Cannot use '{username.Trim()}'. This username is blacklisted from registering.");
+
+    // Mirrors User.assertUsernameAllowed: a configured allow/deny list of glob patterns
+    // ('*' wildcard, case-insensitive, matched against the trimmed username).
+    private static void AssertUsernameAllowed(string username, Policy policy)
+    {
+        var trimmed = username.Trim().ToLowerInvariant();
+        foreach (var raw in policy.Get("register_blacklistedUsernames", Array.Empty<string>()))
+        {
+            var pattern = raw.Trim().ToLowerInvariant();
+            if (pattern.Length == 0) continue;
+            if (!pattern.Contains('*')) { if (pattern == trimmed) throw UsernameBlacklisted(username); continue; }
+            var regex = "^" + string.Join(".*", pattern.Split('*').Select(Regex.Escape)) + "$";
+            if (Regex.IsMatch(trimmed, regex)) throw UsernameBlacklisted(username);
+        }
+    }
+
+    private static async Task<bool> IsUsernameTaken(SqlConnection db, string username, long? exceptUserId, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db,
+            "SELECT COUNT_BIG(*) FROM dbo.users WHERE LOWER(username)=LOWER(@name) AND bot=0 AND (@except IS NULL OR id<>@except);",
+            null, ("name", username), ("except", exceptUserId));
+        return (long)(await cmd.ExecuteScalarAsync(ct))! > 0;
+    }
+
+    private static string Base36(long value)
+    {
+        const string digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        if (value <= 0) return "0";
+        var text = new StringBuilder();
+        while (value > 0) { text.Insert(0, digits[(int)(value % 36)]); value /= 36; }
+        return text.ToString();
+    }
+
+    // Mirrors User.suggestUsername: fold to a pomelo-legal slug, then disambiguate with a random
+    // 4-digit suffix (up to 20 tries), finally a base36 timestamp so this can never fail to return.
+    private static async Task<string> SuggestUsername(SqlConnection db, string source, long? exceptUserId, CancellationToken ct)
+    {
+        var normalized = source.ToLowerInvariant().Normalize(NormalizationForm.FormKD);
+        var filtered = new string(normalized.Where(c => c is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.').ToArray());
+        filtered = CollapseDots().Replace(filtered, ".");
+        if (filtered.Length > 26) filtered = filtered[..26];
+        var baseName = filtered.Length == 0 ? "user" : filtered;
+        var padded = baseName.Length < 2 ? baseName + "_" : baseName;
+        if (!await IsUsernameTaken(db, padded, exceptUserId, ct)) return padded;
+        for (int tries = 0; tries < 20; tries++)
+        {
+            var candidate = padded + RandomNumberGenerator.GetInt32(0, 10000).ToString("D4", CultureInfo.InvariantCulture);
+            if (!await IsUsernameTaken(db, candidate, exceptUserId, ct)) return candidate;
+        }
+        return padded + Base36(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
+
+    private static async Task<IResult> SuggestUsernameUnauthed(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        var source = http.Request.Query["global_name"].ToString();
+        if (source.Length > 32) throw Field("global_name", "BASE_TYPE_BAD_LENGTH", "Expected at most 32 characters.");
+        await using var db = await database.OpenAsync(ct);
+        return Results.Json(new { username = await SuggestUsername(db, source, null, ct) });
+    }
+
+    private static async Task<IResult> AttemptUsernameUnauthed(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
+    {
+        var username = Text(body, "username", 32) ?? "";
+        await using var db = await database.OpenAsync(ct);
+        var policy = await Policy.Read(db, config, ct);
+        AssertUsernameAllowed(username, policy);
+        bool taken = !IsValidPomeloUsername(username) || await IsUsernameTaken(db, username, null, ct);
+        return Results.Json(new { taken });
+    }
+
+    private static async Task<IResult> ClaimPomeloUsername(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
+    {
+        var username = Text(body, "username", 32, true)!;
+        if (!IsValidPomeloUsername(username))
+            throw Field("username", "USERNAME_INVALID_CHARACTERS", "Usernames can only contain letters, numbers, underscores and periods.");
+        var me = Me(http);
+        await using var db = await database.OpenAsync(ct);
+        var policy = await Policy.Read(db, config, ct);
+        AssertUsernameAllowed(username, policy);
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        await using (var check = AccountSql.Command(db,
+            "SELECT COUNT_BIG(*) FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE LOWER(username)=LOWER(@name) AND bot=0 AND id<>@id;",
+            tx, ("name", username), ("id", me.UserId)))
+        {
+            if ((long)(await check.ExecuteScalarAsync(ct))! > 0)
+                throw Field("username", "USERNAME_ALREADY_TAKEN", "Username is unavailable. Try adding numbers, letters, underscores _ , or periods.");
+        }
+        // Unlike discord-oss's User entity, this port's projected user shape has no separate
+        // global_name field to preserve the pre-pomelo username into - a deliberate, documented
+        // simplification (see Server/Spacebar.Server/.opencode-findings/auth-remainder-implementation.md).
+        await using var update = AccountSql.Command(db, "UPDATE dbo.users SET username=@name,discriminator=N'0' WHERE id=@id;", tx, ("name", username), ("id", me.UserId));
+        await update.ExecuteNonQueryAsync(ct);
+        var result = await ReadUser(db, me.UserId, true, tx, ct);
+        await tx.CommitAsync(ct);
+        http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId, "USER_UPDATE", new Dictionary<string, object?>(result));
+        return Results.Json(result);
+    }
+
+    private static async Task<IResult> SuggestPomeloUsername(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        var id = Me(http).UserId;
+        await using var db = await database.OpenAsync(ct);
+        await using var select = AccountSql.Command(db, "SELECT username FROM dbo.users WHERE id=@id;", null, ("id", id));
+        if (await select.ExecuteScalarAsync(ct) is not string name) return Error(404, 10013, "Unknown User");
+        return Results.Json(new { username = await SuggestUsername(db, name, id, ct) });
+    }
+
+    private static async Task<IResult> AttemptPomeloUsername(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
+    {
+        var username = Text(body, "username", 32) ?? "";
+        var me = Me(http);
+        await using var db = await database.OpenAsync(ct);
+        var policy = await Policy.Read(db, config, ct);
+        AssertUsernameAllowed(username, policy);
+        bool taken = !IsValidPomeloUsername(username) || await IsUsernameTaken(db, username, me.UserId, ct);
+        return Results.Json(new { taken });
+    }
+}

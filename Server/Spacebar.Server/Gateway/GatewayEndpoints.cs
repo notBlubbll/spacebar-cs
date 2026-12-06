@@ -80,6 +80,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     private GatewayDeviceLocks.Lease? deviceLease;
     private SpacebarSessions.Identity? me;
     private string? credential;
+    private string? gatewaySessionId;
+    private GatewayResumeStore.State? resumeState;
+    private bool terminalClose;
     private int threshold = 250;
     private long sequence;
     private TimeSpan lastHeartbeat;
@@ -90,7 +93,25 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         await codec.SendAsync(socket, frame, timeout.Token);
     }
-    private Task Dispatch(string name, object data) => Send(new { op = 0, t = name, s = sequence++, d = data });
+    private async Task Dispatch(string name, object data)
+    {
+        long seq = sequence++;
+        await Send(new { op = 0, t = name, s = seq, d = data });
+        if (resumeState != null)
+        {
+            var element = JsonSerializer.SerializeToElement(data);
+            RemoteAccess? access = RemoteAccess.ResourceEvent(name) ? RemoteAccess.FromDispatch(name, element) : null;
+            long? presenceUser = null;
+            long? presenceGuild = null;
+            if (name == "PRESENCE_UPDATE")
+            {
+                presenceUser = ReplicationEnvelope.Snow(GatewayInput.Property(element, "user"), "id");
+                presenceGuild = ReplicationEnvelope.Snow(element, "guild_id");
+            }
+            bool stored = events.RecordDispatch(resumeState, seq, name, data, access, presenceUser, presenceGuild);
+            if (!stored && RemoteAccess.ResourceEvent(name)) events.MarkTerminal(resumeState);
+        }
+    }
 
     private async Task<JsonElement?> Receive()
     {
@@ -116,7 +137,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             await Send(new { op = 10, d = new { heartbeat_interval = 30000 } });
             while (socket.State == WebSocketState.Open)
             {
-                if (stopping.IsCancellationRequested || sub?.Resync == true) { await Send(new { op = 7, s = sequence++, d = Random.Shared.Next(5001) }); return; }
+                if (stopping.IsCancellationRequested || sub?.Resync == true || events.IsResumeResync(resumeState)) { terminalClose = true; await Send(new { op = 7, d = Random.Shared.Next(5001) }); return; }
                 ct.ThrowIfCancellationRequested();
                 var remaining = me == null ? TimeSpan.FromSeconds(30) - elapsed.Elapsed : lastHeartbeat + TimeSpan.FromSeconds(45) - elapsed.Elapsed;
                 if (remaining <= TimeSpan.Zero) throw new GatewayError(4009, "Session timed out");
@@ -132,7 +153,8 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                     var message = await inbound;
                     inbound = null;
                     if (message == null) return;
-                    await Handle(message.Value);
+                    try { await Handle(message.Value); }
+                    catch (GatewayError) { terminalClose = true; throw; }
                 }
                 if (queued?.IsCompletedSuccessfully == true && sub is { Resync: false, Overflow: false })
                 {
@@ -156,7 +178,8 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                         }
                         if (item.SessionControl)
                         {
-                            if (item.Name == "SB_SESSION_CLOSE") { await Send(new { op = 7, s = sequence++, d = item.Data }); return; }
+                            if (item.Name == "SB_SESSION_CLOSE") { terminalClose = true; await Send(new { op = 7, d = item.Data }); return; }
+                            terminalClose = true;
                             await Send(new { op = 9, s = sequence++ });
                             throw new GatewayError(4006, "Session removed");
                         }
@@ -185,17 +208,23 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             // Observe the result if that receive exits by exception after this handler has left the loop.
             if (inbound != null) _ = inbound.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             var closed = DateTime.UtcNow;
-            bool lastLocal = sub != null && events.Unsubscribe(sub);
-            async Task Cleanup()
-            {
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await using var db = await database.OpenAsync(cleanup.Token);
-                await new GatewayState(db, null, http, me!, cleanup.Token).Disconnect(closed, events);
-            }
+            // me is guaranteed non-null in both branches below: resumeState and sub are only ever set
+            // after a successful Identify/Resume, which always assigns me first.
+            var cleanup = me != null ? CreateCleanup(closed, me, deviceLease) : null;
             try
             {
-                if (deviceLease != null) await events.DeviceLocks!.Release(deviceLease,Cleanup);
-                else if (lastLocal) await Cleanup();
+                if (resumeState != null)
+                {
+                    bool resumable = !terminalClose && me != null && !stopping.IsCancellationRequested &&
+                        socket.CloseStatus is not ((WebSocketCloseStatus)1000) and not ((WebSocketCloseStatus)1001);
+                    var closedState = events.CloseResume(resumeState, this, resumable, cleanup!);
+                    if (closedState.Owned && !closedState.Detached) await cleanup!(closedState.LastLocal);
+                }
+                else
+                {
+                    bool lastLocal = sub != null && events.Unsubscribe(sub);
+                    if (cleanup != null) await cleanup(lastLocal);
+                }
             }
             catch (Exception error) when (error is SqlException or OperationCanceledException or IOException) { }
         }
@@ -221,7 +250,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             await Send(new { op = 11, d = new { } });
             return;
         }
-        if (op == 6) { await Send(new { op = 9, d = false }); return; }
+        if (op == 6) { await Resume(data); return; }
         if (op == 2) { await Identify(data); return; }
         if (me == null) throw new GatewayError(4003, "Not authenticated");
         if (op == 41) return;
@@ -235,6 +264,13 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 await state.HandleGuildOp(op, data, threshold, Dispatch, events, sub!); break;
             case 4: case 18: case 19: case 20:
                 await state.HandleVoice(op, data, events); break;
+            case 28: await state.RequestForumUnreads(data, Dispatch); break;
+            case 31: await state.RequestSoundboardSounds(data, Dispatch); break;
+            // Opcodes 13/22 have no GatewayState dependency of their own (ring state and stream-pause
+            // state are both owned by Chat/Calls.cs, alongside the REST ring/stop-ringing/voice-status
+            // routes it implements); routed straight there instead of adding another GatewayState partial.
+            case 13: await ChatEndpoints.HandleCallConnect(db, me.UserId, data, Dispatch, ct); break;
+            case 22: await ChatEndpoints.HandleStreamSetPaused(db, me.UserId, data, events, ct); break;
             // Unknown opcodes have no handler in fb69198a, rather than a synthetic dispatch.
         }
     }
@@ -253,6 +289,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
 
         // In-memory only, and created exactly once before any SQL attempt below: an event another
         // connection commits during our hydration (or a retry of it) is queued, never lost or queued twice.
+        gatewaySessionId = Guid.NewGuid().ToString("N");
         sub = events.Subscribe(me.UserId, me.DeviceId);
         var presence = GatewayInput.Property(data, "presence");
         var properties = GatewayInput.Property(data, "properties");
@@ -262,11 +299,155 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url);
         await using (db)
         {
+            if (snapshot.Ready is Dictionary<string, object?> ready) ready["session_id"] = gatewaySessionId;
+            resumeState = events.CreateResume(sub, gatewaySessionId!, me.DeviceId, deviceLease, CreateCleanup(DateTime.UtcNow, me, deviceLease), this);
             await Dispatch("READY", snapshot.Ready);
             foreach (var guild in snapshot.BotGuilds) await Dispatch("GUILD_CREATE", guild);
             await Dispatch("READY_SUPPLEMENTAL", snapshot.Supplemental);
             events.PublishExcept(me.UserId, "SESSIONS_REPLACE", snapshot.Sessions, sub);
             await new GatewayState(db, null, http, me, ct).DistributePresence(events, sub);
+        }
+    }
+
+    private Func<bool, Task> CreateCleanup(DateTime closed, SpacebarSessions.Identity identity, GatewayDeviceLocks.Lease? lease)
+    {
+        // This closure can be invoked long after this connection's own HTTP request has ended - a
+        // resumable detach's cleanup is stored on GatewayResumeStore.State and can fire up to
+        // ResumeWindow later from an unrelated Timer callback, with no HTTP request in flight at all.
+        // It must never dereference the original request's HttpContext/RequestServices (that scope is
+        // disposed, and Kestrel may have since reused/pooled the HttpContext object for a later,
+        // unrelated request). IServiceScopeFactory is a framework singleton safe to retain indefinitely;
+        // a fresh scope + throwaway HttpContext give GatewayState the same shape without retaining
+        // anything request-scoped. The SqlConnection is likewise opened fresh on each invocation, never captured.
+        var scopeFactory = http.RequestServices.GetRequiredService<IServiceScopeFactory>();
+        async Task Disconnect()
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var scope = scopeFactory.CreateScope();
+            var background = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            await using var db = await database.OpenAsync(cleanup.Token);
+            await new GatewayState(db, null, background, identity, cleanup.Token).Disconnect(closed, events);
+        }
+        return async lastLocal =>
+        {
+            if (lease != null && events.DeviceLocks is { } locks)
+                await locks.Release(lease, () => lastLocal ? Disconnect() : Task.CompletedTask);
+            else if (lastLocal) await Disconnect();
+        };
+    }
+
+    private async Task Resume(JsonElement data)
+    {
+        if (me != null) { terminalClose = true; throw new GatewayError(4005, "Already authenticated"); }
+        string? token = GatewayInput.Text(data, "token");
+        string? session = GatewayInput.Text(data, "session_id");
+        int seq = GatewayInput.Int(data, "seq", -1, 0, int.MaxValue);
+        if (token == null || session is not { Length: 32 } || session.Any(c => !char.IsAsciiHexDigit(c)) || seq < 0)
+        { await Send(new { op = 9, d = false }); return; }
+
+        // CheckIdentity re-validates the RESUME token live against the DB (SpacebarSessions.LookupAsync
+        // requires the dbo.sessions row to still exist and the user to still be eligible), so a
+        // revoked/logged-out session is already rejected here. TryResume then requires this token's own
+        // (UserId, DeviceId) to match exactly what was captured at the ORIGINAL Identify - the same
+        // credential/session binding upstream's Resume.ts performs via its own authSessionId/sameAuthSession
+        // check, just expressed through this native implementation's unified session-row model.
+        SpacebarSessions.Identity identity;
+        try { identity = await CheckIdentity(token); }
+        catch (GatewayError error) when (error.Code == 4004) { await Send(new { op = 9, d = false }); return; }
+        var resumed = events.TryResume(session, identity.UserId, identity.DeviceId, seq, resync: false);
+        if (resumed == null) { await Send(new { op = 9, d = false }); return; }
+        var state = resumed.State;
+        bool keepReservation = false;
+        try
+        {
+            // Access is revalidated against current membership/permissions before any retained payload is sent.
+            await using var db = await database.OpenAsync(ct);
+            var store = new GuildStore(db, null, ct);
+
+            // Shared by both the pre-detach replay buffer and the detached-window pending queue: an
+            // event the resuming connection has since lost access to (membership/permission changed
+            // while it was away) must never be delivered; a guild-scoped PRESENCE_UPDATE needs its
+            // guild_id re-attached exactly as the live delivery path does; and a stale aggregate
+            // GUILD_CREATE/UPDATE snapshot must be re-projected against the CURRENT state, not resent
+            // verbatim. Returns null to mean "drop this one", never to mean "failure".
+            //
+            // Replay frames always arrive with Access already computed (GatewayConnection.Dispatch
+            // calls RemoteAccess.FromDispatch for every ResourceEvent-classified name before recording
+            // it). Pending (detached-window) items do NOT: they are delivered via PublishToUser/
+            // PublishExcept, which precomputes its own recipient list once at send time and leaves
+            // Access null by design. Recomputing it here from the payload's own identifying fields
+            // re-checks a pending item exactly as rigorously as a replay frame, instead of silently
+            // skipping the whole access check whenever Access happened to be null going in.
+            bool corrupted = false;
+            async Task<object?> Authorize(string name, JsonElement payload, RemoteAccess? access, long? presenceUser, long? presenceGuild)
+            {
+                access ??= RemoteAccess.ResourceEvent(name) ? RemoteAccess.FromDispatch(name, payload) : null;
+                if (RemoteAccess.ResourceEvent(name) && access == null) { corrupted = true; return null; }
+                if (access != null && !await access.Allows(store, identity.UserId)) return null;
+                if (presenceUser is long subject)
+                {
+                    var check = new GatewayState(db, null, http, identity, ct);
+                    if (!await check.CanReceivePresence(subject, presenceGuild)) return null;
+                    if (presenceGuild is long presGuild)
+                    {
+                        var presence = JsonSerializer.SerializeToNode(payload)!.AsObject();
+                        presence["guild_id"] = AccountSql.Id(presGuild);
+                        return presence;
+                    }
+                }
+                if (access?.Guild is long guild && name is "GUILD_CREATE" or "GUILD_UPDATE" && payload.ValueKind == JsonValueKind.Object &&
+                    (name == "GUILD_CREATE" || payload.EnumerateObject().Any(p => p.Name is "channels" or "members" or "threads" or "voice_states" or "presences")))
+                {
+                    var request = new GuildRequest(http, store, identity.UserId, http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+                    try { return await GuildEndpoints.ReplicatedGuild(request, guild); }
+                    catch (GuildError) { return null; }
+                }
+                return payload;
+            }
+
+            if (!events.TransferResume(state, this, CreateCleanup(DateTime.UtcNow, identity, state.Lease)))
+            { await Send(new { op = 9, d = false }); return; }
+            me = identity;
+            credential = token;
+            gatewaySessionId = session;
+            sub = state.Subscription;
+            deviceLease = state.Lease;
+            resumeState = state;
+            sequence = state.NextSequence;
+            keepReservation = true;
+
+            // Replay frames are a non-destructive snapshot of state.Replay: a send failure here leaves
+            // the source buffer untouched for a future resume attempt.
+            foreach (var frame in resumed.Replay)
+            {
+                var payload = await Authorize(frame.Name, frame.Data, frame.Access, frame.PresenceUser, frame.PresenceGuild);
+                if (corrupted) { await events.TerminateResume(state); terminalClose = true; await Send(new { op = 9, d = false }); return; }
+                if (payload != null) await Send(new { op = 0, t = frame.Name, s = frame.Sequence, d = payload });
+            }
+
+            // Dequeued one at a time (not snapshot-and-clear): if Dispatch throws partway (send failure,
+            // the connection dropping again mid-resume), every item not yet popped is still safely in
+            // the store - Run()'s own finally block will then re-detach this same state (Detach() resets
+            // Resuming/Detached unconditionally) for a later resume to pick up where this one stopped,
+            // instead of the remainder being silently discarded by an eager upfront drain.
+            while (events.DequeueResumePending(state) is { } item)
+            {
+                var payload = await Authorize(item.Name, item.Data, item.Access, item.PresenceUser, item.PresenceGuild);
+                if (corrupted) { await events.TerminateResume(state); terminalClose = true; await Send(new { op = 9, d = false }); return; }
+                if (payload != null) await Dispatch(item.Name, payload);
+            }
+
+            if (!events.FinishResume(state))
+            {
+                terminalClose = true;
+                await Send(new { op = 9, d = false });
+                return;
+            }
+            await Dispatch("RESUMED", new { });
+        }
+        finally
+        {
+            if (!keepReservation) events.AbortResume(state);
         }
     }
 

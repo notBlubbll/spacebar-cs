@@ -173,8 +173,23 @@ public static partial class GuildEndpoints
         foreach (string key in new[] { "system_channel_id", "rules_channel_id" })
             if (source.TryGetProperty(key, out var channelId) && channelId.ValueKind != JsonValueKind.Null) definition[key] = channelId.ToString();
         var created = await CreateGuildFrom(r, JsonSerializer.SerializeToElement(definition));
+        // discord-oss utility/guildTemplates.ts applyTemplateSettings: the server-wide settings a template
+        // carries, which Guild.createGuild leaves at the instance defaults.
+        var settings = new Dictionary<string, object?>();
+        foreach (string key in new[] { "verification_level", "default_message_notifications", "explicit_content_filter", "afk_timeout", "system_channel_flags" })
+            if (source.TryGetProperty(key, out var number) && number.ValueKind == JsonValueKind.Number && number.TryGetInt32(out var value)) settings[key] = value;
+        if (source.TryGetProperty("preferred_locale", out var locale) && locale.ValueKind == JsonValueKind.String && locale.GetString() is { Length: > 0 } preferred) settings["preferred_locale"] = preferred;
+        if (source.TryGetProperty("description", out var description) && description.ValueKind == JsonValueKind.String && description.GetString() is { Length: > 0 } text) settings["description"] = text;
+        if (settings.Count > 0) await r.Db.Update("guilds", settings, "id=@g", ("g", created.Id()));
+        // Re-read so the response reflects the applied settings; CreateGuildFrom already emitted the
+        // GUILD_MEMBER_ADD / GUILD_CREATE pair, so this projection emits nothing.
+        created = await LoadGuild(r, created.Id(), true);
+        var hydratedChannels = await VisibleChannels(r, created.Id());
+        created["channels"] = hydratedChannels.Where(x => x.Int("type") is not (10 or 11 or 12)).ToList();
+        created["threads"] = hydratedChannels.Where(x => x.Int("type") is 10 or 11 or 12).ToList();
+        created["members"] = new[] { await MemberRow(r, created.Id(), r.User) };
         if (!code.Contains(':')) await r.Db.Write("UPDATE dbo.templates SET usage_count=COALESCE(usage_count,0)+1 WHERE code=@code", ("code", code));
-        return Results.Json(new { id = created["id"] }, statusCode: 201);
+        return Results.Json(created, statusCode: 201);
     }
 
     private static JsonObject Pick(JsonElement row, params string[] keys)

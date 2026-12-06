@@ -2,6 +2,7 @@
 // Spacebar guild API port; upstream copyright (C) 2023 Spacebar and Spacebar Contributors.
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using static Spacebar.Server.GuildInput;
 
 namespace Spacebar.Server;
@@ -86,7 +87,7 @@ public static partial class GuildEndpoints
         return json == null ? fallback : JsonSerializer.Deserialize<T>(json) ?? fallback;
     }
 
-    private static async Task AddMember(GuildRequest r, long gid)
+    private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null)
     {
         await r.Db.Write("""
             INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings)
@@ -96,6 +97,8 @@ public static partial class GuildEndpoints
             INSERT dbo.member_roles([index],role_id) SELECT [index],@g FROM dbo.members WHERE guild_id=@g AND id=@u;
             UPDATE dbo.guilds SET member_count=COALESCE(member_count,0)+1 WHERE id=@g
             """, ("g", gid), ("u", r.User));
+        // discord-oss Member.addToGuild ends with GuildInsights.recordJoin(guild_id, source).
+        await RecordInsightJoin(r.Db, gid, inviteCode, joinSource);
     }
 
     private static async Task<GuildRow> JoinedGuild(GuildRequest r, long gid)
@@ -147,6 +150,9 @@ public static partial class GuildEndpoints
             throw new GuildError(400, 0, "Cannot leave an instance auto-join guild");
         await TargetMember(r, gid, member, auth, self);
         var user = await PublicUser(r, member);
+        // discord-oss Member.removeFromGuild: GuildInsights.recordLeave(guild_id, joined_at) before the row goes.
+        var joined = (await r.Db.Rows("SELECT joined_at FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", member))).FirstOrDefault();
+        await RecordInsightLeave(r.Db, gid, joined?["joined_at"] as DateTime?);
         await r.Db.Write("DELETE FROM dbo.members WHERE guild_id=@g AND id=@u; UPDATE dbo.guilds SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END WHERE id=@g",
             ("g", gid), ("u", member));
         r.Emit([member], "GUILD_DELETE", new { id = Snow(gid) });
@@ -162,14 +168,41 @@ public static partial class GuildEndpoints
         bool nicknameOnly = r.Http.Request.Path.Value!.TrimEnd('/').EndsWith("/nick", StringComparison.OrdinalIgnoreCase);
         if (nicknameOnly) { Only(body, "nick"); if (!body.TryGetProperty("nick", out _)) throw GuildError.Invalid("nick"); }
         else if (r.Http.Request.Path.Value!.Contains("/profile/", StringComparison.OrdinalIgnoreCase)) Only(body, "nick", "avatar", "bio", "banner", "pronouns", "theme_colors");
-        else Only(body, "nick", "roles", "bio", "avatar", "communication_disabled_until");
+        else Only(body, "nick", "roles", "bio", "avatar", "communication_disabled_until", "mute", "deaf", "channel_id");
         bool self = member == r.User;
         var target = await TargetMember(r, gid, member, auth, true);
         var fields = new Dictionary<string, object?>();
+        // discord-oss members/#member_id/index.ts: mute/deaf/channel_id act on the target's live voice state.
+        // Each needs its permission on the guild AND on the voice channel the target is connected to,
+        // and the target must be connected at all (TARGET_USER_IS_NOT_CONNECTED_TO_VOICE).
+        var voice = (await r.Db.Rows("SELECT id,channel_id FROM dbo.voice_states WHERE user_id=@m AND guild_id=@g AND channel_id IS NOT NULL", ("m", member), ("g", gid))).FirstOrDefault();
+        foreach (var name in new[] { "mute", "deaf", "channel_id" })
+            if (body.TryGetProperty(name, out _))
+            {
+                ulong needed = name == "mute" ? MuteMembers : name == "deaf" ? DeafenMembers : MoveMembers;
+                if ((auth.Bits & needed) == 0) throw GuildError.Denied();
+                if (voice == null) throw new GuildError(400, 10032, "Target user is not connected to voice");
+                if ((await ChannelAccess.BitsAsync(r.Db, r.User, voice.Id("channel_id")) & needed) == 0) throw GuildError.Denied();
+            }
+        long? move = body.TryGetProperty("channel_id", out var destination) && destination.ValueKind != JsonValueKind.Null ? Id(destination, "channel_id") : body.TryGetProperty("channel_id", out _) ? null : null;
+        bool moving = body.TryGetProperty("channel_id", out _);
+        if (moving && move != null)
+        {
+            if (await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g AND type IN (2,13)", ("c", move), ("g", gid)) == null) throw GuildError.Channel();
+            // Upstream also requires the caller to be able to CONNECT to the destination and the target to hold CONNECT there.
+            if ((await ChannelAccess.BitsAsync(r.Db, r.User, move.Value) & (GuildPerm.View | 1UL << 20)) != (GuildPerm.View | 1UL << 20)) throw GuildError.Denied();
+            if ((await ChannelAccess.BitsAsync(r.Db, member, move.Value) & (GuildPerm.View | 1UL << 20)) != (GuildPerm.View | 1UL << 20)) throw GuildError.Denied();
+        }
         foreach (var p in body.EnumerateObject())
         {
             switch (p.Name)
             {
+                case "mute": case "deaf":
+                    // Stored on the member row like upstream member.assign(changes) and on the voice state (setServerMute).
+                    fields[p.Name] = Bool(p.Value, p.Name);
+                    if (voice != null) await r.Db.Write($"UPDATE dbo.voice_states SET {p.Name}=@v WHERE user_id=@m AND guild_id=@g", ("v", fields[p.Name]), ("m", member), ("g", gid));
+                    break;
+                case "channel_id": break;
                 case "nick":
                     ulong needed = self ? GuildPerm.Nick : GuildPerm.Nicknames;
                     if ((auth.Bits & needed) == 0) throw GuildError.Denied();
@@ -209,7 +242,50 @@ public static partial class GuildEndpoints
         await r.Db.Update("members", fields, "id=@m AND guild_id=@g", ("m", member), ("g", gid));
         var updated = await MemberRow(r, gid, member);
         r.Emit(await r.Audience(gid), "GUILD_MEMBER_UPDATE", updated);
+        // VoiceChannels.setServerMute / move: publish one VOICE_STATE_UPDATE per affected channel audience.
+        if (voice != null && (body.TryGetProperty("mute", out _) || body.TryGetProperty("deaf", out _)) && !moving)
+            await PublishVoiceChange(r, gid, member, voice.Id("channel_id"));
+        if (moving) await MoveVoiceMember(r, gid, member, move);
         return Results.Json(updated);
+    }
+
+    // Mirrors the gateway's VOICE_STATE_UPDATE shape (GatewayVoice.VoiceFields) for a member in a channel.
+    private static async Task PublishVoiceChange(GuildRequest r, long gid, long member, long channel)
+    {
+        var state = (await r.Db.Rows("SELECT guild_id,channel_id,user_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress,request_to_speak_timestamp FROM dbo.voice_states WHERE user_id=@u AND channel_id=@c", ("u", member), ("c", channel))).SingleOrDefault();
+        if (state == null) return;
+        // GuildRow cells are plain CLR values: hand them to JSON as native values (bools stay bools).
+        var payload = new JsonObject {
+            ["guild_id"] = Snow(gid), ["channel_id"] = state["channel_id"] == null ? null : Snow(channel), ["user_id"] = Snow(member), ["session_id"] = state["session_id"]?.ToString(),
+            ["deaf"] = Convert.ToBoolean(state["deaf"]), ["mute"] = Convert.ToBoolean(state["mute"]), ["self_deaf"] = Convert.ToBoolean(state["self_deaf"]), ["self_mute"] = Convert.ToBoolean(state["self_mute"]),
+            ["self_video"] = Convert.ToBoolean(state["self_video"]), ["self_stream"] = state["self_stream"] == null ? null : Convert.ToBoolean(state["self_stream"]), ["suppress"] = Convert.ToBoolean(state["suppress"]),
+        };
+        if (state["request_to_speak_timestamp"] is DateTime request) payload["request_to_speak_timestamp"] = request;
+        r.Emit(await r.Audience(gid, channel), "VOICE_STATE_UPDATE", payload);
+    }
+
+    // VoiceChannels.move: a null destination disconnects; otherwise the state moves to a voice/stage channel
+    // (stage applies suppress), the previous channel audience sees the leave and the new one the join.
+    private static async Task MoveVoiceMember(GuildRequest r, long gid, long member, long? destination)
+    {
+        var previous = (await r.Db.Rows("SELECT channel_id FROM dbo.voice_states WHERE user_id=@u AND guild_id=@g AND channel_id IS NOT NULL", ("u", member), ("g", gid))).SingleOrDefault();
+        long? from = previous?["channel_id"] == null ? null : previous.Id("channel_id");
+        if (destination == null)
+        {
+            await r.Db.Write("UPDATE dbo.voice_states SET channel_id=NULL,guild_id=NULL,self_stream=0,self_video=0 WHERE user_id=@u AND guild_id=@g", ("u", member), ("g", gid));
+        }
+        else
+        {
+            await r.Db.Write("UPDATE dbo.voice_states SET channel_id=@c,suppress=CASE WHEN (SELECT type FROM dbo.channels WHERE id=@c)=13 THEN 1 ELSE 0 END,self_stream=0 WHERE user_id=@u AND guild_id=@g",
+                ("c", destination), ("u", member), ("g", gid));
+        }
+        if (from != null)
+        {
+            var left = new JsonObject { ["guild_id"] = Snow(gid), ["channel_id"] = null, ["user_id"] = Snow(member) };
+            r.Emit(await r.Audience(gid, from.Value), "VOICE_STATE_UPDATE", left);
+        }
+        if (destination != null) await PublishVoiceChange(r, gid, member, destination.Value);
+        // The member row follows upstream member.assign({ mute, deaf }) already; nothing else to project.
     }
 
     private static Task SetRole(GuildRequest r, long index, long role, bool add) => r.Db.Write(add ?

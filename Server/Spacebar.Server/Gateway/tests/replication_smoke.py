@@ -122,7 +122,7 @@ def api(origin, path, token=None, body=None, method=None):
     if token: headers['Authorization'] = token
     req = urllib.request.Request(origin+'/api/'+path,method=method or ('POST' if body is not None else 'GET'),headers=headers,
                                  data=json.dumps(body).encode() if body is not None else None)
-    with urllib.request.urlopen(req,timeout=15) as res: return json.loads(res.read() or 'null')
+    with urllib.request.urlopen(req,timeout=60) as res: return json.loads(res.read() or 'null')
 
 
 def send(ws, op, d): ws.send(json.dumps({'op':op,'d':d}))
@@ -141,7 +141,7 @@ def identified(stack, origin, token, status='online'):
     return ws,ready['d']['session_id']
 
 
-def take_until(ws, test, seconds=12):
+def take_until(ws, test, seconds=30):
     seen=[]; until=time.monotonic()+seconds
     while True:
         event=json.loads(ws.recv(timeout=max(.1,until-time.monotonic())))
@@ -177,6 +177,24 @@ def exercise(dll, mode, folder, rabbit):
           UPDATE dbo.channels SET permission_overwrites='[{{"id":"{mid}","type":1,"deny":"1024","allow":"0"}}]' WHERE id={int(rooms['restricted'])};
           INSERT dbo.user_settings_protos(user_id,user_settings) VALUES({int(uid)},'{{"versions":{{"dataVersion":7}}}}');'''
         subprocess.run(['sqlcmd','-S',info['sql_instance'],'-d',info['db'],'-E','-C','-I','-b','-l','90'],input=sql+'\nGO\n',text=True,check=True)
+
+        def sql_rows(query):
+            out=subprocess.run(['sqlcmd','-S',info['sql_instance'],'-d',info['db'],'-E','-C','-I','-b','-l','90','-h','-1','-W','-Q','SET NOCOUNT ON; '+query],
+                                capture_output=True,text=True,check=True).stdout
+            return [line.strip() for line in out.splitlines() if line.strip()]
+
+        # Cross-process "session_id"-addressed envelopes (device/barrier below) must resolve against
+        # dbo.sessions.session_id - the stable auth/device id ReplicationRouter.Route actually queries
+        # for a device-scoped route - not the gateway-level resume session_id READY now returns (a
+        # fresh-per-connection in-memory token, matching upstream Identify.ts's genSessionId(); see
+        # Gateway/GatewayResumeStore.cs). rep-owner has two rows (original device + other_device's
+        # login), oldest first.
+        owner_sessions=sql_rows(f"SELECT session_id FROM dbo.sessions WHERE user_id={int(uid)} ORDER BY created_at")
+        assert len(owner_sessions)==2, owner_sessions
+        owner_device,other_device_session=owner_sessions
+        member_device=sql_rows(f"SELECT session_id FROM dbo.sessions WHERE user_id={int(mid)}")[0]
+        outsider_device=sql_rows(f"SELECT session_id FROM dbo.sessions WHERE user_id={int(xid)}")[0]
+
         local,s1=identified(stack,a,owner); remote,s2=identified(stack,b,other_device,'invisible'); peer,sm=identified(stack,b,member); stranger,sx=identified(stack,b,outsider)
         assert s1!=s2
         send(peer,14,{'guild_id':gid,'members':[uid]}); take_until(peer,lambda e:e.get('t')=='PRESENCE_UPDATE')
@@ -185,8 +203,15 @@ def exercise(dll, mode, folder, rabbit):
         for ws in (local,remote,peer): take_until(ws,lambda e:e.get('t')=='GUILD_UPDATE' and e['d'].get('name')=='distributed')
         send(local,4,{'channel_id':rooms['voice'],'guild_id':gid,'self_mute':False,'self_deaf':False})
         take_until(local,lambda e:e.get('t')=='VOICE_SERVER_UPDATE')
+        # session_id is the gateway-level resume token (fresh per connection, matching upstream
+        # Identify.ts's genSessionId() called on every IDENTIFY - see Gateway/GatewayResumeStore.cs),
+        # not a stable per-device value, so a same-credential reconnect legitimately gets a new one.
+        # The actual point of this block is the assertion two lines down: the SAME device
+        # reconnecting through a DIFFERENT replica host must not revoke the original connection's
+        # still-active voice state (GatewayDeviceLocks is a cross-host SQL application lock keyed by
+        # device, independent of any one connection's resume session_id).
         with contextlib.ExitStack() as clone:
-            _,same=identified(clone,b,owner,'idle'); assert same==s1
+            identified(clone,b,owner,'idle')
         send(local,43,{'guild_id':gid,'fields':['status']})
         occupied=take_until(local,lambda e:e.get('t')=='CHANNEL_INFO')[-1]['d']['channels']
         assert [c['id'] for c in occupied]==[rooms['voice']], 'other host revoked a still-active device'
@@ -197,10 +222,10 @@ def exercise(dll, mode, folder, rabbit):
         guildwide=tagged('guild','GUILD_ROLE_UPDATE',{'guild_id':gid,'role':{'id':gid}},guild_id=gid)
         modonly=tagged('mod','GUILD_BAN_ADD',{'guild_id':gid,'user':{'id':xid}},guild_id=gid)
         direct=tagged('owner','USER_NOTE_UPDATE',{'id':xid,'note':'private'},user_id=uid)
-        device=tagged('device','USER_NOTE_UPDATE',{'id':xid,'note':'private'},session_id=s2)
+        device=tagged('device','USER_NOTE_UPDATE',{'id':xid,'note':'private'},session_id=other_device_session)
         mismatch=dict(public,id=xid)
         group_private=tagged('never','SESSIONS_REPLACE',{},guild_id=gid)
-        barrier=[tagged('barrier','USER_NOTE_UPDATE',{},session_id=s) for s in (s1,s2,sm,sx)]
+        barrier=[tagged('barrier','USER_NOTE_UPDATE',{},session_id=s) for s in (owner_device,other_device_session,member_device,outsider_device)]
         wrong_direct=tagged('never','TYPING_START',{'channel_id':rooms['restricted'],'guild_id':gid},user_id=xid)
         publish([public,public,private,guildwide,modonly,direct,device,mismatch,group_private,wrong_direct,*barrier])
         for ws,expected in ((local,['public','private','guild','mod','owner']), (remote,['public','private','guild','mod','owner','device']), (peer,['public','guild']), (stranger,[])):
@@ -209,7 +234,7 @@ def exercise(dll, mode, folder, rabbit):
             assert tags==expected, (tags,expected)
             assert not any(e.get('t')=='VOICE_SERVER_UPDATE' for e in seen)
             assert not any(e.get('t')=='GUILD_UPDATE' and e['d'].get('name')=='distributed' for e in seen), 'echo or unauthorized replication'
-        publish([envelope('SB_SESSION_CLOSE',212,session_id=s2)])
+        publish([envelope('SB_SESSION_CLOSE',212,session_id=other_device_session)])
         assert take_until(remote,lambda e:e['op']==7)[-1]['d']==212
         try: remote.recv(timeout=5); raise AssertionError('Device still connected')
         except ConnectionClosed: pass

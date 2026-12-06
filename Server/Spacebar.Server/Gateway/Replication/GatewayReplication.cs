@@ -30,7 +30,13 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
     public override async Task StartAsync(CancellationToken ct)
     {
         mode = config["Spacebar:Events:Mode"] ?? config["EVENT_TRANSMISSION"] ?? "local";
-        if (mode == "local") return;
+        // The guild-audience fan-out (SpacebarEvents.DeliverToGuildMembers) resolves its members from
+        // SQL in every mode, including local: it is assigned before any early return so PublishToGuild
+        // always has its factory. Upstream's "process" transmission is the in-process emitter, which
+        // has no transport at all - publications are consumed by the local delivery paths directly
+        // (Replicate stays null), identical to "local" delivery semantics here.
+        events.GuildStoreFactory = database.OpenAsync;
+        if (mode is "local" or "process") return;
         if (mode == "unix")
         {
             directory = config["Spacebar:Events:SocketPath"] ?? config["EVENT_SOCKET_PATH"];
@@ -40,7 +46,7 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(directory) & UnixFileMode.OtherWrite) != 0)
                 throw new InvalidOperationException("The IPC directory must not be writable by unrelated users.");
         }
-        else if (mode == "rabbitmq-single")
+        else if (mode is "rabbitmq-single" or "rabbitmq-legacy")
         {
             var host = config["Spacebar:RabbitMQ:Host"] ?? config["RABBITMQ_HOST"];
             if (host == null)
@@ -49,9 +55,9 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
                 if (await new GuildStore(db,null,ct).Scalar("SELECT [value] FROM dbo.config WHERE [key]=N'rabbitmq_host'") is string raw) host = JsonSerializer.Deserialize<string>(raw);
             }
             if (!Uri.TryCreate(host,UriKind.Absolute,out broker) || broker.Scheme is not ("amqp" or "amqps"))
-                throw new InvalidOperationException("RabbitMQ single replication requires an amqp/amqps RabbitMQ host URI.");
+                throw new InvalidOperationException("RabbitMQ replication requires an amqp/amqps RabbitMQ host URI.");
         }
-        else throw new InvalidOperationException("Unsupported event transmission mode: use local, unix, or rabbitmq-single.");
+        else throw new InvalidOperationException("Unsupported event transmission mode: use local, process, unix, rabbitmq-single, or rabbitmq-legacy.");
 
         await base.StartAsync(ct);
         await firstLink.Task.WaitAsync(ct); // Never accept HTTP traffic on a purportedly replicated host before its subscription exists.
@@ -79,6 +85,7 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             try
             {
                 await using IGatewayEventLink link = mode == "unix" ? new UnixEventLink(directory!, router.Receive, events.SignalGap, source, log)
+                    : mode == "rabbitmq-legacy" ? new LegacyRabbitEventLink(broker!, database, events, router.Receive, log)
                     : new RabbitEventLink(broker!,router.Receive);
                 await link.Open(stoppingToken);
                 started = true; delay = 250;
@@ -92,8 +99,22 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
                         if (pending == null)
                         {
                             var ready = outgoing.Reader.WaitToReadAsync(reads.Token).AsTask();
-                            if (await Task.WhenAny(link.Lost, ready) == link.Lost) throw new IOException("Replication disconnected");
-                            if (!await ready) return;
+                            if (link is LegacyRabbitEventLink legacy)
+                            {
+                                // Legacy per-id Rabbit subscriptions are not pushed by the broker:
+                                // wake the loop on a short tick so the subscribed id set can be
+                                // re-read (on open, on user-set change, on the ~12s cadence) even
+                                // while no event is being published.
+                                var tick = Task.Delay(TimeSpan.FromSeconds(2), reads.Token);
+                                if (await Task.WhenAny(link.Lost, ready, tick) == link.Lost) throw new IOException("Replication disconnected");
+                                if (!ready.IsCompletedSuccessfully) { await legacy.Maintain(stoppingToken); continue; }
+                                if (!await ready) return;
+                            }
+                            else
+                            {
+                                if (await Task.WhenAny(link.Lost, ready) == link.Lost) throw new IOException("Replication disconnected");
+                                if (!await ready) return;
+                            }
                             if (!outgoing.Reader.TryRead(out pending)) continue;
                             Interlocked.Add(ref queuedBytes,-pending.Length);
                         }

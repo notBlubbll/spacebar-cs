@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Routing;
 using System.Security.Cryptography;
 using Spacebar.Server;
+using Spacebar.Server.Data;
+using Spacebar.Server.Pion;
 
 var migrateOnly = args.Contains("--migrate", StringComparer.Ordinal);
 var listRoutes = args.Contains("--list-routes", StringComparer.Ordinal);
@@ -19,6 +21,21 @@ builder.Services.AddCountryLookup();
 builder.Services.AddSpacebarOperations();
 builder.Services.AddSpacebarPreviews();
 builder.Services.AddSpacebarAdmin(builder.Configuration);
+builder.Services.AddSpacebarPionSfu(builder.Configuration);
+builder.Services.AddSpacebarEfCore(builder.Configuration);
+builder.Services.AddStageInstances();
+builder.Services.AddScheduledEvents();
+// Security services (E2EE, Automod, Raid Protection)
+builder.Services.AddSingleton<InstanceAutomod>();
+builder.Services.AddSingleton<RaidProtection>();
+builder.Services.AddHostedService<RaidProtectionCleanupService>();
+// Discord-OSS background workers: scheduled message delivery and guild insight rollups.
+builder.Services.AddHostedService<ScheduledMessageSendService>();
+builder.Services.AddHostedService<GuildInsightsRollupService>();
+builder.Services.AddPushDispatcher();
+builder.Services.AddSpacebarVoiceAfkMover();
+builder.Services.AddSpacebarVoiceStreamSampler();
+builder.Services.AddHostedService<OfficialDeliveryWorker>();
 var origins = builder.Configuration.GetSection("Spacebar:AllowedOrigins").Get<string[]>() ?? [];
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
@@ -64,21 +81,68 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapClientCompatibility();
+app.MapUserSafety();
 app.MapUserClient();
 app.MapAvatarDecorations();
+app.MapPrideFlags();
+app.MapBadges();
+app.MapStaff();
+app.MapStatus();
+app.MapAdminAutomod();
+app.MapAdminUsersAndConfig();
+app.MapAdminSystem();
+app.MapAdminUserDirectory();
+app.MapAdminGuilds();
+app.MapOfficialCommunications();
+app.MapAdminPublishing();
+app.MapAdminHelp();
+app.MapPublicBlog();
+app.MapPublicSupport();
 app.MapTeams();
 app.MapReports();
 app.MapAccounts();
+app.MapRemoteAuth();
+app.MapRemoteAuthGateway();
+app.MapAuthHardening();
+app.MapUsernameAvailability();
 app.MapSettingsProto();
 app.MapGateway();
 app.MapGuilds();
+app.MapGuildClientRemainder();
 app.MapChat();
+app.MapCalls();
+app.MapSearchTabs();
+app.MapThreadsExtra();
+app.MapMentionsInbox();
+app.MapAvatarGallery();
+app.MapRelationshipsIgnore();
+app.MapDmHelpers();
 app.MapMedia();
 app.MapApplications();
 app.MapPreviews();
+app.MapExternalMedia();
+app.MapCdnAvatarMaintenance();
 app.MapUApiDisclosures();
 app.MapCommunity();
 app.MapIntegrations();
+app.MapE2ee();
+app.MapSavedMessages();
+app.MapScheduledMessages();
+app.MapFriendInvites();
+app.MapScheduledEvents();
+app.MapSpaceHome();
+app.MapOnboarding();
+app.MapJoinRequests();
+app.MapWebPushDevices();
+app.MapEmbeddedActivities();
+app.MapStreamPreviews();
+app.MapGuildMiscExtra();
+app.MapSlackWebhooks();
+app.MapStubCosmetics();
+app.MapEmailPhoneVerification();
+app.MapNotificationPrefs();
+app.MapDataHarvest();
+app.MapApplicationsExtra();
 
 if (listRoutes)
 {
@@ -90,5 +154,12 @@ if (listRoutes)
     foreach (var route in routes) Console.WriteLine(route);
     return;
 }
+
+// EF Core builds its full model (now ~85+ mapped entities) lazily on first DbContext use;
+// observed cold-build cost is ~16s, which previously landed on whichever request happened to
+// be first (looked like a hang against clients/tests with ordinary timeouts). Pay that cost
+// once here during startup instead — .Model access alone triggers the build with no DB round trip.
+using (var warmup = app.Services.CreateScope())
+    _ = warmup.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>().Model;
 
 await app.RunAsync();

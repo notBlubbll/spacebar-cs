@@ -19,6 +19,18 @@ public sealed record PionCodec(string Name, int PayloadType, int? RtxPayloadType
 
 public sealed record PionSsrcs(uint? Audio = null, uint? Video = null, uint? Rtx = null);
 
+/// <summary>Port of VoiceModeration (webrtc/util/WebRtcWebSocket.ts): what the SFU enforces for one
+/// participant. Sent as the IPC <c>moderate</c> message (blockAudio, blockVideo, deaf).</summary>
+public sealed record PionModeration(bool BlockAudio, bool BlockVideo, bool Deaf);
+
+/// <summary>Native (UDP) payload types negotiated at SELECT_PROTOCOL; the Go SFU falls back to its
+/// own defaults where a value is null (native.go payloadTypeOr).</summary>
+public sealed record PionNativePayloadTypes(int? Audio, int? Video, int? Rtx);
+
+/// <summary>Port of spacebar-webrtc-types VideoStream: the publisher's active video layer, relayed to
+/// subscribers inside the VIDEO (12) announcement.</summary>
+public sealed record PionVideoStream(string? Rid, int? Quality, int? MaxBitrate, int? MaxFramerate, object? MaxResolution);
+
 /// <summary>Port of PionWebRtcClient.ts. One per joined participant (a user may hold several
 /// simultaneously only for <see cref="PionRoomType.Stream"/> rooms, matching upstream).</summary>
 public sealed class PionClient(string uniqueId, string userId, string roomId, PionRoomType type)
@@ -29,9 +41,18 @@ public sealed class PionClient(string uniqueId, string userId, string roomId, Pi
     public PionRoomType Type { get; } = type;
     public volatile bool WebrtcConnected;
     public bool Stopped;
-    internal PionSsrcs Incoming = new();
+    /// <summary>The stream description the publisher last announced (Video.ts sets it before publishing).</summary>
+    public PionVideoStream? VideoStream;
+    /// <summary>SSRCs this peer *receives from* its own client (upstream getIncomingStreamSSRCs).</summary>
+    public PionSsrcs Incoming { get; internal set; } = new();
     internal readonly Dictionary<string, PionSsrcs> Outgoing = []; // keyed by the other participant's userId
     private TaskCompletionSource? connected;
+
+    /// <summary>The server-generated audio ssrc handed out at READY; native (UDP) clients send on it.</summary>
+    public uint IncomingSsrc => Incoming.Audio ?? 0;
+
+    /// <summary>Port of getOutgoingStreamSSRCsForUser: what this peer is sent for another user's tracks.</summary>
+    public PionSsrcs OutgoingSsrcs(string userId) { lock (Outgoing) return Outgoing.GetValueOrDefault(userId, new PionSsrcs()); }
 
     internal Task WhenConnectedAsync()
     {
@@ -58,7 +79,7 @@ internal sealed class PionRoom(string id, PionRoomType type)
 public sealed class PionSignalingAdapter : IAsyncDisposable
 {
     private readonly PionIpcClient ipc;
-    private readonly ILogger logger;
+    private readonly PionLogger log;
     private readonly string publicIp;
     private readonly int port;
     private readonly TimeSpan requestTimeout;
@@ -66,12 +87,12 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
     private readonly Dictionary<string, PionRoom> rooms = []; // roomId -> room
     private readonly Dictionary<string, PionClient> byUniqueId = []; // uniqueId -> client, across all rooms
 
-    public PionSignalingAdapter(PionIpcClient ipc, string publicIp, int port, ILogger logger, TimeSpan? requestTimeout = null)
+    public PionSignalingAdapter(PionIpcClient ipc, string publicIp, int port, PionLogger? log = null, TimeSpan? requestTimeout = null)
     {
         this.ipc = ipc;
         this.publicIp = publicIp;
         this.port = port;
-        this.logger = logger;
+        this.log = log ?? PionLog.None;
         this.requestTimeout = requestTimeout ?? TimeSpan.FromSeconds(5);
         ipc.ClientConnected += OnIpcClientConnected;
     }
@@ -109,7 +130,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         }
         if (toDisconnect is not null)
         {
-            logger.LogInformation("Pion: user {User} already connected elsewhere; disconnecting prior session", userId);
+            log(PionLogLevel.Information, $"Pion: user {userId} already connected elsewhere; disconnecting prior session");
             await OnClientCloseAsync(toDisconnect, ct);
         }
         // Awaited (unlike upstream's fire-and-forget `ipc.send`) so join failures surface to the
@@ -142,12 +163,48 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         lock (gate) return rooms.TryGetValue(roomId, out var room) ? room.ByUser.Values.ToArray() : [];
     }
 
+    /// <summary>Port of <c>publishTrack</c>. Audio carries only the ssrc; video carries the media and
+    /// retransmission ssrcs so the Go SFU's native transport can demultiplex them (ipc.go SignalMessage).</summary>
     public async Task PublishTrackAsync(PionClient client, PionTrackType type, PionSsrcs ssrcs, CancellationToken ct)
     {
         client.Incoming = type == PionTrackType.Audio
             ? client.Incoming with { Audio = ssrcs.Audio }
             : ssrcs with { Audio = client.Incoming.Audio };
-        await ipc.SendAsync(new() { Type = "publish", ClientId = client.UniqueId, TrackType = Wire(type) }, ct);
+        await ipc.SendAsync(new()
+        {
+            Type = "publish", ClientId = client.UniqueId, TrackType = Wire(type),
+            Ssrc = type == PionTrackType.Video ? ssrcs.Video : null, RtxSsrc = type == PionTrackType.Video ? ssrcs.Rtx : null,
+        }, ct);
+    }
+
+    /// <summary>Port of <c>moderate</c>: server mute / stage suppression blocks the publisher's audio and
+    /// video inside the SFU, server deafen stops audio reaching that subscriber (peer.go moderate).</summary>
+    public async Task ModerateAsync(PionClient client, PionModeration moderation, CancellationToken ct) =>
+        await ipc.SendAsync(new()
+        {
+            Type = "moderate", ClientId = client.UniqueId, BlockAudio = moderation.BlockAudio, BlockVideo = moderation.BlockVideo, Deaf = moderation.Deaf,
+        }, ct);
+
+    /// <summary>Port of <c>useNativeTransport</c>: switch this peer from WebRTC to native UDP voice with
+    /// a fresh secret key and the given encryption mode (main.go handleNative). Awaited, as upstream awaits it.</summary>
+    public async Task<byte[]> UseNativeTransportAsync(PionClient client, uint ssrc, string mode, PionNativePayloadTypes payloadTypes, CancellationToken ct)
+    {
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        await ipc.RequestAsync(new()
+        {
+            Type = "native", ClientId = client.UniqueId, Ssrc = ssrc, Mode = mode, Key = Convert.ToBase64String(key),
+            AudioPayloadType = payloadTypes.Audio, VideoPayloadType = payloadTypes.Video, RtxPayloadType = payloadTypes.Rtx,
+        }, requestTimeout, ct);
+                return key;
+    }
+
+    /// <summary>Port of <c>requestKeyframe</c>: a PLI to the publisher, only while it is publishing video.
+    /// The Go side rate-limits these to one per 500 ms (recovery.go requestKeyframe).</summary>
+    public async Task RequestKeyframeAsync(PionClient publisher, CancellationToken ct)
+    {
+        if (!IsProducing(publisher, PionTrackType.Video)) return;
+        try { await ipc.SendAsync(new() { Type = "keyframe", ClientId = publisher.UniqueId }, ct); }
+        catch (PionIpcDisconnectedException) { }
     }
 
     public async Task StopPublishingTrackAsync(PionClient client, PionTrackType type, CancellationToken ct)
@@ -178,25 +235,46 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         }
         if (publisher is null)
         {
-            logger.LogInformation("Pion: cannot subscribe, user {User} not found in the current voice room", publisherUserId);
+            log(PionLogLevel.Information, $"Pion: cannot subscribe, user {publisherUserId} not found in the current voice room");
             return null;
         }
         PionIpcPayload result;
         try { result = await ipc.RequestAsync(new() { Type = "subscribe", ClientId = subscriber.UniqueId, PublisherId = publisher.UniqueId, TrackType = Wire(type) }, requestTimeout, ct); }
         catch (Exception e) when (e is PionIpcRemoteException or TimeoutException)
         {
-            logger.LogWarning(e, "Pion: unable to subscribe {Subscriber} to {Publisher}/{Track}", subscriber.UserId, publisherUserId, type);
+            log(PionLogLevel.Warning, $"Pion: unable to subscribe {subscriber.UserId} to {publisherUserId}/{type}", e);
             return null;
         }
-        if (result.Ssrc is not { } ssrc || ssrc == 0) { logger.LogInformation("Pion: unable to subscribe"); return null; }
+        uint? ssrc = result.Ssrc;
+        if (ssrc is null or 0)
+        {
+            // PionMediaServer.ts: when the SFU subscribed before the publisher's first packet it
+            // reports no ssrc; fall back to the ssrc the publisher declared at READY.
+            ssrc = type == PionTrackType.Audio ? publisher.Incoming.Audio : publisher.Incoming.Video;
+            if (ssrc is null or 0) { log(PionLogLevel.Information, "Pion: unable to subscribe"); return null; }
+        }
         lock (gate)
         {
             var current = subscriber.Outgoing.GetValueOrDefault(publisherUserId, new PionSsrcs());
+            // Upstream: video's rtx is the ssrc + 1 as seen by this subscriber.
             subscriber.Outgoing[publisherUserId] = type == PionTrackType.Audio
                 ? current with { Audio = ssrc }
-                : current with { Video = ssrc, Rtx = publisher.Incoming.Rtx };
+                : current with { Video = ssrc, Rtx = (ssrc.Value + 1) & 0xffff_ffffu };
+        }
+        if (type == PionTrackType.Video)
+        {
+            // PionMediaServer.ts:116: ask the publisher for keyframes shortly after subscribing, since a
+            // screenshare encoder may not send another for a long time.
+            _ = KeyframeAfter(publisher, TimeSpan.FromMilliseconds(250));
+            _ = KeyframeAfter(publisher, TimeSpan.FromMilliseconds(1000));
         }
         return ssrc;
+    }
+
+    private async Task KeyframeAfter(PionClient publisher, TimeSpan delay)
+    {
+        try { await Task.Delay(delay); } catch { return; }
+        await RequestKeyframeAsync(publisher, CancellationToken.None);
     }
 
     /// <summary>Port of <c>unSubscribeFromTrack</c>. Note upstream only calls the SFU when the
@@ -211,7 +289,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
             rooms.TryGetValue(subscriber.RoomId, out var room);
             publisher = room?.ByUser.GetValueOrDefault(publisherUserId);
         }
-        if (publisher is null) { logger.LogInformation("Pion: cannot unsubscribe, user {User} not found", publisherUserId); return; }
+        if (publisher is null) { log(PionLogLevel.Information, $"Pion: cannot unsubscribe, user {publisherUserId} not found"); return; }
         await ipc.SendAsync(new() { Type = "unsubscribe", ClientId = subscriber.UniqueId, PublisherId = publisher.UniqueId, TrackType = Wire(type) }, ct);
     }
 
@@ -292,7 +370,27 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         var answerFingerprint = answerLines.First(l => l.StartsWith("a=fingerprint:", StringComparison.Ordinal))[14..];
         var answerUfrag = answerLines.First(l => l.StartsWith("a=ice-ufrag:", StringComparison.Ordinal))[12..];
         var answerPwd = answerLines.First(l => l.StartsWith("a=ice-pwd:", StringComparison.Ordinal))[10..];
-        var candidateParts = answerLines.First(l => l.StartsWith("a=candidate:", StringComparison.Ordinal))[12..].Split(' ');
+        // Verified against the real, unmodified pion-sfu/main.go (ICE-lite + a single custom
+        // UDP mux, no SetNAT1To1IPs): its SDP answers carry zero "a=candidate" lines even once
+        // gathering is complete ("a=end-of-candidates" only). Upstream's literal
+        // `answerSdp.candidates[0]` would be undefined in this exact configuration — a latent
+        // bug in the pinned TS, not something to port faithfully. The real reachable address
+        // *is* known regardless: it is exactly the operator's configured publicIp/port, the
+        // single bound mux every peer connection shares. Prefer a real emitted candidate's
+        // fields when present (a future/differently configured SFU build may emit one) and
+        // fall back to a synthesized host candidate at that known address otherwise.
+        var candidateLine = answerLines.FirstOrDefault(l => l.StartsWith("a=candidate:", StringComparison.Ordinal));
+        string candidate;
+        if (candidateLine is not null)
+        {
+            var parts = candidateLine[12..].Split(' ');
+            candidate = $"{parts[0]} {parts[1]} {parts[2]} {parts[3]} {parts[4]} {parts[5]} typ host";
+        }
+        else
+        {
+            log(PionLogLevel.Information, "Pion SFU answer had no a=candidate line (expected for the pinned ICE-lite configuration); synthesizing one from the configured public endpoint.");
+            candidate = $"{Convert.ToHexStringLower(BitConverter.GetBytes(client.UniqueId.GetHashCode()))[..8]} 1 udp 2130706431 {publicIp} {port} typ host";
+        }
 
         // Matches PionSignalingDelegate.onOffer's compact answer template exactly (upstream
         // returns this same compact fragment regardless of whether the offer was compact or
@@ -304,7 +402,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
             $"a=ice-ufrag:{answerUfrag}\n" +
             $"a=ice-pwd:{answerPwd}\n" +
             $"a=fingerprint:{answerFingerprint}\n" +
-            $"a=candidate:{candidateParts[0]} {candidateParts[1]} {candidateParts[2]} {candidateParts[3]} {candidateParts[4]} {candidateParts[5]} typ host\n";
+            $"a=candidate:{candidate}\n";
         return (compact, "H264");
     }
 

@@ -9,7 +9,7 @@ internal static class StageVoice
 {
     internal static void Map(WebApplication app)
     {
-        app.MapGet("/api/stage-instances", () => Results.Json(Array.Empty<object>())).AddEndpointFilter(InstanceEndpoints.RequireSession);
+        app.MapStageInstances();
         app.MapPatch("/api/guilds/{guild:long}/voice-states/{target}", Update).AddEndpointFilter(MediaEndpoints.ErrorResult);
     }
 
@@ -77,8 +77,10 @@ internal static class StageVoice
         member["roles"] = (await store.Rows("SELECT role_id FROM dbo.member_roles WHERE [index]=(SELECT [index] FROM dbo.members WHERE id=@u AND guild_id=@g) AND role_id<>@g",("u",user),("g",guild))).Select(row=>row["role_id"]).ToArray();
         state["member"] = member;
         var audience = new List<long>();
+        // One channel swept for the whole guild: the identical dbo.channels row repeats per member.
+        var memo = new ChannelAccess.LoopCache();
         foreach (var row in await store.Rows("SELECT id FROM dbo.members WHERE guild_id=@g",("g",guild)))
-            if ((await ChannelAccess.BitsAsync(store,row.Id(),channel) & view)!=0) audience.Add(row.Id());
+            if ((await ChannelAccess.BitsAsync(store,row.Id(),channel,memo) & view)!=0) audience.Add(row.Id());
         await tx.CommitAsync(ct);
         foreach (long recipient in audience) events.PublishToUser(recipient,"VOICE_STATE_UPDATE",state);
         return Results.NoContent();

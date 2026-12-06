@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -168,7 +169,7 @@ public static partial class ChatEndpoints
     {
         var ch = await r.GetChannel();
         var history = await r.Has(ch,History);
-        if (!history && LongValue(await r.Scalar("SELECT author_id FROM dbo.messages WHERE channel_id=@c AND id=@m", ("@c",ch.Id),("@m",r.MessageId))) != r.User)
+        if (!history && await EfChatReads.MessageAuthor(EfChatReads.Context(r.Services),r.Ct,ch.Id,r.MessageId) != r.User)
             throw Denied();
         return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,r.MessageId,history),r.User));
     }
@@ -184,20 +185,7 @@ public static partial class ChatEndpoints
         if (!await r.Has(ch,History)) return Results.Json(new JsonArray());
         var cutoff = ((DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Epoch + 1) << 22) - 1;
         if (around == null && (after ?? before) > cutoff) throw new ChatError(422,50035,"Cursor must not be in the future");
-        const string from = "FROM dbo.messages m WHERE channel_id=@c AND " + VisibleMessage;
-        string sql;
-        if (around is not null && limit > 1)
-            sql = $"""
-                SELECT id FROM (
-                    SELECT * FROM (SELECT TOP (@half) id,[timestamp] {from} AND id<@around ORDER BY [timestamp] DESC,id DESC) older
-                    UNION ALL
-                    SELECT * FROM (SELECT TOP (@half) id,[timestamp] {from} AND id>=@around ORDER BY [timestamp],id) newer
-                ) page ORDER BY [timestamp] DESC,id DESC
-                """;
-        else if (around is not null) sql = $"SELECT id {from} AND id=@around";
-        else if (after is not null) sql = $"SELECT TOP (@limit) id {from} AND id>@after ORDER BY [timestamp],id";
-        else sql = $"SELECT TOP (@limit) id {from} AND (@before IS NULL OR id<@before) ORDER BY [timestamp] DESC,id DESC";
-        var ids = await r.Rows(sql, row => row.GetInt64(0),("@c",ch.Id),("@around",around),("@before",before),("@after",after),("@limit",limit),("@half",limit/2));
+        var ids = await EfChatReads.HistoryPage(EfChatReads.Context(r.Services),r.Ct,ch.Id,limit,around,before,after);
         return Results.Json(await ForViewer(r,await LoadMessages(r,ids,[ch.Id])));
     }
 
@@ -208,22 +196,25 @@ public static partial class ChatEndpoints
         var order = r.Query("sort_order") switch { null or "desc" => "DESC", "asc" => "ASC", _ => throw Invalid("sort_order must be desc or asc") };
         var channels = new List<long>();
         long? guild = null;
+        var ctx = EfChatReads.Context(r.Services);
         if (r.Route("guildId") != null)
         {
             guild = r.RouteId("guildId");
-            if (await r.Scalar("""
-                SELECT 1 FROM dbo.guilds g WHERE g.id=@g AND (owner_id=@u OR EXISTS
-                (SELECT 1 FROM dbo.members WHERE guild_id=g.id AND id=@u))
-                """,("@g",guild),("@u",r.User)) == null) throw Denied();
+            if (!await EfChatReads.GuildSearchAccess(ctx,r.Ct,guild.Value,r.User)) throw Denied();
             var requested = QueryIds(r,"channel_id");
-            var candidates = requested.Count != 0 ? requested : await r.Rows("SELECT id FROM dbo.channels WHERE guild_id=@g", row => row.GetInt64(0),("@g",guild));
+            var candidates = requested;
+            if (candidates.Count == 0)
+                candidates = await ctx.Channels.Where(c => c.GuildId == guild).Select(c => c.Id).ToListAsync<long>(r.Ct);
+            // Every iteration re-probes the same (user,guild) authority plus one channel row;
+            // the memo keeps both on one query for the whole sweep.
+            var memo = new ChannelAccess.LoopCache();
             foreach (var id in candidates)
             {
                 Channel ch;
-                try { ch = await r.GetChannel(id); }
+                try { ch = await r.GetChannel(id, memo); }
                 catch (ChatError e) when (requested.Count == 0 && e.Status is 403 or 404) { continue; }
                 if (ch.Guild != guild) throw Denied();
-                if (await r.Has(ch,History)) channels.Add(ch.Id);
+                if (await r.Has(ch,History,memo,null)) channels.Add(ch.Id);
             }
         }
         else

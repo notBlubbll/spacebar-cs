@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -26,7 +28,10 @@ public static partial class CommunityEndpoints
         """;
     private const string InviteFields = """
         SELECT i.code,0 type,i.guild_id,i.flags,i.expires_at,g.member_count approximate_member_count,g.presence_count approximate_presence_count,
-          CAST(1 AS bit) is_nickname_changeable,CAST(1 AS bit) new_member,CAST(0 AS bit) show_verification_form,N'[]' roles,
+          CAST(1 AS bit) is_nickname_changeable,CAST(1 AS bit) new_member,CAST(0 AS bit) show_verification_form,
+          JSON_QUERY((SELECT CONVERT(varchar(20),r.id) id,r.name,r.position,r.color,JSON_QUERY(r.colors) colors,r.icon,r.unicode_emoji
+           FROM dbo.roles r WHERE r.guild_id=i.guild_id AND r.id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(i.role_ids))
+           ORDER BY r.position DESC FOR JSON PATH,INCLUDE_NULL_VALUES)) roles,
           (SELECT CONVERT(varchar(20),c.id) id,CONVERT(varchar(20),c.guild_id) guild_id,c.type,c.name,c.topic,c.nsfw,CONVERT(varchar(20),c.parent_id) parent_id
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) channel,
           (SELECT CONVERT(varchar(20),g.id) id,g.name,g.icon,g.description,g.banner,g.splash,COALESCE(g.verification_level,0) verification_level,
@@ -39,6 +44,8 @@ public static partial class CommunityEndpoints
         """ + "(" + PartialUserJson + " FROM dbo.users u WHERE u.id=i.inviter_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) inviter " +
         "FROM dbo.invites i JOIN dbo.guilds g ON g.id=i.guild_id JOIN dbo.channels c ON c.id=i.channel_id AND c.guild_id=g.id ";
     private const string ActiveInvite = "(i.max_age=0 OR i.expires_at IS NULL OR i.expires_at>SYSUTCDATETIME()) AND (i.max_uses=0 OR i.uses<i.max_uses)";
+    // Same predicate without the table alias, for callers probing dbo.invites directly (GuildExtras member-verification).
+    internal const string ActiveInviteSql = "(max_age=0 OR expires_at IS NULL OR expires_at>SYSUTCDATETIME()) AND (max_uses=0 OR uses<max_uses)";
     private static async Task<Dictionary<string,object?>> PublicInvite(Request r,string code) =>
         (await r.Rows(InviteFields + " WHERE i.code=@code AND " + ActiveInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
 
@@ -48,6 +55,17 @@ public static partial class CommunityEndpoints
         {
             long channel = r.Key("channel_id");
             await r.ChannelPermission(channel,ManageChannels);
+            // discord-oss: a group DM lists its own live invites (recipients hydrated), no guild join.
+            if (await r.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND type=3 AND guild_id IS NULL",("c",channel)) != null)
+                return Results.Json(await r.Rows("""
+                    SELECT i.code,0 type,i.channel_id,i.inviter_id,i.created_at,i.expires_at,i.temporary,i.uses,i.max_uses,i.max_age,i.flags,
+                      (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot FROM dbo.users u WHERE u.id=i.inviter_id
+                       FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) inviter,
+                      (SELECT CONVERT(varchar(20),c.id) id,c.type,c.name,c.icon,
+                         (SELECT u.id,u.username,u.discriminator,u.avatar FROM dbo.recipients r JOIN dbo.users u ON u.id=r.user_id WHERE r.channel_id=c.id AND r.closed=0 FOR JSON PATH) recipients
+                       FROM dbo.channels c WHERE c.id=i.channel_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) channel
+                                        FROM dbo.invites i WHERE i.channel_id=@c AND
+                    """ + ActiveInvite,("c",channel)));
             return Results.Json(await r.Rows(InviteFields + " WHERE i.channel_id=@c AND " + ActiveInvite,("c",channel)));
         }
         await r.Begin();
@@ -62,30 +80,100 @@ public static partial class CommunityEndpoints
     {
         long channel = r.Key("channel_id");
         var body = await r.Body(true);
-        int age = Number(body,"max_age",0,0,int.MaxValue), max = Number(body,"max_uses",0,0,int.MaxValue), flags = Number(body,"flags",0,0,int.MaxValue);
-        bool temporary = Bool(body,"temporary",true);
+        // discord-oss channels/#channel_id/invites.ts: a group DM invite is an 8-character code, never
+        // temporary, 1..604800 seconds (default 86400) and only for a channel the caller is in.
+        var target = (await EfCommunityReads.Bound(r.Db, r.Tx).Channels.Where(c => c.Id == channel)
+            .Select(c => new { c.Type, c.GuildId }).FirstOrDefaultAsync(r.Ct)) ?? throw Missing(10003, "Channel");
+        if (target.Type == 3)
+        {
+            if (await r.Scalar("SELECT 1 FROM dbo.recipients WHERE channel_id=@c AND user_id=@u AND closed=0", ("c", channel), ("u", r.User)) == null) throw Missing(10003, "Channel");
+            await r.Begin();
+            await r.Right(15);
+            int groupAge = Math.Clamp(Number(body, "max_age", 86400, 0, int.MaxValue), 1, 604800);
+            string groupCode;
+            do { groupCode = RandomNumberGenerator.GetString("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 8); }
+            while (await r.Scalar("SELECT 1 FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code", ("code", groupCode)) != null);
+            await r.Execute("""
+                INSERT dbo.invites (code,temporary,uses,max_uses,max_age,created_at,expires_at,channel_id,inviter_id,flags)
+                VALUES (@code,0,0,0,@age,SYSUTCDATETIME(),DATEADD(second,@age,SYSUTCDATETIME()),@c,@u,0)
+                """, ("code", groupCode), ("age", groupAge), ("c", channel), ("u", r.User));
+            var groupInvite = (await r.Rows("""
+                SELECT i.code,0 type,i.channel_id,i.inviter_id,i.created_at,i.expires_at,i.temporary,i.uses,i.max_uses,i.max_age,i.flags,
+                  (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot FROM dbo.users u WHERE u.id=i.inviter_id
+                   FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) inviter,
+                  (SELECT CONVERT(varchar(20),c.id) id,CONVERT(varchar(20),c.guild_id) guild_id,c.type,c.name,c.icon,c.topic,c.nsfw,
+                     (SELECT u.id,u.username,u.discriminator,u.avatar FROM dbo.recipients r JOIN dbo.users u ON u.id=r.user_id WHERE r.channel_id=c.id AND r.closed=0 FOR JSON PATH) recipients
+                   FROM dbo.channels c WHERE c.id=i.channel_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) channel
+                FROM dbo.invites i WHERE i.code=@code
+                """, ("code", groupCode))).Single();
+            await r.Commit();
+            return Results.Json(groupInvite, statusCode: 201);
+        }
+        if (target.Type == 4 || target.Type is 10 or 11 or 12 || target.Type == 1) throw new Failure(400, 50013, "Cannot execute action on this channel type");
+        if (target.GuildId == null) throw new Failure(404, 0, "This channel doesn't exist");
+        // Upstream defaults: max_age 86400, temporary false; max_uses 0 when unset.
+        int age = Number(body, "max_age", 86400, 0, int.MaxValue), max = Number(body, "max_uses", 0, 0, int.MaxValue), flags = Number(body, "flags", 0, 0, int.MaxValue);
+        bool temporary = Bool(body, "temporary", false);
+        string[] roleIds = body.TryGetProperty("role_ids", out _) ? IdArray(body, "role_ids", 250) : [];
         await r.Begin();
         await r.Right(15);
-        await r.ChannelPermission(channel,1);
-        long guild = (long?)await r.Scalar("SELECT guild_id FROM dbo.channels WHERE id=@c",("c",channel)) ?? throw Missing(10003,"Channel");
+        await r.ChannelPermission(channel, 1);
+        // (body.flags & 8) marks an "apply-bypass" invite and needs KICK_MEMBERS upstream.
+        if ((flags & 8) != 0) await r.ChannelPermission(channel, Kick);
+        // EF twin of the guild probe (SELECT guild_id FROM dbo.channels WHERE id=@c);
+        // the UPDLOCK code-uniqueness loop and the invite INSERT with SYSUTCDATETIME()/DATEADD
+        // expiry stay raw (clock-time boundary + OUTPUT projection).
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        long guild = await ctx.Channels.Where(c => c.Id == channel).Select(c => c.GuildId).FirstOrDefaultAsync(r.Ct)
+            ?? throw Missing(10003, "Channel");
+        await ValidateInviteRoles(r,guild,roleIds);
         string code;
         do { code = RandomNumberGenerator.GetString("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",6); }
         while (await r.Scalar("SELECT 1 FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code",("code",code)) != null);
         var raw = (await r.Rows("""
-            INSERT dbo.invites (code,temporary,uses,max_uses,max_age,created_at,expires_at,guild_id,channel_id,inviter_id,flags)
+            INSERT dbo.invites (code,temporary,uses,max_uses,max_age,created_at,expires_at,guild_id,channel_id,inviter_id,flags,role_ids)
             OUTPUT inserted.code,inserted.guild_id,inserted.channel_id,inserted.created_at,inserted.expires_at,inserted.temporary,inserted.uses,inserted.max_uses,inserted.max_age
-            VALUES (@code,@temp,0,@max,@age,SYSUTCDATETIME(),CASE WHEN @age=0 THEN NULL ELSE DATEADD(second,@age,SYSUTCDATETIME()) END,@g,@c,@u,@flags)
-            """,("code",code),("temp",temporary),("max",max),("age",age),("g",guild),("c",channel),("u",r.User),("flags",flags))).Single();
+            VALUES (@code,@temp,0,@max,@age,SYSUTCDATETIME(),CASE WHEN @age=0 THEN NULL ELSE DATEADD(second,@age,SYSUTCDATETIME()) END,@g,@c,@u,@flags,@roles)
+            """,("code",code),("temp",temporary),("max",max),("age",age),("g",guild),("c",channel),("u",r.User),("flags",flags),
+            ("roles",JsonSerializer.Serialize(roleIds)))).Single();
         var invite = await PublicInvite(r,code);
         raw["type"]=0;
-        raw["role_ids"]=Array.Empty<string>();
+        raw["role_ids"]=roleIds;
         raw["inviter"]=invite["inviter"];
         await r.Audit(guild,null,40,changes:new[] { new { key="code",new_value=code } });
         await r.Commit();
         await r.Publish(guild,"INVITE_CREATE",raw,ManageChannels,channel);
         return Results.Json(invite,statusCode:201);
     }
-    private const string RawInvite = "SELECT code,guild_id,channel_id,inviter_id,created_at,expires_at,temporary,uses,max_age,max_uses,target_user_id,target_user_type,vanity_url,flags FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code";
+    private const string RawInvite = "SELECT code,guild_id,channel_id,inviter_id,created_at,expires_at,temporary,uses,max_age,max_uses,target_user_id,target_user_type,vanity_url,flags,role_ids FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code";
+
+    // Invite roles must sit in the guild, unmanaged, not @everyone and below the creator's highest role.
+    private static async Task ValidateInviteRoles(Request r,long guild,string[] ids)
+    {
+        if (ids.Length == 0) return;
+        // EF twins of the highest-role probe (members JOIN member_roles JOIN roles) and the
+        // managed/position role scan; the OPENJSON id expansion collapses to an in-memory
+        // Contains with identical semantics (unknown ids simply miss).
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        long highest = await ctx.Members.Where(m => m.GuildId == guild && m.Id == r.User)
+            .Join(ctx.MemberRoles, m => m.Index, mr => mr.Index, (m, mr) => mr.RoleId)
+            .Join(ctx.Roles, rid => rid, rr => rr.Id, (rid, rr) => (long?)rr.Position)
+            .DefaultIfEmpty()
+            .MaxAsync(r.Ct) ?? 0;
+        // Parsed outside the query: an `out var` TryParse cannot appear inside an
+        // expression tree that EF must translate to SQL.
+        var wantedIds = ids.Select(v => long.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : 0).ToArray();
+        var rows = await ctx.Roles
+            .Where(rr => rr.GuildId == guild && wantedIds.Contains(rr.Id))
+            .Select(rr => new { rr.Id, rr.Managed, rr.Position })
+            .ToListAsync(r.Ct);
+        if (rows.Count != ids.Length) throw Invalid("Unknown role in role_ids");
+        foreach (var row in rows)
+        {
+            // Same typed comparisons as the raw scan (boxed bool/string/int cells before).
+            if (row.Managed || row.Id == guild || row.Position >= highest) throw Invalid("Invalid role in role_ids");
+        }
+    }
     private static async Task<IResult> DeleteInvite(Request r)
     {
         string code = r.Param("code");
@@ -106,6 +194,26 @@ public static partial class CommunityEndpoints
         await r.Begin();
         await r.Right(43);
         var raw = (await r.Rows(RawInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
+        // discord-oss invites/index.ts: a group-DM invite seats the caller as a recipient of that channel.
+        if (raw["guild_id"] == null)
+        {
+            long group = ParseId(raw["channel_id"] as string,"channel_id");
+            if (await r.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND type=3",("c",group)) == null) throw Missing(10006,"Invite");
+            if (await r.Scalar("SELECT 1 FROM dbo.recipients WHERE channel_id=@c AND user_id=@u",("c",group),("u",r.User)) == null)
+            {
+                await r.Execute("INSERT dbo.recipients (id,channel_id,user_id,closed) VALUES (@id,@c,@u,0)",("id",r.Next()),("c",group),("u",r.User));
+                await r.Execute("UPDATE dbo.invites SET uses=uses+1 WHERE code=@code",("code",code));
+            }
+            await r.Commit();
+            var joined = (await r.Rows("SELECT CONVERT(varchar(20),c.id) id,c.type,c.name,c.icon,c.owner_id,c.flags FROM dbo.channels c WHERE c.id=@c",("c",group))).Single();
+            var recipients = await r.Rows("SELECT u.id,u.username,u.discriminator,u.avatar FROM dbo.recipients r JOIN dbo.users u ON u.id=r.user_id WHERE r.channel_id=@c AND r.closed=0 ORDER BY r.id FOR JSON PATH",("c",group));
+            var recipientIds = (await r.Rows("SELECT user_id FROM dbo.recipients WHERE channel_id=@c AND closed=0 ORDER BY id",("c",group))).Select(x=>Convert.ToInt64(x["user_id"]!,CultureInfo.InvariantCulture)).ToList();
+            joined["recipients"]=recipients.Count==1 && recipients[0].Count==0 ? new List<Dictionary<string,object?>>() : recipients;
+            var joiner = (await r.Rows($"SELECT {PublicUserFields} FROM dbo.users u WHERE u.id=@u",("u",r.User))).Single();
+            foreach (long recipient in recipientIds) r.Events.PublishToUser(recipient,"CHANNEL_RECIPIENT_ADD",new { channel_id=Id(group),user=joiner });
+            r.Events.PublishToUser(r.User,"CHANNEL_CREATE",joined);
+            return Results.Json(raw);
+        }
         long guild = ParseId(raw["guild_id"] as string,"guild_id");
         var invite = await PublicInvite(r,code);
         var features = ((JsonElement)invite["guild"]!).GetProperty("features").EnumerateArray().Select(f => f.GetString()).ToHashSet();
@@ -117,16 +225,56 @@ public static partial class CommunityEndpoints
         if (Equals(user["bot"],true) && !await r.Setting("user_botsCanUseInvites",false)) throw new Failure(403,20001,"Bots cannot use this endpoint");
         if (await r.Scalar("SELECT 1 FROM dbo.bans WHERE guild_id=@g AND (user_id=@u OR ip=@ip)",("g",guild),("u",r.User),("ip",r.Http.Connection.RemoteIpAddress?.ToString())) != null)
             throw new Failure(403,40007,"The user is banned from this guild");
-        if (await r.Scalar("SELECT 1 FROM dbo.members WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND id=@u",("g",guild),("u",r.User)) != null) throw Invalid("You are already a member of this guild");
-        if ((int)(await r.Scalar("SELECT COUNT(*) FROM dbo.members WHERE id=@u",("u",r.User)))! >= await r.Setting("limits_user_maxGuilds",1048576)) throw new Failure(403,30001,"Maximum number of guilds reached");
-        if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members",("g",guild))!=null) throw new Failure(403,30019,"Maximum number of guild members reached");
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        // EF twins of the membership/count/limit probes below; the UPDLOCK/HOLDLOCK guards and
+        // the member_count>=max_members pair stay raw (lock hints define the race semantics).
+        bool alreadyMember = await r.Scalar("SELECT 1 FROM dbo.members WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND id=@u",("g",guild),("u",r.User)) != null;
         var join = new GuildRequest(r.Http,new GuildStore(r.Db,r.Tx,r.Ct),r.User,r.Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
-        await GuildEndpoints.JoinByInvite(join,guild);
+        // discord-oss 5ca66ac3 src/api/routes/invites/index.ts: a guild whose features mark it
+        // "apply to join" (Membership Screening, manual approval) routes a first-time joiner
+        // through a join request/verification form instead of admitting them outright, unless
+        // this specific invite is marked to bypass that gate. Member.pending/the rest of the
+        // approval flow lives entirely in Guilds/JoinRequests.cs.
+        if (!alreadyMember && GuildEndpoints.IsApplyGuild(features) && (Convert.ToInt64(raw["flags"] ?? 0L) & GuildEndpoints.ApplicationBypassInviteFlag) == 0)
+        {
+            var joinRequest = await GuildEndpoints.StartJoinRequest(join, guild);
+            await r.Commit();
+            foreach (var (recipient,name,data) in join.Events) r.Events.PublishToUser(recipient,name,data);
+            raw["new_member"] = true;
+            raw["show_verification_form"] = true;
+            raw["join_request"] = joinRequest;
+            return Results.Json(raw);
+        }
+        if (alreadyMember) throw Invalid("You are already a member of this guild");
+        if (await ctx.Members.CountAsync(m => m.Id == r.User, r.Ct) >= await r.Setting("limits_user_maxGuilds",1048576)) throw new Failure(403,30001,"Maximum number of guilds reached");
+        if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members",("g",guild))!=null) throw new Failure(403,30019,"Maximum number of guild members reached");
+        await GuildEndpoints.JoinByInvite(join, guild, code);
         await r.Execute("UPDATE dbo.invites SET uses=uses+1 WHERE code=@code",("code",code));
         raw["uses"]=Convert.ToInt32(raw["uses"])+1;
+        // Grant the invite's still-existing unmanaged roles, then announce one GUILD_MEMBER_UPDATE with the final member row.
+        Dictionary<string,object?>? memberRow = null;
+        if (JsonSerializer.Deserialize<string[]>((string?)raw["role_ids"] ?? "[]") is { Length: > 0 } inviteRoles)
+        {
+            long idx = (long)(await r.Scalar("SELECT [index] FROM dbo.members WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND id=@u",("g",guild),("u",r.User)))!;
+            // Single-statement INSERT..SELECT equivalent: one EF insert of the still-existing
+            // unmanaged, non-@everyone, not-already-held roles, on the shared connection.
+            var held = await ctx.MemberRoles.Where(mr => mr.Index == idx).Select(mr => mr.RoleId).ToListAsync(r.Ct);
+            // Parsed outside the query: an `out var` TryParse cannot appear inside an
+            // expression tree that EF must translate to SQL.
+            var wantedRoleIds = inviteRoles.Select(v => long.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : 0).ToArray();
+            var grant = await ctx.Roles
+                .Where(rr => rr.GuildId == guild && !rr.Managed && rr.Id != guild
+                    && wantedRoleIds.Contains(rr.Id)
+                    && !held.Contains(rr.Id))
+                .Select(rr => rr.Id).ToListAsync(r.Ct);
+            foreach (long roleId in grant) ctx.MemberRoles.Add(new Data.Entities.MemberRole { Index = (int)idx, RoleId = roleId });
+            await ctx.SaveChangesAsync(r.Ct);
+            memberRow = (await GuildEndpoints.ThreadMemberRows(join,guild,[r.User])).Values.FirstOrDefault();
+        }
         await WelcomeMessage(join,guild,user);
         await r.Commit();
         foreach (var (recipient,name,data) in join.Events) r.Events.PublishToUser(recipient,name,data);
+        if (memberRow != null) await r.Publish(guild,"GUILD_MEMBER_UPDATE",memberRow);
         return Results.Json(raw);
     }
 
@@ -149,21 +297,45 @@ public static partial class CommunityEndpoints
     {
         if (edit) await r.Begin();
         await r.GuildPermission(r.Guild,ManageGuild);
-        string[] features = JsonSerializer.Deserialize<string[]>((string)(await r.Scalar("SELECT features FROM dbo.guilds WHERE id=@g",("g",r.Guild)))!)!;
+        // EF twin of the features probe (SELECT features FROM dbo.guilds WHERE id=@g);
+        // the UPDLOCK vanity-code guard and the SYSUTCDATETIME() INSERT below stay raw.
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        string[] features = JsonSerializer.Deserialize<string[]>(await ctx.Guilds.Where(g => g.Id == r.Guild)
+            .Select(g => g.Features).FirstAsync(r.Ct))!;
         bool aliases = features.Contains("ALIASABLE_NAMES");
         if (!edit)
         {
-            var invites = await r.Rows("SELECT code,uses FROM dbo.invites WHERE guild_id=@g AND vanity_url=1 ORDER BY created_at",("g",r.Guild));
-            return Results.Json<object>(invites.Count==0 ? new { code=(string?)null } : aliases ? invites : invites[0]);
+            // Raw column order: code,uses; created_at order preserved.
+            var invites = await ctx.Invites
+                .Where(i => i.GuildId == r.Guild && i.VanityUrl == true)
+                .OrderBy(i => i.CreatedAt)
+                .Select(i => new { i.Code, i.Uses })
+                .ToListAsync(r.Ct);
+            var rows = invites.Select(i => new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["code"] = i.Code, ["uses"] = i.Uses
+            }).ToList();
+            return Results.Json<object>(rows.Count==0 ? new { code=(string?)null } : aliases ? rows : rows[0]);
         }
         if (!features.Contains("VANITY_URL")) throw Invalid("Your guild doesn't support vanity urls");
         var body = await r.Body();
         string code = Regex.Replace(Text(body,"code",850,1,true)!,"[^A-Za-z0-9_]","");
         if (code.Length==0) throw Invalid("Code cannot be null or empty");
         if (await r.Scalar("SELECT 1 FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code",("code",code)) != null) throw Invalid("Invite already exists");
-        var channel = await r.Scalar("SELECT TOP (1) id FROM dbo.channels WHERE guild_id=@g AND type=0 ORDER BY id",("g",r.Guild)) ?? throw Missing(10003,"Channel");
-        if (!aliases) await r.Execute("DELETE FROM dbo.invites WHERE guild_id=@g AND vanity_url=1",("g",r.Guild));
-        await r.Execute("INSERT dbo.invites (code,vanity_url,temporary,uses,max_uses,max_age,created_at,guild_id,channel_id,flags) VALUES (@code,1,0,0,0,0,SYSUTCDATETIME(),@g,@c,0)",("code",code),("g",r.Guild),("c",channel));
+        long channel = await ctx.Channels.Where(c => c.GuildId == r.Guild && c.Type == 0).OrderBy(c => c.Id)
+            .Select(c => (long?)c.Id).FirstOrDefaultAsync(r.Ct) ?? throw Missing(10003,"Channel");
+        // Two single statements over the shared connection inside the serializable transaction;
+        // the INSERT keeps SYSUTCDATETIME() so created_at matches the raw path exactly.
+        if (!aliases) await ctx.Invites.Where(i => i.GuildId == r.Guild && i.VanityUrl == true).ExecuteDeleteAsync(r.Ct);
+        ctx.Invites.Add(new Data.Entities.Invite
+        {
+            // RoleIds has no SQL-default fallback configured in EF (and its CLR default is
+            // string.Empty, not "[]"); set it explicitly so downstream JSON parsing of this
+            // row never sees an empty string where every reader expects a JSON array.
+            Code = code, VanityUrl = true, Temporary = false, Uses = 0, MaxUses = 0, MaxAge = 0,
+            CreatedAt = DateTime.UtcNow, GuildId = r.Guild, ChannelId = channel, Flags = 0, RoleIds = "[]"
+        });
+        await ctx.SaveChangesAsync(r.Ct);
         await r.Audit(r.Guild,null,1,changes:new[]{new { key="vanity_url_code",new_value=code }});
         await r.Commit();
         return Results.Json(new {code});
@@ -174,9 +346,9 @@ public static partial class GuildEndpoints
 {
     // Invite use and membership are one transaction, with exactly the same roles, settings and
     // gateway projection as discovery joins. The caller publishes the queued events after commit.
-    internal static async Task JoinByInvite(GuildRequest request,long guild)
+    internal static async Task JoinByInvite(GuildRequest request, long guild, string? inviteCode = null)
     {
-        await AddMember(request,guild);
-        await JoinedGuild(request,guild);
+        await AddMember(request, guild, inviteCode, 5);
+        await JoinedGuild(request, guild);
     }
 }

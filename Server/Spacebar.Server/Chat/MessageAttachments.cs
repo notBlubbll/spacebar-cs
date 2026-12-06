@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
@@ -68,7 +70,14 @@ public static partial class ChatEndpoints
             }
             else if (long.TryParse(desc["id"]?.ToString(),out long id) && old.ContainsKey(id) && keep.Add(id))
             {
-                if (desc.ContainsKey("description")) await r.Execute("UPDATE dbo.attachments SET description=@d WHERE id=@id AND message_id=@m",("@d",Text(desc,"description")),("@id",id),("@m",message));
+                if (desc.ContainsKey("description"))
+                {
+                    // Single-statement EF UPDATE over the request's own connection (same ambient
+                    // scope); the row predates this request, so no read-after-write concern.
+                    await using var ef = EfChatReads.Bound(r.Db);
+                    await ef.Attachments.Where(a => a.Id == id && a.MessageId == message)
+                        .ExecuteUpdateAsync(s => s.SetProperty(a => a.Description, Text(desc,"description")), r.Ct);
+                }
             }
             else throw Invalid("Attachment does not belong to this message or upload");
         }
@@ -77,7 +86,10 @@ public static partial class ChatEndpoints
         foreach (var file in uploads.Values) await InsertUpload(r,ch,message,file,new JsonObject());
         foreach (var (id,att) in old.Where(p => !keep.Contains(p.Key)))
         {
-            await r.Execute("DELETE dbo.attachments WHERE id=@a AND message_id=@m AND channel_id=@c",("@a",id),("@m",message),("@c",ch.Id));
+            // Single-statement EF DELETE over the request's own connection (same ambient scope).
+            await using var ef = EfChatReads.Bound(r.Db);
+            await ef.Attachments.Where(a => a.Id == id && a.MessageId == message && a.ChannelId == ch.Id)
+                .ExecuteDeleteAsync(r.Ct);
             if (att["filename"]?.ToString() is string name && MediaStore.Safe(name)) r.RetiredBlobs.Add($"attachments/{ch.Id}/{id}/{name}");
         }
     }
@@ -94,11 +106,18 @@ public static partial class ChatEndpoints
     {
         var id = r.Next();
         var path = $"attachments/{ch.Id}/{id}/{name}";
-        await r.Execute("""
-            INSERT dbo.attachments(id,message_id,channel_id,filename,size,content_type,width,height,description,title)
-            VALUES(@a,@m,@c,@name,@size,@mime,@width,@height,@desc,@title)
-            """,("@a",id),("@m",message),("@c",ch.Id),("@name",name),("@size",size),("@mime",mime),("@width",width),("@height",height),
-            ("@desc",Text(desc,"description")),("@title",Text(desc,"title")));
+        // Single-statement EF INSERT over the request's own connection (same ambient scope),
+        // pre-generated snowflake id (Attachment.Id is ValueGeneratedNever). dbo.attachments has
+        // no DEFAULT constraints, so leaving the remaining nullable properties null matches the
+        // raw column-omitting INSERT exactly.
+        await using var ef = EfChatReads.Bound(r.Db);
+        ef.Attachments.Add(new Attachment
+        {
+            Id = id, MessageId = message, ChannelId = ch.Id, Filename = name, Size = size,
+            ContentType = mime, Width = width, Height = height,
+            Description = Text(desc,"description"), Title = Text(desc,"title")
+        });
+        await ef.SaveChangesAsync(r.Ct);
         r.CreatedBlobs.Add(path);
         await r.Store.Write(path,bytes,r.Ct);
     }

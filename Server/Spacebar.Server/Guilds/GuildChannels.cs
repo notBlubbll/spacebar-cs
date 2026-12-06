@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+﻿// SPDX-License-Identifier: AGPL-3.0-or-later
 // Spacebar guild API port; upstream copyright (C) 2023 Spacebar and Spacebar Contributors.
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using static Spacebar.Server.GuildInput;
 
 namespace Spacebar.Server;
@@ -21,23 +22,44 @@ public static partial class GuildEndpoints
         Map(app, "DELETE", ChannelPath + "/permissions/{overwriteId:long}", ChangeOverwrite);
     }
 
-    private const string ChannelSelect = """
+    private const string ChannelColumns = """
         SELECT c.id,c.guild_id,c.parent_id,c.name,c.type,c.icon,c.owner_id,c.last_message_id,c.last_pin_timestamp,c.topic,c.nsfw,
             c.flags,c.bitrate,c.user_limit,c.rate_limit_per_user,c.default_thread_rate_limit_per_user,c.permission_overwrites,
             c.default_auto_archive_duration,c.video_quality_mode,c.thread_metadata,c.applied_tags,c.member_count,c.message_count,c.total_message_sent,c.status,
-            ISNULL(o.position,-1) AS position FROM dbo.channels c LEFT JOIN dbo.guilds g ON g.id=c.guild_id
+            ISNULL(o.position,-1) AS position
+        """;
+
+    private const string ChannelFrom = """
+        FROM dbo.channels c LEFT JOIN dbo.guilds g ON g.id=c.guild_id
         OUTER APPLY (SELECT TOP (1) CONVERT(int,j.[key]) AS position FROM OPENJSON(g.channel_ordering) j WHERE TRY_CONVERT(bigint,j.value)=c.id) o
         """;
 
-    private static async Task<GuildRow> ChannelRow(GuildRequest r, long channelId) =>
-        (await r.Db.Rows(ChannelSelect + " WHERE c.id=@c", ("c", channelId))).FirstOrDefault() ?? throw GuildError.Channel();
+    private const string ChannelSelect = ChannelColumns + "\n" + ChannelFrom;
+
+    // ChannelSelect plus the discord-oss forum fields (default_reaction_emoji JSON column, 0026):
+    // the extra column joins the select list, before FROM.
+    private const string ChannelSelectWithForum = ChannelColumns + ",JSON_QUERY(default_reaction_emoji) default_reaction_emoji\n" + ChannelFrom;
+
+    private static async Task<GuildRow> ChannelRow(GuildRequest r, long channelId)
+    {
+        var row = (await r.Db.Rows(ChannelSelectWithForum + " WHERE c.id=@c", ("c", channelId))).FirstOrDefault() ?? throw GuildError.Channel();
+        // GuildStore leaves unknown JSON columns as text: decode the reaction emoji for the response.
+        if (row["default_reaction_emoji"] is string reaction) row["default_reaction_emoji"] = JsonNode.Parse(reaction);
+        // Forum/media channels carry their tags as a list; other channel types omit the key (upstream toJSON).
+        if (row.Int("type") is 15 or 16)
+            row["available_tags"] = (await r.Db.Rows("SELECT id,name,moderated,emoji_id,emoji_name FROM dbo.tags WHERE channel_id=@c ORDER BY id", ("c", channelId))).Select(t => (object)t).ToList();
+        return row;
+    }
 
     private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid)
     {
         var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g ORDER BY position,c.id", ("g", gid));
-        var visible = new List<GuildRow>();
+        var visible = new List<GuildRow>(channels.Count);
+        // dbo.channels rows are distinct per channel, but the (user,guild) authority repeats for
+        // every channel of the same guild: one GuildAsync serves the whole sweep.
+        var memo = new ChannelAccess.LoopCache();
         foreach (var channel in channels)
-            if ((await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id()) & GuildPerm.View) != 0) visible.Add(channel);
+            if ((await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id(), memo) & GuildPerm.View) != 0) visible.Add(channel);
         return visible;
     }
 
@@ -76,6 +98,7 @@ public static partial class GuildEndpoints
         await r.Db.Write("INSERT dbo.channels(id,guild_id,type,created_at,nsfw,flags,permission_overwrites) VALUES (@c,@g,@t,SYSUTCDATETIME(),0,0,N'[]')", ("c", id), ("g", gid), ("t", type));
         var fields = await ChannelFields(r, gid, id, type, body, bits, creating: true);
         await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
+        if (body.TryGetProperty("available_tags", out var tags)) await ReconcileTags(r, gid, id, tags);
         int at = body.TryGetProperty("position", out var pos) ? Number(pos, "position", 0, int.MaxValue) :
             fields.TryGetValue("parent_id", out var parent) && parent is long parentId ? order.IndexOf(Snow(parentId)) + 1 : 0;
         order.Insert(Math.Min(at, order.Count), Snow(id));
@@ -85,8 +108,20 @@ public static partial class GuildEndpoints
     private static async Task<Dictionary<string, object?>> ChannelFields(GuildRequest r, long gid, long id, int type, JsonElement body, ulong bits, bool creating)
     {
         Only(body, "name", "type", "topic", "nsfw", "bitrate", "user_limit", "rate_limit_per_user", "default_thread_rate_limit_per_user", "parent_id",
-            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags");
+            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags");
         var fields = new Dictionary<string, object?>();
+        if (body.TryGetProperty("default_reaction_emoji", out var reaction))
+        {
+            // discord-oss schemas/api/channels/Channel.ts normalizeDefaultReaction: an emoji_id wins, else emoji_name, else null.
+            fields["default_reaction_emoji"] = reaction.ValueKind == JsonValueKind.Null ? null : NormalizeDefaultReaction(reaction);
+        }
+        if (body.TryGetProperty("available_tags", out var availableTags))
+        {
+            // Upstream: forum/media channels only, at most 20 tags, reconciled by id (kept / created / deleted).
+            if (creating && type is not (15 or 16)) throw GuildError.Invalid("available_tags");
+            if (availableTags.ValueKind != JsonValueKind.Array || availableTags.GetArrayLength() > 20) throw GuildError.Invalid("available_tags");
+            if (!creating && type is not (15 or 16)) throw new GuildError(400, 0, "Cannot execute action on this channel type");
+        }
         if (body.TryGetProperty("type", out var typeValue))
         {
             int requested = Number(typeValue, "type", 0, 16);
@@ -103,6 +138,7 @@ public static partial class GuildEndpoints
             {
                 case "position": Number(v, prop.Name, 0, int.MaxValue); break;
                 case "type": break;
+                case "default_reaction_emoji": case "available_tags": break;
                 case "name":
                     string name = String(v, "name", features.Contains("ALLOW_UNNAMED_CHANNELS") ? 0 : 1, await Setting(r, "limits_channel_maxName", 32));
                     if (!features.Contains("ALLOW_INVALID_CHANNEL_NAMES"))
@@ -164,11 +200,21 @@ public static partial class GuildEndpoints
             r.Emit(await Recipients(r, id), "CHANNEL_UPDATE", data);
             return Results.Json(data);
         }
-        if ((bits & GuildPerm.Channels) == 0 || channel.Int("type") is 10 or 11 or 12) throw GuildError.Denied();
         long gid = channel.Id("guild_id");
+        int type = channel.Int("type");
+        bool isThread = type is 10 or 11 or 12;
+        // Thread editing requires MANAGE_THREADS (or being owner); regular channels require MANAGE_CHANNELS.
+        if (isThread)
+        {
+            long? ownerId = channel["owner_id"] != null ? channel.Id("owner_id") : null;
+            if (ownerId != r.User && (bits & GuildPerm.Threads) == 0) throw GuildError.Denied();
+            return await EditThread(r, gid, id, channel, body, bits);
+        }
+        if ((bits & GuildPerm.Channels) == 0) throw GuildError.Denied();
         var before = await r.Audience(gid, id);
-        var fields = await ChannelFields(r, gid, id, channel.Int("type"), body, bits, false);
+        var fields = await ChannelFields(r, gid, id, type, body, bits, false);
         await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
+        if (body.TryGetProperty("available_tags", out var tags)) await ReconcileTags(r, gid, id, tags);
         if (body.TryGetProperty("position", out var pos))
         {
             var order = await ChannelOrder(r, gid);
@@ -177,6 +223,109 @@ public static partial class GuildEndpoints
             await SaveOrder(r, gid, order);
         }
         return Results.Json(await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before));
+    }
+
+    private static async Task<IResult> EditThread(GuildRequest r, long gid, long id, GuildRow channel, JsonElement body, ulong bits)
+    {
+        Only(body, "name", "archived", "auto_archive_duration", "locked", "rate_limit_per_user", "flags", "applied_tags", "invitable");
+        var fields = new Dictionary<string, object?>();
+        // Parse thread_metadata for update
+        var metaJson = channel["thread_metadata"] as JsonElement?;
+        System.Text.Json.Nodes.JsonObject? metadata = null;
+        if (metaJson?.ValueKind == JsonValueKind.Object)
+            metadata = System.Text.Json.Nodes.JsonObject.Parse(metaJson.Value.GetRawText())?.AsObject();
+        metadata ??= new System.Text.Json.Nodes.JsonObject();
+
+        if (body.TryGetProperty("name", out var nameVal))
+        {
+            string name = String(nameVal, "name", 1, 100);
+            if (name.Any(c => char.IsControl(c))) throw GuildError.Invalid("name");
+            fields["name"] = name;
+        }
+
+        if (body.TryGetProperty("rate_limit_per_user", out var slowVal))
+            fields["rate_limit_per_user"] = Number(slowVal, "rate_limit_per_user", 0, 21600);
+
+        if (body.TryGetProperty("flags", out var flagsVal))
+            fields["flags"] = Number(flagsVal, "flags", 0, int.MaxValue);
+
+        // Thread metadata fields
+        bool metadataChanged = false;
+        if (body.TryGetProperty("archived", out var archivedVal))
+        {
+            metadata["archived"] = Bool(archivedVal, "archived");
+            metadata["archive_timestamp"] = DateTime.UtcNow;
+            metadataChanged = true;
+        }
+        if (body.TryGetProperty("auto_archive_duration", out var durationVal))
+        {
+            int duration = Number(durationVal, "auto_archive_duration", 0, int.MaxValue);
+            if (duration is not (60 or 1440 or 4320 or 10080)) throw GuildError.Invalid("auto_archive_duration");
+            metadata["auto_archive_duration"] = duration;
+            metadataChanged = true;
+        }
+        if (body.TryGetProperty("locked", out var lockedVal))
+        {
+            // Setting locked requires MANAGE_THREADS permission even for thread owner
+            if ((bits & GuildPerm.Threads) == 0) throw GuildError.Denied();
+            metadata["locked"] = Bool(lockedVal, "locked");
+            metadataChanged = true;
+        }
+        if (body.TryGetProperty("invitable", out var invitableVal))
+        {
+            // invitable only applies to private threads (type 12)
+            if (channel.Int("type") == 12)
+            {
+                metadata["invitable"] = Bool(invitableVal, "invitable");
+                metadataChanged = true;
+            }
+        }
+        if (metadataChanged)
+            fields["thread_metadata"] = metadata.ToJsonString();
+
+        // Handle applied_tags (forum threads only)
+        if (body.TryGetProperty("applied_tags", out var tagsVal))
+        {
+            long? parentId = channel["parent_id"] != null ? channel.Id("parent_id") : null;
+            if (parentId == null) throw GuildError.Invalid("applied_tags");
+            var parentRow = await r.Db.Rows("SELECT type,flags FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", parentId.Value), ("g", gid));
+            var parent = parentRow.FirstOrDefault();
+            if (parent == null || parent.Int("type") is not (15 or 16)) throw GuildError.Invalid("applied_tags");
+            // Parse and validate applied_tags
+            if (tagsVal.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("applied_tags");
+            var tagIds = tagsVal.EnumerateArray().Select(t => Id(t, "applied_tags")).Distinct().ToArray();
+            if (tagIds.Length > 5) throw GuildError.Invalid("applied_tags");
+            int parentFlags = parent.Int("flags");
+            if ((parentFlags & 16) != 0 && tagIds.Length == 0) throw GuildError.Invalid("applied_tags"); // REQUIRE_TAG flag
+            if (tagIds.Length > 0)
+            {
+                // Verify tags exist and check moderated tags
+                var existingTags = await r.Db.Rows("SELECT id,moderated FROM dbo.tags WHERE channel_id=@c AND id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
+                    ("c", parentId.Value), ("ids", JsonSerializer.Serialize(tagIds)));
+                if (existingTags.Count != tagIds.Length) throw GuildError.Invalid("applied_tags");
+                // Check for moderated tags - requires MANAGE_THREADS to change
+                var currentTags = new HashSet<long>();
+                if (channel["applied_tags"] is JsonElement currentTagsEl && currentTagsEl.ValueKind == JsonValueKind.Array)
+                    foreach (var t in currentTagsEl.EnumerateArray())
+                        if (t.TryGetInt64(out var tid) || long.TryParse(t.GetString(), out tid))
+                            currentTags.Add(tid);
+                var newTags = new HashSet<long>(tagIds);
+                var changedSet = new HashSet<long>(currentTags);
+                changedSet.SymmetricExceptWith(newTags);
+                foreach (var tag in existingTags)
+                    if (tag["moderated"] is true && changedSet.Contains(tag.Id()))
+                        if ((bits & GuildPerm.Threads) == 0) throw GuildError.Denied();
+            }
+            fields["applied_tags"] = JsonSerializer.Serialize(tagIds.Select(Snow).ToArray());
+        }
+
+        var before = await r.Audience(gid, id);
+        if (fields.Count > 0)
+            await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
+
+        var result = await ChannelRow(r, id);
+        r.Emit(before, "THREAD_UPDATE", result);
+        return Results.Json(result);
     }
 
     private static async Task<GuildRow> EmitChannel(GuildRequest r, long gid, long cid, string name, List<long>? previous = null)
@@ -363,5 +512,57 @@ public static partial class GuildEndpoints
         await r.Db.Write("UPDATE dbo.channels SET permission_overwrites=@acl WHERE id=@c", ("c", id), ("acl", JsonSerializer.Serialize(acl)));
         await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before);
         return Results.NoContent();
+    }
+
+    // discord-oss normalizeDefaultReaction: an emoji_id wins, otherwise emoji_name, otherwise null.
+    private static string? NormalizeDefaultReaction(JsonElement reaction)
+    {
+        if (reaction.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("default_reaction_emoji");
+        Only(reaction, "emoji_id", "emoji_name");
+        if (reaction.TryGetProperty("emoji_id", out var id) && id.ValueKind != JsonValueKind.Null) return JsonSerializer.Serialize(new { emoji_id = Snow(Id(id, "emoji_id")), emoji_name = (string?)null });
+        if (reaction.TryGetProperty("emoji_name", out var name) && name.ValueKind != JsonValueKind.Null)
+            return JsonSerializer.Serialize(new { emoji_id = (string?)null, emoji_name = String(name, "emoji_name", 1, 32) });
+        return null;
+    }
+
+    // discord-oss channels/#channel_id/index.ts available_tags reconciliation: tags are matched by id
+    // (kept when present, created when new), and tags missing from the array are deleted and stripped from
+    // every thread's applied_tags (Tag.assignInput / removeAppliedTags).
+    private static async Task ReconcileTags(GuildRequest r, long gid, long channelId, JsonElement tags)
+    {
+        if (tags.ValueKind != JsonValueKind.Array || tags.GetArrayLength() > 20) throw GuildError.Invalid("available_tags");
+        var existing = (await r.Db.Rows("SELECT id FROM dbo.tags WHERE channel_id=@c", ("c", channelId))).Select(x => x.Id()).ToHashSet();
+        var keep = new HashSet<long>();
+        foreach (var input in tags.EnumerateArray())
+        {
+            if (input.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("available_tags");
+            Only(input, "id", "name", "moderated", "emoji_id", "emoji_name");
+            if (!input.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String || name.GetString() is not string text) throw GuildError.Invalid("available_tags.name");
+            long id = input.TryGetProperty("id", out var idValue) && idValue.ValueKind != JsonValueKind.Null ? Id(idValue, "available_tags.id") : r.Next();
+            bool moderated = input.TryGetProperty("moderated", out var mod) && mod.ValueKind != JsonValueKind.Null && Bool(mod, "moderated");
+            long? emoji = input.TryGetProperty("emoji_id", out var emojiId) && emojiId.ValueKind != JsonValueKind.Null ? Id(emojiId, "emoji_id") : null;
+            string? emojiName = emoji == null && input.TryGetProperty("emoji_name", out var emojiNameValue) && emojiNameValue.ValueKind == JsonValueKind.String ? String(emojiNameValue, "emoji_name", 0, 32) : null;
+            if (!keep.Add(id)) throw GuildError.Invalid("available_tags.id");
+            string name20 = text[..Math.Min(text.Length, 20)];
+            if (existing.Contains(id))
+                await r.Db.Write("UPDATE dbo.tags SET name=@name,moderated=@moderated,emoji_id=@emoji,emoji_name=@emojiName WHERE id=@id AND channel_id=@c",
+                    ("name", name20), ("moderated", moderated), ("emoji", emoji), ("emojiName", emojiName), ("id", id), ("c", channelId));
+            else
+                await r.Db.Write("INSERT dbo.tags(id,channel_id,name,moderated,emoji_id,emoji_name) VALUES(@id,@c,@name,@moderated,@emoji,@emojiName)",
+                    ("id", id), ("c", channelId), ("name", name20), ("moderated", moderated), ("emoji", emoji), ("emojiName", emojiName));
+        }
+        var removed = existing.Except(keep).Select(Snow).ToList();
+        if (removed.Count > 0)
+        {
+            // Keep string snowflakes and their original order inside each thread's applied_tags.
+            await r.Db.Write("""
+                UPDATE c SET applied_tags=(SELECT CONCAT('[',STRING_AGG(CONVERT(nvarchar(max),CONCAT('"',j.value,'"')),',') WITHIN GROUP (ORDER BY CONVERT(int,j.[key])),']')
+                    FROM OPENJSON(c.applied_tags) j WHERE TRY_CONVERT(bigint,j.value) NOT IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@removed)))
+                FROM dbo.channels c WHERE c.parent_id=@c AND c.guild_id=@g AND c.type IN (10,11,12)
+                  AND EXISTS(SELECT 1 FROM OPENJSON(c.applied_tags) j WHERE TRY_CONVERT(bigint,j.value) IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@removed)))
+                """, ("removed", JsonSerializer.Serialize(removed)), ("c", channelId), ("g", gid));
+            await r.Db.Write("DELETE FROM dbo.tags WHERE channel_id=@c AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@removed))",
+                ("c", channelId), ("removed", JsonSerializer.Serialize(removed)));
+        }
     }
 }

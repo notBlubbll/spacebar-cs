@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -167,6 +167,7 @@ public static partial class ChatEndpoints
             this.user = user;
         }
         public IServiceProvider Services => services;
+        public SqlConnection Db => db;
         public HttpContext Http => http ?? throw new InvalidOperationException("Operation requires an HTTP request");
         public long User => user ?? throw new InvalidOperationException("Operation requires an authenticated user");
         public CancellationToken Ct { get; private set; } = ct;
@@ -176,6 +177,9 @@ public static partial class ChatEndpoints
         public long Next() => services.GetRequiredService<SpacebarSnowflake>().Next();
         public ChatPolicy Policy { get; set; } = null!;
         public string Cdn => Policy.Endpoint(this);
+        private Uri? cdnUri;
+        // RepairLinks compares candidate URLs against our CDN per embed component; one Uri per request.
+        public Uri CdnUri => cdnUri ??= new(Cdn);
         public string? Route(string key) => Http.Request.RouteValues[key]?.ToString();
         public long RouteId(string key) => Snowflake(Route(key), key);
         public string? Query(string key) => Http.Request.Query.TryGetValue(key, out var v) ? v.ToString() : null;
@@ -236,6 +240,13 @@ public static partial class ChatEndpoints
         }
         public Task<bool> Has(Channel channel, ulong permission, long? forUser = null) =>
             ChannelAccess.HasAsync(db, forUser ?? User, channel.Id, permission, Ct);
+        // Loop-scope variant for per-user sweeps over a fixed channel (audience delivery, mention
+        // acks): ONE shared GuildStore + memo instead of re-wrapping and re-probing dbo.channels per user.
+        public async Task<bool> Has(Channel channel, ulong permission, ChannelAccess.LoopCache memo, long? forUser)
+        {
+            var store = memo.Store ??= new GuildStore(db, null, Ct);
+            return await ChannelAccess.HasAsync(store, forUser ?? User, channel.Id, permission, memo);
+        }
         public Task<bool> CanRead(long channel) => ChannelAccess.HasAsync(db,User,channel,View | History,Ct);
         public async Task Require(Channel channel, ulong permission)
         {
@@ -248,10 +259,14 @@ public static partial class ChatEndpoints
             return (rights & 1) != 0 || (rights & right) == right;
         }
         public async Task Right(long right) { if (!await HasRight(right)) throw Denied(); }
-        public async Task<Channel> GetChannel(long? id = null)
+        public async Task<Channel> GetChannel(long? id = null) => await GetChannel(id, new ChannelAccess.LoopCache());
+
+        // Memo is scoped to ONE sweep (search candidates) and dropped before any write.
+        public async Task<Channel> GetChannel(long? id, ChannelAccess.LoopCache memo)
         {
             var channel = await FindChannel(id ?? ChannelId) ?? throw new ChatError(404, 10003,"Unknown channel");
-            await Require(channel, View);
+            var store = memo.Store ??= new GuildStore(db, null, Ct);
+            if ((await ChannelAccess.BitsAsync(store, User, channel.Id, memo) & View) != View) throw Denied();
             return channel;
         }
         // Callers without a user (expiry worker) or acting via a stored follower subscription use
@@ -270,13 +285,23 @@ public static partial class ChatEndpoints
         private readonly List<(Channel? Channel,long? User,string Name,object Data,bool Message)> events = [];
         public void Notify(Channel channel, string name, object data, bool message = false) => events.Add((channel,null,name,data,message));
         public void NotifyUser(long target, string name, object data, Channel? channel = null) => events.Add((channel,target,name,data,false));
-        public async Task<List<long>> Audience(Channel ch)
+        public async Task<List<long>> Audience(Channel ch) => await Audience(ch, null, new ChannelAccess.LoopCache());
+
+        // Records each candidate's bits so FlushEvents can filter MESSAGE_UPDATE/poll audiences
+        // without re-probing per user; the memo dedupes the channel-row probe across the sweep.
+        private async Task<List<long>> Audience(Channel ch, Dictionary<long,ulong>? bits, ChannelAccess.LoopCache memo)
         {
             var candidates = ch.Dm
                 ? await Rows("SELECT DISTINCT user_id FROM dbo.recipients WHERE channel_id=@c AND closed=0", r => r.GetInt64(0), ("@c",ch.Id))
                 : await Rows("SELECT id FROM dbo.members WHERE guild_id=@g UNION SELECT owner_id FROM dbo.guilds WHERE id=@g AND owner_id IS NOT NULL", r => r.GetInt64(0), ("@g",ch.Guild));
-            var visible = new List<long>();
-            foreach (var candidate in candidates) if (await Has(ch, View, candidate)) visible.Add(candidate);
+            var visible = new List<long>(candidates.Count);
+            var store = memo.Store ??= new GuildStore(db, null, Ct);
+            foreach (var candidate in candidates)
+            {
+                var b = await ChannelAccess.BitsAsync(store, candidate, ch.Id, memo);
+                bits?.Add(candidate, b);
+                if ((b & View) != 0) visible.Add(candidate);
+            }
             return visible;
         }
         public async Task FlushEvents()
@@ -285,7 +310,10 @@ public static partial class ChatEndpoints
             ResetProjection();
             Ct = services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
             var gateway = services.GetRequiredService<SpacebarEvents>();
-            var audiences = new Dictionary<long,List<long>>();
+            var audiences = new Dictionary<long,(List<long> Users, Dictionary<long,ulong> Bits)>();
+            // Read-only stretch (no writes between candidates or events): the memo keeps the
+            // audience computation and the per-user History re-checks on one probe each.
+            var memo = new ChannelAccess.LoopCache();
             foreach (var entry in events)
             {
                 try
@@ -296,13 +324,17 @@ public static partial class ChatEndpoints
                         continue;
                     }
                     var channel = entry.Channel!;
-                    if (!audiences.TryGetValue(channel.Id, out var users)) audiences[channel.Id] = users = await Audience(channel);
-                    foreach (var u in users)
+                    if (!audiences.TryGetValue(channel.Id, out var audience))
                     {
-                        if (entry.Name == "MESSAGE_UPDATE" && entry.Data is JsonObject update && update["author"]?["id"]?.ToString() != Id(u) && !await Has(channel,History,u)) continue;
-                        if (entry.Name.StartsWith("MESSAGE_POLL_VOTE_",StringComparison.Ordinal) && !await Has(channel,History,u)) continue;
+                        var bits = new Dictionary<long,ulong>();
+                        audiences[channel.Id] = audience = (await Audience(channel, bits, memo), bits);
+                    }
+                    foreach (var u in audience.Users)
+                    {
+                        if (entry.Name == "MESSAGE_UPDATE" && entry.Data is JsonObject update && update["author"]?["id"]?.ToString() != Id(u) && (audience.Bits[u] & History) != History) continue;
+                        if (entry.Name.StartsWith("MESSAGE_POLL_VOTE_",StringComparison.Ordinal) && (audience.Bits[u] & History) != History) continue;
                         var data = entry.Message ? await ForViewer(this,(JsonObject)entry.Data,u,false) : entry.Data;
-                        if (entry.Message && data is JsonObject m && m.ContainsKey("referenced_message") && !await Has(channel, History, u))
+                        if (entry.Message && data is JsonObject m && m.ContainsKey("referenced_message") && (audience.Bits[u] & History) != History)
                             m.Remove("referenced_message");
                         gateway.PublishToUser(u, entry.Name, data);
                     }
@@ -316,3 +348,4 @@ public static partial class ChatEndpoints
         }
     }
 }
+

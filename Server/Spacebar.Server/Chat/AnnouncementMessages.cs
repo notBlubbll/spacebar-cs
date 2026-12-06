@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -15,11 +16,12 @@ public static partial class ChatEndpoints
         var dest = await r.GetChannel(Snowflake(body["webhook_channel_id"]?.ToString(),"webhook_channel_id"));
         if (dest.Guild == null || dest.Id == source.Id || dest.Type is not (0 or 5)) throw Invalid("Invalid follower destination");
         await r.Require(dest,1UL<<29); // MANAGE_WEBHOOKS in the destination, not the source.
-        var hook = LongValue(await r.Scalar("SELECT TOP(1) id FROM dbo.webhooks WHERE type=2 AND source_channel_id=@s AND channel_id=@c ORDER BY id",("@s",source.Id),("@c",dest.Id)));
+        await using var ef = EfChatReads.Bound(r.Db);
+        var hook = await EfChatReads.CrosspostHook(ef,r.Ct,source.Id,dest.Id);
         if (hook == null)
         {
             var max = r.Policy.Number("limits_channel_maxWebhooks",100);
-            if (max > 0 && Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.webhooks WHERE channel_id=@c",("@c",dest.Id))) >= max)
+            if (max > 0 && await EfChatReads.WebhookCount(ef,r.Ct,dest.Id) >= max)
                 throw new ChatError(400,30007,"Maximum number of webhooks reached");
             hook = r.Next();
             await r.Execute("""
@@ -71,7 +73,11 @@ public static partial class ChatEndpoints
             await CopyAttachments(r,source.Id,r.MessageId,dest.Id,id);
             r.Notify(dest,"MESSAGE_CREATE",await OneMessage(r,dest.Id,id,false),true);
         }
-        await r.Execute("UPDATE dbo.messages SET flags=flags|1 WHERE id=@m AND channel_id=@s",("@m",r.MessageId),("@s",source.Id));
+        // Single-statement EF UPDATE (bitwise column op translates to SET flags=flags|1) over the
+        // request's own connection: this follows the crosspost INSERTs in the same ambient scope.
+        await using var ef = EfChatReads.Bound(r.Db);
+        await ef.Messages.Where(m => m.Id == r.MessageId && m.ChannelId == source.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Flags, m => m.Flags | 1), r.Ct);
         var published = await OneMessage(r,source.Id,r.MessageId,false);
         r.Notify(source,"MESSAGE_UPDATE",published,true);
         return Results.Json(await ForViewer(r,published,r.User));
@@ -79,8 +85,15 @@ public static partial class ChatEndpoints
 
     private static async Task CopyAttachments(Request r,long sourceChannel,long source,long destChannel,long dest)
     {
-        var files = await r.Rows("SELECT id,filename FROM dbo.attachments WHERE message_id=@m AND (channel_id=@c OR channel_id IS NULL)",
-            row => (Id:row.GetInt64(0),Name:row.GetString(1)),("@m",source),("@c",sourceChannel));
+        // Same-connection EF read (Bound): rows this request just wrote stay observable on the same
+        // connection inside the ambient scope. No ORDER BY, exactly like the raw query had none.
+        await using var ef = EfChatReads.Bound(r.Db);
+        var files = (await ef.Attachments
+            .Where(a => a.MessageId == source && (a.ChannelId == sourceChannel || a.ChannelId == null))
+            .Select(a => new { a.Id, a.Filename })
+            .ToListAsync(r.Ct))
+            .Select(a => (Id: a.Id, Name: a.Filename))
+            .ToList();
         foreach (var file in files)
         {
             if (!MediaStore.Safe(file.Name)) throw new ChatError(409,0,"Cannot publish an unavailable attachment");
@@ -113,7 +126,13 @@ public static partial class ChatEndpoints
             var dest = await r.FindChannel(copy.Channel);
             if (dest == null || dest.Guild == null) continue;
             if (deleted)
-                await r.Execute("UPDATE dbo.messages SET flags=flags|8 WHERE id=@id AND channel_id=@c",("@id",copy.Id),("@c",dest.Id));
+            {
+                // Single-statement EF UPDATE (bitwise column op translates to SET flags=flags|8)
+                // on the same Bound connection, mirroring the CrosspostMessage path.
+                await using var eff = EfChatReads.Bound(r.Db);
+                await eff.Messages.Where(m => m.Id == copy.Id && m.ChannelId == dest.Id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.Flags, m => m.Flags | 8), r.Ct);
+            }
             else
             {
                 await r.Execute("""

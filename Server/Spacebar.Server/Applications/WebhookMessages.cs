@@ -55,7 +55,7 @@ public static partial class ApplicationEndpoints
         if (hook.Int("type") != 1) throw GuildError.Denied();
         var channel = await TargetChannel(r, hook);
         long? message = r.OptionalId("messageId");
-        var existing = message == null ? null : await HookMessageRow(r, channel.Id(), message.Value, hook.Id());
+        var existing = message == null ? null : await EfApplicationReads.HookMessageRow(r.Http, channel.Id(), message.Value, hook.Id(), r.Ct);
         if (r.Method == "GET") return await MessageResponse(r, await ProjectMessage(r, existing!, hook));
         if (r.Method == "DELETE")
         {

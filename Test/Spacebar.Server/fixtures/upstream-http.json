@@ -302,7 +302,7 @@
         "maxName": 32
       },
       "rate": {
-        "enabled": false,
+        "enabled": true,
         "ip": {
           "count": 500,
           "window": 5
@@ -312,13 +312,18 @@
           "window": 5
         },
         "error": {
-          "count": 10,
-          "window": 5
+          "count": 10000,
+          "window": 600
         },
         "routes": {
           "guild": {
             "count": 5,
+            "GET": 50,
             "window": 5
+          },
+          "guildCreate": {
+            "count": 10,
+            "window": 3600
           },
           "webhook": {
             "count": 10,
@@ -326,7 +331,66 @@
           },
           "channel": {
             "count": 10,
+            "GET": 50,
             "window": 5
+          },
+          "user": {
+            "count": 10,
+            "window": 10
+          },
+          "userProfile": {
+            "count": 5,
+            "window": 60
+          },
+          "invite": {
+            "count": 5,
+            "window": 10
+          },
+          "application": {
+            "count": 10,
+            "bot": 50,
+            "window": 10
+          },
+          "expression": {
+            "count": 20,
+            "window": 60
+          },
+          "interaction": {
+            "count": 10,
+            "window": 5
+          },
+          "oauth2": {
+            "count": 5,
+            "window": 10
+          },
+          "report": {
+            "count": 5,
+            "window": 60
+          },
+          "readState": {
+            "count": 10,
+            "window": 10
+          },
+          "stream": {
+            "count": 10,
+            "window": 60
+          },
+          "connection": {
+            "count": 5,
+            "window": 60
+          },
+          "domainConnection": {
+            "count": 10,
+            "window": 60
+          },
+          "attachment": {
+            "count": 20,
+            "window": 10
+          },
+          "instanceInvite": {
+            "count": 10,
+            "GET": 60,
+            "window": 60
           },
           "auth": {
             "login": {
@@ -336,6 +400,10 @@
             "register": {
               "count": 2,
               "window": 43200
+            },
+            "phone": {
+              "count": 5,
+              "window": 600
             }
           }
         }
@@ -351,6 +419,20 @@
           "window": 60000,
           "enabled": true
         }
+      },
+      "e2ee": {
+        "trustServerByDefault": true,
+        "maxEnvelopeBytes": 65536,
+        "maxEnvelopeDevices": 256,
+        "pendingDeviceTtlHours": 168,
+        "deviceRegistrationsPerHour": 30,
+        "deviceUpdatesPerHour": 60,
+        "keyQueriesPerMinute": 60
+      },
+      "gateway": {
+        "retainedDispatchBytes": 1073741824,
+        "retainedDispatchBytesPerUser": 67108864,
+        "pendingConnectionsPerIp": 50
       }
     }
   }

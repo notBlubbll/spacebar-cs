@@ -59,7 +59,7 @@ public static partial class ApplicationEndpoints
         var args = new (string, object?)[] { ("a", app.Id()), ("e", id) };
         if (r.Method == "GET" || id != null)
         {
-            var results = await r.Db.Rows(select + " AND (@e IS NULL OR id=@e) ORDER BY id", args);
+            var results = await EfApplicationReads.ApplicationEmojis(r.Http, app.Id(), id, r.Ct);
             if (id != null && results.Count == 0) throw new GuildError(404, 10014, "Unknown Emoji");
             if (r.Method == "GET")
             {
@@ -81,7 +81,7 @@ public static partial class ApplicationEndpoints
         if (create)
         {
             if (body.TryGetProperty("roles", out var roles) && (roles.ValueKind != JsonValueKind.Array || roles.GetArrayLength() != 0)) throw GuildError.Invalid("Application emojis cannot be restricted to guild roles");
-            int count = Convert.ToInt32(await r.Db.Scalar("SELECT COUNT_BIG(*) FROM dbo.emojis WHERE application_id=@a", ("a", app.Id())));
+            int count = Convert.ToInt32(await EfApplicationReads.ApplicationEmojiCount(r.Http, app.Id(), r.Ct));
             if (count >= await r.Setting("limits_application_maxEmojis", 1000)) throw new GuildError(400, 30008, "Maximum number of emojis reached");
             id = r.Next();
             if (!body.TryGetProperty("image", out var data) || await Image(r, "emojis", id.Value, data) is not string hash) throw GuildError.Invalid("image");

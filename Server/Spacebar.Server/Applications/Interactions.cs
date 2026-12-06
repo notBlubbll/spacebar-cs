@@ -13,9 +13,9 @@ public static partial class ApplicationEndpoints
         var app = await FindApp(r, appId);
         if (app["bot_user_id"] == null) throw BotAbsent();
         long bot = app.Id("bot_user_id");
-        if (await r.Db.Scalar("SELECT 1 FROM dbo.users WHERE id=@bot AND bot=1 AND disabled=0 AND deleted=0", ("bot", bot)) == null ||
-            await r.Db.Scalar("SELECT 1 FROM dbo.users WHERE id=@actor AND bot=0 AND disabled=0 AND deleted=0", ("actor", actor)) == null) throw GuildError.Denied();
-        var room = (await r.Db.Rows("SELECT id,type,name,guild_id,parent_id,nsfw,thread_metadata FROM dbo.channels WHERE id=@c", ("c", channel))).SingleOrDefault() ?? throw GuildError.Channel();
+        if (!await EfApplicationReads.UserUsable(r.Http, bot, true, r.Ct) ||
+            !await EfApplicationReads.UserUsable(r.Http, actor, false, r.Ct)) throw GuildError.Denied();
+        var room = await EfApplicationReads.InteractionRoomRow(r.Http, channel, r.Ct);
         long? actualGuild = room["guild_id"] == null ? null : room.Id("guild_id");
         if (actualGuild != guild || room.Int("type") is not (0 or 1 or 2 or 5 or 10 or 11 or 12)) throw GuildError.Channel();
         var actorBits = await ChannelAccess.BitsAsync(r.Db, actor, channel);
@@ -33,7 +33,7 @@ public static partial class ApplicationEndpoints
         bool guild = c.Guild != null;
         if (!guild && cmd["dm_permission"] is false || cmd["contexts"] is JsonElement contexts && !contexts.EnumerateArray().Any(x => x.GetInt32() == (guild ? 0 : 1))) throw GuildError.Denied();
         if (guild && cmd["integration_types"] is JsonElement types && !types.EnumerateArray().Any(x => x.GetInt32() == 0)) throw GuildError.Denied();
-        if (cmd["nsfw"] is true && (c.Room["nsfw"] is not true || await r.Db.Scalar("SELECT 1 FROM dbo.users WHERE id=@u AND nsfw_allowed=1", ("u", c.Actor)) == null)) throw GuildError.Denied();
+        if (cmd["nsfw"] is true && (c.Room["nsfw"] is not true || !await EfApplicationReads.NsfwAllowed(r.Http, c.Actor, r.Ct))) throw GuildError.Denied();
         if (guild && (c.ActorBits & GuildPerm.Admin) == 0)
         {
             if (cmd["default_member_permissions"] is string p && (!ulong.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out var bits) || bits == 0 || (c.ActorBits & bits) != bits)) throw GuildError.Denied();
@@ -44,7 +44,9 @@ public static partial class ApplicationEndpoints
 
     private static async Task<GuildRow> InteractionMember(Request r, long guild, long user)
     {
-        var member = (await r.Db.Rows("SELECT [index],nick,joined_at,premium_since,avatar,bio,pending,deaf,mute,flags FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", guild), ("u", user))).SingleOrDefault() ?? throw GuildError.NotMember();
+        // EF reads the members probe (pre-write in every call path); the dbo.member_roles
+        // probe has no entity and stays raw.
+        var member = await EfApplicationReads.InteractionMemberRow(r.Http, guild, user, r.Ct) ?? throw GuildError.NotMember();
         member["roles"] = (await r.Db.Rows("SELECT mr.role_id FROM dbo.member_roles mr JOIN dbo.roles role ON role.id=mr.role_id WHERE mr.[index]=@i AND role.guild_id=@g ORDER BY mr.role_id", ("i", member["index"]), ("g", guild))).Select(x => x["role_id"]).ToArray();
         member.Remove("index");
         return member;
@@ -125,7 +127,7 @@ public static partial class ApplicationEndpoints
         {
             var member = await InteractionMember(r,guild.Value,r.User);
             member["user"] = user; member["permissions"] = scope.ActorBits.ToString(CultureInfo.InvariantCulture);
-            var server = (await r.Db.Rows("SELECT id,features,preferred_locale AS locale FROM dbo.guilds WHERE id=@g",("g",guild))).Single();
+            var server = await EfApplicationReads.GuildServerRow(r.Http, guild.Value, r.Ct);
             payload["guild"] = server; payload["guild_id"] = Snow(guild.Value); payload["guild_locale"] = server["locale"]; payload["member"] = member;
         }
         else payload["user"] = user;

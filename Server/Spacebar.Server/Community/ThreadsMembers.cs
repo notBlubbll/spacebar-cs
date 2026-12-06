@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -35,24 +36,31 @@ public static partial class ChatEndpoints
         var thread = await ExistingThread(r);
         bool self = r.Route("userId") == "@me";
         long target = self ? r.User : r.RouteId("userId");
-        if (!self) await r.Require(thread, join ? Send : GuildPerm.Threads);
+        if (join && target == r.User) self = true;
+        if (!self) await r.Require(thread, join ? ThreadSend : GuildPerm.Threads);
         var channel = await GuildEndpoints.ThreadChannel(r.ThreadGuild, thread.Id);
         var parent = await r.GetChannel(channel.Id("parent_id"));
         if (join && !await r.Has(parent, View, target)) throw Denied();
-        var memberIndex = await r.Scalar("SELECT [index] FROM dbo.members WHERE guild_id=@g AND id=@u", ("@g", thread.Guild), ("@u", target))
+        // EF twin of the member probe (SELECT [index] FROM dbo.members WHERE guild_id=@g AND id=@u);
+        // thread_members has no DbSet: the UPDLOCK guard and its writes below stay raw.
+        int? memberIndex = await EfCommunityReads.Bound(r.Db).Members
+            .Where(m => m.GuildId == thread.Guild && m.Id == target)
+            .Select(m => (int?)m.Index).FirstOrDefaultAsync(r.Ct)
             ?? throw new ChatError(404, 10007, "Unknown member");
         bool exists = await r.Scalar("SELECT 1 FROM dbo.thread_members WITH (UPDLOCK,HOLDLOCK) WHERE id=@c AND member_idx=@idx", ("@c", thread.Id), ("@idx", memberIndex)) != null;
-        if (join && exists) return Results.NoContent();
         if (!join && !exists) throw new ChatError(404, 10007, "Unknown thread member");
         if (join)
         {
             if (channel["thread_metadata"] is System.Text.Json.JsonElement meta)
             {
-                if (meta.TryGetProperty("archived", out var archived) && archived.ValueKind == System.Text.Json.JsonValueKind.True) throw new ChatError(403, 50083, "Thread is archived");
+                if (meta.TryGetProperty("archived", out var archived) && archived.ValueKind == System.Text.Json.JsonValueKind.True &&
+                    meta.TryGetProperty("locked", out var locked) && locked.ValueKind == System.Text.Json.JsonValueKind.True && !await r.Has(thread, GuildPerm.Threads))
+                    throw new ChatError(400, 160005, "Thread is locked");
                 if (thread.Type == 12 && !self && thread.Owner != r.User && meta.TryGetProperty("invitable", out var invitable) && invitable.ValueKind == System.Text.Json.JsonValueKind.False) await r.Require(thread, GuildPerm.Threads);
             }
-            if (self && thread.Type == 12) await r.Require(thread, Manage);
-            await r.Execute("INSERT dbo.thread_members (id,member_idx,join_timestamp,muted,flags) VALUES (@c,@idx,SYSUTCDATETIME(),0,2)", ("@c", thread.Id), ("@idx", memberIndex));
+            if (exists) return Results.NoContent();
+            if (self && thread.Type == 12) await r.Require(thread, GuildPerm.Threads);
+            await r.Execute("INSERT dbo.thread_members (id,member_idx,join_timestamp,muted,flags) VALUES (@c,@idx,SYSUTCDATETIME(),0,@flags)", ("@c", thread.Id), ("@idx", memberIndex), ("@flags", self ? 1 : 0));
         }
         else await r.Execute("DELETE FROM dbo.thread_members WHERE id=@c AND member_idx=@idx", ("@c", thread.Id), ("@idx", memberIndex));
         int count = Convert.ToInt32(await r.Scalar("UPDATE dbo.channels SET member_count=(SELECT COUNT(*) FROM dbo.thread_members WHERE id=@c) OUTPUT inserted.member_count WHERE id=@c", ("@c", thread.Id)));

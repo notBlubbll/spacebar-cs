@@ -1,0 +1,76 @@
+using Microsoft.EntityFrameworkCore;
+using System.ComponentModel.DataAnnotations.Schema;
+
+namespace Spacebar.Server.Data.Entities;
+
+// Mirrors dbo.members (Database/0001_schema.sql). PK is the sequence-backed [index],
+// not the user id; (id, guild_id) is only a unique index.
+[Table("members", Schema = "dbo")]
+public class Member
+{
+    [Column("index")]
+    public int Index { get; set; }
+
+    [Column("id")]
+    public long Id { get; set; }
+
+    [Column("guild_id")]
+    public long GuildId { get; set; }
+
+    [Column("nick")]
+    public string? Nick { get; set; }
+
+    [Column("joined_at")]
+    public DateTime JoinedAt { get; set; }
+
+    [Column("premium_since")]
+    public long? PremiumSince { get; set; }
+
+    [Column("deaf")]
+    public bool Deaf { get; set; }
+
+    [Column("mute")]
+    public bool Mute { get; set; }
+
+    [Column("pending")]
+    public bool Pending { get; set; }
+
+    [Column("settings")]
+    public string Settings { get; set; } = string.Empty;
+
+    [Column("last_message_id")]
+    public long? LastMessageId { get; set; }
+
+    [Column("joined_by")]
+    public string? JoinedBy { get; set; }
+
+    [Column("avatar")]
+    public string? Avatar { get; set; }
+
+    [Column("banner")]
+    public string? Banner { get; set; }
+
+    [Column("bio")]
+    public string Bio { get; set; } = string.Empty;
+
+    [Column("theme_colors")]
+    public string? ThemeColors { get; set; }
+
+    [Column("pronouns")]
+    public string? Pronouns { get; set; }
+
+    [Column("communication_disabled_until")]
+    public DateTime? CommunicationDisabledUntil { get; set; }
+
+    [Column("avatar_decoration_data")]
+    public string? AvatarDecorationData { get; set; }
+
+    [Column("display_name_styles")]
+    public string? DisplayNameStyles { get; set; }
+
+    [Column("collectibles")]
+    public string? Collectibles { get; set; }
+
+    [Column("flags")]
+    public int Flags { get; set; }
+}

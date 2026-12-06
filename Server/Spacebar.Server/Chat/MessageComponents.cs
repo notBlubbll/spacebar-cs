@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -91,10 +92,16 @@ public static partial class ChatEndpoints
     // attachment binding inside the same transaction, including on edits that retain an attachment.
     private static async Task BindMedia(Request r,Channel channel,long id,JsonArray embeds,JsonArray components)
     {
-        var rows = await r.Rows("""
-            SELECT id,filename,size,content_type,width,height FROM dbo.attachments
-            WHERE message_id=@m AND (channel_id=@c OR channel_id IS NULL) ORDER BY id
-            """,row => new { Id=row.GetInt64(0), Name=row.GetString(1), Size=row.GetInt32(2), Mime=Str(row,3), Width=Long(row,4), Height=Long(row,5) },("@m",id),("@c",channel.Id));
+        // Same-connection EF read + update (Bound): this runs inside the write transaction after
+        // attachment binding, so the just-bound rows stay observable on the SAME connection and no
+        // second connection joins the ambient scope. Column shape (typed Size/Mime/Width/Height)
+        // matches the raw reader mapping exactly.
+        await using var ef = EfChatReads.Bound(r.Db);
+        var rows = await ef.Attachments
+            .Where(a => a.MessageId == id && (a.ChannelId == channel.Id || a.ChannelId == null))
+            .OrderBy(a => a.Id)
+            .Select(a => new { Id = a.Id, Name = a.Filename, Size = a.Size, Mime = a.ContentType, Width = a.Width, Height = a.Height })
+            .ToListAsync(r.Ct);
         var byName = rows.ToLookup(f => f.Name,StringComparer.Ordinal);
         void Bind(JsonNode? node,bool componentMedia)
         {
@@ -119,7 +126,8 @@ public static partial class ChatEndpoints
         }
         Bind(embeds,false);
         Bind(components,true);
-        await r.Execute("UPDATE dbo.messages SET embeds=@e,components=@components WHERE id=@m AND channel_id=@c",
-            ("@e",embeds.ToJsonString()),("@components",components.ToJsonString()),("@m",id),("@c",channel.Id));
+        await ef.Messages.Where(m => m.Id == id && m.ChannelId == channel.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Embeds, embeds.ToJsonString())
+                .SetProperty(m => m.Components, components.ToJsonString()), r.Ct);
     }
 }

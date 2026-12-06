@@ -21,12 +21,12 @@ public static partial class ApplicationEndpoints
             var channel = await HookChannel(r,id);
             if ((c.Guild == null ? id != c.Channel : channel["guild_id"] == null || channel.Id("guild_id") != c.Guild) ||
                 (await ChannelAccess.BitsAsync(r.Db,c.Actor,id) & GuildPerm.View)==0 || (await ChannelAccess.BitsAsync(r.Db,c.Bot,id) & GuildPerm.View)==0) throw GuildError.Channel();
-            var partial = (await r.Db.Rows("SELECT id,type,name,parent_id FROM dbo.channels WHERE id=@id",("id",id))).Single();
+            var partial = await EfApplicationReads.PartialChannelRow(r.Http, id, r.Ct);
             resolved.Record("channels",id,partial); return;
         }
         if (kind is 8 or 9)
         {
-            var role = (await r.Db.Rows("SELECT id,name,color,colors,hoist,managed,mentionable,permissions,position,icon,unicode_emoji,flags FROM dbo.roles WHERE id=@id AND guild_id=@g",("id",id),("g",c.Guild))).SingleOrDefault();
+            var role = await EfApplicationReads.ResolveRoleRow(r.Http, id, c.Guild, r.Ct);
             if (role != null) { resolved.Record("roles",id,role); return; }
             if (kind == 8) throw GuildError.Role();
         }

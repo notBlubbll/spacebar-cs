@@ -26,7 +26,7 @@ public static partial class ChatEndpoints
     private static async Task<IResult> UserMessages(Request r)
     {
         var user = r.RouteId("userId");
-        if (await r.Scalar("SELECT 1 FROM dbo.users WHERE id=@u",("@u",user)) == null) throw new ChatError(404,10013,"Unknown user");
+        if (!await EfChatReads.UserExists(EfChatReads.Context(r.Services),r.Ct,user)) throw new ChatError(404,10013,"Unknown user");
         var channel = LongValue(await r.Scalar("""
             SELECT TOP(1) c.id FROM dbo.channels c WHERE c.guild_id IS NULL AND c.type=1
               AND EXISTS(SELECT 1 FROM dbo.recipients WHERE channel_id=c.id AND user_id=@u)
@@ -36,8 +36,7 @@ public static partial class ChatEndpoints
             """,("@u",user),("@me",r.User)));
         if (channel == null || !await r.CanRead(channel.Value)) return Results.Json(new JsonArray());
         int limit = r.Number("limit",50,1,r.Policy.Number("limits_message_maxPreloadCount",100));
-        var ids = await r.Rows($"SELECT TOP(@limit) m.id FROM dbo.messages m WHERE channel_id=@c AND {VisibleMessage} ORDER BY m.[timestamp] DESC,m.id DESC",
-            row => row.GetInt64(0),("@c",channel),("@limit",limit));
+        var ids = await EfChatReads.HistoryPage(EfChatReads.Context(r.Services),r.Ct,channel.Value,limit,null,null,null);
         var partials = (await LoadMessages(r,ids,[channel.Value],false)).Select(m => new {id=m["id"],channel_id=m["channel_id"],type=m["type"],
             content=m["content"],author=m["author"],flags=m["flags"]});
         return Results.Json(partials);
@@ -47,20 +46,22 @@ public static partial class ChatEndpoints
     {
         long? guild = QueryId(r,"guild_id");
         long? before = QueryId(r,"before");
-        var candidates = await r.Rows("""
-            SELECT c.id FROM dbo.channels c JOIN dbo.members m ON m.guild_id=c.guild_id AND m.id=@u
-            WHERE @g IS NULL OR @g=0 OR c.guild_id=@g
-            """,row => row.GetInt64(0),("@g",guild),("@u",r.User));
+        var candidates = await EfChatReads.MentionCandidates(EfChatReads.Context(r.Services),r.Ct,guild,r.User);
         var channels = new List<long>();
-        foreach (var id in candidates) if (await r.CanRead(id)) channels.Add(id);
+        var store = new GuildStore(r.Db, null, r.Ct);
+        var memo = new ChannelAccess.LoopCache();
+        foreach (var id in candidates) if ((await ChannelAccess.BitsAsync(store, r.User, id, memo) & View) != 0) channels.Add(id);
         var ids = await r.Rows($"""
             SELECT TOP(@limit) m.id FROM dbo.messages m JOIN OPENJSON(@channels) WITH (id bigint '$') j ON j.id=m.channel_id
-            WHERE {VisibleMessage} AND (@before IS NULL OR m.id<@before) AND (
+            WHERE {VisibleMessage} AND (@before IS NULL OR m.id<@before) AND (m.author_id IS NULL OR m.author_id<>@u)
+              AND NOT EXISTS (SELECT 1 FROM dbo.mention_dismissals d WHERE d.user_id=@u AND d.message_id=m.id)
+              AND (NOT EXISTS (SELECT 1 FROM dbo.channels c WHERE c.id=m.channel_id AND c.type=12) OR EXISTS
+                (SELECT 1 FROM dbo.thread_members t JOIN dbo.members mb ON mb.[index]=t.member_idx WHERE t.id=m.channel_id AND mb.id=@u)) AND (
               (@everyone=1 AND m.mention_everyone=1) OR EXISTS(SELECT 1 FROM dbo.message_user_mentions WHERE message_id=m.id AND user_id=@u)
               OR (@roles=1 AND EXISTS(SELECT 1 FROM dbo.message_role_mentions link JOIN dbo.roles role ON role.id=link.role_id AND role.mentionable=1
                   JOIN dbo.member_roles mr ON mr.role_id=role.id JOIN dbo.members mb ON mb.[index]=mr.[index]
                   WHERE link.message_id=m.id AND mb.guild_id=m.guild_id AND mb.id=@u)))
-            ORDER BY m.[timestamp] DESC,m.id DESC
+            ORDER BY m.id DESC
             """,row => row.GetInt64(0),("@channels",Ids(channels)),("@before",before),("@u",r.User),("@limit",r.Number("limit",25,1,100)),
             ("@everyone",r.Query("everyone") is not ("false" or "0")),("@roles",r.Query("roles") is not ("false" or "0")));
         return Results.Json(await ForViewer(r,await LoadMessages(r,ids,channels)));

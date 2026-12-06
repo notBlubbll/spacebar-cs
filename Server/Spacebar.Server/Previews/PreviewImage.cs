@@ -33,12 +33,12 @@ internal static class PreviewImage
         using var data = SKData.CreateCopy(doc.Bytes);
         using var codec = Codec(data, doc.Mime);
         ct.ThrowIfCancellationRequested();
-        var src = new SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using var bitmap = new SKBitmap(src);
-        if (codec.GetPixels(src, bitmap.GetPixels()) != SKCodecResult.Success) throw new PreviewFailure(415);
+        // SKBitmap.Decode(codec) handles the source's real pixel/palette format itself; a manual
+        // GetPixels(Bgra8888) call can reject a valid file whose native format needs conversion first.
+        using var bitmap = SKBitmap.Decode(codec) ?? throw new PreviewFailure(415);
         ct.ThrowIfCancellationRequested();
-        double ratio = Math.Min((double)width / src.Width, (double)height / src.Height);
-        int w = Math.Clamp((int)Math.Round(src.Width * ratio), 1, width), h = Math.Clamp((int)Math.Round(src.Height * ratio), 1, height);
+        double ratio = Math.Min((double)width / bitmap.Width, (double)height / bitmap.Height);
+        int w = Math.Clamp((int)Math.Round(bitmap.Width * ratio), 1, width), h = Math.Clamp((int)Math.Round(bitmap.Height * ratio), 1, height);
         using var scaled = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
         if (!bitmap.ScalePixels(scaled, new SKSamplingOptions(SKFilterMode.Linear))) throw new PreviewFailure(415);
         using var image = SKImage.FromBitmap(scaled);

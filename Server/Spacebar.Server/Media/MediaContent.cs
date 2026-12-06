@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 using System.Buffers.Binary;
+using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
 
@@ -90,9 +91,76 @@ internal readonly record struct MediaContent(string Mime, int? Width = null, int
         return clean;
     }
 
+    // Upstream safeMediaType: only formats a browser can render without running script are served inline.
+    internal static readonly Regex InlineMedia = new(@"^(image/(png|jpeg|gif|webp|avif|apng|bmp|x-icon|vnd\.microsoft\.icon)|video/[\w.+-]+|audio/[\w.+-]+|application/json|application/pdf|font/[\w.+-]+|text/plain)(;|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    internal static string SafeMime(string? mime) => mime is not null && InlineMedia.IsMatch(mime) ? mime : "application/octet-stream";
+
+    // Upstream CDN_CONTENT_SECURITY_POLICY (responseSafety.ts).
+    internal const string CdnContentSecurityPolicy = "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'; frame-ancestors 'none'";
+
+    // Upstream setCacheControl for CDN reads.
+    internal const string CacheControl = "public, max-age=21600, s-maxage=21600, immutable";
+    internal const string NotFoundCacheControl = "no-store";
+
+    // cdn/util/responseSafety.ts cdnResponseSafety: reject traversal segments before looking anything up.
+    internal static bool HasUnsafePathSegment(string path) => path.Split('?')[0].Split('/').Any(segment => {
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(segment); } catch (UriFormatException) { return true; }
+        return decoded is "." or ".." || decoded.Any(c => c is '/' or '\\' or '\0');
+    });
+
+    internal static IResult NotFound(HttpContext ctx)
+    {
+        ctx.Response.Headers.CacheControl = NotFoundCacheControl;
+        string path = ctx.Request.Path.Value ?? "";
+        return Results.Text(path[..Math.Min(path.Length, 256)] + " not found", statusCode: 404);
+    }
+
+    // Applies ?size= and format conversion (upstream sendImage) then serves the result.
+    internal static async Task<IResult> ServeImage(HttpContext ctx, string key, Stream? file, bool isPrivate = false)
+    {
+        if (file == null) return NotFound(ctx);
+        byte[] bytes;
+        try { bytes = await MediaStore.ReadBounded(file, int.MaxValue, ctx.RequestAborted); }
+        finally { await file.DisposeAsync(); }
+        return await ServeImage(ctx, key, bytes, isPrivate);
+    }
+
+    internal static async Task<IResult> ServeImage(HttpContext ctx, string key, byte[] bytes, bool isPrivate = false)
+    {
+        var variant = CdnImageVariants.Parse(ctx.Request.Path.Value?.Split('/').Last() ?? "", ctx.Request.Query);
+        var image = await CdnImageVariants.Render(key, bytes, variant, ctx.RequestAborted);
+        ctx.Response.Headers.CacheControl = isPrivate ? "private, no-store" : CacheControl;
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        ctx.Response.Headers.ContentSecurityPolicy = CdnContentSecurityPolicy;
+        return Results.Bytes(image.Body, image.Mime);
+    }
+
+    // True when the URL's extension names a renderable image format that the stored bytes are not already in.
+    private static bool FormatDiffers(string filename, Stream file)
+    {
+        if (CdnImageVariants.Parse(filename, new QueryCollection()).Format is not { } format) return false;
+        try
+        {
+            var position = file.Position;
+            var prefix = new byte[(int)Math.Min(65536, file.Length)];
+            file.Position = 0;
+            int read = 0;
+            while (read < prefix.Length) { int n = file.Read(prefix, read, prefix.Length - read); if (n <= 0) break; read += n; }
+            file.Position = position;
+            string stored = Detect(prefix.AsSpan(0, read)).Mime;
+            return CdnImageVariants.Mime(format) != (stored == "image/apng" ? "image/png" : stored);
+        }
+        catch (IOException) { return false; }
+    }
+
     internal static async Task<IResult> Serve(HttpContext ctx, Stream? file, string? download = null, bool isPrivate = false)
     {
         if (file == null) return Results.NotFound();
+        // Upstream sendImage: ?size= or a format other than the stored one renders a variant; every other read
+        // streams the stored bytes unchanged (with range support), exactly as before.
+        if (ctx.Request.Query.ContainsKey("size") || ctx.Request.Query.ContainsKey("animated") || ctx.Request.Query.ContainsKey("quality") || FormatDiffers(ctx.Request.Path.Value?.Split('/').Last() ?? "", file))
+            return await ServeImage(ctx, ctx.Request.Path.Value ?? "", file, isPrivate);
         try
         {
             var prefix = new byte[(int)Math.Min(65536, file.Length)];

@@ -1,4 +1,3 @@
-using System.Data;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -8,12 +7,20 @@ internal static class InstancePolicy
 {
     public static void MapInstancePolicy(this WebApplication app)
     {
-        using var stream = typeof(InstancePolicy).Assembly.GetManifestResourceStream("Spacebar.Server.Protocol.Assets.limits.json")
-            ?? throw new InvalidDataException("Missing instance limits.");
-        var limits = JsonNode.Parse(stream)!.AsObject();
         var config = app.Services.GetRequiredService<InstanceSettings>().PublicSettings;
-        ApplyConfiguredLimits(limits, config.GetSection("Spacebar:Limits"));
-        app.MapGet("/api/policies/instance/limits", () => limits);
+        // GET /api/policies/instance/limits answers from a fresh parse of the embedded template with
+        // the live dbo.config limits rows layered over configuration, so a dashboard write is visible
+        // on the very next response -- no startup snapshot, no restart (Config.get() on every read,
+        // src/api/routes_toplevel/policies/instance/limits.ts).
+        app.MapGet("/api/policies/instance/limits", async (SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+        {
+            var limits = Template();
+            var layered = await LayeredLimitsAsync(database, configuration, ct);
+            ApplyConfiguredLimits(limits, layered.GetSection("Spacebar:Limits"), tolerant: true);
+            return Results.Json(limits);
+        });
+        var limits = Template();
+        ApplyConfiguredLimits(limits, config.GetSection("Spacebar:Limits"), tolerant: false);
         app.MapGet("/api/policies/instance/config", () => new
         {
             limits_user_maxGuilds = limits["user"]!["maxGuilds"], limits_user_maxBio = limits["user"]!["maxBio"],
@@ -31,13 +38,44 @@ internal static class InstancePolicy
         app.MapPost("/api/stop", Stop).AddEndpointFilter(InstanceEndpoints.RequireSession);
     }
 
-    private static void ApplyConfiguredLimits(JsonObject target, IConfigurationSection section)
+    internal static JsonObject Template()
+    {
+        using var stream = typeof(InstancePolicy).Assembly.GetManifestResourceStream("Spacebar.Server.Protocol.Assets.limits.json")
+            ?? throw new InvalidDataException("Missing instance limits.");
+        return JsonNode.Parse(stream)!.AsObject();
+    }
+
+    // The template's values are the defaults; a limits_* row overrides the configuration section it
+    // maps to. Keys with no counterpart in the template are ignored here rather than fatal: the
+    // limits response is a public contract, and a family that is not published yet cannot be served.
+    internal static async Task<IConfigurationRoot> LayeredLimitsAsync(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
+    {
+        var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        await using var db = await database.OpenAsync(ct);
+        await using var command = db.CreateCommand();
+        command.CommandText = "SELECT [key],[value] FROM dbo.config WHERE [key] LIKE N'limits[_]%' AND [value] IS NOT NULL;";
+        await using var rows = await command.ExecuteReaderAsync(ct);
+        while (await rows.ReadAsync(ct))
+        {
+            using var parsed = JsonDocument.Parse(rows.GetString(1));
+            if (parsed.RootElement.ValueKind == JsonValueKind.Null) continue;
+            UpstreamConfiguration.Flatten(values, "Spacebar:" + rows.GetString(0).Replace('_', ':'), parsed.RootElement);
+        }
+        // Later providers win, so the database layer takes precedence over configuration.
+        return new ConfigurationBuilder().AddConfiguration(configuration).AddInMemoryCollection(values).Build();
+    }
+
+    private static void ApplyConfiguredLimits(JsonObject target, IConfigurationSection section, bool tolerant)
     {
         foreach (var child in section.GetChildren())
         {
             var name = target.Select(p => p.Key).FirstOrDefault(k => k.Equals(child.Key, StringComparison.OrdinalIgnoreCase));
-            if (name is null) throw new InvalidOperationException($"Unrecognized limit: {child.Path}");
-            if (target[name] is JsonObject nested) ApplyConfiguredLimits(nested, child);
+            if (name is null)
+            {
+                if (tolerant) continue;
+                throw new InvalidOperationException($"Unrecognized limit: {child.Path}");
+            }
+            if (target[name] is JsonObject nested) ApplyConfiguredLimits(nested, child, tolerant);
             else if (target[name]!.GetValueKind() is JsonValueKind.True or JsonValueKind.False) target[name] = child.Get<bool>();
             else target[name] = child.Get<int>();
         }
@@ -45,11 +83,8 @@ internal static class InstancePolicy
 
     private static async Task<IResult> Stop(HttpContext http, SpacebarDatabase database, IHostApplicationLifetime lifetime, CancellationToken ct)
     {
-        await using var db = await database.OpenAsync(ct);
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT rights FROM dbo.users WHERE id = @id";
-        cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = ClientCompatibility.UserId(http);
-        if ((Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)) & 1) == 0)
+        var rights = await EfProtocolReads.Rights(EfProtocolReads.Context(http), ClientCompatibility.UserId(http), ct);
+        if ((rights & 1) == 0)
             return Results.Json(new { code = 50013, message = "Missing Permissions", request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 403);
         http.Response.OnCompleted(() => { lifetime.StopApplication(); return Task.CompletedTask; });
         return Results.Text("OK");

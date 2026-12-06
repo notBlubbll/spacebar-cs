@@ -63,7 +63,6 @@ internal static class InstanceEndpoints
         foreach (var path in new[] { "/api/beaker", "/api/metrics", "/api/metrics/v2" })
             app.MapPost(path, () => Results.NoContent()).AddEndpointFilter(RequireSession);
         app.MapGet("/api/collectibles-categories", () => Array.Empty<object>()).AddEndpointFilter(RequireSession);
-        app.MapGet("/api/collectibles-shop", () => new { shop_blocks = Array.Empty<object>(), categories = Array.Empty<object>() }).AddEndpointFilter(RequireSession);
     }
 
     internal static async ValueTask<object?> RequireSession(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
@@ -113,19 +112,14 @@ internal static class InstanceEndpoints
     {
         var user = await sessions.FindUserAsync(request.Headers.Authorization.ToString(), ct);
         if (!user.HasValue) return SpacebarHttp.Unauthenticated(request);
-        await using var db = await database.OpenAsync(ct);
-        await using var cmd = db.CreateCommand();
+        var ctx = EfProtocolReads.Context(request.HttpContext);
         if (!settings.PublicSettings.GetValue("Spacebar:Security:StatsWorldReadable", true))
         {
-            cmd.CommandText = "SELECT rights FROM dbo.users WHERE id = @id";
-            cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = user.Value;
-            var rights = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+            var rights = await EfProtocolReads.Rights(ctx, user.Value, ct);
             if ((rights & ((1L << 48) | 1L)) == 0) return Results.Json(new { code = 50013, message = "Missing Permissions" }, statusCode: 403);
         }
-        cmd.CommandText = "SELECT (SELECT COUNT_BIG(*) FROM dbo.users), (SELECT COUNT_BIG(*) FROM dbo.guilds), (SELECT COUNT_BIG(*) FROM dbo.messages), (SELECT COUNT_BIG(*) FROM dbo.members)";
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        await reader.ReadAsync(ct);
-        return Results.Ok(new { counts = new { user = reader.GetInt64(0), guild = reader.GetInt64(1), message = reader.GetInt64(2), members = reader.GetInt64(3) } });
+        var counts = await EfProtocolReads.Counts(ctx, ct);
+        return Results.Ok(new { counts = new { user = counts.Users, guild = counts.Guilds, message = counts.Messages, members = counts.Members } });
     }
 
     private static void MapAsset(WebApplication app, string path, string file, string mime)

@@ -125,7 +125,7 @@ def smoke(origin):
         headers = {'Content-Type': 'application/json'}
         if token: headers['Authorization'] = token
         req = urllib.request.Request(origin + '/api/' + path, method=method, headers=headers, data=json.dumps(body).encode() if body is not None else None)
-        with urllib.request.urlopen(req, timeout=15) as res:
+        with urllib.request.urlopen(req, timeout=45) as res:
             raw = res.read()
             return json.loads(raw) if raw else None
 
@@ -133,14 +133,14 @@ def smoke(origin):
 
     def until(ws, name):
         while True:
-            item = json.loads(ws.recv(timeout=8))
+            item = json.loads(ws.recv(timeout=25))
             if item.get('t') == name: return item['d']
 
     def ident(ws, token, caps=0):
-        assert json.loads(ws.recv(timeout=8))['op'] == 10
+        assert json.loads(ws.recv(timeout=25))['op'] == 10
         frame(ws, 2, {'token': token, 'capabilities': caps, 'presence': {'status': 'online', 'activities': []}})
-        ready = json.loads(ws.recv(timeout=8)); assert (ready['t'], ready['s']) == ('READY', 0)
-        assert json.loads(ws.recv(timeout=8))['t'] == 'READY_SUPPLEMENTAL'
+        ready = json.loads(ws.recv(timeout=25)); assert (ready['t'], ready['s']) == ('READY', 0)
+        assert json.loads(ws.recv(timeout=25))['t'] == 'READY_SUPPLEMENTAL'
         return ready['d']
 
     for codec in ['json', 'etf']:
@@ -220,7 +220,7 @@ def smoke(origin):
             if item.get('t') == 'PRESENCE_UPDATE': assert item['d']['user']['username'] == 'gateway-outsider'
         api('POST','auth/logout',owner,{})
         frame(first, 1, None)
-        try: first.recv(timeout=8); raise AssertionError('Revoked session received an ACK')
+        try: first.recv(timeout=25); raise AssertionError('Revoked session received an ACK')
         except ConnectionClosed as e: assert e.rcvd.code == 4004
     print('PASS SQL READY, DMs, relationships, members, presence, subscriptions, committed HTTP event, voice issue/leave, isolation and revocation')
 

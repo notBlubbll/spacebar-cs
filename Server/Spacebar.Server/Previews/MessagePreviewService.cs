@@ -33,14 +33,6 @@ public sealed class MessagePreviewService : BackgroundService
         if (Policy.Enabled) Http = transport(Policy);
         await base.StartAsync(ct);
     }
-
-    // Test-only seam: lets a database-free test assign an already-built policy/transport directly,
-    // bypassing StartAsync's PreviewPolicy.LoadAsync (which always opens a SQL connection when enabled).
-    internal void AssignForTests(PreviewPolicy policy, PublicPreviewHttp http)
-    {
-        Policy = policy;
-        Http = http;
-    }
     public bool TryQueue(long channelId,long messageId,long actorId) => Policy?.Enabled==true && channelId>0 && messageId>0 && actorId>0 && queue.Writer.TryWrite(new(channelId,messageId,actorId));
     protected override Task ExecuteAsync(CancellationToken stoppingToken) => Http==null ? Task.CompletedTask : Task.WhenAll(Worker(stoppingToken),Worker(stoppingToken));
     private async Task Worker(CancellationToken stopping)
@@ -135,7 +127,9 @@ public sealed class MessagePreviewService : BackgroundService
         var recipients=await new GuildStore(db,null,ct).Rows(snapshot.Guild.HasValue ? "SELECT id FROM dbo.members WHERE guild_id=@g" : "SELECT user_id AS id FROM dbo.recipients WHERE channel_id=@c AND closed=0",("g",snapshot.Guild),("c",w.Channel));
         var update=new JsonObject { ["id"]=AccountSql.Id(w.Message),["channel_id"]=AccountSql.Id(w.Channel),["embeds"]=result };
         if (snapshot.Guild is long guild) update["guild_id"]=AccountSql.Id(guild);
+        // One channel swept for the whole audience: the identical dbo.channels row repeats per member.
+        var memo=new ChannelAccess.LoopCache { Store=new GuildStore(db,null,ct) };
         foreach (var row in recipients)
-            if (await ChannelAccess.HasAsync(db,row.Id(),w.Channel,History,ct)) events.PublishToUser(row.Id(),"MESSAGE_UPDATE",update);
+            if (await ChannelAccess.HasAsync(memo.Store,row.Id(),w.Channel,History,memo)) events.PublishToUser(row.Id(),"MESSAGE_UPDATE",update);
     }
 }

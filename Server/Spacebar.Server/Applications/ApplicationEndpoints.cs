@@ -31,13 +31,14 @@ public static partial class ApplicationEndpoints
         Map("PATCH", App + "/bot", EditBot);
         Map("POST", App + "/bot/reset", ResetBot);
         Map("GET", OAuth + "/applications/@me", GetApp);
-        Map("GET", OAuth + "/userinfo", UserInfo);
+        OAuth2Routes.MapUserInfo(app);
         Map("GET", OAuth + "/authorize", Authorize);
         Map("POST", OAuth + "/authorize", Authorize);
+        OAuth2Routes.Map(app);
         foreach (var path in new[] { Apps + "/detectable", "/api/games/detectable" })
             app.MapGet(path, (Func<HttpContext, Task<IResult>>)Detectable).AddEndpointFilter(InstanceEndpoints.RequireSession);
-        // Pinned upstream has no scoped token, SKU or entitlement entity; these reads return [].
-        foreach (var path in new[] { OAuth + "/tokens", App + "/entitlements", App + "/skus" })
+        // SKU and entitlement entities are not implemented; OAuth authorizations are mapped above.
+        foreach (var path in new[] { App + "/entitlements", App + "/skus" })
             Map("GET", path, _ => Task.FromResult(Results.Json(Array.Empty<object>())));
         const string allowlist = OAuth + "/applications/{appId:long}/allowlist";
         foreach (var (method, path) in new[] { ("GET", allowlist), ("POST", allowlist), ("DELETE", allowlist + "/{target:long}") })
@@ -66,6 +67,7 @@ public static partial class ApplicationEndpoints
         Map("POST", TokenHook, HookMessage);
         Map("POST", TokenHook + "/github", GithubMessage);
         foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId:long}", HookMessage);
+        Map("POST", App + "/reset", ResetClientSecret);
     }
 
     private sealed class Request(HttpContext http, SqlConnection connection, SqlTransaction transaction, long user, SpacebarSnowflake ids)
@@ -165,7 +167,7 @@ public static partial class ApplicationEndpoints
     private static GuildError UnknownApp() => new(404, 10002, "Unknown Application");
     private static GuildError AppDenied() => new(400, 20012, "You are not authorized to perform this action on this application");
     private static GuildError BotAbsent() => new(400, 50010, "OAuth2 application does not have a bot");
-    private static string Snow(long n) => n.ToString(CultureInfo.InvariantCulture);
+    internal static string Snow(long n) => n.ToString(CultureInfo.InvariantCulture);
     private static string RequiredText(JsonElement obj, string field, int min, int max) => obj.TryGetProperty(field, out var value)
         ? GuildInput.String(value, field, min, max) : throw GuildError.Invalid(field);
     private static string Name(JsonElement obj, string field, int max)
@@ -204,11 +206,15 @@ public static partial class ApplicationEndpoints
         app["bot"] = await PublicUser(r, app["bot_user_id"]);
         return app;
     }
-    private static async Task<IResult> GetApp(Request r) => Results.Json(await ProjectApp(r, await AuthorizedApp(r, r.OptionalId("appId") != null)));
+    private static async Task<IResult> GetApp(Request r)
+    {
+        var app = await AuthorizedApp(r, r.OptionalId("appId") != null);
+        return Results.Json(await EfApplicationReads.AttachOwnerBot(r.Http, app, r.Ct));
+    }
     private static async Task<IResult> ListApps(Request r)
     {
         var rows = await r.Db.Rows("SELECT " + AppFields + " FROM dbo.applications WHERE owner_id=@u ORDER BY id", ("u", r.User));
-        foreach (var app in rows) { ParseColumns(app, "type", "redirect_uris", "install_params"); await ProjectApp(r, app); }
+        foreach (var app in rows) { ParseColumns(app, "type", "redirect_uris", "install_params"); await EfApplicationReads.AttachOwnerBot(r.Http, app, r.Ct); }
         return Results.Json(rows);
     }
 
@@ -223,7 +229,7 @@ public static partial class ApplicationEndpoints
         GuildInput.Only(body, "username", "discriminator");
         var name = RequiredText(body, "username", 1, 256);
         var tag = body.TryGetProperty("discriminator", out var d) && d.ValueKind != JsonValueKind.Null ? GuildInput.String(d, "discriminator", 1, 4) : "0";
-        var user = (await r.Db.Rows($"SELECT {PublicUserFields} FROM dbo.users WHERE username=@n AND discriminator=@d AND deleted=0", ("n", name), ("d", tag))).FirstOrDefault() ?? throw new GuildError(404, 10013, "Unknown User");
+        var user = await EfApplicationReads.UserByNameTag(r.Http, name, tag, r.Ct) ?? throw new GuildError(404, 10013, "Unknown User");
         return Results.Json(new { user, state = 1 });
     }
 
@@ -252,7 +258,7 @@ public static partial class ApplicationEndpoints
 
     private static async Task CheckMfa(Request r, JsonElement body)
     {
-        var owner = (await r.Db.Rows("SELECT totp_secret,mfa_enabled,webauthn_enabled FROM dbo.users WHERE id=@u", ("u", r.User))).Single();
+        var owner = await EfApplicationReads.MfaOwnerRow(r.Http, r.User, r.Ct);
         if (owner["totp_secret"] is string {Length: > 0} secret)
         {
             if (body.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String && AccountEndpoints.ValidTotp(secret, code.GetString()!, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) return;
@@ -290,7 +296,7 @@ public static partial class ApplicationEndpoints
                 case "guild_id":
                     if (value.ValueKind == JsonValueKind.Null) { fields[key] = null; break; }
                     long guild = GuildInput.Id(value, key);
-                    if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g AND owner_id=@u", ("g", guild), ("u", r.User)) == null) throw GuildError.Denied();
+                    if (!await EfApplicationReads.OwnsGuild(r.Http, guild, r.User, r.Ct)) throw GuildError.Denied();
                     fields[key] = guild; break;
                 case "icon": case "cover_image": fields[key] = await Image(r, "app-icons", app.Id(), value); break;
                 default: fields[key] = PublicUrl(value, key); break;
@@ -324,7 +330,7 @@ public static partial class ApplicationEndpoints
                 DELETE r FROM dbo.roles r WHERE r.managed=1 AND JSON_VALUE(r.tags,'$.bot_id')=@botText;
                 """, ("bot", app["bot_user_id"]), ("botText", app["bot_user_id"]!.ToString()));
         }
-        await r.Db.Write("DELETE FROM dbo.application_commands WHERE application_id=@id; DELETE FROM dbo.messages WHERE webhook_id IN (SELECT id FROM dbo.webhooks WHERE application_id=@id); UPDATE dbo.messages SET application_id=NULL WHERE application_id=@id; DELETE FROM dbo.applications WHERE id=@id", ("id", app.Id()));
+        await r.Db.Write("DELETE dbo.oauth2_tokens WHERE application_id=@id; DELETE dbo.oauth2_authorization_codes WHERE application_id=@id; DELETE dbo.application_authorizations WHERE application_id=@id; DELETE FROM dbo.application_commands WHERE application_id=@id; DELETE FROM dbo.messages WHERE webhook_id IN (SELECT id FROM dbo.webhooks WHERE application_id=@id); UPDATE dbo.messages SET application_id=NULL WHERE application_id=@id; DELETE FROM dbo.applications WHERE id=@id", ("id", app.Id()));
         if (app["bot_user_id"] != null) await r.Db.Write("DELETE FROM dbo.users WHERE bot=1 AND id=@bot", ("bot", app["bot_user_id"]));
         return Results.Ok();
     }

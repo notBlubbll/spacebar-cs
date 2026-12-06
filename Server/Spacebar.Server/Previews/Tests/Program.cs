@@ -8,7 +8,15 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Spacebar.Server;
 
@@ -19,16 +27,22 @@ void Check(bool condition, string what)
     failures++;
     Console.Error.WriteLine("FAIL: " + what);
 }
+Func<string, Task>? pendingImageProxyCheck = null;
 
-IConfiguration Config(params (string Key, string? Value)[] extra) => new ConfigurationBuilder()
-    .AddInMemoryCollection(new Dictionary<string, string?> {
+IConfiguration Config(params (string Key, string? Value)[] extra)
+{
+    // Build via indexer assignment (last-value-wins), not Concat: MemoryConfigurationProvider's
+    // constructor uses Dictionary.Add internally and throws on a repeated key instead of overriding it.
+    var data = new Dictionary<string, string?> {
         ["Spacebar:Previews:Enabled"] = "true",
         ["Spacebar:Previews:AllowedOrigins:0"] = "https://example.test",
         ["Spacebar:Previews:AllowedOrigins:1"] = "https://cdn.example.test",
         ["Spacebar:Previews:SigningKey"] = "unit-test-signing-key-not-for-production-use!!",
         ["Spacebar:Previews:ProxyBaseUrl"] = "https://cdn.example.test/imageproxy",
-    }.Concat(extra.Select(e => KeyValuePair.Create(e.Key, e.Value))))
-    .Build();
+    };
+    foreach (var (key, value) in extra) data[key] = value;
+    return new ConfigurationBuilder().AddInMemoryCollection(data).Build();
+}
 
 // ---- Section A: pure logic -------------------------------------------------------------------
 {
@@ -92,7 +106,7 @@ IConfiguration Config(params (string Key, string? Value)[] extra) => new Configu
     Check(!policy.ValidSignature(parts[1] + "x", parts[0]), "a tampered path invalidates the signature");
     Check(!policy.ValidSignature(parts[1], "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "a wrong signature is rejected");
 
-    using var dummyHttp = new PublicPreviewHttp(policy, new HttpClientHandler());
+    using var dummyHttp = new PublicPreviewHttp(policy, new FixtureHttpMessageHandler([], new())); // never actually invoked by Extract()
     var generator = new PreviewGenerator(policy, dummyHttp);
     var extracted = generator.Extract("See `https://evil.test/ignored-codespan` and <https://evil.test/ignored-bracket> then " +
         "https://example.test/a, https://example.test/a (duplicate), https://evil.test/blocked, and https://example.test/b.").ToArray();
@@ -112,8 +126,10 @@ IConfiguration Config(params (string Key, string? Value)[] extra) => new Configu
     var rehydrated = cache.Rehydrate(source, rich);
     Check(rehydrated != null, "a well-formed cached card rehydrates");
     Check(rehydrated!["thumbnail"]!["proxy_url"]!.ToString().StartsWith("https://cdn.example.test/imageproxy/", StringComparison.Ordinal), "rehydration recomputes the proxy URL rather than trusting a stored one");
-    Check(rehydrated["video"] == null && rehydrated["type"]!.ToString() == "link", "a video pointed at a disallowed/non-YouTube host is dropped and the type demoted");
+    Check(rehydrated["video"] == null, "a video pointed at a disallowed/non-YouTube host is dropped");
     Check(rehydrated["provider"]!["url"] == null, "a provider URL on a disallowed host is dropped");
+    var videoTyped = new JsonObject { ["url"] = source.AbsoluteUri, ["type"] = "video", ["title"] = "A video", ["video"] = new JsonObject { ["url"] = "https://evil.test/video.mp4", ["width"] = 10, ["height"] = 10 } };
+    Check(cache.Rehydrate(source, videoTyped) is { } demoted && demoted["video"] == null && demoted["type"]!.ToString() == "link", "a card typed 'video' whose video is dropped is demoted to a link card rather than kept with a missing video");
     Check(cache.Rehydrate(source, new JsonObject { ["url"] = "https://evil.test/a", ["type"] = "link" }) is null, "a cached card whose own URL no longer matches an allowed host is dropped");
     Check(cache.Rehydrate(source, new JsonObject { ["url"] = source.AbsoluteUri, ["type"] = "not-a-real-type" }) is null, "a cached card with an unrecognised type is dropped");
     Console.WriteLine("PASS host/IP allowlisting, policy construction, signed proxy URLs and cache rehydration sanitization");
@@ -121,7 +137,13 @@ IConfiguration Config(params (string Key, string? Value)[] extra) => new Configu
 
 // ---- Section B: synthetic HTTP handler (no sockets, no DNS) ----------------------------------
 {
-    var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jKZkAAAAASUVORK5CYII=");
+    // Encoded with this exact SkiaSharp build (rather than a hardcoded 1x1 blob some SkiaSharp
+    // versions decode but fail to re-scale/re-encode as a degenerate single-pixel image).
+    using var seed = new SkiaSharp.SKBitmap(new SkiaSharp.SKImageInfo(4, 4, SkiaSharp.SKColorType.Rgba8888, SkiaSharp.SKAlphaType.Premul));
+    seed.Erase(new SkiaSharp.SKColor(10, 20, 30, 255));
+    using var seedImage = SkiaSharp.SKImage.FromBitmap(seed);
+    using var seedPng = seedImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+    var png = seedPng.ToArray();
     const string html = """
         <html><head>
         <meta property="og:title" content="A title"/>
@@ -146,12 +168,20 @@ IConfiguration Config(params (string Key, string? Value)[] extra) => new Configu
 
     var article = await generator.Generate(new Uri("https://example.test/article"), default);
     Check(article?["title"]?.ToString() == "A title" && article["description"]?.ToString() == "A description", "a real HTML document yields the expected link card");
-    Check(article!["thumbnail"]!["url"]!.ToString() == "https://example.test/thumb.png" && (int)article["thumbnail"]!["width"]! == 1 && (int)article["thumbnail"]!["height"]! == 1,
+    Check(article!["thumbnail"]!["url"]!.ToString() == "https://example.test/thumb.png" && (int)article["thumbnail"]!["width"]! == 4 && (int)article["thumbnail"]!["height"]! == 4,
         "a relative og:image is resolved and its real decoded dimensions are used, not a claimed value");
     Check(article["thumbnail"]!["proxy_url"]!.ToString().StartsWith("https://cdn.example.test/imageproxy/", StringComparison.Ordinal), "the thumbnail is served through the signed proxy, never the origin URL directly");
 
     var direct = await generator.Generate(new Uri("https://example.test/thumb.png"), default);
-    Check(direct?["type"]?.ToString() == "image" && (int)direct["thumbnail"]!["width"]! == 1, "a direct image URL yields an image embed with decoded dimensions");
+    Check(direct?["type"]?.ToString() == "image" && (int)direct["thumbnail"]!["width"]! == 4, "a direct image URL yields an image embed with decoded dimensions");
+
+    try
+    {
+        var scaled = PreviewImage.Scale(new PreviewDocument(new Uri("https://example.test/thumb.png"), "image/png", png), 50, 50, default);
+        Check(scaled.Mime == "image/png" && scaled.Bytes.Length > 0, "PreviewImage.Scale decodes and re-encodes a small PNG to a larger canvas");
+    }
+    catch (PreviewFailure ex) { Check(false, $"PreviewImage.Scale threw PreviewFailure(status={ex.Status})"); }
+    catch (Exception ex) { Check(false, "PreviewImage.Scale threw " + ex); }
 
     var redirected = await generator.Generate(new Uri("https://example.test/redirect"), default);
     Check(redirected?["title"]?.ToString() == "A title", "a same-allowlist redirect is followed");
@@ -169,24 +199,56 @@ IConfiguration Config(params (string Key, string? Value)[] extra) => new Configu
     try { await http.Get(new Uri("https://example.test/missing"), false, default); Check(false, "a 404 origin should surface as a failure"); }
     catch (PreviewFailure e) { Check(e.Status == 404, "origin status codes are preserved for 404"); }
 
-    Check(await generator.Generate(new Uri("https://example.test/missing"), default) is null, "Generate degrades to no embed rather than throwing for a failed fetch");
+    // Generate() is a fetch-and-build-one-card primitive: it propagates PreviewFailure rather than
+    // swallowing it. MessagePreviewService.Process is the layer that catches this per URL and moves on
+    // to the next link instead of failing the whole message (exercised for real in RunDatabaseWorkerTest).
+    try { await generator.Generate(new Uri("https://example.test/missing"), default); Check(false, "Generate should propagate a failed fetch rather than silently returning no embed"); }
+    catch (PreviewFailure e) { Check(e.Status == 404, "Generate preserves the origin failure status for its caller to handle"); }
     Console.WriteLine("PASS HTML/image fetch, relative resolution, redirect allowlisting, and size/type bounds (all via a synthetic handler, no real network)");
+    pendingImageProxyCheck = connectionString => RunImageProxyCheck(fixtureHandler, policy, connectionString);
+}
 
-    // ---- ImageProxy over the synthetic handler --------------------------------------------
-    var config = Config();
+async Task RunImageProxyCheck(FixtureHttpMessageHandler fixtureHandler, PreviewPolicy policy, string connectionString)
+{
+    // The image proxy endpoint needs MessagePreviewService.StartAsync's real PreviewPolicy.LoadAsync,
+    // which (when enabled) always opens a SQL connection — so this runs against the real disposable
+    // database once it is migrated, rather than against a hand-assigned policy/transport.
+    var config = Config(("ConnectionStrings:Spacebar", connectionString));
     using var service = new MessagePreviewService(config, new SpacebarDatabase(config), new SpacebarSnowflake(config), new SpacebarEvents(), NullLogger<MessagePreviewService>.Instance, p => new PublicPreviewHttp(p, fixtureHandler));
-    service.AssignForTests(policy, http);
-    var endpoint = new ImageProxy(service);
-    var signedUrl = policy.ImageUrl(new Uri("https://example.test/thumb.png"), 50, 50);
-    var (ok, okStatus) = await InvokeProxy(endpoint, signedUrl);
-    Check(okStatus == 200 && ok.Length > 0, "the image proxy serves a decoded, re-encoded image for a validly signed request");
-    var tampered = signedUrl[..^1] + (signedUrl[^1] == 'a' ? 'b' : 'a');
-    Check((await InvokeProxy(endpoint, tampered)).Status == 403, "the image proxy rejects a request whose path does not match its signature");
-    var wrongHost = signedUrl.Replace("example.test", "evil.test");
-    // Re-sign against the real (disallowed) host so only the host-allowlist check is exercised, not the signature check.
-    var evilSigned = policy.ImageUrl(new Uri("https://evil.test/thumb.png"), 50, 50).Replace("https://cdn.example.test/imageproxy/", "");
-    Check((await InvokeProxy(endpoint, "https://cdn.example.test/imageproxy/" + evilSigned)).Status == 403, "a validly signed request for a disallowed host is still rejected");
-    Console.WriteLine("PASS image proxy signature and host enforcement");
+    await service.StartAsync(default);
+    try
+    {
+        var endpoint = new ImageProxy(service);
+        var proxyBuilder = WebApplication.CreateBuilder();
+        proxyBuilder.Logging.ClearProviders();
+        proxyBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        proxyBuilder.Services.AddSingleton(endpoint);
+        await using var proxyApp = proxyBuilder.Build();
+        proxyApp.MapGet("/imageproxy/{hash}/{size}/{**origin}", (HttpContext ctx, ImageProxy proxy) => proxy.Handle(ctx));
+        await proxyApp.StartAsync();
+        string loopback = proxyApp.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        using var loopbackClient = new HttpClient();
+
+        async Task<(byte[] Body, int Status)> InvokeProxy(string signedUrl)
+        {
+            using var response = await loopbackClient.GetAsync(loopback + new Uri(signedUrl).PathAndQuery);
+            return (await response.Content.ReadAsByteArrayAsync(), (int)response.StatusCode);
+        }
+
+        var signedUrl = policy.ImageUrl(new Uri("https://example.test/thumb.png"), 50, 50);
+        var (ok, okStatus) = await InvokeProxy(signedUrl);
+        if (okStatus != 200) Console.Error.WriteLine($"DIAGNOSTIC image proxy status={okStatus} body={Encoding.UTF8.GetString(ok)}");
+        Check(okStatus == 200 && ok.Length > 0, "the image proxy serves a decoded, re-encoded image for a validly signed request");
+        var tampered = signedUrl[..^1] + (signedUrl[^1] == 'a' ? 'b' : 'a');
+        Check((await InvokeProxy(tampered)).Status == 403, "the image proxy rejects a request whose path does not match its signature");
+        // Signed for a host never in AllowedOrigins: proves the endpoint independently re-checks the host at
+        // request time rather than trusting that only policy.Target()-validated URLs are ever signed.
+        var evilSigned = policy.ImageUrl(new Uri("https://evil.test/thumb.png"), 50, 50);
+        Check((await InvokeProxy(evilSigned)).Status == 403, "a validly signed request for a disallowed host is still rejected");
+        await proxyApp.StopAsync();
+        Console.WriteLine("PASS image proxy signature and host enforcement (served by a real ASP.NET Core loopback host)");
+    }
+    finally { await service.StopAsync(default); }
 }
 
 // ---- Section C: the real worker loop against a disposable database --------------------------
@@ -215,20 +277,6 @@ static HttpResponseMessage Redirect(string location)
     var response = new HttpResponseMessage(HttpStatusCode.Found);
     response.Headers.Location = new Uri(location);
     return response;
-}
-
-async Task<(byte[] Body, int Status)> InvokeProxy(ImageProxy endpoint, string signedUrl)
-{
-    var http = new DefaultHttpContext();
-    var path = new Uri(signedUrl).PathAndQuery;
-    http.Features.Set<IHttpRequestFeature>(new HttpRequestFeature { RawTarget = path });
-    http.Response.Body = new MemoryStream();
-    var result = await endpoint.Handle(http);
-    await result.ExecuteAsync(http);
-    http.Response.Body.Position = 0;
-    using var buffer = new MemoryStream();
-    await http.Response.Body.CopyToAsync(buffer);
-    return (buffer.ToArray(), http.Response.StatusCode);
 }
 
 async Task RealDatabaseWorkerTest()
@@ -289,6 +337,9 @@ async Task RealDatabaseWorkerTest()
                 try { using var probe = await client.GetAsync("/api/v9/gateway"); break; }
                 catch (HttpRequestException) { if (DateTime.UtcNow > until || host.HasExited) throw new Exception("Host failed to start:\n" + string.Join('\n', log)); await Task.Delay(200); }
             }
+            // The real host's own startup has just applied migrations, so dbo.config now exists
+            // for MessagePreviewService.StartAsync's PreviewPolicy.LoadAsync to query.
+            if (pendingImageProxyCheck != null) await pendingImageProxyCheck(connectionString);
 
             async Task<JsonElement> Call(HttpMethod method, string path, string? token, object? body)
             {

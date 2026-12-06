@@ -112,7 +112,7 @@ internal sealed partial class GatewayState
     {
         if (subject == User) return true;
         if (guild == null) return await store.Scalar($"SELECT 1 FROM ({PresenceAudience}) peers WHERE peers.id=@u", ("u", User), ("subject", subject)) != null;
-        return await CanViewGuild(guild.Value) && await store.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@s", ("g", guild), ("s", subject)) != null;
+        return await CanViewGuild(guild.Value) && await EfGatewayReads.MemberExists(EfGatewayReads.Context(http), ct, guild.Value, subject);
     }
 
     internal async Task<bool> CanViewGuild(long guild) => await ChannelAccess.GuildAsync(store, User, guild) is { } authority && (authority.Bits & GuildPerm.View) != 0;
@@ -189,12 +189,12 @@ internal sealed partial class GatewayState
         if (op == 8 && guildValue.ValueKind == JsonValueKind.Array && guildValue.GetArrayLength() > 0) guildValue = guildValue[0];
         long guild = GatewayInput.Id(guildValue.ToString());
         if (!await CanViewGuild(guild)) return;
-        if (op == 8) { await RequestMembers(guild, data, threshold, send); return; }
+        if (op == 8) { await RequestMembers(guild, data, threshold, send, sub!); return; }
         if (op == 14) { await Lazy(guild, data, send, events, sub); return; }
         if (op == 36) { await send("CHANNEL_STATUSES", new { guild_id = AccountSql.Id(guild), channels = Empty }); return; }
         var fields = GatewayInput.Property(data, "fields");
         if (fields.ValueKind != JsonValueKind.Array) throw GatewayInput.Invalid();
-        var channels = await store.Rows("SELECT id,status FROM dbo.channels c WHERE guild_id=@g AND type=2 AND EXISTS(SELECT 1 FROM dbo.voice_states v WHERE v.channel_id=c.id)", ("g", guild));
+        var channels = await EfGatewayReads.VoiceChannels(EfGatewayReads.Context(http), ct, guild);
         var result = new List<object>();
         foreach (var channel in channels)
         {
@@ -206,30 +206,54 @@ internal sealed partial class GatewayState
         await send("CHANNEL_INFO", new { guild_id = AccountSql.Id(guild), channels = result });
     }
 
-    private async Task RequestMembers(long guild, JsonElement data, int threshold, Func<string, object, Task> send)
+// MANAGE_ROLES | KICK_MEMBERS | BAN_MEMBERS (RequestGuildMembers.ts): the moderation bits whose
+// holder is allowed to make the expensive full-list request at all.
+private const ulong ModeratorBits = GuildPerm.Roles | GuildPerm.Kick | 1UL << 2;
+
+private async Task RequestMembers(long guild, JsonElement data, int threshold, Func<string, object, Task> send, SpacebarEvents.Subscription sub)
+{
+    string? query = GatewayInput.Text(data, "query");
+    var idsValue = GatewayInput.Property(data, "user_ids");
+    long[]? ids = idsValue.ValueKind == JsonValueKind.Undefined ? null : GatewayInput.Ids(idsValue, 100, allowSingle: true);
+    int limit = GatewayInput.Int(data, "limit", 0, 0, int.MaxValue);
+    bool filtered = !string.IsNullOrEmpty(query) || ids?.Length > 0;
+    if (!string.IsNullOrEmpty(query) && (ids != null || limit == 0)) throw GatewayInput.Invalid();
+    string? nonce = GatewayInput.Text(data,"nonce") is { Length: <= 32 } text ? text : null;
+    // RequestGuildMembers.ts:60-79: a full-list request with no limit is the one a non-moderator may
+    // not make - it receives no chunk at all and must lazy-load instead. A moderator gets a 30s
+    // per-socket-per-guild window: the first request is answered normally, and a second full-list
+    // request inside the window is answered with RATE_LIMITED carrying the remaining seconds.
+    if (!filtered && limit == 0)
     {
-        string? query = GatewayInput.Text(data, "query");
-        var idsValue = GatewayInput.Property(data, "user_ids");
-        long[]? ids = idsValue.ValueKind == JsonValueKind.Undefined ? null : GatewayInput.Ids(idsValue, 100, allowSingle: true);
-        int limit = GatewayInput.Int(data, "limit", 0, 0, int.MaxValue);
-        bool filtered = !string.IsNullOrEmpty(query) || ids?.Length > 0;
-        if (!string.IsNullOrEmpty(query) && (ids != null || limit == 0)) throw GatewayInput.Invalid();
-        var membersCount = Convert.ToInt32(await store.Scalar("SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ("g", guild)));
-        var members = await Members(guild, membersCount > 75000 ? [User] : ids, membersCount > 75000 ? null : query, 0,
-            limit == 0 ? (filtered ? 100 : int.MaxValue) : filtered ? Math.Min(100, limit) : limit, large: membersCount <= 75000 && membersCount > threshold && !filtered);
-        var found = members.Select(m => m.Member["id"]!.ToString()).ToHashSet();
-        var missing = (ids ?? []).Select(AccountSql.Id).Where(id => !found.Contains(id)).ToList();
-        var total = Math.Max(1, (members.Count + 999) / 1000);
-        for (int i = 0; i < total; i++)
+        ulong bits = (await ChannelAccess.GuildAsync(store, User, guild))?.Bits ?? 0;
+        if ((bits & ModeratorBits) == 0) return;
+        long now = Environment.TickCount64;
+        long last = sub.MemberListRequests.GetValueOrDefault(guild);
+        if (now - last is > 0 and < 30_000)
         {
-            var chunk = members.Skip(i * 1000).Take(1000).ToList();
-            var payload = new Dictionary<string,object?> { ["guild_id"] = AccountSql.Id(guild), ["members"] = chunk.Select(m => m.Member), ["chunk_index"] = i, ["chunk_count"] = total };
-            if (i == 0) payload["not_found"] = missing;
-            if (GatewayInput.Text(data,"nonce") is { Length: <= 32 } nonce) payload["nonce"] = nonce;
-            if (GatewayInput.Property(data,"presences").ValueKind == JsonValueKind.True) payload["presences"] = chunk.Where(m => m.Recent).Select(m => m.Presence);
-            await send("GUILD_MEMBERS_CHUNK", payload);
+            var meta = new Dictionary<string,object?> { ["guild_id"] = AccountSql.Id(guild) };
+            if (nonce != null) meta["nonce"] = nonce;
+            await send("RATE_LIMITED", new { opcode = 8, retry_after = Math.Max(0.0, (30_000 - (now - last)) / 1000.0), meta });
+            return;
         }
+        sub.MemberListRequests[guild] = now;
     }
+    var membersCount = await EfGatewayReads.MemberCount(EfGatewayReads.Context(http), ct, guild);
+    var members = await Members(guild, membersCount > 75000 ? [User] : ids, membersCount > 75000 ? null : query, 0,
+        limit == 0 ? (filtered ? 100 : int.MaxValue) : filtered ? Math.Min(100, limit) : limit, large: membersCount <= 75000 && membersCount > threshold && !filtered);
+    var found = members.Select(m => m.Member["id"]!.ToString()).ToHashSet();
+    var missing = (ids ?? []).Select(AccountSql.Id).Where(id => !found.Contains(id)).ToList();
+    var total = Math.Max(1, (members.Count + 999) / 1000);
+    for (int i = 0; i < total; i++)
+    {
+        var chunk = members.Skip(i * 1000).Take(1000).ToList();
+        var payload = new Dictionary<string,object?> { ["guild_id"] = AccountSql.Id(guild), ["members"] = chunk.Select(m => m.Member), ["chunk_index"] = i, ["chunk_count"] = total };
+        if (i == 0) payload["not_found"] = missing;
+        if (nonce != null) payload["nonce"] = nonce;
+        if (GatewayInput.Property(data,"presences").ValueKind == JsonValueKind.True) payload["presences"] = chunk.Where(m => m.Recent).Select(m => m.Presence);
+        await send("GUILD_MEMBERS_CHUNK", payload);
+    }
+}
 
     private async Task Lazy(long guild, JsonElement data, Func<string,object,Task> send, SpacebarEvents events, SpacebarEvents.Subscription sub)
     {
@@ -251,7 +275,7 @@ internal sealed partial class GatewayState
         foreach (var channel in channels.EnumerateObject().Take(1)) // upstream uses the first channel only
         {
             long id = GatewayInput.Id(channel.Name);
-            if (await store.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", id), ("g", guild)) == null ||
+            if (!await EfGatewayReads.ChannelInGuild(EfGatewayReads.Context(http), ct, id, guild) ||
                 (await ChannelAccess.BitsAsync(store, User, id) & GuildPerm.View) == 0) return;
             if (channel.Value.ValueKind != JsonValueKind.Array || channel.Value.GetArrayLength() > 32) throw GatewayInput.Invalid();
             var ops = new List<object>(); var groups = new Dictionary<string,int>();
@@ -277,7 +301,7 @@ internal sealed partial class GatewayState
                 SELECT COUNT(*) members,COUNT(online.id) online FROM dbo.members m OUTER APPLY (SELECT TOP(1) s.user_id id FROM dbo.sessions s
                 WHERE s.user_id=m.id AND s.is_admin_session=0 AND s.status IN ('online','dnd','idle')) online WHERE m.guild_id=@g
                 """, ("g", guild))).Single();
-            var overwrites = await store.Scalar("SELECT permission_overwrites FROM dbo.channels WHERE id=@c", ("c", id)) as string;
+            var overwrites = await EfGatewayReads.ChannelOverwrites(EfGatewayReads.Context(http), ct, id) as string;
             await send("GUILD_MEMBER_LIST_UPDATE", new { guild_id = AccountSql.Id(guild), id = ListId(overwrites), member_count = counts["members"], online_count = counts["online"],
                 ops, groups = groups.Select(g => new { id = g.Key, count = g.Value }) });
         }

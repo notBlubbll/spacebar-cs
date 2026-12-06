@@ -13,6 +13,22 @@ using System.Text.Json.Serialization;
 
 namespace Spacebar.Server.Pion;
 
+public enum PionLogLevel { Information, Warning, Error }
+
+/// <summary>
+/// A minimal, dependency-free logging seam so the core adapter (this file and
+/// PionSignalingAdapter.cs) needs no package beyond the BCL — only the host-hosted pieces
+/// (PionRegistration.cs, PionSfuProcess.cs) take a real <c>Microsoft.Extensions.Logging.ILogger</c>
+/// and bridge it in. See Pion/tests/Spacebar.Pion.Verify, which compiles and exercises the
+/// core two files standalone against this same seam.
+/// </summary>
+public delegate void PionLogger(PionLogLevel level, string message, Exception? exception = null);
+
+public static class PionLog
+{
+    public static readonly PionLogger None = (_, _, _) => { };
+}
+
 /// <summary>Where the operator's Pion Go SFU process listens for this native adapter.</summary>
 public enum PionIpcTransport { UnixSocket, WindowsNamedPipe }
 
@@ -52,12 +68,24 @@ public sealed class PionIpcEnvelope
 
 public sealed class PionIpcPayload
 {
-    [JsonPropertyName("type")] public required string Type { get; init; } // join|leave|offer|publish|stop-publish|subscribe|unsubscribe|...
+    [JsonPropertyName("type")] public required string Type { get; init; } // join|leave|offer|publish|stop-publish|subscribe|unsubscribe|native|moderate|keyframe
     [JsonPropertyName("clientId")] public required string ClientId { get; init; }
     [JsonPropertyName("sdp")] public string? Sdp { get; init; }
     [JsonPropertyName("trackType")] public string? TrackType { get; init; } // "audio" | "video"
     [JsonPropertyName("publisherId")] public string? PublisherId { get; init; }
     [JsonPropertyName("ssrc")] public uint? Ssrc { get; init; }
+    // publish(video): the publisher's media and retransmission ssrcs (ipc.go SignalMessage.SSRC/RtxSSRC).
+    [JsonPropertyName("rtxSsrc")] public uint? RtxSsrc { get; init; }
+    // moderate (ipc.go:40-42): server mute / stage suppression / server deafen.
+    [JsonPropertyName("blockAudio")] public bool? BlockAudio { get; init; }
+    [JsonPropertyName("blockVideo")] public bool? BlockVideo { get; init; }
+    [JsonPropertyName("deaf")] public bool? Deaf { get; init; }
+    // native (ipc.go:43-50): UDP voice transport, encryption mode, base64 key and payload types.
+    [JsonPropertyName("mode")] public string? Mode { get; init; }
+    [JsonPropertyName("key")] public string? Key { get; init; }
+    [JsonPropertyName("audioPayloadType")] public int? AudioPayloadType { get; init; }
+    [JsonPropertyName("videoPayloadType")] public int? VideoPayloadType { get; init; }
+    [JsonPropertyName("rtxPayloadType")] public int? RtxPayloadType { get; init; }
 }
 
 /// <summary>Thrown for a Go-side handler error (matches the TS <c>reject(new Error(message.error))</c> path).</summary>
@@ -79,7 +107,7 @@ public sealed class PionIpcClient : IAsyncDisposable
         TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)];
 
     private readonly PionIpcEndpoint endpoint;
-    private readonly ILogger logger;
+    private readonly PionLogger log;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim writeGate = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<PionIpcPayload>> pending = new();
@@ -91,10 +119,10 @@ public sealed class PionIpcClient : IAsyncDisposable
     public event Action<PionIpcState>? StateChanged;
     public PionIpcState State { get; private set; } = PionIpcState.Disconnected;
 
-    public PionIpcClient(PionIpcEndpoint endpoint, ILogger logger)
+    public PionIpcClient(PionIpcEndpoint endpoint, PionLogger? log = null)
     {
         this.endpoint = endpoint;
-        this.logger = logger;
+        this.log = log ?? PionLog.None;
         pump = Task.Run(() => RunAsync(lifetime.Token));
     }
 
@@ -169,7 +197,7 @@ public sealed class PionIpcClient : IAsyncDisposable
                 await ReceiveLoopAsync(connection, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception e) { logger.LogWarning(e, "Pion SFU IPC connection to {Endpoint} failed", endpoint.Path); }
+            catch (Exception e) { log(PionLogLevel.Warning, $"Pion SFU IPC connection to {endpoint.Path} failed", e); }
             finally
             {
                 stream = null;
@@ -217,7 +245,7 @@ public sealed class PionIpcClient : IAsyncDisposable
             await ReadExactAsync(connection, body, ct);
             PionIpcEnvelope? message;
             try { message = JsonSerializer.Deserialize(body, PionIpcJson.Default.PionIpcEnvelope); }
-            catch (JsonException e) { logger.LogWarning(e, "Discarding malformed Pion SFU IPC frame"); continue; }
+            catch (JsonException e) { log(PionLogLevel.Warning, "Discarding malformed Pion SFU IPC frame", e); continue; }
             if (message is null) continue;
             await DispatchAsync(message, ct);
         }

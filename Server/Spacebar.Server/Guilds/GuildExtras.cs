@@ -6,6 +6,7 @@ using System.Resources;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 using static Spacebar.Server.GuildInput;
 
 namespace Spacebar.Server;
@@ -25,19 +26,152 @@ public static partial class GuildEndpoints
         Map(app, "GET", GuildPath + "/widget.json", WidgetJson, anonymous: true, transactionalGet: true);
         Map(app, "GET", GuildPath + "/widget.png", WidgetPng, anonymous: true);
         Map(app, "GET", GuildPath + "/shield.svg", Shield, anonymous: true);
-        Map(app, "GET", GuildPath + "/profile", GuildProfile);
+        Map(app, "GET", GuildPath + "/profile", GuildEndpoints.ReadMiscProfile);
         // These routes deliberately return fixed/unsupported responses in the pinned upstream handlers.
         Map(app, "GET", GuildPath + "/premium/subscriptions", EmptyGuildList);
         Map(app, "GET", "/api/users/@me/guilds/premium/subscription-slots", EmptyGuildList);
         Map(app, "GET", ChannelPath + "/directory-entries", EmptyGuildList);
-        Map(app, "GET", GuildPath + "/integrations", async r => { await r.Authority(r.Guild, GuildPerm.Guild); return Results.Json(Array.Empty<object>()); });
-        Map(app, "GET", GuildPath + "/member-verification", _ => Task.FromResult(new GuildError(404, 10068, "Unknown Guild Member Verification Form").Result));
+        // Integrations list/removal live in Community/GuildIntegrationDirectory.cs (same partial).
+        GuildIntegrationDirectory.MapIntegrations(app);
+        Map(app, "GET", GuildPath + "/member-verification", GetMemberVerification);
+        Map(app, "PATCH", GuildPath + "/member-verification", PatchMemberVerification);
         const string domain = "/api/guilds/automations/email-domain-lookup";
         Map(app, "POST", domain, LookupEmail);
         Map(app, "POST", domain + "/verify-code", LookupEmail);
     }
 
     private static Task<IResult> EmptyGuildList(GuildRequest _) => Task.FromResult(Results.Json(Array.Empty<object>()));
+
+    // Surgical addition (documented in .opencode-findings/onboarding-implementation.md, part of the
+    // guild-onboarding parity slice): GET already existed here, hardcoded to always 404 (no storage
+    // backed it). Database/0011_guild_onboarding.sql adds dbo.guilds.member_verification so GET can
+    // return a real stored form once PATCH has configured one; GET still 404s (code 10068, matching
+    // the pre-existing fixture test) for guilds that never configured a form.
+    // Known simplification vs. upstream: `?with_guild=true` guild-summary enrichment and the
+    // apply-guild/join-request interplay (isApplyGuild/bulkActionJoinRequests) are not implemented
+    // here -- this server has no join-request gating subsystem (a different, separate parity gap).
+    private static async Task<IResult> GetMemberVerification(GuildRequest r)
+    {
+        long gid = r.Guild;
+        // route({}) in upstream: no permission check, so a non-member holding an invite can load the form.
+        if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", gid)) == null) throw GuildError.Guild();
+        var raw = await r.Db.Scalar("SELECT member_verification FROM dbo.guilds WHERE id=@g", ("g", gid)) as string;
+        // discord-oss member-verification.ts: for an apply guild, a non-member loading the form with an
+        // unexpired invite code starts a join request (draft) before the form is even shown.
+        var query = r.Http.Request.Query;
+        string? inviteCode = query.ContainsKey("invite_code") ? query["invite_code"].ToString() : null;
+        if (!string.IsNullOrEmpty(inviteCode) && IsApplyGuild(await r.Db.Scalar("SELECT features FROM dbo.guilds WHERE id=@g", ("g", gid)) as string) &&
+            await r.Db.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User)) == null &&
+            await r.Db.Scalar("SELECT 1 FROM dbo.invites WHERE code=@code AND guild_id=@g AND " + CommunityEndpoints.ActiveInviteSql, ("code", inviteCode), ("g", gid)) != null)
+            await StartJoinRequest(r, gid);
+        if (raw == null) throw new GuildError(404, 10068, "Unknown Guild Member Verification Form");
+        var form = JsonNode.Parse(raw)!.AsObject();
+        if (string.Equals(query["with_guild"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            var summary = (await r.Db.Rows("SELECT id,name,icon,splash,banner,description,verification_level,features,premium_subscription_count,member_count,presence_count FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
+            var guild = new JsonObject();
+            foreach (var (key, column) in new[] { ("id", "id"), ("name", "name"), ("icon", "icon"), ("splash", "splash"), ("banner", "banner"), ("description", "description"), ("verification_level", "verification_level"), ("premium_subscription_count", "premium_subscription_count") })
+                guild[key] = summary[column] == null ? null : JsonValue.Create(summary[column]);
+            guild["features"] = summary["features"] is JsonElement features ? JsonNode.Parse(features.GetRawText()) : null;
+            guild["approximate_member_count"] = summary["member_count"] == null ? null : JsonValue.Create(summary["member_count"]);
+            guild["approximate_presence_count"] = summary["presence_count"] == null ? 0 : JsonValue.Create(summary["presence_count"]);
+            form["guild"] = guild;
+        }
+        return Results.Json(form);
+    }
+
+    private static JsonObject NormalizeFormField(JsonElement f)
+    {
+        if (f.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("form_fields");
+        Only(f, "field_type", "label", "description", "automations", "required", "values", "choices", "placeholder");
+        string fieldType = f.TryGetProperty("field_type", out var ft) ? String(ft, "field_type", 1, 32) : throw GuildError.Invalid("field_type");
+        string label = f.TryGetProperty("label", out var lbl) ? String(lbl, "label", 1, 300) : throw GuildError.Invalid("label");
+        string? description = f.TryGetProperty("description", out var d) && d.ValueKind != JsonValueKind.Null ? String(d, "description", 0, 300) : null;
+        bool required = f.TryGetProperty("required", out var req) && Bool(req, "required");
+        var values = new JsonArray();
+        if (f.TryGetProperty("values", out var v) && v.ValueKind != JsonValueKind.Null)
+        {
+            if (v.ValueKind != JsonValueKind.Array || v.GetArrayLength() > 16) throw GuildError.Invalid("values");
+            foreach (var item in v.EnumerateArray()) values.Add(String(item, "values", 0, 300));
+        }
+        var choices = new JsonArray();
+        if (f.TryGetProperty("choices", out var c) && c.ValueKind != JsonValueKind.Null)
+        {
+            if (c.ValueKind != JsonValueKind.Array || c.GetArrayLength() > 8) throw GuildError.Invalid("choices");
+            foreach (var item in c.EnumerateArray()) choices.Add(String(item, "choices", 0, 150));
+        }
+        string? placeholder = f.TryGetProperty("placeholder", out var ph) && ph.ValueKind != JsonValueKind.Null ? String(ph, "placeholder", 0, 300) : null;
+        JsonNode? automations = f.TryGetProperty("automations", out var auto) && auto.ValueKind == JsonValueKind.Array
+            ? (auto.GetArrayLength() > 10 ? throw GuildError.Invalid("automations") : JsonNode.Parse(auto.GetRawText()))
+            : null;
+        return new JsonObject
+        {
+            ["field_type"] = fieldType, ["label"] = label, ["description"] = description, ["required"] = required,
+            ["values"] = values.Count > 0 ? values : null, ["choices"] = choices.Count > 0 ? choices : null,
+            ["placeholder"] = placeholder, ["automations"] = automations,
+        };
+    }
+
+    private static async Task<IResult> PatchMemberVerification(GuildRequest r)
+    {
+        long gid = r.Guild;
+        await r.Authority(gid, GuildPerm.Guild);
+        var body = await r.Body();
+        Only(body, "enabled", "form_fields", "description", "bulk_action");
+        var raw = await r.Db.Scalar("SELECT member_verification FROM dbo.guilds WHERE id=@g", ("g", gid)) as string;
+        var existing = raw != null ? JsonNode.Parse(raw)!.AsObject() : null;
+
+        var fields = new JsonArray();
+        bool hasFormFields = body.TryGetProperty("form_fields", out var ff);
+        if (hasFormFields)
+        {
+            if (ff.ValueKind != JsonValueKind.Array || ff.GetArrayLength() > 5) throw GuildError.Invalid("form_fields");
+            foreach (var f in ff.EnumerateArray()) fields.Add(NormalizeFormField(f));
+        }
+        else if (existing?["form_fields"] is JsonArray existingFields) fields = existingFields.DeepClone().AsArray();
+
+        string? description = body.TryGetProperty("description", out var d)
+            ? (d.ValueKind == JsonValueKind.Null ? null : String(d, "description", 0, 300))
+            : existing?["description"]?.GetValue<string>();
+
+        var form = new JsonObject { ["version"] = DateTime.UtcNow.ToString("o"), ["form_fields"] = fields, ["description"] = description };
+
+        var featuresJson = (string)(await r.Db.Scalar("SELECT features FROM dbo.guilds WHERE id=@g", ("g", gid)) ?? throw GuildError.Guild());
+        var features = JsonSerializer.Deserialize<HashSet<string>>(featuresJson)!;
+        bool wasApply = IsApplyGuild(features);
+        bool changed = false;
+        if (body.TryGetProperty("enabled", out var en))
+            changed |= Bool(en, "enabled") ? features.Add("MEMBER_VERIFICATION_GATE_ENABLED") : features.Remove("MEMBER_VERIFICATION_GATE_ENABLED");
+        if (hasFormFields)
+        {
+            bool manual = fields.Any(field => (string?)field!["field_type"] != "TERMS");
+            changed |= manual ? features.Add("MEMBER_VERIFICATION_MANUAL_APPROVAL") : features.Remove("MEMBER_VERIFICATION_MANUAL_APPROVAL");
+        }
+
+        await r.Db.Write("UPDATE dbo.guilds SET member_verification=@m, features=@f WHERE id=@g", ("g", gid), ("m", form.ToJsonString()), ("f", JsonSerializer.Serialize(features)));
+
+        if (changed)
+        {
+            var guild = await LoadGuild(r, gid, true);
+            guild.Remove("joined_at");
+            r.Emit(await r.Audience(gid), "GUILD_UPDATE", guild);
+        }
+        // discord-oss member-verification.ts: when this edit takes the guild out of "apply" mode, every
+        // pending (SUBMITTED) join request is actioned in bulk -- REJECTED only if the body explicitly
+        // asks for it, otherwise APPROVED (which seats the applicants). Best-effort per request.
+        if (wasApply && !IsApplyGuild(features))
+        {
+            string action = body.TryGetProperty("bulk_action", out var bulk) && bulk.ValueKind == JsonValueKind.String && bulk.GetString() == "REJECTED" ? "REJECTED" : "APPROVED";
+            var pending = await r.Db.Rows(JoinRequestFields + " WHERE guild_id=@g AND application_status='SUBMITTED'", ("g", gid));
+            foreach (var request in pending)
+            {
+                try { await ApplyJoinRequestAction(r, gid, request, action, null); }
+                catch (GuildError) { /* upstream bulkActionJoinRequests: one bad row doesn't stop the batch */ }
+            }
+        }
+
+        return Results.Json(form);
+    }
 
     private static async Task<IResult> LookupEmail(GuildRequest r)
     {
@@ -65,13 +199,22 @@ public static partial class GuildEndpoints
 
     private static async Task<IResult> GuildProfile(GuildRequest r)
     {
-        var g = (await r.Db.Rows("SELECT id,name,icon,member_count,description,banner,features,premium_subscription_count,premium_tier FROM dbo.guilds WHERE id=@g", ("g", r.Guild))).SingleOrDefault() ?? throw GuildError.Guild();
-        string name = (string)g["name"]!;
-        return Results.Json(new { id = g["id"], name, icon_hash = g["icon"], member_count = g["member_count"], online_count = g["member_count"],
-            description = g["description"] ?? "A Spacebar guild", brand_color_primary = "#FF00FF", banner_hash = (string?)null,
+        var ctx = EfGuildReads.Context(r);
+        var g = await ctx.Guilds
+            .Where(x => x.Id == r.Guild)
+            .Select(x => new { x.Id, x.Name, x.Icon, x.MemberCount, x.Description, x.Banner, x.Features, x.PremiumSubscriptionCount, x.PremiumTier })
+            .FirstOrDefaultAsync(r.Http.RequestAborted) ?? throw GuildError.Guild();
+        var row = EfGuildReads.Row(
+            ("id", (object?)g.Id), ("name", (object?)g.Name), ("icon", (object?)g.Icon),
+            ("member_count", (object?)g.MemberCount), ("description", (object?)g.Description),
+            ("banner", (object?)g.Banner), ("features", (object?)g.Features),
+            ("premium_subscription_count", (object?)g.PremiumSubscriptionCount), ("premium_tier", (object?)g.PremiumTier));
+        string name = (string)row["name"]!;
+        return Results.Json(new { id = row["id"], name, icon_hash = row["icon"], member_count = row["member_count"], online_count = row["member_count"],
+            description = row["description"] ?? "A Spacebar guild", brand_color_primary = "#FF00FF", banner_hash = (string?)null,
             game_application_ids = Array.Empty<string>(), game_activity = new Dictionary<string, object>(), tag = name[..Math.Min(name.Length, 4)].ToUpperInvariant(),
-            badge = 0, badge_color_primary = "#FF00FF", badge_color_secondary = "#00FFFF", badge_hash = "", traits = Array.Empty<object>(), features = g["features"],
-            visibility = 1, custom_banner_hash = g["banner"], premium_subscription_count = g["premium_subscription_count"] ?? 0, premium_tier = g["premium_tier"] ?? 0 });
+            badge = 0, badge_color_primary = "#FF00FF", badge_color_secondary = "#00FFFF", badge_hash = "", traits = Array.Empty<object>(), features = row["features"],
+            visibility = 1, custom_banner_hash = row["banner"], premium_subscription_count = row["premium_subscription_count"] ?? 0, premium_tier = row["premium_tier"] ?? 0 });
     }
 
     private static async Task<IResult> WelcomeScreen(GuildRequest r)
@@ -79,7 +222,10 @@ public static partial class GuildEndpoints
         long gid = r.Guild;
         bool patch = HttpMethods.IsPatch(r.Http.Request.Method);
         await r.Authority(gid, patch ? GuildPerm.Guild : 0);
-        var raw = await r.Db.Scalar("SELECT welcome_screen FROM dbo.guilds WHERE id=@g", ("g", gid)) as string ?? throw GuildError.Guild();
+        var raw = (!patch
+            ? await EfGuildReads.WelcomeScreen(r, gid)
+            : await r.Db.Scalar("SELECT welcome_screen FROM dbo.guilds WHERE id=@g", ("g", gid)) as string)
+            ?? throw GuildError.Guild();
         var screen = JsonNode.Parse(raw)!.AsObject();
         if (!patch) return Results.Json(screen);
         var body = await r.Body();
@@ -124,10 +270,12 @@ public static partial class GuildEndpoints
                 updates["widget_channel_id"] = id;
             }
             await r.Db.Update("guilds", updates, "id=@g", ("g", gid));
-            return Results.Json(body);
+            // Upstream returns the final stored state, not the request body (channel_id coerced to null).
+            // Read back on the request's own connection: the SERIALIZABLE transaction still holds the row.
+            var stored = (await r.Db.Rows("SELECT widget_enabled AS enabled,widget_channel_id AS channel_id FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
+            return Results.Json(stored);
         }
-        var row = (await r.Db.Rows("SELECT widget_enabled AS enabled,widget_channel_id AS channel_id FROM dbo.guilds WHERE id=@g", ("g", gid))).SingleOrDefault() ?? throw GuildError.Guild();
-        return Results.Json(row);
+        return Results.Json(await EfGuildReads.WidgetSettings(r, gid));
     }
 
     private static async Task<GuildRow> PublicWidget(GuildRequest r, bool lockGuild = false)
@@ -138,7 +286,13 @@ public static partial class GuildEndpoints
         return g;
     }
 
-    private const string RecentSession = "EXISTS(SELECT 1 FROM dbo.sessions s WHERE s.user_id=m.id AND s.last_seen>DATEADD(minute,-5,SYSUTCDATETIME()))";
+    // Upstream getUserPresences(): one presence per user, taken from their most visible session. Hidden
+    // (invisible/offline) statuses are never published; only online/idle/dnd/testing count as online.
+    private const string MemberPresence = """
+        OUTER APPLY (SELECT TOP(1) s.status FROM dbo.sessions s WHERE s.user_id=m.id AND s.is_admin_session=0
+            ORDER BY CASE s.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 WHEN 'testing' THEN 3 WHEN 'invisible' THEN 4 WHEN 'offline' THEN 5 ELSE 6 END,
+                s.last_seen DESC) p
+        """;
     private static async Task<IResult> WidgetJson(GuildRequest r)
     {
         long gid = r.Guild;
@@ -181,14 +335,19 @@ public static partial class GuildEndpoints
             }
         }
         widget["channels"] = channels;
-        var online = await r.Db.Rows("SELECT m.id,u.username,u.discriminator,m.avatar AS member_avatar,u.avatar FROM dbo.members m JOIN dbo.users u ON u.id=m.id WHERE m.guild_id=@g AND " + RecentSession + " ORDER BY m.id", ("g", gid));
+        var online = await r.Db.Rows("SELECT m.id,u.username,u.discriminator,m.avatar AS member_avatar,u.avatar,p.status FROM dbo.members m JOIN dbo.users u ON u.id=m.id" + MemberPresence +
+            " WHERE m.guild_id=@g AND p.status IN ('online','idle','dnd','testing') ORDER BY m.id", ("g", gid));
         string cdn = r.Http.RequestServices.GetRequiredService<InstanceSettings>().Cdn;
         foreach (var m in online)
         {
             long uid = m.Id();
-            m["avatar_url"] = m["member_avatar"] is string ma ? $"{cdn}/guilds/{gid}/users/{uid}/avatars/{ma}.png" : m["avatar"] is string avatar ? $"{cdn}/avatars/{uid}/{avatar}.png" : $"{cdn}/embed/avatars/{uid % 6}.png";
-            m.Remove("member_avatar"); m["avatar"] = null; m["status"] = "online";
+            // Upstream avatar index: Number((BigInt(id) >> 22n) % 6n) -- the snowflake timestamp, not the raw id.
+            long index = (uid >> 22) % 6;
+            m["avatar_url"] = m["member_avatar"] is string ma ? $"{cdn}/guilds/{gid}/users/{uid}/avatars/{ma}.png"
+                : m["avatar"] is string avatar ? $"{cdn}/avatars/{uid}/{avatar}.png" : $"{cdn}/embed/avatars/{index}.png";
+            m.Remove("member_avatar"); m["avatar"] = null;
         }
+        if (online.Count > 100) online.RemoveRange(100, online.Count - 100);
         widget["members"] = online;
         widget["member_count"] = await r.Db.Scalar("SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ("g", gid));
         widget["presence_count"] = g.Int("presence_count") is > 0 and var count ? count : online.Count;
@@ -196,15 +355,27 @@ public static partial class GuildEndpoints
         return Results.Json(widget);
     }
 
+    private static async Task<int> OnlineCount(GuildRequest r)
+    {
+        var row = (await r.Db.Rows("SELECT COUNT(online.id) n FROM dbo.members m OUTER APPLY (SELECT TOP(1) s.user_id id FROM dbo.sessions s WHERE s.user_id=m.id AND s.is_admin_session=0 AND s.status IN ('online','idle','dnd','testing')) online WHERE m.guild_id=@g",
+            ("g", r.Guild))).Single();
+        return row.Int("n");
+    }
+
     private static async Task<IResult> Shield(GuildRequest r)
     {
         await PublicWidget(r);
-        var online = Convert.ToInt32(await r.Db.Scalar("SELECT COUNT(*) FROM dbo.members m WHERE m.guild_id=@g AND " + RecentSession, ("g", r.Guild)));
+        int online = await OnlineCount(r);
         // badge-maker 6.0.0 / anafanafo 2.0.0: integer digits are equal-width in 11px Verdana.
         ReadOnlySpan<int> rightWidths = [55, 61, 69, 75, 83, 89, 95, 103, 109, 117];
         string count = online.ToString(CultureInfo.InvariantCulture);
         int right = rightWidths[count.Length - 1], textWidth = right - 10;
-        var svg = GuildAsset("ShieldSvg").Replace("{online}", count, StringComparison.Ordinal)
+        // discord-oss shield.svg.ts: the label is the instance name (instanceName()), message "<n> online".
+        // The badge template reserves a fixed 51px label slot (textLength 510 at scale .1), so a longer
+        // name is ellipsised to fit exactly like upstream's PNG `fit()` helper does for the guild name.
+        string label = FitShieldLabel(r.Http.RequestServices.GetRequiredService<InstanceSettings>().Name);
+        var svg = GuildAsset("ShieldSvg").Replace("Spacebar", label, StringComparison.Ordinal)
+            .Replace("{online}", count, StringComparison.Ordinal)
             .Replace("{width}", Snow(78 + right), StringComparison.Ordinal).Replace("{right}", Snow(right), StringComparison.Ordinal)
             .Replace("{x}", Snow(820 + 5 * textWidth), StringComparison.Ordinal).Replace("{textLength}", Snow(10 * textWidth), StringComparison.Ordinal)
             .Replace("{logo}", GuildAsset("WhiteLogo"), StringComparison.Ordinal);
@@ -214,11 +385,24 @@ public static partial class GuildEndpoints
 
     private static async Task<IResult> WidgetPng(GuildRequest r)
     {
-        await PublicWidget(r);
+        var g = await PublicWidget(r);
         string style = r.Http.Request.Query["style"].ToString();
-        if (style is not ("" or "shield" or "banner1" or "banner2" or "banner3" or "banner4"))
+        if (style.Length == 0) style = "shield";
+        if (style is not ("shield" or "banner1" or "banner2" or "banner3" or "banner4"))
             throw new GuildError(400, 0, "Value must be one of ('shield', 'banner1', 'banner2', 'banner3', 'banner4').");
-        // fb69198a contains no assets/widget/{style}.png; the TS handler returns this error.
-        throw new GuildError(400, 0, "Widget template does not exist.");
+        // discord-oss widget.png.ts renders from the same data the JSON widget uses: guild name and the
+        // real online presence count (Guilds/GuildWidgetRenderer.cs).
+        byte[] png = GuildWidgetRenderer.Render(style, (string)g["name"]!, await OnlineCount(r), r.Http.RequestAborted);
+        r.Http.Response.Headers.CacheControl = "public, max-age=300";
+        return Results.Bytes(png, "image/png");
+    }
+
+    // The shield's label slot is 51px wide in an ~8px sans face (about 6.3px per character); keep the
+    // label XML-safe and ellipsise anything longer so the fixed-width badge never overflows.
+    private static string FitShieldLabel(string name)
+    {
+        const int max = 8;
+        string label = name.Length <= max ? name : name[..(max - 1)] + "…";
+        return System.Security.SecurityElement.Escape(label);
     }
 }

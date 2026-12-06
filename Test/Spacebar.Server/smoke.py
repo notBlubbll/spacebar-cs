@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from chat_contract import capture_chat
+from oauth2_contract import run_oauth2_workflows
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -44,7 +45,11 @@ def server(dll, env, directory, origin):
         process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory,
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 45
+            # EF Core's one-time model build (~85+ mapped entities) is CPU-bound and single-threaded;
+            # observed 16-50s depending on concurrent build/test load on the machine. The host now
+            # forces this during startup (see Program.cs) instead of on whichever request is first,
+            # so readiness genuinely waits on it rather than racing it under a tighter deadline.
+            deadline = time.monotonic() + 120
             while process.poll() is None and time.monotonic() < deadline:
                 try:
                     if http(origin, "/readyz") == (200, b"OK"):
@@ -123,8 +128,10 @@ def authenticated_workflows(origin, datasource):
     assert call("GET", "/api/v9/users/@me/billing/country-code", alice) == {}
     assert call("GET", "/api/v9/users/@me/affinities/guilds", bob) == {"guild_affinities": []}
     report = call("GET", "/api/v9/reporting/menu/message", alice)
+    # A report is now stored (not answered with 418). Message 1 in channel 1 does not exist, so
+    # intake refuses it with the upstream UNKNOWN_MESSAGE error and stores nothing.
     call("POST", "/api/v9/reporting/message", alice, {"name": "message", "version": report["version"], "variant": report["variant"],
-         "language": "en", "breadcrumbs": [report["root_node_id"]], "message_id": "1", "channel_id": "1"}, 418)
+         "language": "en", "breadcrumbs": [report["root_node_id"]], "message_id": "1", "channel_id": "1"}, 404)
     # One vertical slice crosses the real account, permission, SQL and chat modules.
     dm = call("POST", "/api/v9/users/@me/channels", alice, {"recipients": [bid]})["id"]
     messages = f"/api/v9/channels/{dm}/messages"
@@ -181,6 +188,7 @@ def smoke(dll, reference, workflows=False):
                     compare_reference(origin, identity, reference)
                 if workflows:
                     token, message_path = authenticated_workflows(origin, datasource)
+                    run_oauth2_workflows(http, origin, datasource)
                     expected_chat = json.loads((Path(__file__).with_name("fixtures") / "upstream-chat.json").read_bytes())
                     observed_chat = capture_chat(http, origin)
                     assert observed_chat == expected_chat, {k: v for k, v in observed_chat.items() if expected_chat.get(k) != v}

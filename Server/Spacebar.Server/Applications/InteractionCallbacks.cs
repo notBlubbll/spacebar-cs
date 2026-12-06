@@ -39,7 +39,7 @@ public static partial class ApplicationEndpoints
         ulong send = thread ? SendInThreads : Send;
         if ((c.BotBits & send) == 0 || c.Room["thread_metadata"] is JsonElement meta && meta.ValueKind==JsonValueKind.Object &&
             (meta.TryGetProperty("archived",out var a) && a.ValueKind==JsonValueKind.True || meta.TryGetProperty("locked",out var l) && l.ValueKind==JsonValueKind.True)) throw GuildError.Denied();
-        if (await r.Db.Scalar("SELECT 1 FROM dbo.users WHERE id=@bot AND ((rights & 1)=1 OR (rights & 33554432)<>0)",("bot",c.Bot)) == null) throw GuildError.Denied();
+        if (!await EfApplicationReads.BotRightsUsable(r.Http, c.Bot, r.Ct)) throw GuildError.Denied();
         if (data.TryGetProperty("attachments",out var attachments) && (attachments.ValueKind!=JsonValueKind.Array || attachments.GetArrayLength()!=0) || data.TryGetProperty("poll",out var poll) && poll.ValueKind!=JsonValueKind.Null) throw Unsupported("Interaction callback attachments and polls");
         var messageId = edit ? i.Message!.Value : r.Next();
         var flags = data.TryGetProperty("flags",out var f) ? GuildInput.Number(f,"flags",0,int.MaxValue) : edit ? source!.Int("flags") : 0;

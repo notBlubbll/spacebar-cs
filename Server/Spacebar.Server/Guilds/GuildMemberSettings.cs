@@ -2,6 +2,7 @@
 // Spacebar guild API port; upstream copyright (C) 2023 Spacebar and Spacebar Contributors.
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 using static Spacebar.Server.GuildInput;
 
 namespace Spacebar.Server;
@@ -11,7 +12,7 @@ public static partial class GuildEndpoints
     private static async Task<IResult> MemberSettings(GuildRequest r)
     {
         long gid = r.Guild;
-        var raw = await r.Db.Scalar("SELECT settings FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User)) as string ?? throw GuildError.Member();
+        var raw = await EfGuildReads.MemberSettings(r, gid) ?? throw GuildError.Member();
         var settings = JsonNode.Parse(raw)?.AsObject() ?? new JsonObject();
         if (HttpMethods.IsGet(r.Http.Request.Method)) return Results.Json(settings);
         var body = await r.Body();
@@ -54,7 +55,9 @@ public static partial class GuildEndpoints
             }
             settings[p.Name] = JsonNode.Parse(v.GetRawText());
         }
-        await r.Db.Write("UPDATE dbo.members SET settings=@settings WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User), ("settings", settings.ToJsonString()));
+        await using var ctx = GuildEfWrites.Bound(r);
+        await ctx.Members.Where(m => m.GuildId == gid && m.Id == r.User)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(m => m.Settings, settings.ToJsonString()), r.Http.RequestAborted);
         r.Emit([r.User], "USER_GUILD_SETTINGS_UPDATE", settings);
         return Results.Json(settings);
     }

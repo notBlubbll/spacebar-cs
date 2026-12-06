@@ -22,7 +22,7 @@ public static partial class CommunityEndpoints
           (SELECT c.id,c.name,c.is_primary,c.icon,JSON_QUERY(c.localizations) localizations FROM dbo.categories c WHERE c.id=g.primary_category_id
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) primary_category FROM dbo.guilds g
         """;
-    private static void CompleteDiscovery(Dictionary<string,object?> guild)
+    internal static void CompleteDiscovery(Dictionary<string,object?> guild)
     {
         guild["created_at"]=DateTimeOffset.FromUnixTimeMilliseconds((ParseId(guild["id"] as string,"id")>>22)+1420070400000L);
         guild["keywords"]=Array.Empty<string>();
@@ -55,8 +55,14 @@ public static partial class CommunityEndpoints
              ORDER BY g.discovery_weight DESC,g.member_count DESC,g.id OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
             """,("all",showAll),("hide",hideJoined),("category",category),("u",r.User),("offset",offset),("limit",limit));
         foreach (var guild in rows) CompleteDiscovery(guild);
+        // discord-oss handlers/Discovery.ts searchLocalDiscovery: `total` is the COUNT(*) over the same
+        // filter before OFFSET/FETCH, not the size of the returned page.
+        long total = Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.guilds g WHERE g.discovery_excluded=0 AND " + Discoverable + """
+             AND (@category IS NULL OR g.primary_category_id=@category)
+             AND (@hide=0 OR NOT EXISTS(SELECT 1 FROM dbo.members m WHERE m.guild_id=g.id AND m.id=@u))
+            """,("all",showAll),("hide",hideJoined),("category",category),("u",r.User)));
         if (recommendations) return Results.Json(new { recommended_guilds=rows,load_id="server_recs/"+Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)) });
-        return Results.Json(new { total=rows.Count,guilds=rows,offset,limit });
+        return Results.Json(new { total,guilds=rows,offset,limit });
     }
 
     private static async Task<IResult> DiscoveryRequirements(Request r)

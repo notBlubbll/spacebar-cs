@@ -83,7 +83,8 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         }
 
         var readStates = await Rows("SELECT channel_id id,channel_id,last_message_id,last_pin_timestamp,mention_count FROM dbo.read_states WHERE user_id=@u", [], ("u", User));
-        var memberships = await Rows("SELECT guild_id,settings FROM dbo.members WHERE id=@u ORDER BY [index]", ["settings"], ("u", User));
+        // Plain two-column/single-table probe: safe EF twin (dbo.read_states has no entity and stays raw).
+        var memberships = await EfGatewayReads.Memberships(EfGatewayReads.Context(http), ct, User);
         var guildSettings = new List<object>();
         var guilds = new List<object>();
         var mergedMembers = new List<object>();
@@ -98,7 +99,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             var guild = await GuildEndpoints.GatewayGuild(request, gid);
             var channels = await GuildEndpoints.GatewayChannels(request, gid);
             var visible = channels.Select(c => c.Id()).ToHashSet();
-            var voices = (await Rows("SELECT guild_id,channel_id,user_id,session_id,deaf,mute,self_deaf,self_mute,self_stream,self_video,suppress,request_to_speak_timestamp FROM dbo.voice_states WHERE guild_id=@g AND channel_id IS NOT NULL", [], ("g", gid)))
+            var voices = (await EfGatewayReads.VoiceStates(EfGatewayReads.Context(http), ct, gid))
                 .Where(v => visible.Contains(long.Parse(v["channel_id"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture))).ToArray();
             var self = (await SelfMember(gid)).Member;
             mergedMembers.Add(new[] { self });
@@ -152,7 +153,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ["tutorial"] = null, ["session_type"] = "normal", ["notification_settings"] = new { flags = 0 }, ["game_relationships"] = Empty,
             ["auth_session_id_hash"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity.DeviceId)))
         };
-        var app = (await Rows("SELECT id,flags FROM dbo.applications WHERE id=@u", [], ("u", User))).SingleOrDefault();
+        var app = await EfGatewayReads.Application(EfGatewayReads.Context(http), ct, User);
         if (app != null) ready["application"] = app;
         if (await store.Scalar("SELECT user_settings FROM dbo.user_settings_protos WHERE user_id=@u", ("u", User)) is string stored)
         {

@@ -3,6 +3,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Transactions;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data;
 
 namespace Spacebar.Server;
 
@@ -34,8 +36,8 @@ public static partial class ChatEndpoints
                 if (emoji["id"] != null)
                 {
                     long id = Snowflake(emoji["id"]!.ToString(),"emoji.id");
-                    var custom = (await r.Rows("SELECT name,animated,guild_id FROM dbo.emojis WHERE id=@id AND available=1",
-                        row => new {Name=row.GetString(0),Animated=row.GetBoolean(1),Guild=Long(row,2)},("@id",id))).SingleOrDefault() ?? throw Invalid("Unknown poll emoji");
+                    await using var ctx = EfChatReads.Bound(r.Db);
+                    var custom = await EfChatReads.CustomEmoji(ctx,r.Ct,id,availableOnly: true) ?? throw Invalid("Unknown poll emoji");
                     if (custom.Guild != channel.Guild) await r.Require(channel,ExternalEmoji);
                     media["emoji"] = new JsonObject { ["id"]=Id(id),["name"]=custom.Name,["animated"]=custom.Animated };
                 }
@@ -50,11 +52,13 @@ public static partial class ChatEndpoints
     }
 
     private sealed record PollMessage(long Id, long? Author, JsonObject Poll);
-    private static async Task<PollMessage?> ReadPoll(Request r, long channel, long message)
+    private static async Task<PollMessage?> ReadPoll(Request r, SpacebarDbContext ctx, long channel, long message)
     {
-        return (await r.Rows($"SELECT id,author_id,poll FROM dbo.messages m WHERE id=@m AND channel_id=@c AND {VisibleMessage}",row =>
-            new PollMessage(row.GetInt64(0),Long(row,1),Node(row,2)?.AsObject() ?? throw new ChatError(400,520006,"Message does not contain a poll")),
-            ("@m",message),("@c",channel))).SingleOrDefault();
+        var row = await EfChatReads.VisiblePoll(ctx,r.Ct,channel,message);
+        if (row == null) return null;
+        if (row.Value.Poll is null) throw new ChatError(400,520006,"Message does not contain a poll");
+        var poll = JsonNode.Parse(row.Value.Poll)?.AsObject() ?? throw new ChatError(400,520006,"Message does not contain a poll");
+        return new PollMessage(row.Value.Id,row.Value.Author,poll);
     }
     private static bool Due(JsonObject poll) => DateTimeOffset.TryParse(poll["expiry"]?.ToString(),CultureInfo.InvariantCulture,
         DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,out var end) && end <= DateTimeOffset.UtcNow;
@@ -78,9 +82,10 @@ public static partial class ChatEndpoints
     {
         var ch = await r.GetChannel();
         await r.Require(ch,History);
-        var poll = await ReadPoll(r,ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
+        await using var ef = EfChatReads.Bound(r.Db);
+        var poll = await ReadPoll(r,ef,ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
         if (Finalized(poll.Poll) || Due(poll.Poll)) throw new ChatError(400,520001,"Poll expired");
-        if (await r.Scalar("SELECT bot FROM dbo.users WHERE id=@u",("@u",r.User)) is true) throw new ChatError(403,520000,"Poll voting blocked");
+        if (await EfChatReads.UserBot(ef,r.Ct,r.User) is true) throw new ChatError(403,520000,"Poll voting blocked");
         var body = await r.Body();
         if (body["answer_ids"] is not JsonArray selected) throw Invalid("answer_ids must be an array");
         var desired = selected.Select(AnswerId).ToHashSet();
@@ -104,14 +109,17 @@ public static partial class ChatEndpoints
             r.Notify(ch,add ? "MESSAGE_POLL_VOTE_ADD" : "MESSAGE_POLL_VOTE_REMOVE",data);
             changed = true;
         }
-        if (changed) await r.Execute("UPDATE dbo.messages SET poll=@poll WHERE channel_id=@c AND id=@m",("@c",ch.Id),("@m",poll.Id),("@poll",poll.Poll.ToJsonString()));
+        // Single-statement EF UPDATE over the request's own connection (same ambient scope):
+        // SET poll=@poll WHERE channel_id=@c AND id=@m with the same serialized JSON value.
+        if (changed) await ef.Messages.Where(m => m.ChannelId == ch.Id && m.Id == poll.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Poll, poll.Poll.ToJsonString()), r.Ct);
         return Results.Ok(); // TS res.send(): 200, no response document.
     }
     private static async Task<IResult> Voters(Request r)
     {
         var ch = await r.GetChannel();
         await r.Require(ch,History);
-        var poll = await ReadPoll(r,ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
+        var poll = await ReadPoll(r,EfChatReads.Context(r.Services),ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
         if (!int.TryParse(r.Route("answerId"),NumberStyles.None,CultureInfo.InvariantCulture,out int id) || id <= 0) throw Invalid("Invalid poll answer ID");
         if (!ArrayField(poll.Poll,"answers").Any(a => AnswerId(a?["answer_id"]) == id)) throw Invalid("Unknown poll answer");
         var count = Counts(poll.Poll).OfType<JsonObject>().SingleOrDefault(c => AnswerId(c["id"]) == id);
@@ -125,15 +133,16 @@ public static partial class ChatEndpoints
     private static async Task<IResult> EndPoll(Request r)
     {
         var ch = await r.GetChannel();
-        var entry = await ReadPoll(r,ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
+        await using var ef = EfChatReads.Bound(r.Db);
+        var entry = await ReadPoll(r,ef,ch.Id,r.RouteId("pollId")) ?? throw MissingMessage();
         if (entry.Author != r.User) throw Denied();
         if (Finalized(entry.Poll) || Due(entry.Poll)) throw new ChatError(400,520001,"Poll expired");
         entry.Poll["expiry"] = DateTime.UtcNow.ToString("O");
-        var updated = await FinalizePoll(r,ch,entry);
+        var updated = await FinalizePoll(r,ef,ch,entry);
         return Results.Json(await ForViewer(r,updated,r.User));
     }
 
-    private static async Task<JsonObject> FinalizePoll(Request r,Channel ch,PollMessage entry)
+    private static async Task<JsonObject> FinalizePoll(Request r,SpacebarDbContext ef,Channel ch,PollMessage entry)
     {
         // Manual end, the periodic sweep and other host nodes all hold the same channel update lock.
         var counts = Counts(entry.Poll);
@@ -145,7 +154,10 @@ public static partial class ChatEndpoints
             tallies[AnswerId(answer["id"])] = n;
         }
         entry.Poll["results"]!["is_finalized"] = true;
-        await r.Execute("UPDATE dbo.messages SET poll=@poll WHERE id=@m AND channel_id=@c",("@poll",entry.Poll.ToJsonString()),("@m",entry.Id),("@c",ch.Id));
+        // Single-statement EF UPDATE on the caller's Bound connection (same ambient scope):
+        // SET poll=@poll WHERE id=@m AND channel_id=@c with the same serialized JSON value.
+        await ef.Messages.Where(m => m.Id == entry.Id && m.ChannelId == ch.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Poll, entry.Poll.ToJsonString()), r.Ct);
         var updated = await OneMessage(r,ch.Id,entry.Id,false);
         r.Notify(ch,"MESSAGE_UPDATE",updated,true);
         // Old Spacebar timers might already have emitted a result without marking the poll finalized.
@@ -223,8 +235,9 @@ public static partial class ChatEndpoints
                                 {
                                     db.EnlistTransaction(Transaction.Current);
                                     var ch = await r.FindChannel(item.Channel);
-                                    var poll = await ReadPoll(r,item.Channel,item.Id);
-                                    if (ch != null && poll != null && !Finalized(poll.Poll) && Due(poll.Poll)) await FinalizePoll(r,ch,poll);
+                                    await using var ef = EfChatReads.Bound(r.Db);
+                                    var poll = await ReadPoll(r,ef,item.Channel,item.Id);
+                                    if (ch != null && poll != null && !Finalized(poll.Poll) && Due(poll.Poll)) await FinalizePoll(r,ef,ch,poll);
                                     tx.Complete();
                                 }
                                 await r.FlushEvents();

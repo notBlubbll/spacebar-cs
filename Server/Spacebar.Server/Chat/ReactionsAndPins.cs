@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Spacebar.Server.Data;
 
 namespace Spacebar.Server;
 
@@ -6,10 +7,11 @@ public static partial class ChatEndpoints
 {
     // fb69198a src/api/routes/channels/#channel_id/messages/#message_id/reactions.ts.
     // Writers already hold an update lock on the channel; JSON read/modify/write is atomic.
-    private static async Task<JsonArray> Reactions(Request r, Channel ch)
+    private static async Task<JsonArray> Reactions(Request r, Channel ch, SpacebarDbContext ctx)
     {
-        var stored = await r.Scalar($"SELECT m.reactions FROM dbo.messages m WHERE m.channel_id=@c AND m.id=@m AND {VisibleMessage}",
-            ("@c",ch.Id),("@m",r.MessageId)) as string ?? throw MissingMessage();
+        // Same-connection EF probe (Bound() in writers, scoped context in pure GETs): a NULL
+        // reactions column falls back to Unknown Message exactly like the raw probe.
+        var stored = await EfChatReads.ReactionsJson(ctx,r.Ct,ch.Id,r.MessageId) ?? throw MissingMessage();
         return JsonNode.Parse(stored)!.AsArray();
     }
     private static JsonObject Emoji(Request r)
@@ -27,7 +29,7 @@ public static partial class ChatEndpoints
     private static async Task<IResult> ListReactions(Request r)
     {
         var ch = await r.GetChannel();
-        var reaction = FindReaction(await Reactions(r,ch),Emoji(r)) ?? throw UnknownReaction();
+        var reaction = FindReaction(await Reactions(r,ch,EfChatReads.Context(r.Services)),Emoji(r)) ?? throw UnknownReaction();
         var limit = r.Number("limit",25,1,100);
         var after = QueryId(r,"after") ?? 0;
         var users = await r.Rows($"""
@@ -48,7 +50,8 @@ public static partial class ChatEndpoints
             await r.Require(ch,History);
         }
         else if (target != "@me") await r.Require(ch,Manage);
-        var reactions = await Reactions(r,ch);
+        await using var ef = EfChatReads.Bound(r.Db);
+        var reactions = await Reactions(r,ch,ef);
         var data = EventIds(ch,r.MessageId);
         string name;
         if (r.Route("emoji") == null)
@@ -65,8 +68,7 @@ public static partial class ChatEndpoints
                 if (reaction == null) await r.Require(ch,1UL<<6);
                 if (emoji["id"] != null)
                 {
-                    var custom = (await r.Rows("SELECT name,animated,guild_id FROM dbo.emojis WHERE id=@id", row =>
-                        new { Name=row.GetString(0),Animated=row.GetBoolean(1),Guild=Long(row,2) },("@id",Snowflake(emoji["id"]!.ToString(),"emoji id")))).SingleOrDefault() ?? throw UnknownReaction();
+                    var custom = await EfChatReads.CustomEmoji(ef,r.Ct,Snowflake(emoji["id"]!.ToString(),"emoji id"),availableOnly: false) ?? throw UnknownReaction();
                     if (reaction == null && ch.Guild != custom.Guild) await r.Require(ch,ExternalEmoji);
                     emoji["name"] = custom.Name;
                     emoji["animated"] = custom.Animated;
@@ -120,8 +122,7 @@ public static partial class ChatEndpoints
     {
         var ch = await r.GetChannel();
         await r.Require(ch,History);
-        var ids = await r.Rows($"SELECT m.id FROM dbo.messages m WHERE channel_id=@c AND pinned_at IS NOT NULL AND {VisibleMessage} ORDER BY pinned_at DESC,id DESC",
-            row => row.GetInt64(0),("@c",ch.Id));
+        var ids = await EfChatReads.PinnedIds(EfChatReads.Context(r.Services),r.Ct,ch.Id);
         var messages = await ForViewer(r,await LoadMessages(r,ids,[ch.Id]));
         if (r.Http.Request.Path.Value?.Contains("/messages/pins",StringComparison.OrdinalIgnoreCase) == true)
             return Results.Json(new { items=messages.Select(m => new { message=m,pinned_at=m["pinned_at"] }),has_more=false });
@@ -136,7 +137,8 @@ public static partial class ChatEndpoints
         var pin = r.Method == "PUT";
         if (Bool(m,"pinned") == pin) return Results.NoContent();
         var maxPins = r.Policy.Number("limits_channel_maxPins",500);
-        if (pin && Convert.ToInt32(await r.Scalar("SELECT COUNT(*) FROM dbo.messages WHERE channel_id=@c AND pinned_at IS NOT NULL",("@c",ch.Id))) >= maxPins)
+        await using var ef = EfChatReads.Bound(r.Db);
+        if (pin && await EfChatReads.PinCount(ef,r.Ct,ch.Id) >= maxPins)
             throw new ChatError(400,30003,$"Maximum number of pins reached ({maxPins})");
         var now = DateTime.UtcNow;
         await r.Execute("""

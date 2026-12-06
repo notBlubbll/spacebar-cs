@@ -22,7 +22,7 @@ def main(api):
     call("PUT", g + "/members/@me", b, {})
     public = call("GET", g + "/channels", a)[0]["id"]
     private = call("POST", g + "/channels", a, {"name": "private-source", "type": 0,
-                   "permission_overwrites": [{"id": guild, "type": 0, "deny": "1024"}]}, 201)["id"]
+                   "permission_overwrites": [{"id": guild, "type": 0, "allow": "0", "deny": "1024"}]}, 201)["id"]
     pub_messages = "/channels/" + public + "/messages"
     priv_messages = "/channels/" + private + "/messages"
 
@@ -50,7 +50,10 @@ def main(api):
     assert snap["content"] == "original <@" + bid + ">"
     assert "author" not in snap
     assert snap["attachments"][0]["filename"] == "src.txt"
-    assert snap["attachments"][0]["id"] != source["attachments"][0]["id"], "snapshot must not alias the source row"
+    # fb69198a Message.toSnapshot() embeds the attachment's own toJSON(); it is a live reference to
+    # the original row/file, not a copy. The URL must still resolve through the *source* message's path.
+    assert snap["attachments"][0]["id"] == source["attachments"][0]["id"]
+    assert "/attachments/" + public + "/" + source["attachments"][0]["id"] + "/" in snap["attachments"][0]["url"]
     with urlopen(snap["attachments"][0]["url"]) as response:
         assert response.read() == data
     visible_for_b = call("GET", pub_messages + "/" + forwarded["id"], b)
@@ -117,9 +120,12 @@ def main(api):
         "components": [{"type": 13, "file": {"url": "attachment://thumb.png"}, "spoiler": False, "name": "x", "size": 1}],
     }, 400)
 
-    # --- Projection parity: an outsider reading the public channel's message list never sees content
-    # scoped to the private channel, and the embed/component media for a message they CAN see is
-    # rebuilt to the canonical signed URL rather than echoing whatever was stored.
+    # --- Projection parity: a guild member without the private channel's VIEW_CHANNEL overwrite
+    # can list the public channel (attachments rebuilt to the canonical signed URL, never an echo
+    # of whatever was stored) but is outright denied the private channel and its forward source.
+    call("PUT", g + "/members/@me", outsider, {})
+    call("GET", priv_messages, outsider, expect=403)
+    call("GET", priv_messages + "/" + hidden_source["id"], outsider, expect=403)
     listing = call("GET", pub_messages, outsider)
     ids_seen = {m["id"] for m in listing}
     assert hidden_source["id"] not in ids_seen

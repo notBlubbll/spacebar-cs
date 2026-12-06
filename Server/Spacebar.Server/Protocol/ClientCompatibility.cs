@@ -31,8 +31,8 @@ internal static class ClientCompatibility
             if (parts.Length > 1) result["email_domain"] = parts[1];
             return Results.Ok(result);
         });
-        api.MapGet("/safety-hub/@me", AccountStanding);
-        api.MapGet("/safety-hub/suspended/@me", AccountStanding);
+        // Account standing (/safety-hub/@me, /safety-hub/suspended/@me) moved to Protocol/StandingAndAppeals.cs,
+        // which returns the user's real violations and appeals instead of an empty list.
 
         // These particular upstream routes intentionally return fixed fixtures, including the legacy nested plan arrays.
         using var stream = typeof(ClientCompatibility).Assembly.GetManifestResourceStream("Spacebar.Server.Protocol.Assets.store.json")
@@ -47,17 +47,4 @@ internal static class ClientCompatibility
 
     internal static readonly object AuthenticatedUser = new();
     internal static long UserId(HttpContext http) => (long)http.Items[AuthenticatedUser]!;
-
-    private static async Task<IResult> AccountStanding(HttpContext http, SpacebarDatabase database, CancellationToken ct)
-    {
-        await using var db = await database.OpenAsync(ct);
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT username, discriminator FROM dbo.users WHERE id = @id";
-        cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = UserId(http);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) return Results.Unauthorized();
-        return Results.Ok(new { classifications = Array.Empty<object>(), guild_classifications = Array.Empty<object>(), account_standing = new { state = 100 },
-            is_dsa_eligible = true, username = reader.GetString(0), discriminator = Convert.ToString(reader[1], CultureInfo.InvariantCulture),
-            is_appeal_eligible = true, appeal_eligibility = new[] { 1, 2, 3 } });
-    }
 }

@@ -9,9 +9,9 @@ namespace Spacebar.Server;
 
 public static partial class AccountEndpoints
 {
-    private const string PublicColumns = "id,username,discriminator,public_flags,avatar,accent_color,banner,bio,bot,premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,collectibles,primary_guild";
+    private const string PublicColumns = "id,username,discriminator,public_flags,avatar,accent_color,banner,bio,bot,premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,collectibles,primary_guild,pride_badges";
     private const string PrivateColumns = ",flags,mfa_enabled,email,phone,verified,nsfw_allowed,premium,purchased_flags,premium_usage_flags,disabled";
-    private static readonly string[] UserJson = ["theme_colors","badge_ids","avatar_decoration_data","display_name_styles","collectibles","primary_guild"];
+    private static readonly string[] UserJson = ["theme_colors","badge_ids","avatar_decoration_data","display_name_styles","collectibles","primary_guild","pride_badges"];
 
     internal static Task<Dictionary<string,object?>> GatewayUser(SqlConnection db,long id,bool self,SqlTransaction? tx,CancellationToken ct) => ReadUser(db,id,self,tx,ct);
 
@@ -45,13 +45,14 @@ public static partial class AccountEndpoints
     }
     private static async Task<IResult> GetSelf(HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
+        var row = await EfAccountReads.User(http,Me(http).UserId,true,ct) ?? throw new AccountError(Error(404,10013,"Unknown User"));
         await using var db = await database.OpenAsync(ct);
-        return Results.Json(await ReadUser(db,Me(http).UserId,true,null,ct));
+        row["settings"] = await ReadSettings(db,Me(http).UserId,null,ct);
+        return Results.Json(row);
     }
-    private static async Task<IResult> GetPublic(long userId, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> GetPublic(HttpContext http,long userId,CancellationToken ct)
     {
-        await using var db = await database.OpenAsync(ct);
-        return Results.Json(await ReadUser(db,userId,false,null,ct));
+        return Results.Json(await EfAccountReads.User(http,userId,false,ct) ?? throw new AccountError(Error(404,10013,"Unknown User")));
     }
     private static async Task<IResult> GetProfile(string userId,HttpContext http,SpacebarDatabase database,CancellationToken ct)
     {
@@ -156,7 +157,27 @@ public static partial class AccountEndpoints
                     else if (p.Value.ValueKind==JsonValueKind.Array && p.Value.GetArrayLength()==2 && p.Value.EnumerateArray().All(v=>Color(v,out _))) changes[p.Name]=p.Value.GetRawText();
                     else throw Field(p.Name,"BASE_TYPE_INVALID","Expected two RGB colors.");
                     break;
+                case "primary_guild" when profile:
+                    if (p.Value.ValueKind==JsonValueKind.Null) changes[p.Name]=null;
+                    else if (p.Value.ValueKind==JsonValueKind.Object)
+                    {
+                        string? identity=p.Value.TryGetProperty("identity_guild_id",out var g)&&g.ValueKind==JsonValueKind.String?g.GetString():null;
+                        if (identity is { Length:>0 } && !long.TryParse(identity,NumberStyles.None,CultureInfo.InvariantCulture,out _))
+                            throw Field(p.Name,"BASE_TYPE_INVALID","identity_guild_id must be a snowflake string.");
+                        bool? enabled=p.Value.TryGetProperty("identity_enabled",out var e)&&e.ValueKind is JsonValueKind.True or JsonValueKind.False?e.ValueKind==JsonValueKind.True:null;
+                        changes[p.Name]=JsonSerializer.Serialize(new Dictionary<string,object?>(StringComparer.Ordinal)
+                        {
+                            ["identity_enabled"]=enabled,["identity_guild_id"]=identity,
+                            ["tag"]=p.Value.TryGetProperty("tag",out var t)&&t.ValueKind==JsonValueKind.String?t.GetString():null,
+                            ["badge"]=p.Value.TryGetProperty("badge",out var b)&&b.ValueKind==JsonValueKind.String?b.GetString():null,
+                        });
+                    }
+                    else throw Field(p.Name,"BASE_TYPE_INVALID","Expected an object.");
+                    break;
                 case "password" when !profile: supplied=Text(body,p.Name,72,true); break;
+                // Upstream profile PATCH may carry the single-use token mailed to the current address
+                // when changing a verified email; consumed inside this transaction below.
+                case "email_token" when !profile: break;
                 case "new_password" when !profile: newPassword=Text(body,p.Name,72,true); ValidatePassword(newPassword!,policy.Get("register_password_minLength",8),p.Name); break;
                 default: throw Field(p.Name,"BASE_TYPE_INVALID","Unsupported account field.");
             }
@@ -183,6 +204,7 @@ public static partial class AccountEndpoints
         if (styleFields.Count>0) changes["display_name_styles"]=await DisplayStyle(db,tx,me.UserId,styleFields,ct);
         if (changes.ContainsKey("email"))
         {
+            await CheckEmailChangeToken(db,tx,me.UserId,body,(string)changes["email"]!,ct);
             await using var email=AccountSql.Command(db,"SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE email=@email AND id<>@id;",tx,("email",changes["email"]),("id",me.UserId));
             if (await email.ExecuteScalarAsync(ct) is not null) throw Field("email","EMAIL_ALREADY_REGISTERED","Email is already registered.");
             changes["verified"]=policy.Get("defaults_user_verified",true);
@@ -251,8 +273,10 @@ public static partial class AccountEndpoints
     {
         var me=Me(http);
         await using var db=await database.OpenAsync(ct);
+        // Pinned notes.ts: `note: note?.content ?? ""` -- an absent note is an empty note, not a 404.
         await using var cmd=AccountSql.Command(db,"SELECT content FROM dbo.notes WHERE target_id=@target AND owner_id=@me;",null,("target",userId),("me",me.UserId));
-        return await cmd.ExecuteScalarAsync(ct) is string note ? Results.Json(new { note,note_user_id=AccountSql.Id(userId),user_id=AccountSql.Id(me.UserId) }) : Error(404,0,"Unknown note.");
+        string? note=await cmd.ExecuteScalarAsync(ct) as string;
+        return Results.Json(new { note=note ?? "",note_user_id=AccountSql.Id(userId),user_id=AccountSql.Id(me.UserId) });
     }
     private static async Task<IResult> PutNote(long userId,JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSnowflake snowflakes,CancellationToken ct)
     {

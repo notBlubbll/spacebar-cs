@@ -1,6 +1,10 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data;
+using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
@@ -71,16 +75,25 @@ public static partial class ChatEndpoints
         bool notify;
         if (existing != null)
         {
-            notify = await r.Execute("UPDATE dbo.recipients SET closed=0 WHERE channel_id=@c AND user_id=@u AND closed=1",("@c",id),("@u",r.User)) > 0;
+            // Single-statement EF UPDATE over the request's own connection, inside the same
+            // applock-guarded ambient scope: WHERE ... AND closed=1, SET closed=0.
+            await using var efo = EfChatReads.Bound(r.Db);
+            notify = await efo.Recipients
+                .Where(rc => rc.ChannelId == id && rc.UserId == r.User && rc.Closed)
+                .ExecuteUpdateAsync(s => s.SetProperty(rc => rc.Closed, false), r.Ct) > 0;
         }
         else
         {
+            // The channel row keeps the raw SYSUTCDATETIME() server clock (deliberately raw);
+            // recipients INSERT through EF on the same connection with pre-generated snowflake
+            // ids (Recipient.Id is ValueGeneratedNever, so EF emits the explicit id column).
             await r.Execute("""
                 INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES(@c,SYSUTCDATETIME(),@type,@name,@owner,0,0)
                 """,("@c",id),("@type",group ? 3 : 1),("@name",name?.Trim()),("@owner",group ? r.User : (long?)null));
+            await using var efi = EfChatReads.Bound(r.Db);
             foreach (var u in recipients)
-                await r.Execute("INSERT dbo.recipients(id,channel_id,user_id,closed) VALUES(@id,@c,@u,@closed)",
-                    ("@id",r.Next()),("@c",id),("@u",u),("@closed",!group && u != r.User));
+                efi.Recipients.Add(new Recipient { Id = r.Next(), ChannelId = id, UserId = u, Closed = !group && u != r.User });
+            await efi.SaveChangesAsync(r.Ct);
             notify = true;
         }
         var dto = (await Dms(r,id,null)).Single();
@@ -98,18 +111,36 @@ public static partial class ChatEndpoints
         var ch = await r.GetChannel();
         if (!ch.Dm) throw Denied();
         var target = r.RouteId("userId");
-        var recipients = (await r.Rows("SELECT user_id FROM dbo.recipients WHERE channel_id=@c",row => row.GetInt64(0),("@c",ch.Id))).ToHashSet();
+        // Same-connection EF reads (Bound): recipient set and UserFields account row, both before
+        // any write of the request. The account mapping mirrors the raw CONVERT(varchar(20),u.id)
+        // projection exactly (six ordinal keys, id as an invariant string, plain boxed columns).
+        await using var ef = EfChatReads.Bound(r.Db);
+        var recipients = (await ef.Recipients.Where(rc => rc.ChannelId == ch.Id)
+            .Select(rc => rc.UserId).ToListAsync(r.Ct)).ToHashSet();
         if (r.Method == "PUT" && ch.Type == 1)
         {
             recipients.Add(target);
             return Results.Json(await OpenDm(r,recipients,null),statusCode:201);
         }
         if (ch.Type != 3) throw Denied();
-        var who = (await r.Rows($"SELECT {UserFields} FROM dbo.users u WHERE u.id=@id",ReadUser,("@id",target))).SingleOrDefault() ?? throw new ChatError(400,50033,"Invalid recipient");
+        var who = (await ef.Users.Where(u => u.Id == target)
+            .Select(u => new { u.Id, u.Username, u.Discriminator, u.Avatar, u.Bot, u.PublicFlags })
+            .ToListAsync(r.Ct)).Select(u => new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["id"] = Convert.ToString(u.Id, CultureInfo.InvariantCulture),
+                ["username"] = u.Username,
+                ["discriminator"] = u.Discriminator,
+                ["avatar"] = u.Avatar,
+                ["bot"] = u.Bot,
+                ["public_flags"] = u.PublicFlags
+            }).SingleOrDefault() ?? throw new ChatError(400,50033,"Invalid recipient");
         if (r.Method == "PUT")
         {
             if (recipients.Contains(target)) throw new ChatError(400,50033,"User is already a recipient");
-            await r.Execute("INSERT dbo.recipients(id,channel_id,user_id,closed) VALUES(@id,@c,@u,0)",("@id",r.Next()),("@c",ch.Id),("@u",target));
+            // Single-statement EF INSERT on the same Bound connection: Recipient.Id is
+            // ValueGeneratedNever, so EF emits the explicit snowflake id column.
+            ef.Recipients.Add(new Recipient { Id = r.Next(), ChannelId = ch.Id, UserId = target, Closed = false });
+            await ef.SaveChangesAsync(r.Ct);
             r.NotifyUser(target,"CHANNEL_CREATE",WithoutRecipient((await Dms(r,ch.Id,null)).Single(),target),ch);
             r.Notify(ch,"CHANNEL_RECIPIENT_ADD",new { channel_id=Id(ch.Id), user=who });
         }
@@ -118,15 +149,16 @@ public static partial class ChatEndpoints
             if (ch.Owner != r.User && r.User != target) throw Denied();
             if (!recipients.Remove(target)) throw new ChatError(400,50033,"Unknown recipient");
             var before = (await Dms(r,ch.Id,null)).Single();
-            await r.Execute("DELETE dbo.recipients WHERE channel_id=@c AND user_id=@u",("@c",ch.Id),("@u",target));
+            await ef.Recipients.Where(rc => rc.ChannelId == ch.Id && rc.UserId == target).ExecuteDeleteAsync(r.Ct);
             r.NotifyUser(target,"CHANNEL_DELETE",WithoutRecipient(before,target));
-            if (recipients.Count == 0) await r.Execute("DELETE dbo.channels WHERE id=@c",("@c",ch.Id));
+            if (recipients.Count == 0) await ef.Channels.Where(c => c.Id == ch.Id).ExecuteDeleteAsync(r.Ct);
             else
             {
                 if (ch.Owner == target)
                 {
                     // As in Guilds.DeleteChannel, transfer to a remaining recipient rather than an absent system account.
-                    await r.Execute("UPDATE dbo.channels SET owner_id=@u WHERE id=@c",("@u",recipients.Min()),("@c",ch.Id));
+                    await ef.Channels.Where(c => c.Id == ch.Id)
+                        .ExecuteUpdateAsync(s => s.SetProperty(c => c.OwnerId, recipients.Min()), r.Ct);
                     var after = (await Dms(r,ch.Id,null)).Single();
                     foreach (var u in recipients) r.NotifyUser(u,"CHANNEL_UPDATE",WithoutRecipient(after,u),ch);
                 }
@@ -168,7 +200,9 @@ public static partial class ChatEndpoints
         var body = await r.Body();
         if (Integer(body,"version",-1) != 2 || Integer(body,"read_state_type",-1) != 0) throw Unsupported("This read state type/version");
         var ch = await r.GetChannel();
-        await r.Execute("DELETE FROM dbo.read_states WHERE channel_id=@c AND user_id=@u",("@c",ch.Id),("@u",r.User));
+        // Single-statement EF DELETE over the request's own connection (same ambient scope).
+        await using var ef = EfChatReads.Bound(r.Db);
+        await ef.ReadStates.Where(rs => rs.ChannelId == ch.Id && rs.UserId == r.User).ExecuteDeleteAsync(r.Ct);
         return Results.NoContent();
     }
     private static async Task<IResult> BulkAck(Request r)

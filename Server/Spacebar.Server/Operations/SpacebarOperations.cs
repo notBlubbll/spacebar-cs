@@ -11,8 +11,12 @@ public static class SpacebarOperations
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<OperationRoutes>(_ => new OperationRoutes());
         services.TryAddSingleton<OperationMetrics>();
+        // Every process sharing the database shares the stored windows; the secret makes the
+        // anonymous executor ids match across them (ClientAddress.Secret).
+        services.TryAddSingleton<StoredRateWindows>(sp => new(sp.GetRequiredService<SpacebarDatabase>()));
         services.TryAddSingleton<RateWindows>(sp => new(new RatePolicy(
-            sp.GetService<InstanceSettings>()?.PublicSettings ?? sp.GetRequiredService<IConfiguration>()), sp.GetRequiredService<TimeProvider>()));
+            sp.GetService<InstanceSettings>()?.PublicSettings ?? sp.GetRequiredService<IConfiguration>()),
+            sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<StoredRateWindows>()));
         services.TryAddSingleton<IRateIdentityReader, SessionRateIdentityReader>();
         services.TryAddSingleton<OperationsMiddleware>();
         // Framework request-start/finish logs contain the raw URL and query. Routing debug
@@ -48,7 +52,7 @@ internal sealed class SessionRateIdentityReader : IRateIdentityReader
     }
 }
 
-internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetrics metrics, RateWindows windows, IRateIdentityReader identities, TimeProvider clock) : IDisposable
+internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetrics metrics, RateWindows windows, IRateIdentityReader identities, TimeProvider clock, IConfiguration configuration) : IDisposable
 {
     private readonly SemaphoreSlim scrapes = new(1, 1);
 
@@ -71,8 +75,15 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
                 ct.ThrowIfCancellationRequested();
                 if (user?.Exempt != true)
                 {
-                    var (scope, major) = OperationRoutes.Classify(http.Request.Path);
-                    admission = windows.Begin(http.Connection.RemoteIpAddress, user, method, label, scope, major);
+                    var (scope, major) = OperationRoutes.Classify(http.Request.Path, method);
+                    // The client address is the request's own address, never Connection.RemoteIpAddress:
+                    // a forwarded header is honoured only from a trusted proxy or Cloudflare, and IPv6
+                    // clients share one /64 bucket (Operations/ClientAddress.cs).
+                    var address = ClientAddress.Resolve(http, configuration["Spacebar:Security:TrustedProxies"], configuration["Spacebar:Security:ForwardedFor"]);
+                    var secret = ClientAddress.Secret(configuration);
+                    var ipExecutor = ClientAddress.Executor(address, secret);
+                    var executor = user is { } identified ? identified.UserId.ToString(CultureInfo.InvariantCulture) : ipExecutor;
+                    admission = await windows.BeginAsync(executor, ipExecutor, method, label, user?.Bot == true, scope, major, ct);
                     if (ct.CanBeCanceled)
                         cancellation = ct.Register(() => windows.Finish(admission, null));
                     var header = admission.Header;
@@ -80,14 +91,17 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
                     response.Headers["X-RateLimit-Bucket"] = header.Bucket;
                     response.Headers["X-RateLimit-Limit"] = header.Limit.ToString(CultureInfo.InvariantCulture);
                     response.Headers["X-RateLimit-Remaining"] = header.Remaining.ToString(CultureInfo.InvariantCulture);
-                    response.Headers["X-RateLimit-Reset"] = header.ResetMillis.ToString(CultureInfo.InvariantCulture);
-                    response.Headers["X-RateLimit-Reset-After"] = header.AfterSeconds.ToString(CultureInfo.InvariantCulture);
+                    response.Headers["X-RateLimit-Reset"] = header.ResetSeconds.ToString("F3", CultureInfo.InvariantCulture);
+                    response.Headers["X-RateLimit-Reset-After"] = header.AfterSeconds.ToString("F3", CultureInfo.InvariantCulture);
                     if (admission.Rejected)
                     {
+                        long retryAfter = (long)Math.Ceiling(header.AfterSeconds);
                         response.StatusCode = StatusCodes.Status429TooManyRequests;
-                        response.Headers.RetryAfter = header.AfterSeconds.ToString(CultureInfo.InvariantCulture);
+                        response.Headers["X-RateLimit-Remaining"] = "0";
+                        response.Headers["Retry-After"] = retryAfter.ToString(CultureInfo.InvariantCulture);
+                        response.Headers["X-RateLimit-Scope"] = header.Global ? "global" : "user";
                         if (header.Global) response.Headers["X-RateLimit-Global"] = "true";
-                        await response.WriteAsJsonAsync(new { message = "You are being rate limited.", retry_after = header.AfterSeconds, global = header.Global }, ct);
+                        await response.WriteAsJsonAsync(new { message = "You are being rate limited.", retry_after = retryAfter, global = header.Global }, ct);
                         status = response.StatusCode;
                         return;
                     }
@@ -105,7 +119,7 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
         {
             cancellation.Dispose();
             if (ct.IsCancellationRequested) status = null;
-            if (admission is not null) windows.Finish(admission, status);
+            if (admission is not null) await windows.FinishAsync(admission, status, ct);
             metrics.Finish(label, method, status, clock.GetElapsedTime(start));
         }
     }

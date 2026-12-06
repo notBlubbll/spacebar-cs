@@ -10,8 +10,8 @@ public static partial class GuildEndpoints
 {
     private static void MapRoles(WebApplication app)
     {
-        Map(app, "GET", GuildPath + "/roles", async r => { await r.Authority(r.Guild); return Results.Json(await RoleRows(r, r.Guild)); });
-        Map(app, "GET", RolePath, async r => { await r.Authority(r.Guild); return Results.Json(await RoleRow(r, r.Guild, r.Id("roleId"))); });
+        Map(app, "GET", GuildPath + "/roles", async r => { await r.Authority(r.Guild); return Results.Json(await EfGuildReads.RoleRows(EfGuildReads.Context(r), r, r.Guild)); });
+        Map(app, "GET", RolePath, async r => { await r.Authority(r.Guild); return Results.Json(await EfGuildReads.RoleRow(EfGuildReads.Context(r), r, r.Guild, r.Id("roleId"))); });
         Map(app, "POST", GuildPath + "/roles", CreateRole);
         Map(app, "PATCH", GuildPath + "/roles", MoveRoles);
         Map(app, "PATCH", RolePath, EditRole);
@@ -29,6 +29,13 @@ public static partial class GuildEndpoints
     private static void CanManageRole(GuildAuthority auth, GuildRow role, bool allowEveryone = false)
     {
         if ((bool)role["managed"]! || (!allowEveryone && role.Id() == role.Id("guild_id")) || (!auth.Owner && role.Int("position") >= auth.Highest)) throw GuildError.Denied();
+    }
+
+    // Resolves the pending-icon marker left by RoleFields into the stored content hash.
+    private static async Task ResolveRoleIcon(GuildRequest r, long roleId, Dictionary<string, object?> fields, JsonElement body)
+    {
+        if (fields.TryGetValue("icon", out var pending) && pending is string marker && marker == RoleIconPending)
+            fields["icon"] = await AccountEndpoints.SaveGuildImage(r.Http, "role-icons", roleId, body.GetProperty("icon"), r.Http.RequestAborted);
     }
 
     private static async Task<IResult> CreateRole(GuildRequest r)
@@ -49,6 +56,7 @@ public static partial class GuildEndpoints
         if (count >= await Setting(r, "limits_guild_maxRoles", 1000)) throw new GuildError(400, 30005, "Maximum number of guild roles reached");
         var fields = RoleFields(body, auth, null, template);
         if (!fields.ContainsKey("permissions")) fields["permissions"] = (ulong.Parse((string)everyone["permissions"]!, CultureInfo.InvariantCulture) & auth.Bits).ToString(CultureInfo.InvariantCulture);
+        await ResolveRoleIcon(r, id, fields, body);
         int pos = body.TryGetProperty("position", out var position) ? Number(position, "position", 1, 999) : 1;
         pos = Math.Min(pos, count);
         if (!auth.Owner && pos > auth.Highest) throw GuildError.Denied();
@@ -74,6 +82,7 @@ public static partial class GuildEndpoints
                 if (hasEveryone) throw GuildError.Invalid("duplicate role id");
                 hasEveryone = true;
                 var fields = RoleFields(body, auth, await RoleRow(r, gid, gid), true);
+                fields.Remove("icon");
                 fields["name"] = "@everyone";
                 await r.Db.Update("roles", fields, "id=@g AND guild_id=@g", ("g", gid));
                 continue;
@@ -83,6 +92,9 @@ public static partial class GuildEndpoints
             await InsertRole(r, gid, id, body, auth, true);
         }
     }
+
+    // A non-null icon in RoleFields is a pending data-URI upload; the async callers resolve it to a hash.
+    private const string RoleIconPending = "\u0001pending-role-icon";
 
     private static Dictionary<string, object?> RoleFields(JsonElement body, GuildAuthority auth, GuildRow? previous, bool template = false)
     {
@@ -102,7 +114,11 @@ public static partial class GuildEndpoints
                     fields[p.Name] = value.ToString(CultureInfo.InvariantCulture); break;
                 case "mentionable": case "hoist": fields[p.Name] = Bool(p.Value, p.Name); break;
                 case "unicode_emoji": fields[p.Name] = p.Value.ValueKind == JsonValueKind.Null ? null : String(p.Value, p.Name, 0, 32); break;
-                case "icon": fields[p.Name] = p.Value.ValueKind == JsonValueKind.Null ? null : throw GuildError.Invalid("icon upload"); break;
+                case "icon":
+                    // discord-oss roles/#role_id/index.ts: icon ? handleFile(`/role-icons/${role_id}`, icon) : null.
+                    // RoleFields is synchronous; the caller (EditRole/CreateRole) resolves the upload and
+                    // replaces this marker with the stored hash before writing.
+                    fields[p.Name] = p.Value.ValueKind == JsonValueKind.Null ? null : RoleIconPending; break;
                 case "color": case "colors": break;
             }
         }
@@ -132,6 +148,7 @@ public static partial class GuildEndpoints
         CanManageRole(auth, old, true);
         var body = await r.Body();
         var fields = RoleFields(body, auth, old);
+        await ResolveRoleIcon(r, id, fields, body);
         if (id == gid && fields.TryGetValue("name", out var name) && !Equals(name, "@everyone")) throw GuildError.Invalid("name");
         if (body.TryGetProperty("position", out var pos)) await MoveRole(r, gid, old, Number(pos, "position", 0, 999), auth);
         await r.Db.Update("roles", fields, "id=@id AND guild_id=@g", ("g", gid), ("id", id));

@@ -1,3 +1,4 @@
+﻿using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -5,6 +6,9 @@ namespace Spacebar.Server;
 
 public static partial class ChatEndpoints
 {
+    // Automod blocked message error code (Discord API: 200000)
+    private const int AutomodBlockedCode = 200000;
+
     // fb69198a src/api/util/handlers/Message.ts and routes/channels/#channel_id/messages/{index,#message_id/index,bulk-delete}.ts.
     private static void CheckMessageFeatures(JsonObject body, bool edit)
     {
@@ -111,11 +115,10 @@ public static partial class ChatEndpoints
         if (ch.Type is 4 or 13) throw Invalid("Cannot send messages to this channel type");
         var backfill = r.Method == "PUT";
         if (backfill) await r.Right(RightBackdate);
-        if (ch.Type == 1 && await r.Scalar("""
-            SELECT 1 FROM dbo.recipients rc JOIN dbo.relationships rel ON
-                (rel.from_id=rc.user_id AND rel.to_id=@u OR rel.to_id=rc.user_id AND rel.from_id=@u)
-            WHERE rc.channel_id=@c AND rel.type=2
-            """,("@c",ch.Id),("@u",r.User)) != null) throw new ChatError(403,50007,"Cannot send messages to this user");
+        // Same-connection EF probe: inside the write transaction the Bound() context sees the same
+        // connection-local state the raw layer would (blocked relationship type 2, any recipient).
+        if (ch.Type == 1 && await EfChatReads.RecipientBlocked(EfChatReads.Bound(r.Db), r.Ct, ch.Id, r.User))
+            throw new ChatError(403,50007,"Cannot send messages to this user");
         var nonce = body["nonce"] switch
         {
             null => null, JsonValue v when v.TryGetValue<string>(out var text) => text,
@@ -123,8 +126,10 @@ public static partial class ChatEndpoints
         };
         if (!backfill && !string.IsNullOrEmpty(nonce))
         {
-            var found = LongValue(await r.Scalar($"SELECT TOP(1) m.id FROM dbo.messages m WHERE channel_id=@c AND author_id=@u AND nonce=@n AND {VisibleMessage} ORDER BY m.id DESC",
-                ("@c",ch.Id),("@u",r.User),("@n",nonce)));
+            // Same-connection EF probe: inside the write transaction the Bound() context observes
+            // exactly the connection-local state the raw layer would see.
+            await using var ef = EfChatReads.Bound(r.Db);
+            var found = await EfChatReads.NonceMessage(ef,r.Ct,ch.Id,r.User,nonce);
             if (found != null) return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
         }
         CheckMessageFeatures(body,false);
@@ -184,6 +189,34 @@ public static partial class ChatEndpoints
         bool attachments = ArrayField(body,"attachments").Count > 0 || r.Uploads.Count > 0;
         if (attachments) await r.Require(ch,1UL<<15);
         ValidateContent(r,content,embeds.Count != 0 || stickers.Count != 0 || attachments || poll != null || components.Count != 0 || forward);
+
+        // Automod enforcement: evaluate message against guild rules before commit
+        if (ch.Guild != null && !backfill)
+        {
+            var automodResult = await EvaluateAutomod(r, ch, content);
+            if (automodResult != null)
+            {
+                if (automodResult.Blocked)
+                {
+                    // Execute non-blocking actions (alert, timeout) before returning error
+                    if (automodResult.Triggered != null)
+                    {
+                        var events = r.Services.GetRequiredService<SpacebarEvents>();
+                        var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
+                        await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, automodResult.Triggered, r.Ct);
+                    }
+                    throw new ChatError(400, AutomodBlockedCode, automodResult.CustomMessage ?? "Message blocked by AutoMod");
+                }
+                // Non-blocking trigger: execute actions but allow message
+                if (automodResult.Triggered != null)
+                {
+                    var events = r.Services.GetRequiredService<SpacebarEvents>();
+                    var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
+                    await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, automodResult.Triggered, r.Ct);
+                }
+            }
+        }
+
         await r.Execute("""
             INSERT dbo.messages (id,channel_id,guild_id,author_id,member_id,content,[timestamp],tts,mention_everyone,embeds,
                 reactions,nonce,type,flags,message_reference,message_reference_id,message_snapshots,poll,components)
@@ -236,8 +269,13 @@ public static partial class ChatEndpoints
         var parse = allowed == null ? null : ArrayField(allowed,"parse").Select(n => n?.ToString()).ToHashSet();
         if (allowed != null && !parse!.Contains("users")) users.IntersectWith(ArrayField(allowed,"users").Select(n => Snowflake(n?.ToString(),"users")));
         if (allowed != null && !parse!.Contains("roles")) roles.IntersectWith(ArrayField(allowed,"roles").Select(n => Snowflake(n?.ToString(),"roles")));
-        if (parent != null && (allowed == null || Bool(allowed,"replied_user",true)) && LongValue(await r.Scalar("SELECT author_id FROM dbo.messages WHERE id=@m AND channel_id=@c",("@m",parent),("@c",ch.Id))) is long replied && replied != author)
-            users.Add(replied);
+        if (parent != null && (allowed == null || Bool(allowed,"replied_user",true)))
+        {
+            // Same twin probe as GetMessage's author fallback (id AND channel_id).
+            await using var ef = EfChatReads.Bound(r.Db);
+            if (await EfChatReads.MessageAuthor(ef,r.Ct,ch.Id,parent.Value) is long replied && replied != author)
+                users.Add(replied);
+        }
         bool mass = (parse == null || parse.Contains("everyone")) && (plain.Contains("@everyone") || plain.Contains("@here")) &&
             (ch.Dm || await r.Has(ch,MentionEveryone,author));
         bool everyone = mass && plain.Contains("@everyone");
@@ -271,7 +309,8 @@ public static partial class ChatEndpoints
         await r.Right(RightSend);
         var id = r.MessageId;
         var m = await OneMessage(r,ch.Id,id);
-        var author = LongValue(await r.Scalar("SELECT author_id FROM dbo.messages WHERE id=@m",("@m",id)));
+        await using var ef = EfChatReads.Bound(r.Db);
+        var author = await EfChatReads.MessageAuthorById(ef,r.Ct,id);
         bool moderation = author != r.User && !await r.HasRight(RightManage);
         if (author == r.User) await r.Right(RightEdit);
         else
@@ -339,8 +378,8 @@ public static partial class ChatEndpoints
             if (!await r.HasRight(RightManage)) await r.Require(ch,Manage | (1UL<<4));
             var body = await r.Body();
             long before = Snowflake(Text(body,"before"),"before"), after = Snowflake(Text(body,"after"),"after",true);
-            ids = await r.Rows($"SELECT m.id FROM dbo.messages m WHERE channel_id=@c AND id BETWEEN @after AND @before AND (@self=1 OR author_id<>@u) AND {VisibleMessage} ORDER BY m.id",
-                row => row.GetInt64(0),("@c",ch.Id),("@after",after),("@before",before),("@u",r.User),("@self",await r.HasRight(RightDelete)));
+            await using var ef = EfChatReads.Bound(r.Db);
+            ids = await EfChatReads.PurgePage(ef,r.Ct,ch.Id,after,before,r.User,await r.HasRight(RightDelete));
             if (ids.Count == 0) return Results.StatusCode(304);
         }
         else if (bulk)
@@ -377,4 +416,29 @@ public static partial class ChatEndpoints
         r.Notify(ch,bulk ? "MESSAGE_DELETE_BULK" : "MESSAGE_DELETE",data);
         return Results.NoContent();
     }
+
+    /// <summary>
+    /// Evaluates a message against automod rules for the channel's guild.
+    /// Returns null if no rules apply or automod is disabled.
+    /// </summary>
+    private static async Task<AutomodResult?> EvaluateAutomod(Request r, Channel ch, string content)
+    {
+        if (ch.Guild == null || string.IsNullOrWhiteSpace(content)) return null;
+
+        // Get user's roles in this guild
+        var userRoles = await r.Rows(
+            "SELECT role_id FROM dbo.member_roles mr JOIN dbo.members m ON mr.[index]=m.[index] WHERE m.guild_id=@g AND m.id=@u",
+            row => row.GetInt64(0), ("@g", ch.Guild), ("@u", r.User));
+        var roleSet = userRoles.ToHashSet();
+
+        // Count mentions in content (users + roles + @everyone/@here)
+        var plain = Regex.Replace(content, "`[^`]*`", "", RegexOptions.NonBacktracking);
+        var userMentions = Regex.Matches(plain, @"<@!?(\d{1,19})>", RegexOptions.NonBacktracking).Count;
+        var roleMentions = Regex.Matches(plain, @"<@&(\d{1,19})>", RegexOptions.NonBacktracking).Count;
+        int mentionCount = userMentions + roleMentions;
+        if (plain.Contains("@everyone") || plain.Contains("@here")) mentionCount += 1;
+
+        return await AutomodEnforcer.EvaluateAsync(r.Db, ch.Guild.Value, ch.Id, r.User, content, roleSet, mentionCount, r.Ct);
+    }
 }
+

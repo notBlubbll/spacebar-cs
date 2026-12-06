@@ -25,7 +25,7 @@ public static partial class ApplicationEndpoints
     {
         var app = await AuthorizedApp(r);
         long? guild = r.OptionalId("guildId"), command = r.OptionalId("commandId");
-        if (guild != null && (app["bot_user_id"] == null || await r.Db.Scalar("SELECT 1 FROM dbo.members WHERE id=@bot AND guild_id=@g", ("bot", app["bot_user_id"]), ("g", guild)) == null)) throw GuildError.NotMember();
+        if (guild != null && (app["bot_user_id"] == null || !await EfApplicationReads.BotInGuild(r.Http, app.Id("bot_user_id"), guild.Value, r.Ct))) throw GuildError.NotMember();
         var args = new (string, object?)[] { ("a", app.Id()), ("g", guild), ("c", command) };
         var existing = await r.Db.Rows($"SELECT {CommandFields} FROM dbo.application_commands c WHERE {CommandScope} AND (@c IS NULL OR c.id=@c) ORDER BY c.id", args);
         if (command != null && existing.Count == 0) throw new GuildError(404, 10063, "Unknown application command");

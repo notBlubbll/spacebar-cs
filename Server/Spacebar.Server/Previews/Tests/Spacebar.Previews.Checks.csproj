@@ -1,4 +1,10 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
-  <PropertyGroup><TargetFramework>net11.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../../Spacebar.Server.csproj" /></ItemGroup>
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Plain Sdk, not Sdk.Web: this is a console checker, not a web app, and Sdk.Web's
+       StaticWebAssets/Blazor build steps fail spuriously when pulled in through the
+       ProjectReference below. FrameworkReference alone is enough for WebApplication/HttpContext. -->
+  <PropertyGroup><TargetFramework>net11.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../../Spacebar.Server.csproj" />
+  </ItemGroup>
 </Project>

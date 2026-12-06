@@ -27,8 +27,8 @@ public static class PionRegistration
         var endpoint = ParseEndpoint(section);
         var requestTimeout = TimeSpan.FromMilliseconds(section.GetValue<int?>("RequestTimeoutMs") ?? 5000);
 
-        services.AddSingleton(sp => new PionIpcClient(endpoint, sp.GetRequiredService<ILogger<PionIpcClient>>()));
-        services.AddSingleton(sp => new PionSignalingAdapter(sp.GetRequiredService<PionIpcClient>(), ip.ToString(), port, sp.GetRequiredService<ILogger<PionSignalingAdapter>>(), requestTimeout));
+        services.AddSingleton(sp => new PionIpcClient(endpoint, Bridge(sp.GetRequiredService<ILogger<PionIpcClient>>())));
+        services.AddSingleton(sp => new PionSignalingAdapter(sp.GetRequiredService<PionIpcClient>(), ip.ToString(), port, Bridge(sp.GetRequiredService<ILogger<PionSignalingAdapter>>()), requestTimeout));
         services.AddHostedService<PionAdapterLifetime>();
 
         var binaryPath = section["BinaryPath"];
@@ -50,6 +50,15 @@ public static class PionRegistration
         });
         services.AddHostedService(sp => sp.GetRequiredService<PionSfuProcess>());
     }
+
+    /// <summary>Bridges the host's real <see cref="ILogger"/> into the dependency-free
+    /// <see cref="PionLogger"/> seam the core adapter files use (see PionIpcClient.cs).</summary>
+    private static PionLogger Bridge(ILogger logger) => (level, message, exception) => logger.Log(level switch
+    {
+        PionLogLevel.Warning => LogLevel.Warning,
+        PionLogLevel.Error => LogLevel.Error,
+        _ => LogLevel.Information,
+    }, exception, "{Message}", message);
 
     private static PionIpcEndpoint ParseEndpoint(IConfigurationSection section)
     {

@@ -66,8 +66,7 @@ internal static class AttachmentIndex
             after = a;
         }
         await using var db = await database.OpenAsync(ct);
-        await using var exists = MediaAttachments.Command(db,"SELECT 1 FROM dbo.channels WHERE id=@ch",null,("ch",channel));
-        if (await exists.ExecuteScalarAsync(ct) == null) return Results.NotFound();
+        if (!await EfMediaReads.ChannelExists(EfMediaReads.Context(ctx), ct, channel)) return Results.NotFound();
         if (!await ChannelAccess.HasAsync(db,user.Value,channel,1UL<<10,ct)) return Results.StatusCode(403);
         if (!await ChannelAccess.HasAsync(db,user.Value,channel,1UL<<16,ct)) return Results.Ok(new {items=Array.Empty<object>(),total=0});
         var policy = await CdnPolicy.Load(ctx,forSigning:true);

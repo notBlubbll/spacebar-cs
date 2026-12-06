@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -81,7 +82,16 @@ public static partial class CommunityEndpoints
     private static async Task ValidateGuildRefs(Request r,string[] ids,string table)
     {
         if (ids.Length==0) return;
-        var count = (int)(await r.Scalar($"SELECT COUNT(*) FROM dbo.[{table}] WHERE guild_id=@g AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids))",("g",r.Guild),("ids",JsonSerializer.Serialize(ids))))!;
+        // EF twin of the dynamic-table count probe; the two possible tables (roles/channels)
+        // both have DbSets. TRY_CONVERT skips unparsable strings; the parse-as-zero misses identically.
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        var idsParsed = ids.Select(v => long.TryParse(v, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 0).ToArray();
+        var count = table switch
+        {
+            "roles" => await ctx.Roles.CountAsync(x => x.GuildId == r.Guild && idsParsed.Contains(x.Id), r.Ct),
+            "channels" => await ctx.Channels.CountAsync(x => x.GuildId == r.Guild && idsParsed.Contains(x.Id), r.Ct),
+            _ => (int)(await r.Scalar($"SELECT COUNT(*) FROM dbo.[{table}] WHERE guild_id=@g AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids))",("g",r.Guild),("ids",JsonSerializer.Serialize(ids))))!,
+        };
         if (count!=ids.Length) throw Invalid("Unknown " + table + " in this guild");
     }
     private static string? ValidateTrigger(JsonElement rule,int trigger)

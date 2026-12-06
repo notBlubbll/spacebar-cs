@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
 
-internal enum RateScope { Ip, Global, Error, Guild, Webhook, Channel, Login, Register, Capacity }
+internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, Capacity }
 
 internal sealed partial class OperationRoutes
 {
@@ -35,20 +35,54 @@ internal sealed partial class OperationRoutes
     internal string Label(HttpContext http) => http.GetEndpoint() is RouteEndpoint route
         ? labels.GetValue(route, r => paths.GetValueOrDefault(Shape(r.RoutePattern.RawText ?? "<unknown>"), "other")) : "unmatched";
 
-    internal static (RateScope? Scope, long Major) Classify(PathString path)
+    // The route categories mirror the fork's RouteRateLimit configuration (subconfigurations/limits/
+    // ratelimits/Route.ts): one bucket per mounted resource family, keyed by the parent id where the
+    // mount carries one. Every category named here exists in Protocol/Assets/limits.json. Upstream
+    // mounts its guild/webhook/channel limiters under "/:id", so the plain collection paths have no
+    // route limiter of their own -- except the guild creation POST, which is its own bucket.
+    internal static (RateScope? Scope, long Major) Classify(PathString path, string method)
     {
         if (path.StartsWithSegments("/api/auth/login")) return (RateScope.Login, 0);
         if (path.StartsWithSegments("/api/auth/register")) return (RateScope.Register, 0);
+        if (path.StartsWithSegments("/api/users/@me/phone")) return (RateScope.Phone, 0);
+        if (path.StartsWithSegments("/api/phone-verifications")) return (RateScope.Phone, 0);
+        if (path.StartsWithSegments("/api/users/@me/connections")) return (RateScope.DomainConnection, 0);
+        if (path.StartsWithSegments("/api/invites")) return (RateScope.Invite, 0);
+        if (path.StartsWithSegments("/api/applications")) return (RateScope.Application, 0);
+        if (path.StartsWithSegments("/api/interactions")) return (RateScope.Interaction, 0);
+        if (path.StartsWithSegments("/api/oauth2")) return (RateScope.Oauth2, 0);
+        if (path.StartsWithSegments("/api/reporting")) return (RateScope.Report, 0);
+        if (path.StartsWithSegments("/api/read-states")) return (RateScope.ReadState, 0);
+        if (path.StartsWithSegments("/api/streams")) return (RateScope.Stream, 0);
+        if (path.StartsWithSegments("/api/connections")) return (RateScope.Connection, 0);
+        if (path.StartsWithSegments("/api/attachments")) return (RateScope.Attachment, 0);
+        if (path.StartsWithSegments("/api/instance-invites")) return (RateScope.InstanceInvite, 0);
+        if (path.StartsWithSegments("/api/users", out var users))
+        {
+            // A profile read is its own, stricter bucket; every other user path shares the general
+            // user bucket. Both are keyed by the path label, not the target account.
+            var after = users.Value.AsSpan().TrimStart('/');
+            int split = after.IndexOf('/');
+            return (split >= 0 && after[(split + 1)..].StartsWith("profile") ? RateScope.UserProfile : RateScope.User, 0);
+        }
         RateScope scope;
-        if (path.StartsWithSegments("/api/channels", out var rest)) scope = RateScope.Channel;
-        else if (path.StartsWithSegments("/api/guilds", out rest)) scope = RateScope.Guild;
+        if (path.StartsWithSegments("/api/guilds", out var rest))
+        {
+            var segment = rest.Value.AsSpan().TrimStart('/');
+            int first = segment.IndexOf('/');
+            var head = first >= 0 ? segment[..first] : segment;
+            if (head is "emojis" or "stickers" or "soundboard-sounds") return (RateScope.Expression, 0);
+            if (segment.IsEmpty) return (method is "POST" ? RateScope.GuildCreate : null, 0); // no id: the collection
+            scope = RateScope.Guild;
+        }
+        else if (path.StartsWithSegments("/api/channels", out rest)) scope = RateScope.Channel;
         else if (path.StartsWithSegments("/api/webhooks", out rest)) scope = RateScope.Webhook;
         else return (null, 0);
-        var segment = rest.Value.AsSpan().TrimStart('/');
-        if (segment.IsEmpty) return (null, 0); // the collection isn't mounted under /:id
-        int end = segment.IndexOf('/');
-        if (end >= 0) segment = segment[..end];
-        return (scope, long.TryParse(segment, NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0 ? id : 0);
+        var segment2 = rest.Value.AsSpan().TrimStart('/');
+        if (segment2.IsEmpty) return (null, 0); // the collection isn't mounted under /:id
+        int end = segment2.IndexOf('/');
+        if (end >= 0) segment2 = segment2[..end];
+        return (scope, long.TryParse(segment2, NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0 ? id : 0);
     }
 
     internal static string Method(string value) => value switch
