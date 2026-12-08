@@ -24,7 +24,7 @@ public static partial class GuildEndpoints
     public static void MapGuildClientRemainder(this WebApplication app)
     {
         Map(app, "GET", "/api/discoverable-guilds/search", SearchDiscoverable);
-        Map(app, "GET", "/api/emojis/{emojiId:long}/guild", EmojiGuild);
+        Map(app, "GET", "/api/emojis/{emojiId:long}/guild", EmojiGuild, anonymous: true);
         Map(app, "GET", GuildPath + "/top-emojis", TopEmojis);
         Map(app, "GET", GuildPath + "/top-read-channels", TopReadChannels);
         Map(app, "GET", GuildPath + "/top-soundboard-sounds", TopSoundboardSounds);
@@ -71,10 +71,10 @@ public static partial class GuildEndpoints
         var rows = await r.Db.Rows(DiscoverableSearch + " " + $"""
             WHERE g.discovery_excluded=0 AND (@all=1 OR EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE'))
               AND (@hide=0 OR NOT EXISTS(SELECT 1 FROM dbo.members m WHERE m.guild_id=g.id AND m.id=@u))
-              AND (@needle=N'' OR g.name LIKE @needle+N'%' OR g.description LIKE N'%'+@needle+N'%')
+              AND (@needle=N'' OR g.name COLLATE Latin1_General_100_CI_AS LIKE @needle+N'%' OR g.description COLLATE Latin1_General_100_CI_AS LIKE N'%'+@needle+N'%')
               AND (@categories=0 OR g.primary_category_id IN (SELECT value FROM OPENJSON(@ids)) OR g.id IN
                 (SELECT TRY_CONVERT(bigint,j.value) FROM dbo.guild_misc_profiles p CROSS APPLY OPENJSON(p.discovery_category_ids) j WHERE TRY_CONVERT(int,j.value) IN (SELECT value FROM OPENJSON(@ids))))
-            ORDER BY CASE WHEN g.name=@needle THEN 0 ELSE 1 END,g.discovery_weight DESC,g.member_count DESC,g.id
+            ORDER BY CASE WHEN g.name COLLATE Latin1_General_100_CI_AS=@needle THEN 0 ELSE 1 END,g.discovery_weight DESC,g.member_count DESC,g.id
             OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
             """, ("all", showAll), ("hide", hideJoined), ("u", r.User), ("needle", needle), ("categories", categories.Count), ("ids", JsonSerializer.Serialize(categories)),
             ("offset", offset), ("limit", limit));
@@ -90,7 +90,7 @@ public static partial class GuildEndpoints
         long total = Convert.ToInt64(await r.Db.Scalar("""
             SELECT COUNT_BIG(*) FROM dbo.guilds g WHERE g.discovery_excluded=0 AND (@all=1 OR EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE'))
               AND (@hide=0 OR NOT EXISTS(SELECT 1 FROM dbo.members m WHERE m.guild_id=g.id AND m.id=@u))
-              AND (@needle=N'' OR g.name LIKE @needle+N'%' OR g.description LIKE N'%'+@needle+N'%')
+              AND (@needle=N'' OR g.name COLLATE Latin1_General_100_CI_AS LIKE @needle+N'%' OR g.description COLLATE Latin1_General_100_CI_AS LIKE N'%'+@needle+N'%')
               AND (@categories=0 OR g.primary_category_id IN (SELECT value FROM OPENJSON(@ids)) OR g.id IN
                 (SELECT TRY_CONVERT(bigint,j.value) FROM dbo.guild_misc_profiles p CROSS APPLY OPENJSON(p.discovery_category_ids) j WHERE TRY_CONVERT(int,j.value) IN (SELECT value FROM OPENJSON(@ids))))
             """, ("all", showAll), ("hide", hideJoined), ("u", r.User), ("needle", needle), ("categories", categories.Count), ("ids", JsonSerializer.Serialize(categories))));
@@ -112,16 +112,10 @@ public static partial class GuildEndpoints
 
     // ---- top emojis (guilds/#guild_id/top-emojis.ts: last 5000 messages, reactions + custom emoji mentions) ----
 
-    private static readonly Dictionary<long, (DateTime At, JsonArray Items)> TopEmojiCache = new();
-    private const int TopEmojiCacheMs = 10 * 60 * 1000;
-
     private static async Task<IResult> TopEmojis(GuildRequest r)
     {
         long gid = r.Guild;
         await r.Authority(gid);
-        lock (TopEmojiCache)
-            if (TopEmojiCache.TryGetValue(gid, out var cached) && (DateTime.UtcNow - cached.At).TotalMilliseconds < TopEmojiCacheMs)
-                return Results.Json(new { items = cached.Items.DeepClone() });
         // Reactions are counted in SQL; custom-emoji mentions in message content are parsed here with the
         // same pattern upstream uses (/<a?:\w+:(\d+)>/g) over the same 5000 most recent messages.
         var uses = await r.Db.Rows("""
@@ -146,7 +140,6 @@ public static partial class GuildEndpoints
         var items = new JsonArray();
         int rank = 1;
         foreach (var (emoji, _) in ranked) items.Add(new JsonObject { ["emoji_id"] = Snow(emoji), ["emoji_rank"] = rank++ });
-        lock (TopEmojiCache) TopEmojiCache[gid] = (DateTime.UtcNow, (JsonArray)items.DeepClone());
         return Results.Json(new { items });
     }
 
@@ -270,7 +263,7 @@ public static partial class GuildEndpoints
         await r.Authority(gid, GuildPerm.Guild);
         var body = await r.Body();
         Only(body, "limit", "sort", "or_query", "and_query", "before", "after");
-        int limit = body.TryGetProperty("limit", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt32(out var n) && n is >= 1 and <= 1000 ? n : 25;
+        int limit = body.TryGetProperty("limit", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt32(out var n) ? Math.Clamp(n, 1, 1000) : 25;
         int sort = body.TryGetProperty("sort", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt32(out var sortNumber) && sortNumber is >= 1 and <= 4 ? sortNumber : 1;
         var orQuery = body.TryGetProperty("or_query", out var oq) && oq.ValueKind == JsonValueKind.Object ? oq : JsonSerializer.SerializeToElement(new { });
         var andQuery = body.TryGetProperty("and_query", out var aq) && aq.ValueKind == JsonValueKind.Object ? aq : JsonSerializer.SerializeToElement(new { });
@@ -340,10 +333,15 @@ public static partial class GuildEndpoints
         page = before != null && after == null ? page.TakeLast(Math.Min(1000, limit)) : page.Take(Math.Min(1000, limit));
         var items = new JsonArray();
         foreach (var m in page)
+        {
+            var memberNode = JsonNode.Parse(JsonSerializer.Serialize(m))!;
+            // Upstream's member projection drops the implicit @everyone (guild id) role.
+            memberNode["roles"] = new JsonArray([.. RolesOf(m).Where(role => role != gid).Select(role => JsonValue.Create(Snow(role)))]);
             items.Add(new JsonObject {
-                ["member"] = JsonNode.Parse(JsonSerializer.Serialize(m)),
+                ["member"] = memberNode,
                 ["source_invite_code"] = (string?)null, ["join_source_type"] = 0, ["inviter_id"] = (string?)null, ["integration_type"] = (string?)null,
             });
+        }
         return Results.Json(new { guild_id = Snow(gid), members = items, page_result_count = items.Count, total_result_count = sorted.Count });
     }
 

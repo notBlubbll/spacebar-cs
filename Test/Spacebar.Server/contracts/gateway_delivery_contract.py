@@ -262,7 +262,8 @@ def run_contract(dll):
             gid = call(origin_a, "POST", "/guilds", owner, {"name": "delivery-" + uuid4().hex[:6]}, expected=201)["id"]
             # JoinGuild only admits non-owners to a DISCOVERABLE guild (Guilds/GuildMembers.cs:124).
             call(origin_a, "PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
-            call(origin_a, "PUT", f"/guilds/{gid}/members/@me", member, expected=204)
+            joined = call(origin_a, "PUT", f"/guilds/{gid}/members/@me", member, expected=200)
+            assert joined["id"] == gid, joined
             # Narrow the @everyone role to a fixed non-moderator grant (replication_smoke's literal).
             sqlcmd(instance, f"UPDATE dbo.roles SET permissions='{EVERYONE_BITS}' WHERE id={int(gid)};")
             checks += 1

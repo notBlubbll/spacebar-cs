@@ -476,5 +476,5 @@ public static partial class PublicBlog
     }
 
     /// <summary>sitePages.ts xml(): numeric character references for XML-significant characters.</summary>
-    internal static string Xml(string text) => Regex.Replace(text, @"[<>&""]'", m => "&#" + ((int)m.Value[0]).ToString(CultureInfo.InvariantCulture) + ";");
+    internal static string Xml(string text) => Regex.Replace(text, @"[<>&""']", m => "&#" + ((int)m.Value[0]).ToString(CultureInfo.InvariantCulture) + ";");
 }

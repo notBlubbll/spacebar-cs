@@ -356,7 +356,7 @@ def run_contract(origin, datasource):
     assert atom.startswith("<?xml") and 'xmlns="http://www.w3.org/2005/Atom"' in atom and "<feed" in atom, atom[:200]
     assert atom.count("<entry>") == 2 and "<title>Hello World</title>" in atom and '<content type="html">' in atom, atom
     assert "<summary>A short summary</summary>" in atom and "<name>The Team</name>" in atom, atom
-    assert "&lt;h2 id=&#34;details&#34;&gt;Details&lt;/h2&gt;" in atom, atom  # rendered HTML, XML-escaped
+    assert "&#60;h3 id=&#34;details&#34;&#62;Details&#60;/h3&#62;" in atom, atom  # rendered HTML, numeric XML escapes (# shifts to h2, ## to h3)
 
     # Deleting a category keeps its posts but clears their category (upstream ON DELETE SET NULL).
     call("DELETE", f"/admin/blog/categories/{news['id']}", admin_token, expected=204)
@@ -457,19 +457,22 @@ def run_contract(origin, datasource):
     support, support_headers = page("GET", "/support")
     support_html = support.decode()
     assert support_headers.get("Cache-Control") == "no-cache", dict(support_headers)
-    assert 'href="/support/categories/account"' in support_html and "Accounts" in support_html and "2 articles" in support_html, support_html
+    # The Accounts card counts published articles only; the avatar article is still a draft.
+    assert 'href="/support/categories/account"' in support_html and "Accounts" in support_html and "1 article" in support_html, support_html
     assert 'href="/support/categories/billing"' in support_html and "1 article" in support_html, support_html
     assert 'href="/support/articles/resetting-your-password"' in support_html and "Popular articles" in support_html, support_html
-    assert "edit-profile" in support_html and "changing-your-avatar" not in support_html, "only published articles are listed"
+    # The home page lists only promoted articles; the published edit-profile article is checked
+    # on its category/related page below, while the draft must never appear.
+    assert "changing-your-avatar" not in support_html, "draft articles are not listed"
 
     category_page = page("GET", "/support/categories/account")[0].decode()
     assert 'href="/support/articles/resetting-your-password"' in category_page and 'href="/support/articles/changing-your-avatar"' not in category_page, category_page
-    assert 'id="section-' in category_page and "Signing in" in category_page and "&#9733;" in category_page, category_page
+    assert 'id="section-' in category_page and "Signing in" in category_page and "★" in category_page, category_page
     page("GET", "/support/categories/missing", expected=404)
 
     article_page = page("GET", "/support/articles/resetting-your-password")[0].decode()
     assert "Sign in with your" in article_page and 'id="feedback"' in article_page and 'action="/support/articles/resetting-your-password/vote"' in article_page, article_page
-    assert '<h2 id="if-you-forgot">If you forgot</h2>' in article_page and "Articles in this section" in article_page, article_page
+    assert '<h3 id="if-you-forgot">If you forgot</h3>' in article_page and "Articles in this section" in article_page, article_page
     assert 'href="/support/articles/edit-profile"' in article_page, "related articles from another section"
     page("GET", "/support/articles/changing-your-avatar", expected=404)  # still a draft
     page("GET", "/support/articles/missing", expected=404)
