@@ -54,6 +54,7 @@ internal sealed class RatePolicy
         RateScope.Identify => "identify",
         RateScope.Phone => "phone", RateScope.AgeAppealStatus => "age-appeal-status", RateScope.AgeWallet => "age-wallet",
         RateScope.GamesDetectable => "games/detectable/executables", RateScope.ErrorProxy => "error-reporting-proxy",
+        RateScope.Ping => "ping", RateScope.Cap => "auth/cap",
         RateScope.Capacity => "capacity", _ => scope.ToString()
     };
 
@@ -96,6 +97,10 @@ internal sealed class RatePolicy
         Add(RateScope.GamesDetectable, "Routes:GamesDetectable", 10, 60);
         // discord-oss anonymousRouteLimits: /error-reporting-proxy, onlyIp, 15 requests / 30s. Under a minute, so in memory.
         Add(RateScope.ErrorProxy, "Routes:ErrorProxy", 15, 30);
+        // discord-oss anonymousRouteLimits: /- and /ping, onlyIp, 60 requests / 30s.
+        Add(RateScope.Ping, "Routes:Ping", 60, 30);
+        // discord-oss anonymousRouteLimits: /auth/cap, onlyIp, 60 requests / 30s.
+        Add(RateScope.Cap, "Routes:Cap", 60, 30);
 
         void Add(RateScope scope, string name, int count, int seconds, int? bot = null, int? get = null, int? modify = null)
         {

@@ -357,6 +357,17 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         if (me != null) throw new GatewayError(4005, "Already authenticated");
         credential = GatewayInput.Text(data, "token");
         me = await CheckIdentity(credential);
+        // discord-oss gateway identify bucket: 12 requests / 60s (bot 60), keyed per identified account.
+        var rateWindows = http.RequestServices.GetRequiredService<RateWindows>();
+        if (rateWindows.Policy.Enabled)
+        {
+            var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
+            var address = ClientAddress.Resolve(http, configuration["Spacebar:Security:TrustedProxies"], configuration["Spacebar:Security:ForwardedFor"]);
+            var secret = ClientAddress.Secret(configuration);
+            var ipExecutor = ClientAddress.Executor(address, secret);
+            var admission = await rateWindows.BeginAsync(me.UserId.ToString(CultureInfo.InvariantCulture), ipExecutor, "POST", "/gateway", credential?.StartsWith("Bot ", StringComparison.OrdinalIgnoreCase) == true, RateScope.Identify, 0, ct);
+            if (admission.Rejected) { terminalClose = true; throw new GatewayError(4008, "Rate limited."); }
+        }
         var shard = GatewayInput.Property(data, "shard");
         if (shard.ValueKind != JsonValueKind.Undefined && (shard.ValueKind != JsonValueKind.Array || shard.GetArrayLength() != 2 ||
             !shard[0].TryGetInt32(out int id) || !shard[1].TryGetInt32(out int count) || id < 0 || count < 1 || id >= count)) throw new GatewayError(4010, "Invalid shard");

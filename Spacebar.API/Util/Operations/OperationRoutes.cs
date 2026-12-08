@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
 
-internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Identify, Capacity }
+internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Identify, Ping, Cap, Capacity }
 
 internal sealed partial class OperationRoutes
 {
@@ -49,6 +49,10 @@ internal sealed partial class OperationRoutes
         if (versionMatch.Success) path = new PathString("/api" + raw.Substring(versionMatch.Length));
         // RateLimit.ts anonymousRouteLimits: /error-reporting-proxy is onlyIp, 15/30s, every method.
         if (path.StartsWithSegments("/error-reporting-proxy")) return (RateScope.ErrorProxy, 0);
+        // RateLimit.ts anonymousRouteLimits: /- and /ping, onlyIp, 60/30s.
+        if (path.StartsWithSegments("/api/ping")) return (RateScope.Ping, 0);
+        // RateLimit.ts anonymousRouteLimits: /auth/cap, onlyIp, 60/30s.
+        if (path.StartsWithSegments("/api/auth/cap")) return (RateScope.Cap, 0);
         if (path.StartsWithSegments("/api/auth/login")) return (RateScope.Login, 0);
         if (path.StartsWithSegments("/api/auth/register")) return (RateScope.Register, 0);
         if (path.StartsWithSegments("/api/users/@me/phone")) return (RateScope.Phone, 0);

@@ -163,6 +163,22 @@ def run_contract(origin, datasource):
     assert s == 429, (s, b)
     checks += 1
 
+    # Ping bucket: 60 per 30s (anonymous IP).
+    for _ in range(60):
+        status, _ = http(origin, "GET", "/ping")
+        assert status in (200, 204, 404), status
+    status, body = http(origin, "GET", "/ping")
+    assert status == 429, (status, body)
+    checks += 1
+
+    # Cap bucket: 60 per 30s (anonymous IP).
+    for _ in range(60):
+        status, _ = http(origin, "POST", "/auth/cap/challenge")
+        assert status in (200, 201, 204, 400, 404), status
+    status, body = http(origin, "POST", "/auth/cap/challenge")
+    assert status == 429, (status, body)
+    checks += 1
+
     print("rate_limit_contract: OK", checks, "checks")
 
 
