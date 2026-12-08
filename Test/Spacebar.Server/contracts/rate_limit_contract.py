@@ -5,12 +5,92 @@ Observes the login, register, message-send (channel) and guild-create (admin-act
 
 import argparse
 import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from disposable_host import PROJECT, disposable_host
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
+
+
+def sqlcmd(datasource, query):
+    subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "60", "-Q", query], check=True)
+
+
+@contextmanager
+def disposable_host(dll, *, prefix="spacebar-contract-"):
+    dll = Path(dll).absolute()
+    if not dll.is_file():
+        raise FileNotFoundError(dll)
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
+        subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-l", "60", "-Q",
+                           f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');"], check=True)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            key_path = Path(directory) / "instance.pem"
+            key_path.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            env = {k: v for k, v in os.environ.items()
+                   if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({
+                "ASPNETCORE_URLS": origin,
+                "Spacebar__PublicOrigin": origin,
+                "Spacebar__General__ServerName": "localhost",
+                "ConnectionStrings__Spacebar": (
+                    f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true"),
+                "Spacebar__Auth__PrivateKeyPath": str(key_path),
+                "Spacebar__guild__autoJoin__enabled": "false",
+                "Spacebar__Limits__Rate__Enabled": "true",
+            })
+            subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
+            with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
+                    ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
+                try:
+                    deadline = time.monotonic() + 90
+                    while True:
+                        try:
+                            with urlopen(origin + "/readyz", timeout=2) as resp:
+                                if resp.status == 200:
+                                    break
+                        except (URLError, TimeoutError, OSError):
+                            pass
+                        if server.poll() is not None or time.monotonic() > deadline:
+                            log.seek(0)
+                            raise RuntimeError("Native host did not become ready: " + log.read())
+                        time.sleep(0.15)
+                    yield origin, datasource
+                except BaseException:
+                    log.seek(0)
+                    print(log.read()[-8000:], file=sys.stderr)
+                    raise
+                finally:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            subprocess.run(["sqllocaldb", "delete", instance], check=False)
 
 
 def http(origin, method, path, token=None, body=None):
