@@ -12,23 +12,28 @@ process's env.
 A tiny single-session raw-socket SMTP stub stands in for a real mail relay (same idea as
 web_push_contract.py's loopback HTTP catch-all for push delivery) so the PUT /users/@me/email ->
 POST /users/@me/email/verify-code round trip can be exercised for real, including the mailed
-6-digit code. Nothing SMS-related is delivered anywhere in this port (documented scope limitation
-in EmailPhoneVerification.cs), so the phone-verification success path is exercised by seeding a
-known code's SHA-256 hash directly into dbo.phone_verifications via sqlcmd -- the same hash scheme
-(SignedTicket/HashCode in EmailPhoneVerification.cs) computed here in Python -- which still drives
-the real verify/consume/token-issue code path, just without needing a live SMS gateway.
+6-digit code. Loopback HTTP stubs (stdlib http.server) capture the Mailgun, Mailjet, SendGrid and
+SMS-webhook deliveries, with the provider selected per phase via dbo.config and each endpoint
+pointed at its stub through the Spacebar__email__*__url / Spacebar__Sms__WebhookUrl overrides, so
+each provider's method, path, auth, content type and body shape are asserted without any external
+network or live credentials. The phone-verification success path additionally seeds a known code's
+SHA-256 hash directly into dbo.phone_verifications via sqlcmd -- the same hash scheme
+(SignedTicket/HashCode in EmailPhoneVerification.cs) computed here in Python -- which drives the
+real verify/consume/token-issue code path independently of the webhook.
 
 Usage (from repo root, after a normal build):
-  python Test/Spacebar.Server/accounts_apps_extra_contract.py
+  python Test/Spacebar.Server/contracts/accounts_apps_extra_contract.py
 """
 
 import argparse
+import base64
 import hashlib
 import io
 import json
 import os
 import re
 import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import tempfile
 import threading
@@ -37,6 +42,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -133,6 +139,66 @@ class FakeSmtp:
                 if match:
                     return match.group(1)
         return None
+
+
+def make_stub():
+    """A tiny ThreadingHTTPServer that records every request and replies 200. Used for the
+    Mailgun/Mailjet/SendGrid/SMS-webhook local stubs."""
+    received = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _read_body(self):
+            # HttpClient's PostAsJsonAsync streams a chunked body; drain it fully before replying,
+            # otherwise the client can see the connection close mid-write as a failed request.
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                chunks = []
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        return b"".join(chunks)
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.read(2)
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length else b""
+
+        def _handle(self, method):
+            body = self._read_body()
+            with lock:
+                received.append({"method": method, "path": self.path,
+                                 "headers": {k: v for k, v in self.headers.items()}, "body": body})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def do_PUT(self):
+            self._handle("PUT")
+
+        def log_message(self, *args):
+            pass
+
+    listener = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=listener.serve_forever, daemon=True)
+    thread.start()
+
+    def stop():
+        listener.shutdown()
+        thread.join(timeout=5)
+        try:
+            listener.server_close()
+        except OSError:
+            pass
+
+    return listener.server_address[1], received, lock, stop
 
 
 @contextmanager
@@ -242,7 +308,7 @@ def phase_email(origin, smtp):
     return token, user_id
 
 
-def phase_phone(origin, datasource):
+def phase_phone(origin, datasource, sms_received, sms_lock):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -261,6 +327,25 @@ def phase_phone(origin, datasource):
     call("POST", "/users/@me/phone", token, {"phone": phone}, expected=204)
     # POST /phone-verifications/resend: same send path, independently reachable.
     call("POST", "/phone-verifications/resend", token, {"phone": phone}, expected=204)
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with sms_lock:
+            if sms_received:
+                break
+        time.sleep(0.25)
+    with sms_lock:
+        assert sms_received, "SMS webhook: no request captured"
+        sms_req = sms_received[-1]
+    sms_headers = {k.lower(): v for k, v in sms_req["headers"].items()}
+    assert sms_req["method"] == "POST", sms_req
+    assert sms_req["path"] == "/", sms_req["path"]
+    assert "application/json" in sms_headers.get("content-type", ""), sms_headers.get("content-type")
+    assert "authorization" not in sms_headers, sms_headers.get("authorization")
+    sms_body = json.loads(sms_req["body"])
+    assert sms_body.get("phone") == phone, sms_body
+    assert isinstance(sms_body.get("code"), str) and len(sms_body["code"]) == 6, sms_body
+    checks += 1
 
     # Seed a KNOWN code's hash directly (same scheme as HashCode in EmailPhoneVerification.cs) so
     # the real verify/consume/token-issue path can be driven without a live SMS gateway.
@@ -490,12 +575,94 @@ def phase_applications(origin, datasource):
           "embedded-activity-config/activity-instances/widget-config family/widget-data/command-index)")
 
 
+def seed_provider(datasource, provider):
+    # dbo.config values hold JSON, so the provider must be stored quoted ('"mailgun"'). Build the
+    # quotes with CHAR(34): a literal double quote in the sqlcmd -Q argument is mangled by the
+    # Windows command-line parser before sqlcmd ever sees it.
+    quoted = "CHAR(34)+N'" + provider + "'+CHAR(34)"
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-Q",
+        "MERGE dbo.config AS t USING (SELECT N'email_provider' AS [key]) AS s ON t.[key]=s.[key] "
+        "WHEN MATCHED THEN UPDATE SET [value]=" + quoted + " "
+        "WHEN NOT MATCHED THEN INSERT ([key],[value]) VALUES (N'email_provider', " + quoted + ");")
+
+
+def phase_http_email(origin, datasource, provider, received, lock):
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, status, result)
+        checks += 1
+        return result
+
+    seed_provider(datasource, provider)
+
+    token, user_id, email = register(origin, provider.capitalize()[:6])
+    # Registration may itself mail a welcome message; only the explicit verification request
+    # below is under test. Clear after registering so the captured request is unambiguous.
+    with lock:
+        received.clear()
+    call("PUT", "/users/@me/email", token, expected=204)
+
+    deadline = time.monotonic() + 20
+    req = None
+    while time.monotonic() < deadline:
+        with lock:
+            if received:
+                req = received[-1]
+                break
+        time.sleep(0.25)
+    assert req is not None, provider + ": no HTTP request captured"
+    headers = {k.lower(): v for k, v in req["headers"].items()}
+    assert req["method"] == "POST", req
+
+    if provider == "mailgun":
+        assert req["path"] == "/v3/mg.example/messages", req["path"]
+        assert headers.get("authorization") == "Basic " + base64.b64encode(b"api:mg-key").decode(), headers.get("authorization")
+        assert headers.get("content-type", "").startswith("application/x-www-form-urlencoded"), headers.get("content-type")
+        form = parse_qs(req["body"].decode("utf-8"))
+        assert form["from"] == ["test@example.org"] and form["to"] == [email], form
+        assert form["subject"] and form["text"], form
+        text = form["text"][0]
+    elif provider == "mailjet":
+        assert req["path"] == "/v3.1/send", req["path"]
+        assert headers.get("authorization") == "Basic " + base64.b64encode(b"mj-key:mj-secret").decode(), headers.get("authorization")
+        assert "application/json" in headers.get("content-type", ""), headers.get("content-type")
+        message = json.loads(req["body"])["Messages"][0]
+        assert message["From"]["Email"] == "test@example.org" and message["To"][0]["Email"] == email, message
+        assert message["Subject"] and message["TextPart"], message
+        text = message["TextPart"]
+    elif provider == "sendgrid":
+        assert req["path"] == "/v3/mail/send", req["path"]
+        assert headers.get("authorization") == "Bearer sg-key", headers.get("authorization")
+        assert "application/json" in headers.get("content-type", ""), headers.get("content-type")
+        data = json.loads(req["body"])
+        assert data["personalizations"][0]["to"][0]["email"] == email, data
+        assert data["from"]["email"] == "test@example.org" and data["subject"], data
+        text = next(part["value"] for part in data["content"] if part["type"] == "text/plain")
+    else:
+        raise AssertionError("unknown provider " + provider)
+
+    match = re.search(r"verification code is ([0-9]{6})", text)
+    assert match, (provider, text)
+    good = call("POST", "/users/@me/email/verify-code", token, {"code": match.group(1)})
+    assert isinstance(good.get("token"), str) and good["token"], good
+
+    print(f"PASS: {checks} {provider} HTTP email checks (local stub)")
+    return token, user_id
+
+
 def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     smtp = FakeSmtp()
+    mg_port, mg_received, mg_lock, mg_stop = make_stub()
+    mj_port, mj_received, mj_lock, mj_stop = make_stub()
+    sg_port, sg_received, sg_lock, sg_stop = make_stub()
+    sms_port, sms_received, sms_lock, sms_stop = make_stub()
     try:
-        with tempfile.TemporaryDirectory(prefix="spacebar-accounts-apps-extra-") as directory:
+        with tempfile.TemporaryDirectory(prefix="spacebar-accounts-apps-extra-", dir=r"D:\Users\Administrator\AppData\Local\Temp\opencode") as directory:
             run("sqllocaldb", "create", instance, "-s")
             try:
                 path = str(Path(directory)).replace("'", "''")
@@ -510,19 +677,32 @@ def main(dll):
                 base_env.update({
                     "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                     "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
-                    "Spacebar__email__provider": "smtp",
                     "Spacebar__email__smtp__host": "127.0.0.1",
                     "Spacebar__email__smtp__port": str(smtp.port),
                     "Spacebar__email__smtp__starttls": "false",
                     "Spacebar__email__senderAddress": "test@example.org",
+                    "Spacebar__email__mailgun__apiKey": "mg-key",
+                    "Spacebar__email__mailgun__domain": "mg.example",
+                    "Spacebar__email__mailgun__url": "http://127.0.0.1:" + str(mg_port),
+                    "Spacebar__email__mailjet__apiKey": "mj-key",
+                    "Spacebar__email__mailjet__apiSecret": "mj-secret",
+                    "Spacebar__email__mailjet__url": "http://127.0.0.1:" + str(mj_port) + "/v3.1/send",
+                    "Spacebar__email__sendgrid__apiKey": "sg-key",
+                    "Spacebar__email__sendgrid__url": "http://127.0.0.1:" + str(sg_port) + "/v3/mail/send",
+                    "Spacebar__Sms__WebhookUrl": "http://127.0.0.1:" + str(sms_port) + "/",
+
                     # Not the rate-limit contract; keep the fixture's many writes unthrottled.
                     "Spacebar__Limits__Rate__Enabled": "false",
                 })
                 run("dotnet", str(dll), "--migrate", env=base_env, cwd=directory)
+                seed_provider(datasource, "smtp")
 
                 with server(dll, base_env, directory, origin):
                     phase_email(origin, smtp)
-                    phase_phone(origin, datasource)
+                    phase_phone(origin, datasource, sms_received, sms_lock)
+                    phase_http_email(origin, datasource, "mailgun", mg_received, mg_lock)
+                    phase_http_email(origin, datasource, "mailjet", mj_received, mj_lock)
+                    phase_http_email(origin, datasource, "sendgrid", sg_received, sg_lock)
                     phase_notifications(origin, datasource)
                     phase_harvest(origin, datasource)
                     phase_applications(origin, datasource)
@@ -531,6 +711,8 @@ def main(dll):
                 run("sqllocaldb", "delete", instance)
     finally:
         smtp.stop()
+        for _stop in (mg_stop, mj_stop, sg_stop, sms_stop):
+            _stop()
 
 
 if __name__ == "__main__":

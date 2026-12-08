@@ -219,7 +219,7 @@ public static partial class AccountEndpoints
     /// (username defaults to "api", password is the apiKey). European endpoints by default.</summary>
     internal sealed class MailgunTransport(Uri baseUrl, string username, string apiKey, string domain, string from) : MailTransport
     {
-        internal override Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
+        internal override async Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
         {
             var form = new Dictionary<string, string> { ["from"] = from, ["to"] = to, ["subject"] = mail.Subject, ["text"] = mail.Text };
             if (mail.Html is not null) form["html"] = mail.Html;
@@ -228,7 +228,7 @@ public static partial class AccountEndpoints
                 Content = new FormUrlEncodedContent(form)
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(username + ":" + apiKey)));
-            return PostAsync(request, "Mailgun", ct);
+            await PostAsync(request, "Mailgun", ct);
         }
     }
 
@@ -236,7 +236,7 @@ public static partial class AccountEndpoints
     /// instance name (src/util/util/email/clients/MailJetEmailClient.ts).</summary>
     internal sealed class MailjetTransport(Uri baseUrl, string apiKey, string apiSecret, string from, string instanceName) : MailTransport
     {
-        internal override Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
+        internal override async Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
         {
             var message = new Dictionary<string, object?>
             {
@@ -252,7 +252,7 @@ public static partial class AccountEndpoints
                 Content = new StringContent(JsonSerializer.Serialize(new { Messages = new[] { message } }), Encoding.UTF8, "application/json")
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(apiKey + ":" + apiSecret)));
-            return PostAsync(request, "Mailjet", ct);
+            await PostAsync(request, "Mailjet", ct);
         }
     }
 
@@ -260,7 +260,7 @@ public static partial class AccountEndpoints
     /// (src/util/util/email/clients/SendGridEmailClient.ts).</summary>
     internal sealed class SendGridTransport(Uri baseUrl, string apiKey, string from) : MailTransport
     {
-        internal override Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
+        internal override async Task DeliverAsync(string to, RenderedMail mail, CancellationToken ct)
         {
             var content = new List<Dictionary<string, string>> { new() { ["type"] = "text/plain", ["value"] = mail.Text } };
             if (mail.Html is not null) content.Add(new() { ["type"] = "text/html", ["value"] = mail.Html });
@@ -275,7 +275,7 @@ public static partial class AccountEndpoints
                 }), Encoding.UTF8, "application/json")
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            return PostAsync(request, "SendGrid", ct);
+            await PostAsync(request, "SendGrid", ct);
         }
     }
 
