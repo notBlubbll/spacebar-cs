@@ -89,7 +89,7 @@ public static partial class AccountEndpoints
                     var apiKey = Setting("email_mailjet_apiKey");
                     var apiSecret = Setting("email_mailjet_apiSecret");
                     if (string.IsNullOrEmpty(apiKey) || string.IsNullOrEmpty(apiSecret)) throw Unavailable("Account Mailjet configuration");
-                    var baseUrl = EndpointUrl(Setting("email_mailjet_url"), "https://api.mailjet.com");
+                    var baseUrl = EndpointUrl(Setting("email_mailjet_url"), "https://api.mailjet.com/v3.1/send");
                     return new(sender, new MailjetTransport(baseUrl, apiKey!, apiSecret!, from!, instanceName), instanceName, clientLogo, generalImage, origin);
                 }
                 case "sendgrid":
@@ -97,7 +97,7 @@ public static partial class AccountEndpoints
                     if (sender is null) throw Unavailable("Account email configuration");
                     var apiKey = Setting("email_sendgrid_apiKey");
                     if (string.IsNullOrEmpty(apiKey)) throw Unavailable("Account SendGrid configuration");
-                    var baseUrl = EndpointUrl(Setting("email_sendgrid_url"), "https://api.sendgrid.com");
+                    var baseUrl = EndpointUrl(Setting("email_sendgrid_url"), "https://api.sendgrid.com/v3/mail/send");
                     return new(sender, new SendGridTransport(baseUrl, apiKey!, from!), instanceName, clientLogo, generalImage, origin);
                 }
                 default: throw Unavailable("Account email delivery");
