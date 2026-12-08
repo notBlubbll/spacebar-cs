@@ -101,6 +101,7 @@ internal static class CdnImageVariants
     private static readonly object gate = new();
     private static long cachedBytes;
     private static int rendering, waiting;
+    private static readonly List<TaskCompletionSource> waiters = new();
 
     internal static async Task<Rendered> Render(string key, byte[] source, ImageVariant variant, CancellationToken ct)
     {
@@ -155,23 +156,28 @@ internal static class CdnImageVariants
     // anything beyond that gets the original bytes instead of an unbounded queue.
     private static async Task<Rendered> RenderQueued(byte[] source, ImageFormat format, ImageVariant variant, bool animated, Rendered original, string cacheKey, CancellationToken ct)
     {
-        bool held = false;
+        TaskCompletionSource? waiter = null;
         lock (gate)
         {
-            if (rendering < RenderConcurrency) { rendering++; held = true; }
+            if (rendering < RenderConcurrency) { rendering++; }
             else if (waiting >= RenderQueueMax) return original;
-            else waiting++;
+            else { waiting++; waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); waiters.Add(waiter); }
+        }
+        if (waiter != null)
+        {
+            using var registration = ct.Register(() => waiter.TrySetCanceled());
+            try { await waiter.Task; }
+            catch (OperationCanceledException)
+            {
+                lock (gate)
+                {
+                    if (waiters.Remove(waiter)) waiting--;
+                }
+                throw;
+            }
         }
         try
         {
-            if (!held)
-            {
-                while (true)
-                {
-                    lock (gate) { if (rendering < RenderConcurrency) { rendering++; held = true; waiting--; break; } }
-                    await Task.Delay(50, ct);
-                }
-            }
             var rendered = await Task.Run(() => RenderNow(source, format, variant, animated), ct);
             Remember(cacheKey, rendered);
             return rendered;
@@ -181,7 +187,20 @@ internal static class CdnImageVariants
             // A failed render serves the original, as upstream does; never fail the request.
             return original;
         }
-        finally { if (held) { lock (gate) rendering--; } }
+        finally
+        {
+            lock (gate)
+            {
+                if (waiters.Count > 0)
+                {
+                    var next = waiters[0];
+                    waiters.RemoveAt(0);
+                    waiting--;
+                    next.TrySetResult();
+                }
+                else rendering--;
+            }
+        }
     }
 
     private static Rendered RenderNow(byte[] source, ImageFormat format, ImageVariant variant, bool animated)

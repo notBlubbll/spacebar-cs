@@ -67,10 +67,9 @@ internal static class AdminAccess
     /// Level is `actorLevel()`: OPERATOR is int.MaxValue, otherwise the highest assigned role position or 0.
     /// `Effective` is raw | granted role rights; for an operator it is AllRights (every defined flag).
     /// </remarks>
-    internal sealed record Access(long Raw, long Effective, int Level, bool IsOperator)
+    internal sealed record Access(long Raw, long Effective, int Level, bool IsOperator, bool HasRole = false)
     {
-        /// <summary>staffLevel(): OPERATOR and unranked staff outrank every assigned role; a plain member is -1.</summary>
-        internal int StaffLevel => IsOperator || (Raw & StaffRights) != 0 ? int.MaxValue - 1 : Level;
+        internal int StaffLevel => IsOperator ? int.MaxValue : (Raw & StaffRights) != 0 ? int.MaxValue - 1 : HasRole ? Level : -1;
     }
 
     /// <summary>
@@ -102,8 +101,15 @@ internal static class AdminAccess
     internal static Access Build(long raw, long granted, int? position)
     {
         bool isOperator = (raw & Operator) != 0;
-        // An operator's bitfield is ALL_RIGHTS (Rights constructor), every defined flag set.
-        return new Access(raw, isOperator ? AllRights : raw | granted, isOperator ? int.MaxValue : position ?? 0, isOperator);
+        // Rights constructor: OPERATOR expands to ALL_RIGHTS; IMPLIED flags added for everyone.
+        return new Access(raw, isOperator ? AllRights : Imply(raw | granted), isOperator ? int.MaxValue : position ?? 0, isOperator, position.HasValue);
+    }
+
+    internal static long Imply(long bits)
+    {
+        if ((bits & ManageUsers) != 0) bits |= ViewUsers | ModerateUsers | ViewModeration | SupportUsers;
+        if ((bits & ModerateUsers) != 0) bits |= ViewModeration;
+        return bits;
     }
 
     /// <summary>canActOn(): the actor may always act on themselves, otherwise needs a strictly higher level.</summary>

@@ -226,10 +226,12 @@ public static partial class ChatEndpoints
     {
         return r.Execute("""
             UPDATE dbo.read_states WITH (UPDLOCK,HOLDLOCK) SET
-                last_message_id=COALESCE(@m,last_message_id), mention_count=CASE WHEN @m IS NULL THEN mention_count+1 ELSE 0 END
+                last_message_id=COALESCE(@m,last_message_id),
+                mention_count=CASE WHEN @m IS NULL THEN mention_count+1 ELSE 0 END,
+                badge_count=CASE WHEN @m IS NULL THEN badge_count+1 ELSE 0 END
             WHERE channel_id=@c AND user_id=@u;
             IF @@ROWCOUNT=0 INSERT dbo.read_states(id,user_id,channel_id,last_message_id,mention_count,read_state_type,badge_count,flags)
-                VALUES(@id,@u,@c,@m,CASE WHEN @m IS NULL THEN 1 ELSE 0 END,0,0,0);
+                VALUES(@id,@u,@c,@m,CASE WHEN @m IS NULL THEN 1 ELSE 0 END,0,CASE WHEN @m IS NULL THEN 1 ELSE 0 END,0);
             """,("@id",r.Next()),("@c",channel),("@u",user),("@m",message));
     }
     private static async Task<IResult> Ack(Request r)

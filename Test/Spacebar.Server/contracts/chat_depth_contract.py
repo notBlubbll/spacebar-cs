@@ -189,6 +189,14 @@ def contract(origin, datasource):
         call("PUT", f"/channels/{dm}/recipients/@me", peer, {"consent_status": 1}, expected=204)
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT CASE WHEN message_request_timestamp IS NULL THEN 0 ELSE 1 END FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
         checks += 1
+        mention_dm = call("POST", f"/channels/{dm}/messages", owner, {"content": f"hi <@{pid}>"})["id"]
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT mention_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "1"
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT badge_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "1"
+        checks += 2
+        call("POST", f"/channels/{dm}/messages/{mention_dm}/ack", peer, expected=200)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT mention_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "0"
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT badge_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "0"
+        checks += 2
         call("PUT", f"/channels/{dm}/recipients/@me", peer, {"consent_status": 2}, expected=204)
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT CASE WHEN message_request_timestamp IS NULL THEN 1 ELSE 0 END FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
         checks += 1

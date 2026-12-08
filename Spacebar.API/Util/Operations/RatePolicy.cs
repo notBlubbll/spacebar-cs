@@ -30,7 +30,7 @@ internal sealed class RatePolicy
     {
         RateScope.UserProfile or RateScope.Expression or RateScope.Report or RateScope.Stream
             or RateScope.Connection or RateScope.DomainConnection or RateScope.InstanceInvite
-            or RateScope.Login or RateScope.Phone or RateScope.Register
+            or RateScope.Login or RateScope.Phone or RateScope.Register or RateScope.Identify
             or RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.GamesDetectable => true,
         _ => false
     };
@@ -51,6 +51,7 @@ internal sealed class RatePolicy
         RateScope.ReadState => "readState", RateScope.Stream => "stream", RateScope.Connection => "connection",
         RateScope.DomainConnection => "domainConnection", RateScope.Attachment => "attachment",
         RateScope.InstanceInvite => "instanceInvite", RateScope.Login => "login", RateScope.Register => "register",
+        RateScope.Identify => "identify",
         RateScope.Phone => "phone", RateScope.AgeAppealStatus => "age-appeal-status", RateScope.AgeWallet => "age-wallet",
         RateScope.GamesDetectable => "games/detectable/executables", RateScope.ErrorProxy => "error-reporting-proxy",
         RateScope.Capacity => "capacity", _ => scope.ToString()
@@ -86,6 +87,8 @@ internal sealed class RatePolicy
         Add(RateScope.Login, "Routes:Auth:Login", 5, 60);
         Add(RateScope.Register, "Routes:Auth:Register", 2, 43200);
         Add(RateScope.Phone, "Routes:Auth:Phone", 5, 600);
+        // discord-oss gateway identify bucket: 12 requests / 60s, bot 60.
+        Add(RateScope.Identify, "Identify", 12, 60, bot: 60);
         // discord-oss anonymousRouteLimits: the suspended age-verification endpoints are exempt
         // from the safety-hub write limiter and carry their own anonymous IP buckets instead.
         Add(RateScope.AgeAppealStatus, "Routes:AgeAppealStatus", 12, 60);

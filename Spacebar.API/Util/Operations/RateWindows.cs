@@ -147,7 +147,7 @@ internal sealed class RateWindows : IDisposable
         // Upstream's google-wallet entries name an explicit bucket ("age-wallet"), so start and
         // verify share one window per executor. The route label would split them into two windows,
         // so the two age buckets key their stored window on the limiter alone.
-        string key = StoredRateWindows.Key(actor.Executor, limiter, scope is RateScope.AgeAppealStatus or RateScope.AgeWallet ? "" : label);
+        string key = StoredRateWindows.Key(actor.Executor, limiter, scope is RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.Identify ? "" : label);
         try
         {
             if (Policy.Deferred(scope))

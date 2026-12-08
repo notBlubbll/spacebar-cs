@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
 
-internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Capacity }
+internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Identify, Capacity }
 
 internal sealed partial class OperationRoutes
 {
@@ -42,6 +42,11 @@ internal sealed partial class OperationRoutes
     // route limiter of their own -- except the guild creation POST, which is its own bucket.
     internal static (RateScope? Scope, long Major) Classify(PathString path, string method)
     {
+        // Contracts and clients call the versioned API (/api/v9/...); upstream's path-based
+        // buckets are defined without the version segment, so strip it before classifying.
+        var raw = path.Value ?? string.Empty;
+        var versionMatch = System.Text.RegularExpressions.Regex.Match(raw, "^/api/v[0-9]+", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (versionMatch.Success) path = new PathString("/api" + raw.Substring(versionMatch.Length));
         // RateLimit.ts anonymousRouteLimits: /error-reporting-proxy is onlyIp, 15/30s, every method.
         if (path.StartsWithSegments("/error-reporting-proxy")) return (RateScope.ErrorProxy, 0);
         if (path.StartsWithSegments("/api/auth/login")) return (RateScope.Login, 0);
