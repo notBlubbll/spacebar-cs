@@ -80,6 +80,10 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminstaff-") as directory:
+        # mkdtemp grants only SYSTEM/Administrators. A non-elevated LocalDB token cannot
+        # create the mdf there; the interactive user needs an explicit ACE.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -266,6 +270,19 @@ def run_contract(origin, datasource):
     assert "Contract Fiber Cut" in feed and "application/atom+xml" in feed_headers["Content-Type"], feed_headers["Content-Type"]
     history, _ = call("GET", "/status/incidents.json")
     assert "from" in history and "to" in history and history["page"] == 0, history
+
+    # statusMetrics.ts: a few timed requests fill the open 5-minute bucket, so the chart has
+    # a non-null point. /api/status/metrics.json itself is not timed (UNTIMED_PATHS).
+    for _ in range(3):
+        call("GET", "/.well-known/discord-oss", api=False)
+    metrics, metric_headers = call("GET", "/status/metrics.json")
+    assert metrics["period"] == "day" and metrics["interval_ms"] == 300000 and len(metrics["points"]) == 288, metrics
+    assert "max-age=60" in metric_headers["Cache-Control"], metric_headers["Cache-Control"]
+    filled = [point for point in metrics["points"] if point["ms"] is not None]
+    assert filled, metrics["points"][-1]
+    assert metrics["average_ms"] is not None and metrics["average_ms"] >= 0, metrics["average_ms"]
+    bad_period, _ = call("GET", "/status/metrics.json?period=year", expected=400)
+    assert bad_period["message"] == "period must be day, week or month", bad_period
 
     reserved, _ = call("POST", "/users/@me/connections/domain/example.com", operator, expected=400)
     assert reserved["errors"]["domain"]["_errors"][0]["code"] == "DOMAIN_RESERVED", reserved

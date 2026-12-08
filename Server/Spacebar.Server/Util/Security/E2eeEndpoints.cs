@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -209,13 +210,11 @@ public static class E2eeEndpoints
     private static async Task<object?> BackupPublicKey(SqlConnection db, long userId, string? identityKey, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(identityKey)) return null;
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT backup_public_key, backup_key_signature FROM dbo.e2ee_backups WHERE user_id=@userId AND identity_key=@key";
-        cmd.Parameters.AddWithValue("@userId", userId);
-        cmd.Parameters.AddWithValue("@key", identityKey);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) return null;
-        return new { public_key = reader.GetString(0), signature = reader.GetString(1) };
+        var row = await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking()
+            .Where(b => b.UserId == userId && b.IdentityKey == identityKey)
+            .Select(b => new { b.BackupPublicKey, b.BackupKeySignature })
+            .FirstOrDefaultAsync(ct));
+        return row is null ? null : new { public_key = row.BackupPublicKey, signature = row.BackupKeySignature };
     }
 
     // ========================================================================
@@ -226,69 +225,45 @@ public static class E2eeEndpoints
     {
         var userId = UserId(http);
         await using var db = await OpenDb(http);
+        var deviceRows = await EfAdminReads.Read(db, null, ctx =>
+            (from d in ctx.E2eeDevices.AsNoTracking()
+             join s in ctx.Sessions.AsNoTracking().Where(s => s.UserId == userId) on d.SessionId equals s.SessionId into sessions
+             from s in sessions.DefaultIfEmpty()
+             where d.UserId == userId
+             orderby d.CreatedAt
+             select new
+             {
+                 d.Id, d.Name, d.SigningKey, d.IdentitySignature, d.Status, d.PrekeyId, d.PrekeyPublic, d.PrekeySignature, d.CreatedAt, d.SessionId,
+                 LastSeen = s == null ? (DateTime?)null : s.LastSeen,
+                 ClientInfo = s == null ? null : s.ClientInfo
+             }).ToListAsync(http.RequestAborted));
         var devices = new List<object>();
-
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            SELECT d.id, d.name, d.signing_key, d.identity_signature, d.status,
-                   d.prekey_id, d.prekey_public, d.prekey_signature, d.created_at,
-                   d.session_id, s.last_seen, s.client_info
-            FROM dbo.e2ee_devices d
-            LEFT JOIN dbo.sessions s ON s.session_id = d.session_id AND s.user_id = @userId
-            WHERE d.user_id = @userId
-            ORDER BY d.created_at ASC
-        """;
-        cmd.Parameters.AddWithValue("@userId", userId);
-
-        await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-        while (await reader.ReadAsync(http.RequestAborted))
+        foreach (var row in deviceRows)
         {
-            var sessionId = reader.IsDBNull(9) ? null : reader.GetString(9);
-            var lastSeen = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10);
-            var clientInfo = reader.IsDBNull(11) ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(11));
-
+            var clientInfo = row.ClientInfo is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(row.ClientInfo);
             devices.Add(new
             {
-                device_id = reader.GetString(0),
-                name = reader.IsDBNull(1) ? null : reader.GetString(1),
-                signing_key = reader.GetString(2),
-                identity_signature = reader.IsDBNull(3) ? null : reader.GetString(3),
-                status = reader.GetString(4),
-                prekey = new
+                device_id = row.Id,
+                name = row.Name,
+                signing_key = row.SigningKey,
+                identity_signature = row.IdentitySignature,
+                status = row.Status,
+                prekey = new { id = row.PrekeyId, public_key = row.PrekeyPublic, signature = row.PrekeySignature },
+                created_at = row.CreatedAt.ToString("O"),
+                session = row.SessionId == null ? null : new
                 {
-                    id = reader.GetInt32(5),
-                    public_key = reader.GetString(6),
-                    signature = reader.GetString(7)
-                },
-                created_at = reader.GetDateTime(8).ToString("O"),
-                session = sessionId == null ? null : new
-                {
-                    signed_in = lastSeen.HasValue,
-                    last_seen = lastSeen?.ToString("O"),
+                    signed_in = row.LastSeen.HasValue,
+                    last_seen = row.LastSeen?.ToString("O"),
                     os = clientInfo?.TryGetProperty("os", out var os) == true ? os.GetString() : null,
                     browser = clientInfo?.TryGetProperty("browser", out var browser) == true ? browser.GetString() : null
                 }
             });
         }
-        await reader.CloseAsync();
 
-        // Also get identity
-        await using var idCmd = db.CreateCommand();
-        idCmd.CommandText = "SELECT public_key, previous_key, rotation_signature, created_at FROM dbo.e2ee_identities WHERE user_id = @userId";
-        idCmd.Parameters.AddWithValue("@userId", userId);
-
-        string? identityKey = null, previousKey = null, rotationSig = null;
-        DateTime? identityCreated = null;
-
-        await using var idReader = await idCmd.ExecuteReaderAsync(http.RequestAborted);
-        if (await idReader.ReadAsync(http.RequestAborted))
-        {
-            identityKey = idReader.GetString(0);
-            previousKey = idReader.IsDBNull(1) ? null : idReader.GetString(1);
-            rotationSig = idReader.IsDBNull(2) ? null : idReader.GetString(2);
-            identityCreated = idReader.GetDateTime(3);
-        }
-        await idReader.CloseAsync();
+        var identity = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == userId)
+            .Select(i => new { i.PublicKey, i.PreviousKey, i.RotationSignature, i.CreatedAt }).FirstOrDefaultAsync(http.RequestAborted));
+        string? identityKey = identity?.PublicKey, previousKey = identity?.PreviousKey, rotationSig = identity?.RotationSignature;
+        DateTime? identityCreated = identity?.CreatedAt;
 
         var backupKey = await BackupPublicKey(db, userId, identityKey, http.RequestAborted);
         return Results.Json(new
@@ -335,10 +310,7 @@ public static class E2eeEndpoints
         await using var db = await OpenDb(http);
 
         // Check identity exists
-        await using var idCmd = db.CreateCommand();
-        idCmd.CommandText = "SELECT public_key FROM dbo.e2ee_identities WHERE user_id = @userId";
-        idCmd.Parameters.AddWithValue("@userId", userId);
-        var identityKey = await idCmd.ExecuteScalarAsync(http.RequestAborted) as string;
+        var identityKey = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == userId).Select(i => i.PublicKey).FirstOrDefaultAsync(http.RequestAborted));
 
         if (identityKey == null)
             throw NoIdentity();
@@ -355,21 +327,9 @@ public static class E2eeEndpoints
         var status = signed ? "active" : "pending";
 
         // Check if device exists
-        await using var checkCmd = db.CreateCommand();
-        checkCmd.CommandText = "SELECT id, user_id, status FROM dbo.e2ee_devices WHERE id = @deviceId";
-        checkCmd.Parameters.AddWithValue("@deviceId", deviceId);
-
-        string? existingStatus = null;
-        long? existingUserId = null;
-
-        await using (var reader = await checkCmd.ExecuteReaderAsync(http.RequestAborted))
-        {
-            if (await reader.ReadAsync(http.RequestAborted))
-            {
-                existingUserId = reader.GetInt64(1);
-                existingStatus = reader.GetString(2);
-            }
-        }
+        var existing = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => new { d.UserId, d.Status }).FirstOrDefaultAsync(http.RequestAborted));
+        string? existingStatus = existing?.Status;
+        long? existingUserId = existing?.UserId;
 
         if (existingUserId != null)
         {
@@ -377,48 +337,28 @@ public static class E2eeEndpoints
                 throw UnknownDevice();
 
             // Update existing device
-            await using var updateCmd = db.CreateCommand();
-            updateCmd.CommandText = """
-                UPDATE dbo.e2ee_devices
-                SET identity_signature = @identitySig, status = @status, name = @name,
-                    prekey_id = @prekeyId, prekey_public = @prekeyPublic, prekey_signature = @prekeySig,
-                    prekey_updated_at = @now, session_id = @sessionId
-                WHERE id = @deviceId AND user_id = @userId
-            """;
-            updateCmd.Parameters.AddWithValue("@deviceId", deviceId);
-            updateCmd.Parameters.AddWithValue("@userId", userId);
-            updateCmd.Parameters.AddWithValue("@identitySig", (object?)identitySig ?? DBNull.Value);
-            updateCmd.Parameters.AddWithValue("@status", status);
-            updateCmd.Parameters.AddWithValue("@name", (object?)name ?? DBNull.Value);
-            updateCmd.Parameters.AddWithValue("@prekeyId", prekeyId);
-            updateCmd.Parameters.AddWithValue("@prekeyPublic", prekeyPublic!);
-            updateCmd.Parameters.AddWithValue("@prekeySig", prekeySig!);
-            updateCmd.Parameters.AddWithValue("@now", now);
-            updateCmd.Parameters.AddWithValue("@sessionId", (object?)sessionId ?? DBNull.Value);
-            await updateCmd.ExecuteNonQueryAsync(http.RequestAborted);
+            await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.Id == deviceId && d.UserId == userId).ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.IdentitySignature, identitySig)
+                .SetProperty(d => d.Status, status)
+                .SetProperty(d => d.Name, name)
+                .SetProperty(d => d.PrekeyId, prekeyId)
+                .SetProperty(d => d.PrekeyPublic, prekeyPublic!)
+                .SetProperty(d => d.PrekeySignature, prekeySig!)
+                .SetProperty(d => d.PrekeyUpdatedAt, now)
+                .SetProperty(d => d.SessionId, sessionId), http.RequestAborted));
         }
         else
         {
             // Insert new device
-            await using var insertCmd = db.CreateCommand();
-            insertCmd.CommandText = """
-                INSERT INTO dbo.e2ee_devices
-                    (id, user_id, name, signing_key, identity_signature, status, prekey_id, prekey_public, prekey_signature, prekey_updated_at, session_id, created_at)
-                VALUES
-                    (@deviceId, @userId, @name, @signingKey, @identitySig, @status, @prekeyId, @prekeyPublic, @prekeySig, @now, @sessionId, @now)
-            """;
-            insertCmd.Parameters.AddWithValue("@deviceId", deviceId);
-            insertCmd.Parameters.AddWithValue("@userId", userId);
-            insertCmd.Parameters.AddWithValue("@name", (object?)name ?? DBNull.Value);
-            insertCmd.Parameters.AddWithValue("@signingKey", signingKey);
-            insertCmd.Parameters.AddWithValue("@identitySig", (object?)identitySig ?? DBNull.Value);
-            insertCmd.Parameters.AddWithValue("@status", status);
-            insertCmd.Parameters.AddWithValue("@prekeyId", prekeyId);
-            insertCmd.Parameters.AddWithValue("@prekeyPublic", prekeyPublic!);
-            insertCmd.Parameters.AddWithValue("@prekeySig", prekeySig!);
-            insertCmd.Parameters.AddWithValue("@now", now);
-            insertCmd.Parameters.AddWithValue("@sessionId", (object?)sessionId ?? DBNull.Value);
-            await insertCmd.ExecuteNonQueryAsync(http.RequestAborted);
+            await EfAdminReads.Write(db, null, ctx =>
+            {
+                ctx.E2eeDevices.Add(new Data.Entities.E2eeDevice
+                {
+                    Id = deviceId, UserId = userId, Name = name, SigningKey = signingKey, IdentitySignature = identitySig, Status = status,
+                    PrekeyId = prekeyId, PrekeyPublic = prekeyPublic!, PrekeySignature = prekeySig!, PrekeyUpdatedAt = now, SessionId = sessionId, CreatedAt = now
+                });
+                return ctx.SaveChangesAsync(http.RequestAborted);
+            });
         }
 
         // Emit E2EE_DEVICES_UPDATE event
@@ -442,16 +382,9 @@ public static class E2eeEndpoints
         var userId = UserId(http);
         await using var db = await OpenDb(http);
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            UPDATE dbo.e2ee_devices
-            SET status = 'revoked', revoked_at = SYSUTCDATETIME()
-            WHERE id = @deviceId AND user_id = @userId AND status != 'revoked'
-        """;
-        cmd.Parameters.AddWithValue("@deviceId", deviceId);
-        cmd.Parameters.AddWithValue("@userId", userId);
-
-        var affected = await cmd.ExecuteNonQueryAsync(http.RequestAborted);
+        var revokedAt = DateTime.UtcNow;
+        var affected = await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.Id == deviceId && d.UserId == userId && d.Status != "revoked")
+            .ExecuteUpdateAsync(s => s.SetProperty(d => d.Status, "revoked").SetProperty(d => d.RevokedAt, revokedAt), http.RequestAborted));
         if (affected == 0) return Results.Json(new { code = 10006, message = "Unknown device" }, statusCode: 404);
 
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
@@ -475,24 +408,15 @@ public static class E2eeEndpoints
         await using var db = await OpenDb(http);
 
         // Get device signing key and current prekey
-        await using var getCmd = db.CreateCommand();
-        getCmd.CommandText = "SELECT signing_key, prekey_id, status FROM dbo.e2ee_devices WHERE id = @deviceId AND user_id = @userId";
-        getCmd.Parameters.AddWithValue("@deviceId", deviceId);
-        getCmd.Parameters.AddWithValue("@userId", userId);
-
-        string? signingKey = null;
-        int currentPrekeyId = 0;
-        string? status = null;
-
-        await using (var reader = await getCmd.ExecuteReaderAsync(http.RequestAborted))
-        {
-            if (!await reader.ReadAsync(http.RequestAborted))
-                return Results.Json(new { code = 10006, message = "Unknown device" }, statusCode: 404);
-
-            signingKey = reader.GetString(0);
-            currentPrekeyId = reader.GetInt32(1);
-            status = reader.GetString(2);
-        }
+        var current = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking()
+            .Where(d => d.Id == deviceId && d.UserId == userId)
+            .Select(d => new { d.SigningKey, d.PrekeyId, d.Status })
+            .FirstOrDefaultAsync(http.RequestAborted));
+        if (current is null)
+            return Results.Json(new { code = 10006, message = "Unknown device" }, statusCode: 404);
+        var signingKey = current.SigningKey;
+        var currentPrekeyId = current.PrekeyId;
+        var status = current.Status;
 
         if (status == "revoked")
             return Results.Json(new { code = 10006, message = "Unknown device" }, statusCode: 404);
@@ -503,18 +427,12 @@ public static class E2eeEndpoints
         if (!VerifyEd25519(signingKey!, PrekeyMessage(deviceId, prekeyId, prekeyPublic!), prekeySig!))
             throw InvalidSignature();
 
-        await using var updateCmd = db.CreateCommand();
-        updateCmd.CommandText = """
-            UPDATE dbo.e2ee_devices
-            SET prekey_id = @prekeyId, prekey_public = @prekeyPublic, prekey_signature = @prekeySig, prekey_updated_at = SYSUTCDATETIME()
-            WHERE id = @deviceId AND user_id = @userId
-        """;
-        updateCmd.Parameters.AddWithValue("@deviceId", deviceId);
-        updateCmd.Parameters.AddWithValue("@userId", userId);
-        updateCmd.Parameters.AddWithValue("@prekeyId", prekeyId);
-        updateCmd.Parameters.AddWithValue("@prekeyPublic", prekeyPublic!);
-        updateCmd.Parameters.AddWithValue("@prekeySig", prekeySig!);
-        await updateCmd.ExecuteNonQueryAsync(http.RequestAborted);
+        var updated = DateTime.UtcNow;
+        await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.Id == deviceId && d.UserId == userId).ExecuteUpdateAsync(s => s
+            .SetProperty(d => d.PrekeyId, prekeyId)
+            .SetProperty(d => d.PrekeyPublic, prekeyPublic!)
+            .SetProperty(d => d.PrekeySignature, prekeySig!)
+            .SetProperty(d => d.PrekeyUpdatedAt, updated), http.RequestAborted));
 
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         events.PublishToUser(userId, "E2EE_DEVICES_UPDATE", new { user_id = Id(userId) });
@@ -546,22 +464,16 @@ public static class E2eeEndpoints
         await using var db = await OpenDb(http);
 
         // Check existing identity
-        await using var checkCmd = db.CreateCommand();
-        checkCmd.CommandText = "SELECT public_key FROM dbo.e2ee_identities WHERE user_id = @userId";
-        checkCmd.Parameters.AddWithValue("@userId", userId);
-        var existingKey = await checkCmd.ExecuteScalarAsync(http.RequestAborted) as string;
+        var existingKey = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == userId).Select(i => i.PublicKey).FirstOrDefaultAsync(http.RequestAborted));
 
         if (existingKey == null)
         {
             // Create new identity
-            await using var insertCmd = db.CreateCommand();
-            insertCmd.CommandText = """
-                INSERT INTO dbo.e2ee_identities (user_id, public_key, created_at)
-                VALUES (@userId, @publicKey, SYSUTCDATETIME())
-            """;
-            insertCmd.Parameters.AddWithValue("@userId", userId);
-            insertCmd.Parameters.AddWithValue("@publicKey", publicKey!);
-            await insertCmd.ExecuteNonQueryAsync(http.RequestAborted);
+            await EfAdminReads.Write(db, null, ctx =>
+            {
+                ctx.E2eeIdentities.Add(new Data.Entities.E2eeIdentity { UserId = userId, PublicKey = publicKey!, CreatedAt = DateTime.UtcNow });
+                return ctx.SaveChangesAsync(http.RequestAborted);
+            });
         }
         else if (existingKey != publicKey)
         {
@@ -573,23 +485,14 @@ public static class E2eeEndpoints
                 throw IdentityExists();
 
             // Update identity with rotation record
-            await using var updateCmd = db.CreateCommand();
-            updateCmd.CommandText = """
-                UPDATE dbo.e2ee_identities
-                SET public_key = @publicKey, previous_key = @previousKey, rotation_signature = @rotationSig
-                WHERE user_id = @userId
-            """;
-            updateCmd.Parameters.AddWithValue("@userId", userId);
-            updateCmd.Parameters.AddWithValue("@publicKey", publicKey!);
-            updateCmd.Parameters.AddWithValue("@previousKey", existingKey);
-            updateCmd.Parameters.AddWithValue("@rotationSig", previousSig);
-            await updateCmd.ExecuteNonQueryAsync(http.RequestAborted);
+            await EfAdminReads.Write(db, null, ctx => ctx.E2eeIdentities.Where(i => i.UserId == userId).ExecuteUpdateAsync(s => s
+                .SetProperty(i => i.PublicKey, publicKey!)
+                .SetProperty(i => i.PreviousKey, existingKey)
+                .SetProperty(i => i.RotationSignature, previousSig), http.RequestAborted));
 
             // Mark all devices as pending (need re-signing with new identity)
-            await using var devCmd = db.CreateCommand();
-            devCmd.CommandText = "UPDATE dbo.e2ee_devices SET status = 'pending', identity_signature = NULL WHERE user_id = @userId AND status != 'revoked'";
-            devCmd.Parameters.AddWithValue("@userId", userId);
-            await devCmd.ExecuteNonQueryAsync(http.RequestAborted);
+            await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.UserId == userId && d.Status != "revoked")
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.Status, "pending").SetProperty(d => d.IdentitySignature, (string?)null), http.RequestAborted));
         }
 
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
@@ -607,71 +510,32 @@ public static class E2eeEndpoints
 
     private static async Task<IResult> GetE2eeStateInternal(HttpContext http, SqlConnection db, long userId)
     {
-        var devices = new List<object>();
-
-        await using var devCmd = db.CreateCommand();
-        devCmd.CommandText = """
-            SELECT id, name, signing_key, identity_signature, status, prekey_id, prekey_public, prekey_signature, created_at
-            FROM dbo.e2ee_devices WHERE user_id = @userId ORDER BY created_at ASC
-        """;
-        devCmd.Parameters.AddWithValue("@userId", userId);
-
-        await using (var reader = await devCmd.ExecuteReaderAsync(http.RequestAborted))
+        var deviceRows = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking().Where(d => d.UserId == userId).OrderBy(d => d.CreatedAt)
+            .Select(d => new { d.Id, d.Name, d.SigningKey, d.IdentitySignature, d.Status, d.PrekeyId, d.PrekeyPublic, d.PrekeySignature, d.CreatedAt })
+            .ToListAsync(http.RequestAborted));
+        var devices = deviceRows.Select(row => (object)new
         {
-            while (await reader.ReadAsync(http.RequestAborted))
-            {
-                devices.Add(new
-                {
-                    device_id = reader.GetString(0),
-                    name = reader.IsDBNull(1) ? null : reader.GetString(1),
-                    signing_key = reader.GetString(2),
-                    identity_signature = reader.IsDBNull(3) ? null : reader.GetString(3),
-                    status = reader.GetString(4),
-                    prekey = new
-                    {
-                        id = reader.GetInt32(5),
-                        public_key = reader.GetString(6),
-                        signature = reader.GetString(7)
-                    },
-                    created_at = reader.GetDateTime(8).ToString("O")
-                });
-            }
-        }
+            device_id = row.Id,
+            name = row.Name,
+            signing_key = row.SigningKey,
+            identity_signature = row.IdentitySignature,
+            status = row.Status,
+            prekey = new { id = row.PrekeyId, public_key = row.PrekeyPublic, signature = row.PrekeySignature },
+            created_at = row.CreatedAt.ToString("O")
+        }).ToList();
 
-        // Get identity
-        await using var idCmd = db.CreateCommand();
-        idCmd.CommandText = "SELECT public_key, previous_key, rotation_signature, created_at FROM dbo.e2ee_identities WHERE user_id = @userId";
-        idCmd.Parameters.AddWithValue("@userId", userId);
-
-        string? identityKey = null, previousKey = null, rotationSig = null;
-        DateTime? identityCreated = null;
-
-        await using (var idReader = await idCmd.ExecuteReaderAsync(http.RequestAborted))
-        {
-            if (await idReader.ReadAsync(http.RequestAborted))
-            {
-                identityKey = idReader.GetString(0);
-                previousKey = idReader.IsDBNull(1) ? null : idReader.GetString(1);
-                rotationSig = idReader.IsDBNull(2) ? null : idReader.GetString(2);
-                identityCreated = idReader.GetDateTime(3);
-            }
-        }
+        var identity = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == userId)
+            .Select(i => new { i.PublicKey, i.PreviousKey, i.RotationSignature, i.CreatedAt }).FirstOrDefaultAsync(http.RequestAborted));
+        string? identityKey = identity?.PublicKey, previousKey = identity?.PreviousKey, rotationSig = identity?.RotationSignature;
+        DateTime? identityCreated = identity?.CreatedAt;
 
         // Get encrypted channel IDs
-        var channels = new List<string>();
-        await using var chCmd = db.CreateCommand();
-        chCmd.CommandText = """
-            SELECT DISTINCT c.id FROM dbo.channels c
-            INNER JOIN dbo.recipients r ON r.channel_id = c.id
-            WHERE r.user_id = @userId AND (c.type IN (1, 3) OR c.e2ee_enabled_at IS NOT NULL)
-        """;
-        chCmd.Parameters.AddWithValue("@userId", userId);
-
-        await using (var chReader = await chCmd.ExecuteReaderAsync(http.RequestAborted))
-        {
-            while (await chReader.ReadAsync(http.RequestAborted))
-                channels.Add(Id(chReader.GetInt64(0)));
-        }
+        var channelIds = await EfAdminReads.Read(db, null, ctx =>
+            (from c in ctx.Channels.AsNoTracking()
+             join r in ctx.Recipients.AsNoTracking() on c.Id equals r.ChannelId
+             where r.UserId == userId && (c.Type == 1 || c.Type == 3 || c.E2eeEnabledAt != null)
+             select c.Id).Distinct().ToListAsync(http.RequestAborted));
+        var channels = channelIds.Select(Id).ToList();
 
         return Results.Json(new
         {
@@ -695,11 +559,8 @@ public static class E2eeEndpoints
             throw PasswordMismatch();
 
         await using var db = await OpenDb(http);
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT JSON_VALUE(data, '$.hash') FROM dbo.users WHERE id = @userId";
-        cmd.Parameters.AddWithValue("@userId", userId);
-
-        var hash = await cmd.ExecuteScalarAsync(http.RequestAborted) as string;
+        var data = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Data).FirstOrDefaultAsync(http.RequestAborted));
+        var hash = OfficialCommunications.UserDataText(data, "hash");
         if (string.IsNullOrEmpty(hash) || !BCrypt.Net.BCrypt.Verify(password, hash))
             throw PasswordMismatch();
 
@@ -720,35 +581,31 @@ public static class E2eeEndpoints
         await using var db = await OpenDb(http);
 
         // Verify password
-        await using var pwCmd = db.CreateCommand();
-        pwCmd.CommandText = "SELECT JSON_VALUE(data, '$.hash') FROM dbo.users WHERE id = @userId";
-        pwCmd.Parameters.AddWithValue("@userId", userId);
-
-        var hash = await pwCmd.ExecuteScalarAsync(http.RequestAborted) as string;
+        var data = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Data).FirstOrDefaultAsync(http.RequestAborted));
+        var hash = OfficialCommunications.UserDataText(data, "hash");
         if (string.IsNullOrEmpty(hash) || !BCrypt.Net.BCrypt.Verify(password, hash))
             throw PasswordMismatch();
 
         // Revoke all devices
-        await using var revCmd = db.CreateCommand();
-        revCmd.CommandText = "UPDATE dbo.e2ee_devices SET status = 'revoked', revoked_at = SYSUTCDATETIME() WHERE user_id = @userId AND status != 'revoked'";
-        revCmd.Parameters.AddWithValue("@userId", userId);
-        await revCmd.ExecuteNonQueryAsync(http.RequestAborted);
+        var revokedAt = DateTime.UtcNow;
+        await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.UserId == userId && d.Status != "revoked")
+            .ExecuteUpdateAsync(s => s.SetProperty(d => d.Status, "revoked").SetProperty(d => d.RevokedAt, revokedAt), http.RequestAborted));
 
-        // Delete recovery, backup keys, backup, identity
-        foreach (var table in new[] { "e2ee_recovery", "e2ee_backup_keys", "e2ee_backups", "e2ee_identities" })
+        // Delete recovery, backup keys, backup, identity (same order as the previous per-table deletes).
+        await EfAdminReads.Write(db, null, async ctx =>
         {
-            await using var delCmd = db.CreateCommand();
-            delCmd.CommandText = $"DELETE FROM dbo.{table} WHERE user_id = @userId";
-            delCmd.Parameters.AddWithValue("@userId", userId);
-            await delCmd.ExecuteNonQueryAsync(http.RequestAborted);
-        }
+            await ctx.E2eeRecoveries.Where(r => r.UserId == userId).ExecuteDeleteAsync(http.RequestAborted);
+            await ctx.E2eeBackupKeys.Where(k => k.UserId == userId).ExecuteDeleteAsync(http.RequestAborted);
+            await ctx.E2eeBackups.Where(b => b.UserId == userId).ExecuteDeleteAsync(http.RequestAborted);
+            return await ctx.E2eeIdentities.Where(i => i.UserId == userId).ExecuteDeleteAsync(http.RequestAborted);
+        });
 
         // Create new identity
-        await using var insertCmd = db.CreateCommand();
-        insertCmd.CommandText = "INSERT INTO dbo.e2ee_identities (user_id, public_key, created_at) VALUES (@userId, @publicKey, SYSUTCDATETIME())";
-        insertCmd.Parameters.AddWithValue("@userId", userId);
-        insertCmd.Parameters.AddWithValue("@publicKey", publicKey!);
-        await insertCmd.ExecuteNonQueryAsync(http.RequestAborted);
+        await EfAdminReads.Write(db, null, ctx =>
+        {
+            ctx.E2eeIdentities.Add(new Data.Entities.E2eeIdentity { UserId = userId, PublicKey = publicKey!, CreatedAt = DateTime.UtcNow });
+            return ctx.SaveChangesAsync(http.RequestAborted);
+        });
 
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         events.PublishToUser(userId, "E2EE_IDENTITY_UPDATE", new { user_id = Id(userId) });
@@ -766,35 +623,23 @@ public static class E2eeEndpoints
         var userId = UserId(http);
         await using var db = await OpenDb(http);
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            SELECT mode, kdf, salt, wrapped_secret, identity_key, wrapped_identity,
-                   backup_public_key, backup_key_signature, wrapped_backup_key, version, trust, trust_version
-            FROM dbo.e2ee_backups WHERE user_id = @userId
-        """;
-        cmd.Parameters.AddWithValue("@userId", userId);
-
-        await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-        if (!await reader.ReadAsync(http.RequestAborted))
+        var row = await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking().FirstOrDefaultAsync(b => b.UserId == userId, http.RequestAborted));
+        if (row is null)
             return Results.Json(null as object);
 
         return Results.Json(new
         {
-            mode = reader.GetString(0),
-            kdf = JsonSerializer.Deserialize<JsonElement>(reader.GetString(1)),
-            salt = reader.GetString(2),
-            wrapped_secret = reader.IsDBNull(3) ? null : reader.GetString(3),
-            identity_key = reader.GetString(4),
-            wrapped_identity = reader.GetString(5),
-            backup_public_key = reader.GetString(6),
-            backup_key_signature = reader.GetString(7),
-            wrapped_backup_key = reader.GetString(8),
-            version = reader.GetInt32(9),
-            trust = reader.IsDBNull(10) ? null : new
-            {
-                version = reader.GetInt32(11),
-                data = reader.GetString(10)
-            }
+            mode = row.Mode,
+            kdf = JsonSerializer.Deserialize<JsonElement>(row.Kdf),
+            salt = row.Salt,
+            wrapped_secret = row.WrappedSecret,
+            identity_key = row.IdentityKey,
+            wrapped_identity = row.WrappedIdentity,
+            backup_public_key = row.BackupPublicKey,
+            backup_key_signature = row.BackupKeySignature,
+            wrapped_backup_key = row.WrappedBackupKey,
+            version = row.Version,
+            trust = row.Trust is null ? null : new { version = row.TrustVersion, data = row.Trust }
         });
     }
 
@@ -823,10 +668,7 @@ public static class E2eeEndpoints
         await using var db = await OpenDb(http);
 
         // Check identity matches
-        await using var idCmd = db.CreateCommand();
-        idCmd.CommandText = "SELECT public_key FROM dbo.e2ee_identities WHERE user_id = @userId";
-        idCmd.Parameters.AddWithValue("@userId", userId);
-        var currentIdentity = await idCmd.ExecuteScalarAsync(http.RequestAborted) as string;
+        var currentIdentity = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == userId).Select(i => i.PublicKey).FirstOrDefaultAsync(http.RequestAborted));
 
         if (currentIdentity == null) throw NoIdentity();
         if (currentIdentity != identityKey) throw InvalidBackup();
@@ -842,28 +684,18 @@ public static class E2eeEndpoints
             // Insert new backup
             try
             {
-                await using var insertCmd = db.CreateCommand();
-                insertCmd.CommandText = """
-                    INSERT INTO dbo.e2ee_backups
-                        (user_id, mode, kdf, salt, wrapped_secret, identity_key, wrapped_identity,
-                         backup_public_key, backup_key_signature, wrapped_backup_key, version, updated_at)
-                    VALUES
-                        (@userId, @mode, @kdf, @salt, @wrappedSecret, @identityKey, @wrappedIdentity,
-                         @backupPublicKey, @backupKeySig, @wrappedBackupKey, 1, SYSUTCDATETIME())
-                """;
-                insertCmd.Parameters.AddWithValue("@userId", userId);
-                insertCmd.Parameters.AddWithValue("@mode", mode);
-                insertCmd.Parameters.AddWithValue("@kdf", kdfJson);
-                insertCmd.Parameters.AddWithValue("@salt", salt!);
-                insertCmd.Parameters.AddWithValue("@wrappedSecret", (object?)wrappedSecret ?? DBNull.Value);
-                insertCmd.Parameters.AddWithValue("@identityKey", identityKey!);
-                insertCmd.Parameters.AddWithValue("@wrappedIdentity", wrappedIdentity);
-                insertCmd.Parameters.AddWithValue("@backupPublicKey", backupPublicKey!);
-                insertCmd.Parameters.AddWithValue("@backupKeySig", backupKeySig);
-                insertCmd.Parameters.AddWithValue("@wrappedBackupKey", wrappedBackupKey);
-                await insertCmd.ExecuteNonQueryAsync(http.RequestAborted);
+                await EfAdminReads.Write(db, null, ctx =>
+                {
+                    ctx.E2eeBackups.Add(new Data.Entities.E2eeBackup
+                    {
+                        UserId = userId, Mode = mode, Kdf = kdfJson, Salt = salt!, WrappedSecret = wrappedSecret, IdentityKey = identityKey!,
+                        WrappedIdentity = wrappedIdentity, BackupPublicKey = backupPublicKey!, BackupKeySignature = backupKeySig,
+                        WrappedBackupKey = wrappedBackupKey, Version = 1, UpdatedAt = DateTime.UtcNow
+                    });
+                    return ctx.SaveChangesAsync(http.RequestAborted);
+                });
             }
-            catch (SqlException ex) when (ex.Number is 2601 or 2627)
+            catch (DbUpdateException ex) when (ex.InnerException is SqlException sql && sql.Number is 2601 or 2627)
             {
                 throw BackupConflict();
             }
@@ -871,28 +703,20 @@ public static class E2eeEndpoints
         else
         {
             // Update existing backup
-            await using var updateCmd = db.CreateCommand();
-            updateCmd.CommandText = """
-                UPDATE dbo.e2ee_backups
-                SET mode = @mode, kdf = @kdf, salt = @salt, wrapped_secret = @wrappedSecret,
-                    identity_key = @identityKey, wrapped_identity = @wrappedIdentity,
-                    backup_public_key = @backupPublicKey, backup_key_signature = @backupKeySig,
-                    wrapped_backup_key = @wrappedBackupKey, version = version + 1, updated_at = SYSUTCDATETIME()
-                WHERE user_id = @userId AND version = @version
-            """;
-            updateCmd.Parameters.AddWithValue("@userId", userId);
-            updateCmd.Parameters.AddWithValue("@mode", mode);
-            updateCmd.Parameters.AddWithValue("@kdf", kdfJson);
-            updateCmd.Parameters.AddWithValue("@salt", salt!);
-            updateCmd.Parameters.AddWithValue("@wrappedSecret", (object?)wrappedSecret ?? DBNull.Value);
-            updateCmd.Parameters.AddWithValue("@identityKey", identityKey!);
-            updateCmd.Parameters.AddWithValue("@wrappedIdentity", wrappedIdentity);
-            updateCmd.Parameters.AddWithValue("@backupPublicKey", backupPublicKey!);
-            updateCmd.Parameters.AddWithValue("@backupKeySig", backupKeySig);
-            updateCmd.Parameters.AddWithValue("@wrappedBackupKey", wrappedBackupKey);
-            updateCmd.Parameters.AddWithValue("@version", version);
-
-            if (await updateCmd.ExecuteNonQueryAsync(http.RequestAborted) == 0)
+            var touched = DateTime.UtcNow;
+            var affected = await EfAdminReads.Write(db, null, ctx => ctx.E2eeBackups.Where(b => b.UserId == userId && b.Version == version).ExecuteUpdateAsync(s => s
+                .SetProperty(b => b.Mode, mode)
+                .SetProperty(b => b.Kdf, kdfJson)
+                .SetProperty(b => b.Salt, salt!)
+                .SetProperty(b => b.WrappedSecret, wrappedSecret)
+                .SetProperty(b => b.IdentityKey, identityKey!)
+                .SetProperty(b => b.WrappedIdentity, wrappedIdentity)
+                .SetProperty(b => b.BackupPublicKey, backupPublicKey!)
+                .SetProperty(b => b.BackupKeySignature, backupKeySig)
+                .SetProperty(b => b.WrappedBackupKey, wrappedBackupKey)
+                .SetProperty(b => b.Version, b => b.Version + 1)
+                .SetProperty(b => b.UpdatedAt, touched), http.RequestAborted));
+            if (affected == 0)
                 throw BackupConflict();
         }
 
@@ -917,26 +741,17 @@ public static class E2eeEndpoints
 
         var kdfJson = kdf.ValueKind == JsonValueKind.Object ? kdf.GetRawText() : "{}";
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            UPDATE dbo.e2ee_backups
-            SET mode = @mode, kdf = @kdf, salt = @salt, wrapped_secret = @wrappedSecret, version = version + 1, updated_at = SYSUTCDATETIME()
-            WHERE user_id = @userId AND version = @version
-        """;
-        cmd.Parameters.AddWithValue("@userId", userId);
-        cmd.Parameters.AddWithValue("@mode", mode);
-        cmd.Parameters.AddWithValue("@kdf", kdfJson);
-        cmd.Parameters.AddWithValue("@salt", salt!);
-        cmd.Parameters.AddWithValue("@wrappedSecret", wrappedSecret);
-        cmd.Parameters.AddWithValue("@version", version);
-
-        if (await cmd.ExecuteNonQueryAsync(http.RequestAborted) == 0)
+        var touched = DateTime.UtcNow;
+        var affected = await EfAdminReads.Write(db, null, ctx => ctx.E2eeBackups.Where(b => b.UserId == userId && b.Version == version).ExecuteUpdateAsync(s => s
+            .SetProperty(b => b.Mode, mode)
+            .SetProperty(b => b.Kdf, kdfJson)
+            .SetProperty(b => b.Salt, salt!)
+            .SetProperty(b => b.WrappedSecret, wrappedSecret)
+            .SetProperty(b => b.Version, b => b.Version + 1)
+            .SetProperty(b => b.UpdatedAt, touched), http.RequestAborted));
+        if (affected == 0)
         {
-            // Check if backup exists
-            await using var checkCmd = db.CreateCommand();
-            checkCmd.CommandText = "SELECT 1 FROM dbo.e2ee_backups WHERE user_id = @userId";
-            checkCmd.Parameters.AddWithValue("@userId", userId);
-            if (await checkCmd.ExecuteScalarAsync(http.RequestAborted) == null)
+            if (!await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking().AnyAsync(b => b.UserId == userId, http.RequestAborted)))
                 throw NoBackup();
             throw BackupConflict();
         }
@@ -957,22 +772,12 @@ public static class E2eeEndpoints
 
         await using var db = await OpenDb(http);
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            UPDATE dbo.e2ee_backups
-            SET trust = @data, trust_version = @version + 1
-            WHERE user_id = @userId AND trust_version = @version
-        """;
-        cmd.Parameters.AddWithValue("@userId", userId);
-        cmd.Parameters.AddWithValue("@data", data);
-        cmd.Parameters.AddWithValue("@version", version);
-
-        if (await cmd.ExecuteNonQueryAsync(http.RequestAborted) == 0)
+        var affected = await EfAdminReads.Write(db, null, ctx => ctx.E2eeBackups.Where(b => b.UserId == userId && b.TrustVersion == version).ExecuteUpdateAsync(s => s
+            .SetProperty(b => b.Trust, data)
+            .SetProperty(b => b.TrustVersion, b => b.TrustVersion + 1), http.RequestAborted));
+        if (affected == 0)
         {
-            await using var checkCmd = db.CreateCommand();
-            checkCmd.CommandText = "SELECT 1 FROM dbo.e2ee_backups WHERE user_id = @userId";
-            checkCmd.Parameters.AddWithValue("@userId", userId);
-            if (await checkCmd.ExecuteScalarAsync(http.RequestAborted) == null)
+            if (!await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking().AnyAsync(b => b.UserId == userId, http.RequestAborted)))
                 throw NoBackup();
             throw BackupConflict();
         }
@@ -992,26 +797,31 @@ public static class E2eeEndpoints
         var userId = UserId(http);
         await using var db = await OpenDb(http);
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            SELECT i.public_key, b.identity_key, b.backup_public_key, b.version, r.identity_key, r.backup_public_key
-            FROM dbo.e2ee_identities i
-            LEFT JOIN dbo.e2ee_backups b ON b.user_id = i.user_id
-            LEFT JOIN dbo.e2ee_recovery r ON r.user_id = i.user_id
-            WHERE i.user_id = @userId
-        """;
-        cmd.Parameters.AddWithValue("@userId", userId);
-
-        await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-        if (!await reader.ReadAsync(http.RequestAborted))
+        var row = await EfAdminReads.Read(db, null, ctx =>
+            (from i in ctx.E2eeIdentities.AsNoTracking()
+             join b in ctx.E2eeBackups.AsNoTracking() on i.UserId equals b.UserId into backups
+             from b in backups.DefaultIfEmpty()
+             join r in ctx.E2eeRecoveries.AsNoTracking() on i.UserId equals r.UserId into recoveries
+             from r in recoveries.DefaultIfEmpty()
+             where i.UserId == userId
+             select new
+             {
+                 IdentityKey = i.PublicKey,
+                 BackupIdentityKey = b == null ? null : b.IdentityKey,
+                 BackupPublicKey = b == null ? null : b.BackupPublicKey,
+                 BackupVersion = b == null ? (int?)null : b.Version,
+                 RecoveryIdentityKey = r == null ? null : r.IdentityKey,
+                 RecoveryBackupKey = r == null ? null : r.BackupPublicKey
+             }).FirstOrDefaultAsync(http.RequestAborted));
+        if (row is null)
             return Results.Json(new { ready = false });
 
-        var identityKey = reader.GetString(0);
-        var backupIdentityKey = reader.IsDBNull(1) ? null : reader.GetString(1);
-        var backupPublicKey = reader.IsDBNull(2) ? null : reader.GetString(2);
-        var backupVersion = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
-        var recoveryIdentityKey = reader.IsDBNull(4) ? null : reader.GetString(4);
-        var recoveryBackupKey = reader.IsDBNull(5) ? null : reader.GetString(5);
+        var identityKey = row.IdentityKey;
+        var backupIdentityKey = row.BackupIdentityKey;
+        var backupPublicKey = row.BackupPublicKey;
+        var backupVersion = row.BackupVersion ?? 0;
+        var recoveryIdentityKey = row.RecoveryIdentityKey;
+        var recoveryBackupKey = row.RecoveryBackupKey;
 
         if (backupIdentityKey != identityKey || recoveryIdentityKey != identityKey || recoveryBackupKey != backupPublicKey)
             return Results.Json(new { ready = false });
@@ -1065,17 +875,7 @@ public static class E2eeEndpoints
 
         if (deviceIds.Count > 0)
         {
-            await using var devCmd = db.CreateCommand();
-            devCmd.CommandText = $"""
-                SELECT COUNT(*) FROM dbo.e2ee_devices
-                WHERE id IN ({string.Join(",", deviceIds.Select((_, i) => $"@d{i}"))})
-                AND user_id = @userId AND status != 'revoked'
-            """;
-            for (int i = 0; i < deviceIds.Count; i++)
-                devCmd.Parameters.AddWithValue($"@d{i}", deviceIds[i]);
-            devCmd.Parameters.AddWithValue("@userId", userId);
-
-            var count = Convert.ToInt32(await devCmd.ExecuteScalarAsync(http.RequestAborted));
+            var count = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking().CountAsync(d => deviceIds.Contains(d.Id) && d.UserId == userId && d.Status != "revoked", http.RequestAborted));
             if (count != deviceIds.Count)
                 throw UnknownDevice();
         }
@@ -1104,16 +904,10 @@ public static class E2eeEndpoints
         // If denying a pending device, revoke it
         if (stage == "deny" && !string.IsNullOrEmpty(toDevice))
         {
-            await using var revokeCmd = db.CreateCommand();
-            revokeCmd.CommandText = """
-                UPDATE dbo.e2ee_devices
-                SET status = 'revoked', revoked_at = SYSUTCDATETIME()
-                WHERE id = @toDevice AND user_id = @userId AND status = 'pending'
-            """;
-            revokeCmd.Parameters.AddWithValue("@toDevice", toDevice);
-            revokeCmd.Parameters.AddWithValue("@userId", userId);
-
-            if (await revokeCmd.ExecuteNonQueryAsync(http.RequestAborted) > 0)
+            var revokedAt = DateTime.UtcNow;
+            var affected = await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => d.Id == toDevice && d.UserId == userId && d.Status == "pending")
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.Status, "revoked").SetProperty(d => d.RevokedAt, revokedAt), http.RequestAborted));
+            if (affected > 0)
                 events.PublishToUser(userId, "E2EE_DEVICES_UPDATE", new { user_id = Id(userId) });
         }
 
@@ -1136,34 +930,19 @@ public static class E2eeEndpoints
 
         var inList = string.Join(",", targets.Select((_, i) => $"@t{i}"));
 
-        await using (var cmd = db.CreateCommand())
-        {
-            cmd.CommandText = $"""
-                SELECT to_id FROM dbo.relationships
-                WHERE from_id = @userId AND type = 1 AND to_id IN ({inList})
-            """;
-            cmd.Parameters.AddWithValue("@userId", userId);
-            for (int i = 0; i < targets.Count; i++) cmd.Parameters.AddWithValue($"@t{i}", targets[i]);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) allowed.Add(reader.GetInt64(0));
-        }
+        var friends = await EfAdminReads.Read(db, null, ctx => ctx.Relationships.AsNoTracking()
+            .Where(r => r.FromId == userId && r.Type == 1 && targets.Contains(r.ToId))
+            .Select(r => r.ToId).ToListAsync(ct));
+        foreach (var id in friends) allowed.Add(id);
 
-        await using (var cmd = db.CreateCommand())
+        var shared = await EfAdminReads.Read(db, null, ctx =>
         {
-            cmd.CommandText = $"""
-                SELECT DISTINCT r.user_id FROM dbo.recipients r
-                WHERE r.channel_id IN (SELECT channel_id FROM dbo.recipients WHERE user_id = @userId)
-                  AND r.user_id IN ({inList})
-                UNION
-                SELECT DISTINCT f.user_id FROM dbo.former_recipients f
-                WHERE f.channel_id IN (SELECT channel_id FROM dbo.recipients WHERE user_id = @userId)
-                  AND f.user_id IN ({inList})
-            """;
-            cmd.Parameters.AddWithValue("@userId", userId);
-            for (int i = 0; i < targets.Count; i++) cmd.Parameters.AddWithValue($"@t{i}", targets[i]);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) allowed.Add(reader.GetInt64(0));
-        }
+            var mine = ctx.Recipients.AsNoTracking().Where(r => r.UserId == userId).Select(r => r.ChannelId);
+            var current = ctx.Recipients.AsNoTracking().Where(r => mine.Contains(r.ChannelId) && targets.Contains(r.UserId)).Select(r => r.UserId);
+            var former = ctx.FormerRecipients.AsNoTracking().Where(f => mine.Contains(f.ChannelId) && targets.Contains(f.UserId)).Select(f => f.UserId);
+            return current.Union(former).Distinct().ToListAsync(ct);
+        });
+        foreach (var id in shared) allowed.Add(id);
 
         return allowed;
     }
@@ -1193,21 +972,14 @@ public static class E2eeEndpoints
             channelId = cid.GetString();
             if (!string.IsNullOrEmpty(channelId))
             {
-                await using var recCmd = db.CreateCommand();
-                recCmd.CommandText = "SELECT user_id FROM dbo.recipients WHERE channel_id = @channelId";
-                recCmd.Parameters.AddWithValue("@channelId", long.Parse(channelId));
-
+                var memberIds = await EfAdminReads.Read(db, null, ctx => ctx.Recipients.AsNoTracking().Where(r => r.ChannelId == long.Parse(channelId)).Select(r => r.UserId).ToListAsync(http.RequestAborted));
                 channelMembers = new List<string>();
                 bool userInChannel = false;
-
-                await using (var reader = await recCmd.ExecuteReaderAsync(http.RequestAborted))
+                foreach (var member in memberIds)
                 {
-                    while (await reader.ReadAsync(http.RequestAborted))
-                    {
-                        var memberId = Id(reader.GetInt64(0));
-                        channelMembers.Add(memberId);
-                        if (memberId == Id(userId)) userInChannel = true;
-                    }
+                    var memberId = Id(member);
+                    channelMembers.Add(memberId);
+                    if (memberId == Id(userId)) userInChannel = true;
                 }
 
                 if (!userInChannel)
@@ -1242,54 +1014,22 @@ public static class E2eeEndpoints
             foreach (var id in ids.Distinct())
             {
                 var targetId = long.Parse(id);
-                var devices = new List<object>();
-
-                // Get devices
-                await using var devCmd = db.CreateCommand();
-                devCmd.CommandText = """
-                    SELECT id, signing_key, identity_signature, status, prekey_id, prekey_public, prekey_signature
-                    FROM dbo.e2ee_devices WHERE user_id = @userId ORDER BY created_at ASC
-                """;
-                devCmd.Parameters.AddWithValue("@userId", targetId);
-
-                await using (var reader = await devCmd.ExecuteReaderAsync(http.RequestAborted))
+                var deviceRows = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking().Where(d => d.UserId == targetId).OrderBy(d => d.CreatedAt)
+                    .Select(d => new { d.Id, d.SigningKey, d.IdentitySignature, d.Status, d.PrekeyId, d.PrekeyPublic, d.PrekeySignature })
+                    .ToListAsync(http.RequestAborted));
+                var devices = deviceRows.Select(row => (object)new
                 {
-                    while (await reader.ReadAsync(http.RequestAborted))
-                    {
-                        devices.Add(new
-                        {
-                            device_id = reader.GetString(0),
-                            signing_key = reader.GetString(1),
-                            identity_signature = reader.IsDBNull(2) ? null : reader.GetString(2),
-                            status = reader.GetString(3),
-                            prekey = new
-                            {
-                                id = reader.GetInt32(4),
-                                public_key = reader.GetString(5),
-                                signature = reader.GetString(6)
-                            }
-                        });
-                    }
-                }
+                    device_id = row.Id,
+                    signing_key = row.SigningKey,
+                    identity_signature = row.IdentitySignature,
+                    status = row.Status,
+                    prekey = new { id = row.PrekeyId, public_key = row.PrekeyPublic, signature = row.PrekeySignature }
+                }).ToList();
 
-                // Get identity
-                await using var idCmd = db.CreateCommand();
-                idCmd.CommandText = "SELECT public_key, previous_key, rotation_signature, created_at FROM dbo.e2ee_identities WHERE user_id = @userId";
-                idCmd.Parameters.AddWithValue("@userId", targetId);
-
-                string? identityKey = null, previousKey = null, rotationSig = null;
-                DateTime? identityCreated = null;
-
-                await using (var idReader = await idCmd.ExecuteReaderAsync(http.RequestAborted))
-                {
-                    if (await idReader.ReadAsync(http.RequestAborted))
-                    {
-                        identityKey = idReader.GetString(0);
-                        previousKey = idReader.IsDBNull(1) ? null : idReader.GetString(1);
-                        rotationSig = idReader.IsDBNull(2) ? null : idReader.GetString(2);
-                        identityCreated = idReader.GetDateTime(3);
-                    }
-                }
+                var identity = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking().Where(i => i.UserId == targetId)
+                    .Select(i => new { i.PublicKey, i.PreviousKey, i.RotationSignature, i.CreatedAt }).FirstOrDefaultAsync(http.RequestAborted));
+                string? identityKey = identity?.PublicKey, previousKey = identity?.PreviousKey, rotationSig = identity?.RotationSignature;
+                DateTime? identityCreated = identity?.CreatedAt;
 
                 users[id] = new
                 {
@@ -1400,32 +1140,24 @@ public static class E2eeEndpoints
         if (custom.Count > 0)
         {
             await using var db = await OpenDb(http);
-            await using var cmd = db.CreateCommand();
-            cmd.CommandText = $"""
-                SELECT id, guild_id, name, user_id, volume, emoji_id, emoji_name, available
-                FROM dbo.soundboard_sounds
-                WHERE available = 1 AND id IN ({string.Join(",", custom.Select((_, i) => $"@id{i}"))})
-            """;
-            for (int i = 0; i < custom.Count; i++)
-                cmd.Parameters.AddWithValue($"@id{i}", long.Parse(custom[i].SoundId));
-
-            await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-            while (await reader.ReadAsync(http.RequestAborted))
+            var soundIds = custom.Select(r => long.Parse(r.SoundId)).ToArray();
+            var rows = await EfAdminReads.Read(db, null, ctx => ctx.SoundboardSounds.AsNoTracking()
+                .Where(s => s.Available && soundIds.Contains(s.Id))
+                .Select(s => new { s.Id, s.GuildId, s.Name, s.UserId, s.Volume, s.EmojiId, s.EmojiName, s.Available })
+                .ToListAsync(http.RequestAborted));
+            foreach (var row in rows)
             {
-                var id = reader.GetInt64(0);
-                var guildId = reader.GetInt64(1);
-                if (!custom.Any(r => r.SoundId == Id(id) && r.GuildId == Id(guildId))) continue;
-
+                if (!custom.Any(r => r.SoundId == Id(row.Id) && r.GuildId == Id(row.GuildId))) continue;
                 sounds.Add(new
                 {
-                    sound_id = Id(id),
-                    guild_id = Id(guildId),
-                    name = reader.GetString(2),
-                    user_id = reader.IsDBNull(3) ? null : Id(reader.GetInt64(3)),
-                    volume = reader.GetDouble(4),
-                    emoji_id = reader.IsDBNull(5) ? null : Id(reader.GetInt64(5)),
-                    emoji_name = reader.IsDBNull(6) ? null : reader.GetString(6),
-                    available = reader.GetBoolean(7)
+                    sound_id = Id(row.Id),
+                    guild_id = Id(row.GuildId),
+                    name = row.Name,
+                    user_id = row.UserId is { } user ? Id(user) : null,
+                    volume = row.Volume,
+                    emoji_id = row.EmojiId is { } emoji ? Id(emoji) : null,
+                    emoji_name = row.EmojiName,
+                    available = row.Available
                 });
             }
         }
@@ -1450,36 +1182,10 @@ public static class E2eeEndpoints
 
     private static async Task<(bool Found, int Type, DateTime? EnabledAt, List<long> Members)> LoadChannelE2ee(SqlConnection db, long channelId, CancellationToken ct)
     {
-        int type = 0;
-        DateTime? enabledAt = null;
-        bool found = false;
-
-        await using (var cmd = db.CreateCommand())
-        {
-            cmd.CommandText = "SELECT type, e2ee_enabled_at FROM dbo.channels WHERE id = @channelId";
-            cmd.Parameters.AddWithValue("@channelId", channelId);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            if (await reader.ReadAsync(ct))
-            {
-                found = true;
-                type = reader.GetInt32(0);
-                enabledAt = reader.IsDBNull(1) ? (DateTime?)null : reader.GetDateTime(1);
-            }
-        }
-
-        if (!found) return (false, 0, null, new List<long>());
-
-        var members = new List<long>();
-        await using (var recCmd = db.CreateCommand())
-        {
-            recCmd.CommandText = "SELECT user_id FROM dbo.recipients WHERE channel_id = @channelId";
-            recCmd.Parameters.AddWithValue("@channelId", channelId);
-            await using var reader = await recCmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                members.Add(reader.GetInt64(0));
-        }
-
-        return (true, type, enabledAt, members);
+        var channel = await EfAdminReads.Read(db, null, ctx => ctx.Channels.AsNoTracking().Where(c => c.Id == channelId).Select(c => new { c.Type, c.E2eeEnabledAt }).FirstOrDefaultAsync(ct));
+        if (channel is null) return (false, 0, null, new List<long>());
+        var members = await EfAdminReads.Read(db, null, ctx => ctx.Recipients.AsNoTracking().Where(r => r.ChannelId == channelId).Select(r => r.UserId).ToListAsync(ct));
+        return (true, channel.Type, channel.E2eeEnabledAt, members);
     }
 
     // "Private by default": DM/group DM channels are considered encrypted from their first
@@ -1510,10 +1216,7 @@ public static class E2eeEndpoints
         }
 
         // Lost the race to a concurrent request: re-read the value it set, no event of our own.
-        await using var reread = db.CreateCommand();
-        reread.CommandText = "SELECT e2ee_enabled_at FROM dbo.channels WHERE id = @channelId";
-        reread.Parameters.AddWithValue("@channelId", channelId);
-        return await reread.ExecuteScalarAsync(ct) as DateTime?;
+        return await EfAdminReads.Read(db, null, ctx => ctx.Channels.AsNoTracking().Where(c => c.Id == channelId).Select(c => c.E2eeEnabledAt).FirstOrDefaultAsync(ct));
     }
 
     private static async Task<IResult> GetChannelE2ee(HttpContext http, string channelId)
@@ -1570,16 +1273,10 @@ public static class E2eeEndpoints
         var activeUsers = new HashSet<long>();
         if (members.Count > 0)
         {
-            await using var devCmd = db.CreateCommand();
-            devCmd.CommandText = $"""
-                SELECT DISTINCT user_id FROM dbo.e2ee_devices
-                WHERE status = 'active' AND user_id IN ({string.Join(",", members.Select((_, i) => $"@m{i}"))})
-            """;
-            for (int i = 0; i < members.Count; i++)
-                devCmd.Parameters.AddWithValue($"@m{i}", members[i]);
-            await using var reader = await devCmd.ExecuteReaderAsync(http.RequestAborted);
-            while (await reader.ReadAsync(http.RequestAborted))
-                activeUsers.Add(reader.GetInt64(0));
+            var active = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking()
+                .Where(d => d.Status == "active" && members.Contains(d.UserId))
+                .Select(d => d.UserId).Distinct().ToListAsync(http.RequestAborted));
+            foreach (var id in active) activeUsers.Add(id);
         }
 
         var missing = members.Where(m => !activeUsers.Contains(m)).ToList();
@@ -1643,13 +1340,8 @@ public static class E2eeEndpoints
 
         await using var db = await OpenDb(http);
 
-        await using (var backupCheck = db.CreateCommand())
-        {
-            backupCheck.CommandText = "SELECT 1 FROM dbo.e2ee_backups WHERE user_id = @userId";
-            backupCheck.Parameters.AddWithValue("@userId", userId);
-            if (await backupCheck.ExecuteScalarAsync(http.RequestAborted) == null)
-                throw NoBackup();
-        }
+        if (!await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking().AnyAsync(b => b.UserId == userId, http.RequestAborted)))
+            throw NoBackup();
 
         // Only keys for messages in channels the user currently belongs to are persisted.
         var parsedIds = new List<long>();
@@ -1660,18 +1352,12 @@ public static class E2eeEndpoints
         var known = new HashSet<string>();
         if (parsedIds.Count > 0)
         {
-            await using var knownCmd = db.CreateCommand();
-            knownCmd.CommandText = $"""
-                SELECT DISTINCT m.id FROM dbo.messages m
-                INNER JOIN dbo.recipients r ON r.channel_id = m.channel_id AND r.user_id = @userId
-                WHERE m.id IN ({string.Join(",", parsedIds.Select((_, i) => $"@id{i}"))})
-            """;
-            knownCmd.Parameters.AddWithValue("@userId", userId);
-            for (int i = 0; i < parsedIds.Count; i++)
-                knownCmd.Parameters.AddWithValue($"@id{i}", parsedIds[i]);
-            await using var reader = await knownCmd.ExecuteReaderAsync(http.RequestAborted);
-            while (await reader.ReadAsync(http.RequestAborted))
-                known.Add(Id(reader.GetInt64(0)));
+            var found = await EfAdminReads.Read(db, null, ctx =>
+                (from m in ctx.Messages.AsNoTracking()
+                 join r in ctx.Recipients.AsNoTracking() on m.ChannelId equals r.ChannelId
+                 where r.UserId == userId && m.Id != 0 && parsedIds.Contains(m.Id)
+                 select m.Id).Distinct().ToListAsync(http.RequestAborted));
+            foreach (var id in found) known.Add(Id(id));
         }
 
         foreach (var row in entries.Where(e => known.Contains(e.MessageId)))
@@ -1732,18 +1418,12 @@ public static class E2eeEndpoints
         if (parsed.Count > 0)
         {
             await using var db = await OpenDb(http);
-            await using var cmd = db.CreateCommand();
-            cmd.CommandText = $"""
-                SELECT message_id, enc, wrapped FROM dbo.e2ee_message_backup_keys
-                WHERE user_id = @userId AND message_id IN ({string.Join(",", parsed.Select((_, i) => $"@id{i}"))})
-            """;
-            cmd.Parameters.AddWithValue("@userId", userId);
-            for (int i = 0; i < parsed.Count; i++)
-                cmd.Parameters.AddWithValue($"@id{i}", parsed[i]);
-
-            await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-            while (await reader.ReadAsync(http.RequestAborted))
-                keys.Add(new { message_id = Id(reader.GetInt64(0)), enc = reader.GetString(1), wrapped = reader.GetString(2) });
+            var rows = await EfAdminReads.Read(db, null, ctx => ctx.E2eeMessageBackupKeys.AsNoTracking()
+                .Where(k => k.UserId == userId && parsed.Contains(k.MessageId))
+                .Select(k => new { k.MessageId, k.Enc, k.Wrapped })
+                .ToListAsync(http.RequestAborted));
+            foreach (var row in rows)
+                keys.Add(new { message_id = Id(row.MessageId), enc = row.Enc, wrapped = row.Wrapped });
         }
 
         return Results.Json(new { keys });

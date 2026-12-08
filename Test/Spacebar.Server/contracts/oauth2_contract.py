@@ -191,6 +191,24 @@ def run_oauth2_workflows(http, origin, datasource):
     assert status == 200 and recovered["access_token"], _safe(recovered)
     print("PASS: refresh rejects a disabled resource owner and succeeds again once re-enabled (refresh_token itself was not burned)")
 
+    # --- an active age_restricted_until refuses userinfo and refresh the way compact tokens do ---
+    # The refresh above consumed refresh3 and issued a new one. Restrict the account, then prove both
+    # the still-valid access token's userinfo and a fresh refresh are refused, and that a normal user is not.
+    time.sleep(11)
+    sql(f"UPDATE dbo.users SET age_restricted_until=DATEADD(day,30,SYSUTCDATETIME()) WHERE id={alice_id};")
+    status, gated = http(origin, "/api/oauth2/userinfo", "GET", None, {"Authorization": "Bearer " + recovered["access_token"]})
+    assert status == 400 and isinstance(gated, dict) and gated.get("code") == 40001, (status, gated if isinstance(gated, dict) else type(gated).__name__)
+    status, age_refresh = _form_post(origin, "/api/oauth2/token", {
+        "grant_type": "refresh_token", "refresh_token": recovered["refresh_token"], "client_id": public_id})
+    assert status == 400 and age_refresh["error"] == "invalid_grant", age_refresh
+    sql(f"UPDATE dbo.users SET age_restricted_until=NULL WHERE id={alice_id};")
+    status, ungated = http(origin, "/api/oauth2/userinfo", "GET", None, {"Authorization": "Bearer " + recovered["access_token"]})
+    assert status == 200 and ungated["sub"] == alice_id, (status, ungated if isinstance(ungated, dict) else type(ungated).__name__)
+    status, age_recovered = _form_post(origin, "/api/oauth2/token", {
+        "grant_type": "refresh_token", "refresh_token": recovered["refresh_token"], "client_id": public_id})
+    assert status == 200 and age_recovered["access_token"], _safe(age_recovered)
+    print("PASS: an active age_restricted_until refuses /oauth2/userinfo and refresh; clearing it restores both")
+
     # --- client_credentials: confidential-client grant scoped to the app owner, no refresh token -
     time.sleep(11)
     status, cc_bad_scope = _form_post(origin, "/api/oauth2/token", {
@@ -249,3 +267,85 @@ def run_oauth2_workflows(http, origin, datasource):
     assert sql_count(f"SELECT COUNT(*) FROM dbo.oauth2_tokens WHERE user_id={carl_id}") == 0, \
         "deleting a user must cascade-delete their oauth2_tokens rows"
     print("PASS: deleting a resource owner's account cascades through application_authorizations/oauth2_tokens with no orphans")
+
+
+def _http(origin, path, method="GET", body=None, headers=None):
+    import json
+    payload = None if body is None else json.dumps(body).encode()
+    request = Request(origin + path, data=payload, method=method,
+                      headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        if raw and "application/json" in response.headers.get("Content-Type", ""):
+            import json
+            raw = json.loads(raw)
+        return response.status, raw
+
+
+def main(dll):
+    import socket
+    from pathlib import Path
+    from urllib.error import URLError
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    root = Path(r"D:\Users\Administrator\AppData\Local\ZircordCheck")
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="spacebar-oauth2-", dir=root) as directory:
+        subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        try:
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "CREATE DATABASE [SpacebarTest];"], check=True)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = "http://127.0.0.1:" + str(port)
+            env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({
+                "Spacebar__PublicOrigin": origin,
+                "Spacebar__General__ServerName": "localhost",
+                "ConnectionStrings__Spacebar": "Server=" + datasource + ";Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "Spacebar__guild__autoJoin__enabled": "false",
+                "Spacebar__Limits__Rate__Enabled": "false",
+            })
+            subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
+            with tempfile.TemporaryFile() as log:
+                process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 180
+                    ready = False
+                    while process.poll() is None and time.monotonic() < deadline:
+                        try:
+                            if _http(origin, "/readyz")[0] == 200:
+                                ready = True
+                                break
+                        except (URLError, TimeoutError, OSError):
+                            pass
+                        time.sleep(0.15)
+                    if not ready:
+                        log.seek(0)
+                        raise RuntimeError(log.read().decode(errors="replace")[-4000:])
+                    run_oauth2_workflows(_http, origin, datasource)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+        finally:
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "ALTER DATABASE [SpacebarTest] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [SpacebarTest];"], check=False)
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            subprocess.run(["sqllocaldb", "delete", instance], check=True)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server" / "bin/Debug/net11.0/Spacebar.Server.dll")
+    args = parser.parse_args()
+    main(args.dll.resolve(strict=True))

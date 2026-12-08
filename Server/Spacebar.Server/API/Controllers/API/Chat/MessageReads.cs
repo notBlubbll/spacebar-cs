@@ -55,7 +55,7 @@ public static partial class ChatEndpoints
                 FROM dbo.message_channel_mentions mc JOIN dbo.channels c ON c.id=mc.channel_id WHERE mc.message_id=m.id FOR JSON PATH),
                (SELECT {PartialUserFields} FROM dbo.users u WHERE u.id=TRY_CONVERT(bigint,COALESCE(JSON_VALUE(m.interaction_metadata,'$.user_id'),
                     JSON_VALUE(m.interaction_metadata,'$.user.id'),JSON_VALUE(m.interaction,'$.user.id'))) FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER),
-               ch.parent_id,ch.type
+               ch.parent_id,ch.type,m.encrypted
             FROM OPENJSON(@ids) page JOIN dbo.messages m ON m.id=CONVERT(bigint,page.value) JOIN dbo.channels ch ON ch.id=m.channel_id
             WHERE {VisibleMessage} AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
             ORDER BY CONVERT(int,page.[key])
@@ -107,6 +107,8 @@ public static partial class ChatEndpoints
                 if (m[key] is JsonObject data) ProjectInteraction(data,interactionUser);
             if (Integer(m,"type") == 21 && Convert.ToInt32(row.GetValue(35)) is 10 or 11 or 12 && Long(row,34) is long parentChannel)
                 m["_thread_parent"] = Id(parentChannel);
+            // Message.toJSON emits encrypted only when the row has an envelope.
+            if (Node(row,36) is {} encrypted) m["encrypted"] = encrypted;
             return m;
         }, ("@ids",Ids(ids)),("@channels",Ids(channels)));
         if (!replies) return messages;

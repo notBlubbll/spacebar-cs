@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Spacebar.Server;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -12,7 +13,7 @@ public static class SpacebarDataRegistration
     public static void AddSpacebarEfCore(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddDbContext<SpacebarDbContext>(options =>
-            options.UseSqlServer(ResolveConnectionString(configuration)));
+            options.UseSqlServer(ResolveConnectionString(configuration)).UseSqlJson());
     }
 
     private static string ResolveConnectionString(IConfiguration configuration)

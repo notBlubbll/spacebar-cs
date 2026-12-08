@@ -118,7 +118,7 @@ public static partial class ChatEndpoints
         }
     }
 
-    private sealed class ChatError(int status, int code, string message) : Exception(message)
+    internal sealed class ChatError(int status, int code, string message) : Exception(message)
     {
         public int Status => status;
         public int Code => code;

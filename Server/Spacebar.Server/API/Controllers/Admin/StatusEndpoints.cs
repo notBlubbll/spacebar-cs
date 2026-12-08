@@ -17,6 +17,8 @@ public static class StatusEndpoints
         // document (routes_toplevel/status.ts); the page picks its view from the URL.
         // /status/history.atom is the Atom payload from statusPage.ts statusAtomFeed.
         PublicSitePages.Map(app);
+        // statusMetrics.ts recordApiResponseTime. Registered here so the host pipeline is unchanged.
+        app.Use(StatusMetrics.Observe);
         app.MapGet("/status", StatusPage);
         app.MapGet("/status/history", StatusPage);
         app.MapGet("/status/uptime", StatusPage);
@@ -225,31 +227,23 @@ public static class StatusEndpoints
 
     /// <summary>
     /// GET /api/status/metrics.json — statusMetrics.ts getStatusMetrics.
-    /// dbo.status_metrics stores per-component samples, not the API-latency buckets that chart reads,
-    /// so an empty window is the honest reading: every point is null and average_ms is null.
+    /// Samples are the 5-minute API latency buckets in dbo.api_response_metrics, including the
+    /// bucket still open in this process, not the per-component rows in dbo.status_metrics.
     /// </summary>
-    private static IResult GetStatusMetrics(HttpContext http, string? period)
+    private static async Task<IResult> GetStatusMetrics(HttpContext http, SpacebarDatabase database, string? period, CancellationToken ct)
     {
+        StatusMetrics.Bind(http);
         var name = string.IsNullOrEmpty(period) ? "day" : period;
         if (name is not ("day" or "week" or "month"))
             return Results.Json(new { code = 0, message = "period must be day, week or month" }, statusCode: 400);
         http.Response.Headers.CacheControl = "public, max-age=60";
-        long span = name == "week" ? 7L * StatusDayMs : name == "month" ? 30L * StatusDayMs : StatusDayMs;
-        long step = name == "week" ? 3_600_000 : name == "month" ? 6L * 3_600_000 : 5L * 60_000;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var end = now / step * step + step;
-        var first = end - span;
-        var count = (int)(span / step);
-        var points = new Dictionary<string, object?>[count];
-        for (var i = 0; i < count; i++)
-            points[i] = new Dictionary<string, object?>
-            {
-                ["at"] = DateTimeOffset.FromUnixTimeMilliseconds(first + i * step).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-                ["ms"] = null,
-            };
+        var chart = await StatusMetrics.LoadAsync(database, name, ct);
         return Results.Json(new Dictionary<string, object?>
         {
-            ["period"] = name, ["interval_ms"] = step, ["average_ms"] = null, ["points"] = points,
+            ["period"] = chart.Period,
+            ["interval_ms"] = chart.IntervalMs,
+            ["average_ms"] = chart.AverageMs,
+            ["points"] = chart.Points.Select(point => new Dictionary<string, object?> { ["at"] = point.At, ["ms"] = point.Ms }).ToArray(),
         });
     }
 

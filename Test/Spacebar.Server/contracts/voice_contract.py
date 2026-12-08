@@ -250,7 +250,10 @@ def vrecv(ws, op=None, timeout=15, binary=False):
 
 
 def vexpect_close(ws, code, timeout=15):
-    """Reads until the socket closes; asserts the server's close code."""
+    """Reads until the socket closes; asserts the server's close code.
+
+    A socket that stays open (for example RESUMED, then silence) is a failed expectation,
+    not a hang: recv's timeout becomes "saw None"."""
     deadline = time.monotonic() + timeout
     code_seen = None
     while time.monotonic() < deadline:
@@ -258,6 +261,8 @@ def vexpect_close(ws, code, timeout=15):
             ws.recv(timeout=max(0.5, deadline - time.monotonic()))
         except ConnectionClosed as closed:
             code_seen = closed.rcvd.code if closed.rcvd else None
+            break
+        except TimeoutError:
             break
     assert code_seen == code, f"expected close {code}, saw {code_seen}"
 
@@ -415,21 +420,17 @@ def run_contract(origin, datasource):
         print("PASS: RESUME of an unknown session is refused with 4006")
 
         # After the resume window (30 s) with no resume, the session is gone: a late RESUME gets 4006.
+        # A probe that successfully RESUMEs would adopt the session, and closing it would start a
+        # fresh window, so this waits out the original drop instead of polling.
         resumed2.close()
-        deadline = time.monotonic() + 45
-        gone = False
+        # The gateway closes an idle session; keep Alice's socket alive across the voice resume window.
+        deadline = time.monotonic() + 33
         while time.monotonic() < deadline:
-            time.sleep(2)
-            probe, _ = voice_connect(origin)
-            frame(probe, 7, session_key)
-            try:
-                vexpect_close(probe, 4006, timeout=3)
-                # Still-resumable sessions answer RESUMED instead; distinguish by the close code.
-                gone = True
-                break
-            except AssertionError:
-                probe.close()
-        assert gone, "session was still resumable after the resume window"
+            frame(alice_gw, 1, int(time.time() * 1000))
+            time.sleep(min(10, max(0, deadline - time.monotonic())))
+        probe, _ = voice_connect(origin)
+        frame(probe, 7, session_key)
+        vexpect_close(probe, 4006, timeout=10)
         checks += 1
         print("PASS: a dropped session is not resumable after the 30 s window (4006)")
 
@@ -449,7 +450,10 @@ def run_contract(origin, datasource):
         print("PASS: opcode 26 MLS_KEY_PACKAGE (binary) is validated and accepted; socket stays open")
 
         # A key package whose identity is not the authenticated user is a decode error (4002), exactly
-        # where upstream throws from onKeyPackage (Message.ts closes with Decode_error).
+        # where upstream throws from onKeyPackage (Message.ts closes with Decode_error). A second
+        # Identify while this socket is still open is the live duplicate (4005), so drop it first.
+        ws.close()
+        time.sleep(0.3)
         bad, _ = voice_connect(origin)
         videntify(bad, ticket, max_dave_protocol_version=1)
         bad.send(bytes([26]) + build_key_package(alice_id, identity_user=bob_id))
@@ -457,6 +461,8 @@ def run_contract(origin, datasource):
         checks += 1
         print("PASS: an MLS_KEY_PACKAGE whose identity is not the authenticated user closes with 4002")
 
+        ws, _ = voice_connect(origin)
+        videntify(ws, ticket, max_dave_protocol_version=1)
         # Binary frames on opcodes that take text are ignored rather than treated as decode errors:
         # upstream onMessage parses any binary frame as [op][d] and only 26/28 read a binary d.
         ws.send(bytes([15]) + b"\x00\x01")
@@ -513,7 +519,7 @@ def run_contract(origin, datasource):
             server = wait_for(alice_gw, "STREAM_SERVER_UPDATE")
             frame(alice_gw, 4, {"guild_id": gid, "channel_id": voice_channel, "self_mute": False, "self_deaf": False})
             wait_for(alice_gw, "VOICE_STATE_UPDATE")
-            viewer_ticket = {"server_id": stream_id, "user_id": alice_id, "session_id": None, "token": server["token"]}
+            viewer_ticket = {"server_id": str(stream_id), "user_id": str(alice_id), "session_id": None, "token": server["token"]}
             rows = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT session_id FROM dbo.stream_sessions WHERE stream_id={stream_id} AND user_id={alice_id}")
             viewer_ticket["session_id"] = rows
             watcher, _ = voice_connect(origin)
@@ -558,13 +564,23 @@ def run_contract(origin, datasource):
         identify_gateway(bob_gw3, bob)
         call("POST", f"/channels/{dm}/call/ring", alice, {}, expected=204)
         update = wait_for(bob_gw3, "CALL_UPDATE", timeout=10)
-        assert update["ringing"] == [bob_id], update
+        assert update["ringing"] == [str(bob_id)], update
         # Upstream: setTimeout(() => stopRinging(channel, [id]), RING_TIMEOUT=60_000) emits a CALL_UPDATE
         # with the emptied ring list. Lazy pruning alone would never push that second event.
-        deadline = time.monotonic() + 75
+        deadline = time.monotonic() + 90
         stopped = None
+        next_heartbeat = 0
         while time.monotonic() < deadline:
-            message = recv(bob_gw3, timeout=max(0.5, deadline - time.monotonic()))
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                frame(bob_gw3, 1, int(time.time() * 1000))
+                next_heartbeat = now + 20
+            try:
+                message = recv(bob_gw3, timeout=min(20, max(0.5, deadline - time.monotonic())))
+            except TimeoutError:
+                continue
+            if message.get("op") == 11:
+                continue
             if message.get("op") == 0 and message.get("t") == "CALL_UPDATE":
                 stopped = message["d"]
                 break

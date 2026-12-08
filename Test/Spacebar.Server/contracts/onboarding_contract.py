@@ -1,21 +1,24 @@
-"""Guild onboarding + member-verification behavior contract for an explicitly disposable,
-already-running host.
+"""Guild onboarding + member-verification behavior contract.
 
-No builds, migrations, SQL connections, process termination, or credential logging.
-Run after the parent integrates hooks (app.MapOnboarding() + the SpacebarDbContext.Onboarding
-partial-method wiring, both already present in SpacebarDbContext.cs) and starts a NEW test host,
-for example:
-  python Test/Spacebar.Server/onboarding_contract.py --origin http://127.0.0.1:PORT --disposable-host
+By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts the
+already-built server DLL on a free loopback port. Pass --origin only to reuse a loopback host
+you already started and own.
+
+    python Test/Spacebar.Server/contracts/onboarding_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+
 The host must permit registration, guild creation, role creation and channel listing. Rows are
 unique to this test.
 """
 
 import argparse
 import json
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+from disposable_host import PROJECT, disposable_host
 
 
 def http(origin, method, path, token=None, body=None):
@@ -154,9 +157,15 @@ def run_contract(origin):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", required=True)
-    parser.add_argument("--disposable-host", action="store_true", help="Confirm the supplied host/database is new and disposable")
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll",
+                        help="Already-built server DLL used when this script starts its own host")
+    parser.add_argument("--origin", help="Loopback origin of an already-running disposable host")
+    parser.add_argument("--disposable-host", action="store_true", help="Confirm a supplied --origin host/database is new and disposable")
     args = parser.parse_args()
-    if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
-    run_contract(args.origin.rstrip("/"))
+    if args.origin:
+        if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+            parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
+        run_contract(args.origin.rstrip("/"))
+    else:
+        with disposable_host(args.dll) as (origin, _datasource):
+            run_contract(origin)

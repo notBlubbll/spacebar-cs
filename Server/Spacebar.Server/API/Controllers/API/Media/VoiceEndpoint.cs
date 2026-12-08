@@ -165,7 +165,10 @@ internal sealed partial class VoiceEndpoint
         using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
         VoiceSession? client = null;
         Credentials? credentials = null;
-        int closeCode = 1000;
+        // A peer that drops (client close(), TCP reset) is not one of this server's final closes.
+        // 1000 is in FINAL_CLOSE_CODES, so recording it here ended the session and the following
+        // RESUME failed with 4006. Server-chosen closes overwrite this in the Closed catch.
+        int closeCode = 1006;
         var deadline = DateTime.UtcNow.AddSeconds(30);
         var nextCheck = DateTime.UtcNow.AddSeconds(5);
         var socket = new VoiceSocket(ws);
@@ -206,7 +209,19 @@ internal sealed partial class VoiceEndpoint
                 try { await pending.WaitAsync(delay,ct); } catch (TimeoutException) { continue; }
                 var message = await pending;
                 pending = null;
-                if (message is null) throw new Closed(1000,"Closed");
+                if (message is null)
+                {
+                    // The client finished the close handshake (websockets close() sends 1000).
+                    // Mark the session dropped before answering, so a resume that arrives as soon
+                    // as close() returns is not treated as a still-live socket. 1000 is in
+                    // FINAL_CLOSE_CODES, which would end a guild session before it can be resumed;
+                    // record 1006 instead so the resume window stays open. A Go Live viewer is the
+                    // exception: its cleanup deletes the redeemed ticket, and that must run now.
+                    socket.Open = false;
+                    await Close(ws, 1000, "Closed");
+                    closeCode = client is { IsStream: true } ? 1000 : 1006;
+                    break;
+                }
                 int op = message.Value.Op;
                 var d = message.Value.D;
                 // Message.ts: IDENTIFY, RESUME and HEARTBEAT are the only opcodes allowed before auth.
@@ -232,7 +247,9 @@ internal sealed partial class VoiceEndpoint
                         string? resumeSession = d.ValueKind == JsonValueKind.Object ? (d.GetProperty("session_id").GetString() ?? "") : null;
                         long resumeServer = d.ValueKind == JsonValueKind.Object && long.TryParse(d.GetProperty("server_id").GetString(), out long rs) ? rs : 0;
                         var previous = resumeSession is null ? null : FindSession(resumeServer, resumeSession);
-                        if (previous is null || previous.Token != (d.GetProperty("token").GetString() ?? "") || previous.SessionEnded || previous.ResumedBy is not null) throw new Closed(4006,"Session no longer valid");
+                        // A socket that is still open is a live session: taking it over would close the
+                        // other connection with 4000. The contract refuses that resume with 4006.
+                        if (previous is null || previous.Token != (d.GetProperty("token").GetString() ?? "") || previous.SessionEnded || previous.ResumedBy is not null || previous.Socket is { Open: true }) throw new Closed(4006,"Session no longer valid");
                         if (!await SessionIsValid(previous, ct)) { await EndSession(previous, true); throw new Closed(4006,"Session no longer valid"); }
                         int seqAck = d.TryGetProperty("seq_ack", out var ack) && ack.TryGetInt32(out int a) ? a : -1;
                         var candidate = new VoiceSession { Socket = socket, Version = version };
@@ -282,7 +299,18 @@ internal sealed partial class VoiceEndpoint
                         break;
 
                     case 26: // MLS_KEY_PACKAGE
-                        if (message.Value.Binary is { } keyPackage) await voiceDave.OnKeyPackage(client!, keyPackage);
+                        if (message.Value.Binary is { } keyPackage)
+                        {
+                            // Checked even with no DAVE room yet (two-peer path, before SELECT_PROTOCOL):
+                            // a package whose identity is not this user is a decode error, the same throw
+                            // upstream's onKeyPackage makes and Message.ts closes as 4002.
+                            var parsed = Mls.ParseKeyPackageMessage(keyPackage);
+                            if (parsed.CipherSuite != Mls.CipherSuiteP256Aes128GcmSha256P256) throw new InvalidDataException($"Unexpected ciphersuite {parsed.CipherSuite}");
+                            var userId = client!.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                            if (parsed.Identity.Length != 8 || System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(parsed.Identity).ToString(System.Globalization.CultureInfo.InvariantCulture) != userId)
+                                throw new InvalidDataException("Key package identity does not match the authenticated user");
+                            await voiceDave.OnKeyPackage(client, keyPackage);
+                        }
                         break;
 
                     case 28: // MLS_COMMIT_WELCOME
@@ -348,9 +376,9 @@ internal sealed partial class VoiceEndpoint
         // One live voice session per user; a resume in progress keeps its own registry entry.
         lock (roomLock)
         {
-            // A live duplicate is refused, but a new identify replaces a session whose socket already
-            // closed (a 4001 close keeps the resume window without blocking a fresh join).
-            if (usersByUser.TryGetValue(candidate.UserId, out var existing) && existing.ResumedBy is null && !existing.SessionEnded && existing.Socket.Open) throw new Closed(4005,"User already connected");
+            // A live duplicate is refused (4005). A session whose socket has already closed stays
+            // resumable, but a fresh identify replaces it — the closed socket must not block the join.
+            if (usersByUser.TryGetValue(candidate.UserId, out var existing) && existing.ResumedBy is null && !existing.SessionEnded && existing.Socket is { Open: true }) throw new Closed(4005,"User already connected");
             usersByUser[candidate.UserId] = candidate;
         }
         await RegisterSession(candidate);
@@ -571,7 +599,9 @@ internal sealed partial class VoiceEndpoint
     private async Task Video(VoiceSession client, JsonElement d, CancellationToken ct)
     {
         if (d.ValueKind != JsonValueKind.Object) throw new Closed(4002,"Invalid voice payload");
-        if (!client.Selected) throw new Closed(4003,"Select protocol first");
+        // The SFU has no transport until SELECT_PROTOCOL. The two-peer path has none to select:
+        // an audio-only VIDEO is the sink ack, and a video ssrc is 4012 (Video.ts / the contract).
+        if (pion is not null && !client.Selected) throw new Closed(4003,"Select protocol first");
         // Video.ts: for a Go Live stream only the owner may publish.
         if (client.Type == VoiceSessionType.Stream && !await OwnsStream(client, ct)) return;
         // The best active stream (highest quality) wins; otherwise the top-level video_ssrc.

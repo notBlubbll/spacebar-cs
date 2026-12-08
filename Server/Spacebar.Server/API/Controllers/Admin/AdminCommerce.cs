@@ -2,18 +2,15 @@
 // Admin store catalogue shape from discord-oss e9d908f3
 // src/api/routes/admin/store/index.ts and store/catalog.ts.
 //
-// This port has no dbo.store_packs / store_items / store_hidden_packs and no Collectibles
-// catalogue engine (see Admin/AdminSystem.cs collectibles). The reads therefore return the
-// upstream envelopes with an empty pack/item list plus the palette and art-size constants
-// the admin UI needs (src/api/util/utility/store.ts). Creating or editing packs needs those
-// tables; the mutations are not registered here.
-using System.Security.Cryptography;
-using System.Text;
+// Pack, item and builtin-override rows live in dbo.store_packs / store_items / store_hidden_packs
+// (Database/0036_store_catalog.sql). GET / returns those rows plus the Orbs builtin category.
+// POST/PATCH/DELETE are AdminStoreWrites; sticker POST/PATCH are AdminStickerWrites.
+// unverified: custom packs are not merged into the public collectibles catalogue.
 using System.Text.Json;
 
 namespace Spacebar.Server;
 
-public static class AdminCommerce
+public static partial class AdminCommerce
 {
     // store.ts NAMEPLATE_PALETTES / EFFECT_* / FRAME_*.
     private static readonly string[] Palettes = ["crimson", "berry", "sky", "teal", "forest", "bubble_gum", "violet", "cobalt", "clover", "lemon", "white", "black"];
@@ -24,24 +21,13 @@ public static class AdminCommerce
 
     public static void Map(WebApplication app)
     {
-        var store = app.MapGroup("/api/admin/store").AddEndpointFilter(InstanceEndpoints.RequireSession);
-        store.MapGet("/", (Delegate)Index).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-        store.MapGet("/catalog", (Delegate)Catalog).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
-        // No store_items / store_packs tables exist, so a delete is the same 404 findOneOrFail gives upstream.
-        store.MapDelete("/items/{itemId}", () => Missing("Unknown store item")).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-        store.MapDelete("/packs/{packId}", () => Missing("Unknown store pack")).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-
-        var games = app.MapGroup("/api/admin/games").AddEndpointFilter(InstanceEndpoints.RequireSession);
-        games.MapGet("/", (Delegate)ListGames).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-        games.MapDelete("/{gameId:long}", (Delegate)DeleteGame).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-
-        var packs = app.MapGroup("/api/admin/sticker-packs").AddEndpointFilter(InstanceEndpoints.RequireSession);
-        packs.MapGet("/", (Delegate)ListStickerPacks).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-        packs.MapDelete("/{packId:long}", (Delegate)DeleteStickerPack).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
-        packs.MapDelete("/{packId:long}/stickers/{stickerId:long}", (Delegate)DeleteSticker).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        // Handlers live in AdminStoreWrites.cs and AdminStickerWrites.cs. Do not replace these with 501 stubs.
+        MapStoreAndStickers(app);
     }
 
-    private static IResult Missing(string message) => Results.Json(new { code = 0, message }, statusCode: 404);
+    private static partial void MapStoreAndStickers(WebApplication app);
+
+        private static IResult Missing(string message) => Results.Json(new { code = 0, message }, statusCode: 404);
 
     private static async Task<IResult> ListGames(SpacebarDatabase database, CancellationToken ct)
     {
@@ -73,11 +59,11 @@ public static class AdminCommerce
     {
         await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db, """
-            SELECT p.id, p.name, p.description, p.cover_sticker_id,
-                   s.id, s.name, s.description, s.tags, s.format_type
+            SELECT p.id, p.name, p.description, p.cover_sticker_id, p.cover_sticker_fk_id, p.position, p.hidden,
+                   s.id, s.name, s.description, s.tags, s.format_type, s.sort_value, s.pack_upload, s.version
             FROM dbo.sticker_packs p
             LEFT JOIN dbo.stickers s ON s.pack_id = p.id
-            ORDER BY p.id, s.id;
+            ORDER BY p.position, p.id, s.sort_value, s.id;
             """, null);
         var packs = new List<Pack>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -85,79 +71,90 @@ public static class AdminCommerce
         {
             var id = reader.GetInt64(0);
             if (packs.Count == 0 || packs[^1].Id != id)
-                packs.Add(new Pack(id, reader.GetString(1), reader.IsDBNull(2) ? "" : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
-            if (!reader.IsDBNull(4))
+            {
+                var cover = reader.IsDBNull(3) ? null : reader.GetString(3);
+                if (cover == null && !reader.IsDBNull(4)) cover = AccountSql.Id(reader.GetInt64(4));
+                packs.Add(new Pack(id, reader.GetString(1), reader.IsDBNull(2) ? "" : reader.GetString(2), cover, reader.GetInt32(5), reader.GetBoolean(6)));
+            }
+            if (!reader.IsDBNull(7))
+            {
+                var stickerId = AccountSql.Id(reader.GetInt64(7));
                 packs[^1].Stickers.Add(new
                 {
-                    id = AccountSql.Id(reader.GetInt64(4)),
-                    name = reader.GetString(5),
-                    description = reader.IsDBNull(6) ? "" : reader.GetString(6),
-                    tags = reader.IsDBNull(7) ? "" : reader.GetString(7),
-                    format_type = reader.GetInt32(8),
-                    url = settings.Cdn.TrimEnd('/') + "/stickers/" + AccountSql.Id(reader.GetInt64(4)),
+                    id = stickerId,
+                    pack_id = AccountSql.Id(id),
+                    name = reader.GetString(8),
+                    description = reader.IsDBNull(9) ? "" : reader.GetString(9),
+                    tags = reader.IsDBNull(10) ? "" : reader.GetString(10),
+                    format_type = reader.GetInt32(11),
+                    sort_value = reader.IsDBNull(12) ? 0 : reader.GetInt32(12),
+                    uploaded = reader.GetBoolean(13),
+                    url = settings.Cdn.TrimEnd('/') + "/stickers/" + stickerId + "?v=" + reader.GetInt64(14).ToString(System.Globalization.CultureInfo.InvariantCulture),
                 });
+            }
         }
         return Results.Json(new
         {
             packs = packs.Select(pack => new
             {
                 id = AccountSql.Id(pack.Id), name = pack.Name, description = pack.Description,
-                position = 0, hidden = false, cover_sticker_id = pack.Cover, stickers = pack.Stickers,
+                position = pack.Position, hidden = pack.Hidden, cover_sticker_id = pack.Cover, stickers = pack.Stickers,
             }),
             import_enabled = configuration.GetValue("Spacebar:externalRequests:discordStickerPacks", false),
             limits = new { packs = 500, stickers_per_pack = 200, file_bytes = 4 * 1024 * 1024 },
         });
     }
 
-    private static async Task<IResult> DeleteStickerPack(long packId, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DeleteStickerPack(long packId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        await using var tx = db.BeginTransaction();
+        await using var tx = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var exists = AccountSql.Command(db, "SELECT 1 FROM dbo.sticker_packs WITH (UPDLOCK, HOLDLOCK) WHERE id=@id;", tx, ("id", packId));
         if (await exists.ExecuteScalarAsync(ct) is null) return Missing("Unknown sticker pack");
+        var ids = new List<long>();
+        await using (var read = AccountSql.Command(db, "SELECT id FROM dbo.stickers WHERE pack_id=@id;", tx, ("id", packId)))
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
+        // The cover foreign key points at a sticker, so it has to be cleared before the stickers go.
+        await using (var cover = AccountSql.Command(db, "UPDATE dbo.sticker_packs SET cover_sticker_id=NULL, cover_sticker_fk_id=NULL WHERE id=@id;", tx, ("id", packId)))
+            await cover.ExecuteNonQueryAsync(ct);
         await using var stickers = AccountSql.Command(db, "DELETE FROM dbo.stickers WHERE pack_id=@id;", tx, ("id", packId));
         await stickers.ExecuteNonQueryAsync(ct);
         await using var pack = AccountSql.Command(db, "DELETE FROM dbo.sticker_packs WHERE id=@id;", tx, ("id", packId));
         await pack.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
+        await DeleteStickerFiles(http, ids, ct);
         return Results.NoContent();
     }
 
-    private static async Task<IResult> DeleteSticker(long packId, long stickerId, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DeleteSticker(long packId, long stickerId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.stickers WHERE id=@id AND pack_id=@pack;", null, ("id", stickerId), ("pack", packId));
-        return await cmd.ExecuteNonQueryAsync(ct) == 0 ? Missing("Unknown sticker") : Results.NoContent();
+        await using var tx = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync(ct);
+        var idText = AccountSql.Id(stickerId);
+        await using (var cover = AccountSql.Command(db, """
+            UPDATE dbo.sticker_packs
+            SET cover_sticker_id=NULL, cover_sticker_fk_id=NULL
+            WHERE cover_sticker_fk_id=@id OR cover_sticker_id=@text;
+            """, tx, ("id", stickerId), ("text", idText)))
+            await cover.ExecuteNonQueryAsync(ct);
+        await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.stickers WHERE id=@id AND pack_id=@pack;", tx, ("id", stickerId), ("pack", packId));
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0) return Missing("Unknown sticker");
+        await tx.CommitAsync(ct);
+        await DeleteStickerFiles(http, [stickerId], ct);
+        return Results.NoContent();
     }
 
-    private sealed class Pack(long id, string name, string description, string? cover)
+    private static Task DeleteStickerFiles(HttpContext http, IReadOnlyList<long> ids, CancellationToken ct) => Task.CompletedTask;
+
+    private sealed class Pack(long id, string name, string description, string? cover, int position, bool hidden)
     {
         internal long Id { get; } = id;
         internal string Name { get; } = name;
         internal string Description { get; } = description;
         internal string? Cover { get; } = cover;
+        internal int Position { get; } = position;
+        internal bool Hidden { get; } = hidden;
         internal List<object> Stickers { get; } = [];
-    }
-
-    private static IResult Index() => Results.Json(new
-    {
-        packs = Array.Empty<object>(),
-        builtin = CommunityEndpoints.BuiltinStorePacks(),
-        palettes = Palettes,
-        sizes = new
-        {
-            effect = new { width = EffectWidth, height = EffectHeight },
-            frame = new { width = FrameInnerWidth + FrameOverflow * 2, inner_width = FrameInnerWidth },
-        },
-    });
-
-    // catalog.ts caches the JSON body and answers with its sha256 ETag.
-    private static IResult Catalog(HttpContext http)
-    {
-        var body = JsonSerializer.Serialize(new { items = Array.Empty<object>() });
-        var etag = "\"" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(body))).TrimEnd('=').Replace('+', '-').Replace('/', '_') + "\"";
-        http.Response.Headers.CacheControl = "private, no-cache";
-        http.Response.Headers.ETag = etag;
-        return Results.Text(body, "application/json; charset=utf-8");
     }
 }

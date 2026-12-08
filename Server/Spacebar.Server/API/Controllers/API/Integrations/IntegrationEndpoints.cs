@@ -77,8 +77,11 @@ public static class IntegrationEndpoints
     }
 
     private static async Task<IResult> AuthorizeAsync(string connection_name, HttpContext http, IntegrationSettings settings,
-        ConnectionState states, CancellationToken ct)
+        ConnectionState states, SpacebarDatabase database, InstanceSettings instance, IConfiguration configuration, CancellationToken ct)
     {
+        if (connection_name == "bluesky")
+            return await BlueskyLinking.AuthorizeAsync(http, settings, states, database, instance, configuration, ct);
+        if (connection_name == "lastfm") return await LastFmNowPlaying.AuthorizeAsync(http, settings, states, ct);
         if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(http.Request);
         var options = (await settings.ConnectionsAsync(ct))[provider.Id];
         if (!options.Available) return DisabledProvider(http.Request);
@@ -93,9 +96,13 @@ public static class IntegrationEndpoints
     }
 
     private static async Task<IResult> CallbackAsync(string connection_name, HttpContext http, IntegrationSettings settings,
-        ConnectionState states, IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, CancellationToken ct)
+        ConnectionState states, IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, InstanceSettings instance, IConfiguration configuration, CancellationToken ct)
     {
         var request = http.Request;
+        if (connection_name == "bluesky")
+            return await BlueskyLinking.CallbackAsync(http, settings, states, database, snowflakes, events, instance, configuration, ct);
+        if (connection_name == "lastfm")
+            return await LastFmNowPlaying.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
         if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(request);
         var options = (await settings.ConnectionsAsync(ct))[provider.Id];
         if (!options.Available) return DisabledProvider(request);

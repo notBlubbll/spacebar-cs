@@ -4,7 +4,7 @@ using Microsoft.AspNetCore.WebUtilities;
 
 namespace Spacebar.Server;
 
-internal sealed record ConnectionGrant(long UserId, string ClientId, string RedirectUri, string? Verifier);
+internal sealed record ConnectionGrant(long UserId, string ClientId, string RedirectUri, string? Verifier, string? Extra = null);
 
 // The browser returns the opaque state to the frontend; the callback does not require a login cookie.
 // Store the owner, provider, redirect URI and PKCE verifier server-side, never in that state.
@@ -28,6 +28,15 @@ internal sealed class ConnectionState(TimeProvider clock)
             grants.Add((provider, state), deadlines.AddLast(pending));
             userCounts[grant.UserId] = count + 1;
             return state;
+        }
+    }
+
+    internal void ReplaceExtra(string provider, string state, string? extra)
+    {
+        lock (sync)
+        {
+            if (!grants.TryGetValue((provider, state), out var node)) return;
+            node.Value = node.Value with { Grant = node.Value.Grant with { Extra = extra } };
         }
     }
 

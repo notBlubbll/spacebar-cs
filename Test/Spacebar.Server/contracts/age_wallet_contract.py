@@ -336,13 +336,15 @@ def run_contract(origin, datasource):
 def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    with tempfile.TemporaryDirectory(prefix="spacebar-age-") as directory:
+    directory = Path(r"D:\Users\Administrator\AppData\Local\ZircordCheck") / ("age-" + instance)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
         run("sqllocaldb", "create", instance, "-s")
         try:
-            path = str(Path(directory)).replace("'", "''")
+            folder = str(directory).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
-                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
-                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+                "CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'" + folder + "\\data.mdf') "
+                "LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'" + folder + "\\log.ldf');")
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
@@ -394,8 +396,12 @@ def main(dll):
                             process.kill()
                             process.wait()
         finally:
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "ALTER DATABASE [SpacebarTest] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [SpacebarTest];"], check=False)
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
+    finally:
+        import shutil
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 if __name__ == "__main__":

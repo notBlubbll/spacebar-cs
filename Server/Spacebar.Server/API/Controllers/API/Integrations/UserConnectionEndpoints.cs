@@ -128,7 +128,7 @@ internal static class UserConnectionEndpoints
     {
         if (connection_name != "lastfm")
             return IntegrationEndpoints.FieldError(http.Request, "provider_id", "This field must be one of (lastfm)", "BASE_TYPE_CHOICES");
-        var (available, apiKey) = await settings.LastFmAsync(ct);
+        var (available, apiKey, _) = await settings.LastFmAsync(ct);
         if (!available || apiKey is null) return IntegrationEndpoints.DisabledProvider(http.Request);
         await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db, """

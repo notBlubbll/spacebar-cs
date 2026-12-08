@@ -140,6 +140,11 @@ public static partial class ChatEndpoints
             if (found != null) return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
         }
         CheckMessageFeatures(body,false);
+        // discord-oss applyE2eeToMessage: an encrypted channel stores the envelope and the
+        // fallback placeholder, never the plaintext. Plain channels reject an envelope.
+        // The id is not known yet, so a create envelope must not carry mid (upstream rejects it).
+        bool channelEncrypted = await r.Scalar("SELECT e2ee_enabled_at FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) is DateTime;
+        var envelope = await MessageEnvelope.ForWriteAsync(body, false, null, r.User, ch.Id, channelEncrypted, nonce, r.Db, r.Ct);
         var content = (Text(body,"content") ?? "").Trim();
         var embeds = Embeds(r,body);
         var stickers = StickerIds(body);
@@ -148,6 +153,7 @@ public static partial class ChatEndpoints
         var requestedReference = body["message_reference"] as JsonObject;
         bool forward = requestedReference != null && Integer(requestedReference,"type") == 1;
         var flags = Flags(body,forwarding:forward);
+        if (envelope != null) { embeds.Clear(); flags |= 4; } // SUPPRESS_EMBEDS, same bit applyE2eeToMessage sets
         var components = Components(r,body,flags);
         var tts = Bool(body,"tts");
         if (tts) await r.Require(ch,Tts);
@@ -226,15 +232,15 @@ public static partial class ChatEndpoints
 
         await r.Execute("""
             INSERT dbo.messages (id,channel_id,guild_id,author_id,member_id,content,[timestamp],tts,mention_everyone,embeds,
-                reactions,nonce,type,flags,message_reference,message_reference_id,message_snapshots,poll,components)
-            VALUES(@m,@c,@g,@u,@member,@content,@date,@tts,0,@embeds,N'[]',@nonce,@type,@flags,@reference,@parent,@snapshots,@poll,@components);
+                reactions,nonce,type,flags,message_reference,message_reference_id,message_snapshots,poll,components,encrypted)
+            VALUES(@m,@c,@g,@u,@member,@content,@date,@tts,0,@embeds,N'[]',@nonce,@type,@flags,@reference,@parent,@snapshots,@poll,@components,@encrypted);
             UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@m THEN last_message_id ELSE @m END,
               message_count=CASE WHEN type IN (10,11,12) THEN ISNULL(message_count,0)+1 ELSE message_count END,
               total_message_sent=CASE WHEN type IN (10,11,12) THEN ISNULL(total_message_sent,0)+1 ELSE total_message_sent END WHERE id=@c;
             """,("@m",id),("@c",ch.Id),("@g",ch.Guild),("@u",r.User),("@member",ch.Guild != null ? r.User : (long?)null),
             ("@content",content),("@date",date),("@tts",tts),("@embeds",embeds.ToJsonString()),("@nonce",nonce),
             ("@type",parent == null || forward ? 0 : 19),("@flags",flags),("@reference",reference?.ToJsonString()),("@parent",parent),("@poll",poll?.ToJsonString()),
-            ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()));
+            ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()),("@encrypted",envelope));
         if (ch.IsThread) await JoinThread(r,ch);
         if (ch.Dm) await ReopenDms(r,ch);
         if (stickers.Count > 0) await SetStickers(r,id,stickers);
@@ -356,9 +362,18 @@ public static partial class ChatEndpoints
         else
         {
             CheckMessageFeatures(body,true);
+            // An edit carries the stored nonce into the signature (openEnvelope binds n:{nonce}
+            // unless the envelope names this message as mid). The column is rewritten only when
+            // the body includes encrypted; omitting it leaves the stored envelope in place.
+            bool channelEncrypted = await r.Scalar("SELECT e2ee_enabled_at FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) is DateTime;
+            string? storedNonce = Text(m, "nonce");
+            string? envelope = body.ContainsKey("encrypted")
+                ? await MessageEnvelope.ForWriteAsync(body, true, id, author ?? r.User, ch.Id, channelEncrypted, storedNonce, r.Db, r.Ct)
+                : null;
             var content = body.ContainsKey("content") ? (Text(body,"content") ?? "").Trim() : Text(m,"content") ?? "";
             var embeds = Embeds(r,body,m);
             var flags = Flags(body,Integer(m,"flags"));
+            if (envelope != null) { embeds.Clear(); flags |= 4; }
             var components = body.ContainsKey("components") ? Components(r,body,flags) : ArrayField(m,"components");
             if ((flags & ComponentsV2) == 0 && components.OfType<JsonObject>().Any(c => Integer(c,"type") != 1)) throw Invalid("Must be comp v2");
             if ((Integer(m,"flags") & 1) != 0 && components.Count > 0) throw Invalid("Published announcements cannot contain components");
@@ -403,6 +418,8 @@ public static partial class ChatEndpoints
             // client UTC clock; the raw statement used SYSUTCDATETIME(), the same instant.
             await using (var edit = EfChatReads.Bound(r.Db))
                 await EfChatReads.EditMessageRow(edit, r.Ct, id, ch.Id, content, embeds.ToJsonString(), components.ToJsonString(), tts, flags);
+            if (body.ContainsKey("encrypted"))
+                await r.Execute("UPDATE dbo.messages SET encrypted=@e WHERE id=@m AND channel_id=@c;", ("@e", envelope), ("@m", id), ("@c", ch.Id));
             if (body.ContainsKey("components") || body.ContainsKey("embeds") || body.ContainsKey("embed")) await BindMedia(r,ch,id,embeds,components);
             if (stickers != null) await SetStickers(r,id,stickers);
             if (body.ContainsKey("content") || body.ContainsKey("allowed_mentions"))

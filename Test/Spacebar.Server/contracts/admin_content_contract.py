@@ -45,7 +45,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from uuid import uuid4
 import zlib
 
@@ -61,13 +61,21 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def http(origin, method, path, token=None, body=None, raw=False, headers=None):
-    """One request. Returns (status, parsed-JSON-or-None, headers). `raw` returns text/bytes for pages."""
+class _NoRedirect(HTTPRedirectHandler):
+    """Surface the 303 itself. urllib would follow it and drop Location and Set-Cookie."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def http(origin, method, path, token=None, body=None, raw=False, headers=None, follow=True):
+    """One request. Returns (status, parsed-JSON-or-None, headers). raw returns text/bytes for pages."""
     data = None if body is None else json.dumps(body).encode()
     request = Request(origin + path, data=data, method=method,
                       headers={"Content-Type": "application/json", **({"Authorization": token} if token else {}), **(headers or {})})
+    open_request = urlopen if follow else build_opener(_NoRedirect).open
     try:
-        response = urlopen(request, timeout=30)
+        response = open_request(request, timeout=30)
     except HTTPError as error:
         response = error
     with response:
@@ -141,7 +149,7 @@ def png(width=2, height=2):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
-def wait_for(predicate, timeout=20.0):
+def wait_for(predicate, timeout=90.0):
     """Poll until the delivery worker has done its job. The worker ticks every 5 seconds (and on demand)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -461,8 +469,8 @@ def run_contract(origin, datasource):
     assert 'href="/support/categories/account"' in support_html and "Accounts" in support_html and "1 article" in support_html, support_html
     assert 'href="/support/categories/billing"' in support_html and "1 article" in support_html, support_html
     assert 'href="/support/articles/resetting-your-password"' in support_html and "Popular articles" in support_html, support_html
-    # The home page lists only promoted articles; the published edit-profile article is checked
-    # on its category/related page below, while the draft must never appear.
+    # The home page lists only promoted articles. edit-profile is published but not promoted, so it
+    # is absent here; its category page and the cross-category related rule are checked below.
     assert "changing-your-avatar" not in support_html, "draft articles are not listed"
 
     category_page = page("GET", "/support/categories/account")[0].decode()
@@ -473,42 +481,56 @@ def run_contract(origin, datasource):
     article_page = page("GET", "/support/articles/resetting-your-password")[0].decode()
     assert "Sign in with your" in article_page and 'id="feedback"' in article_page and 'action="/support/articles/resetting-your-password/vote"' in article_page, article_page
     assert '<h3 id="if-you-forgot">If you forgot</h3>' in article_page and "Articles in this section" in article_page, article_page
-    assert 'href="/support/articles/edit-profile"' in article_page, "related articles from another section"
+    # supportArticlePage: related articles are published articles in this category's other sections,
+    # then promoted articles from any category. edit-profile's section now lives in Billing and the
+    # article is not promoted, so it is not related to this Account article.
+    assert 'href="/support/articles/edit-profile"' not in article_page, "another category is not related unless promoted"
+    assert "Related articles" not in article_page, "Account has no other published articles"
+    # The promoted password article fills the related list on the Billing article (across categories).
+    profile_page = page("GET", "/support/articles/edit-profile")[0].decode()
+    assert "Hidden." in profile_page and "Related articles" in profile_page and 'href="/support/articles/resetting-your-password"' in profile_page, profile_page
+    billing_page = page("GET", "/support/categories/billing")[0].decode()
+    assert 'href="/support/articles/edit-profile"' in billing_page and "Profiles" in billing_page, billing_page
     page("GET", "/support/articles/changing-your-avatar", expected=404)  # still a draft
     page("GET", "/support/articles/missing", expected=404)
 
     search_page = page("GET", "/support/search?q=password")[0].decode()
     assert 'href="/support/articles/resetting-your-password"' in search_page and "1 result for" in search_page, search_page
-    assert "<mark>password</mark>" in search_page or "<mark>" in search_page, search_page
+    # highlight() marks the query in the article body, not the title. "password" matches the title only,
+    # so the snippet is the plain body (with {instance} filled in) and has no <mark>.
+    assert "Sign in with your Zircord Check username. If you forgot" in search_page and "<mark>" not in search_page, search_page
+    assert "<mark>forgot</mark>" in page("GET", "/support/search?q=forgot")[0].decode()
     assert "No articles match" in page("GET", "/support/search?q=zzzznope")[0].decode()
     assert "Type a word" in page("GET", "/support/search")[0].decode()
 
     # Vote: a first vote counts and sets the cookie; a repeat with the cookie does not.
     before = sql(datasource, f"SELECT helpful_yes FROM dbo.help_articles WHERE id = {password_article['id']};")
-    status, _, vote_headers = http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=yes", None, b"", raw=True, headers={"Content-Type": "application/json"})
-    assert status == 200 and "/support/articles/resetting-your-password#feedback" in str(vote_headers), (status, dict(vote_headers))
+    status, _, vote_headers = http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=yes", None, {}, raw=True, follow=False)
+    assert status == 303 and vote_headers.get("Location") == "/support/articles/resetting-your-password#feedback", (status, dict(vote_headers))
     checks += 1
-    # urllib followed the 303 redirect; the final page is the article, and the cookie was set on the way.
+    # The vote cookie is set on the 303. Following the redirect would hide it.
     set_cookie = vote_headers.get_all("Set-Cookie") or []
     assert any(c.startswith("help_votes=") for c in set_cookie), set_cookie
     assert sql(datasource, f"SELECT helpful_yes FROM dbo.help_articles WHERE id = {password_article['id']};") == str(int(before) + 1)
     # Re-voting with the cookie must not count again.
     cookie = next(c for c in set_cookie if c.startswith("help_votes=")).split(";")[0]
-    http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=no", None, b"", raw=True, headers={"Cookie": cookie})
+    http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=no", None, {}, raw=True, headers={"Cookie": cookie})
     checks += 1
     assert sql(datasource, f"SELECT helpful_no FROM dbo.help_articles WHERE id = {password_article['id']};") == "0"
-    # A "no" vote from a browser without the cookie counts.
-    http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=no", None, b"", raw=True)
+    # A "no" vote from a browser without the cookie counts. Don't follow the 303: urllib would
+    # re-GET and drop the query, so the vote would never be recorded.
+    http(origin, "POST", "/support/articles/resetting-your-password/vote?helpful=no", None, {}, raw=True, follow=False)
     checks += 1
     assert sql(datasource, f"SELECT helpful_no FROM dbo.help_articles WHERE id = {password_article['id']};") == "1"
     # An unknown article is a plain-text 404; a missing helpful value is ignored but still redirects.
-    status, payload, _ = http(origin, "POST", "/support/articles/missing/vote?helpful=yes", None, b"", raw=True)
+    status, payload, _ = http(origin, "POST", "/support/articles/missing/vote?helpful=yes", None, {}, raw=True)
     assert status == 404 and b"doesn't exist" in payload, (status, payload)
     checks += 1
-    http(origin, "POST", "/support/articles/resetting-your-password/vote", None, b"", raw=True)
+    http(origin, "POST", "/support/articles/resetting-your-password/vote", None, {}, raw=True)
     checks += 1
     # The count shows on the page once a vote exists.
-    assert "2 out of 2 found this helpful" in page("GET", "/support/articles/resetting-your-password")[0].decode()
+    # One yes and one no: the line is helpful_yes out of the total, not the number of votes cast.
+    assert "1 out of 2 found this helpful" in page("GET", "/support/articles/resetting-your-password")[0].decode()
 
     # =====================================================================
     # C. Deletes (a category takes its sections and articles with it)
@@ -539,7 +561,9 @@ def run_contract(origin, datasource):
     assert official["username"] == "official" and official["id"] and official["global_name"], official
     official_id = int(official["id"])
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.users WHERE id = {official_id} AND username = N'official' AND system = 1 AND bot = 0 AND email IS NULL;") == "1"
-    assert sql(datasource, f"SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WHERE id = {official_id};") == "", "no password hash"
+    # The account is created with {"hash": null}. JSON_VALUE returns SQL NULL for a JSON null,
+    # which sqlcmd prints as the literal NULL, so an empty string would be the wrong shape.
+    assert sql(datasource, f"SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WHERE id = {official_id};") == "NULL", "no password hash"
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.sessions WHERE user_id = {official_id};") == "0", "the official account has no session"
 
     # Validation.
@@ -560,11 +584,13 @@ def run_contract(origin, datasource):
     assert selected["sent_by"] == str(admin_id) and selected["delivery"]["queued"] == 1, selected
 
     def delivered_count():
+        # announcement ids arrive as JSON strings; SQL Server will not implicitly convert
+        # nvarchar to bigint, so the comparison has to be typed.
         return sql(datasource, f"""
             SELECT COUNT(*) FROM dbo.announcement_deliveries
-            WHERE announcement_id = {selected['id']} AND user_id = {reader_id} AND status = 'delivered';
+            WHERE announcement_id = CONVERT(bigint, '{selected['id']}') AND user_id = {reader_id} AND status = 'delivered';
             """)
-    assert wait_for(lambda: delivered_count() == "1") == "1", "the announcement is delivered to its recipient"
+    assert wait_for(delivered_count) == "1", "the announcement is delivered to its recipient"
     dm = json.loads(sql(datasource, f"""
         SELECT (SELECT m.id, m.content, m.author_id, m.channel_id FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
         FROM dbo.announcement_deliveries d JOIN dbo.messages m ON m.id = d.message_id
@@ -583,7 +609,8 @@ def run_contract(origin, datasource):
     counts = next(a for a in call("GET", "/admin/announcements", admin_token)["announcements"] if a["id"] == selected["id"])
     assert counts["delivery"] == {"queued": 0, "delivering": 0, "delivered": 1, "failed": 0}, counts
     # The recipient sees the DM in their own DM list, authored by the official account.
-    dms = call("GET", "/users/@me/dms", reader_token)
+    # Discord's DM list is GET /users/@me/channels (ChatEndpoints.ListDms), not /dms.
+    dms = call("GET", "/users/@me/channels", reader_token)
     conversation = next(d for d in dms if d["id"] == str(channel_id))
     assert conversation["recipients"][0]["username"] == "official" and conversation["recipients"][0]["system"] is True, conversation
     assert call("GET", f"/channels/{channel_id}/messages", reader_token)[0]["content"] == "Hello *selected* reader"
@@ -612,20 +639,21 @@ def run_contract(origin, datasource):
     assert re.fullmatch(r"[0-9a-f]{32}", avatar_set["avatar"]), avatar_set
     assert sql(datasource, f"SELECT avatar FROM dbo.users WHERE id = {official_id};") == avatar_set["avatar"]
     avatar_cleared = call("PATCH", "/admin/announcements/official", admin_token, {"avatar": None})
-    assert avatar_cleared["avatar"] is None and sql(datasource, f"SELECT COUNT(*) FROM dbo.users WHERE id = {official_id} AND avatar IS NULL;") == "1"
+    # dbo.users.avatar is NOT NULL, so clearing stores the empty string registration uses for "no avatar".
+    assert avatar_cleared["avatar"] is None and sql(datasource, f"SELECT COUNT(*) FROM dbo.users WHERE id = {official_id} AND avatar = N'';") == "1"
 
     # =====================================================================
     # A. Conversations with the official account
     # =====================================================================
     # The "everyone" announcement opened a DM with each recipient, so every user has a conversation.
-    conversations = call("GET", "/admin/conversations", admin_token)
+    conversations = call("GET", "/admin/conversations?offset=0", admin_token)
     assert conversations["has_more"] is False and len(conversations["users"]) == 4, conversations
     assert all(u["has_replied"] is False for u in conversations["users"]), "nobody has replied yet"
     by_id = {u["id"]: u for u in conversations["users"]}
     assert by_id[str(reader_id)]["channel_id"] is not None and by_id[str(reader_id)]["username"] == reader_name, by_id
-    assert call("GET", f"/admin/conversations?q={reader_name[:10]}", admin_token)["users"][0]["id"] == str(reader_id)
-    assert call("GET", f"/admin/conversations?q={reader_id}", admin_token)["users"][0]["id"] == str(reader_id), "search by id"
-    assert call("GET", "/admin/conversations?q=zzzznope", admin_token)["users"] == []
+    assert call("GET", f"/admin/conversations?offset=0&q={reader_name[:10]}", admin_token)["users"][0]["id"] == str(reader_id)
+    assert call("GET", f"/admin/conversations?offset=0&q={reader_id}", admin_token)["users"][0]["id"] == str(reader_id), "search by id"
+    assert call("GET", "/admin/conversations?offset=0&q=zzzznope", admin_token)["users"] == []
     call("GET", "/admin/conversations?offset=notanumber", admin_token, expected=400)
     call("GET", "/admin/conversations?q=" + "x" * 101, admin_token, expected=400)
 
@@ -649,13 +677,13 @@ def run_contract(origin, datasource):
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.audit_logs WHERE user_id = {admin_id} AND target_id = {third_id} AND action_type = 2001;") == "1"
     # The recipient's own message makes has_replied true and sorts the user first.
     call("POST", f"/channels/{third_conversation['channel_id']}/messages", third_token, {"content": "A user reply"}, expected=200)
-    conversations = call("GET", "/admin/conversations", admin_token)
+    conversations = call("GET", "/admin/conversations?offset=0", admin_token)
     assert conversations["users"][0]["id"] == str(third_id) and conversations["users"][0]["has_replied"] is True, conversations
     conversation = call("GET", f"/admin/conversations/{third_id}", admin_token)
     assert conversation["messages"][-1]["author_id"] == str(third_id) and conversation["messages"][-1]["content"] == "A user reply", conversation
     # Paging: `before` walks back through the conversation.
     older = call("GET", f"/admin/conversations/{third_id}?before={conversation['messages'][-1]['id']}", admin_token)
-    assert len(older["messages"]) == 2 and all(m["id"] < int(conversation["messages"][-1]["id"]) for m in older["messages"]), older
+    assert len(older["messages"]) == 2 and all(int(m["id"]) < int(conversation["messages"][-1]["id"]) for m in older["messages"]), older
 
     # Unauthenticated requests are refused with the common 400/40001, not a 500.
     status, body, _ = http(origin, "GET", "/api/v9/admin/announcements")

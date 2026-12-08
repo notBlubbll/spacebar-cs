@@ -101,14 +101,32 @@ internal static class ReportIntake
     private static async Task<bool> IsMember(SqlConnection db, long user, long guild, CancellationToken ct) =>
         await Exists(db, "SELECT TOP (1) 1 FROM dbo.members WHERE id=@u AND guild_id=@g;", ct, ("u", user), ("g", guild));
 
-    private static JsonObject ContextEntry(Dictionary<string, object?> entry, bool after) => new()
+    private static async Task<JsonObject> ContextEntry(SqlConnection db, long channelId, Dictionary<string, object?> entry, IReadOnlyDictionary<string, string> keys, bool after, CancellationToken ct)
     {
-        ["id"] = Node(entry["id"]), ["type"] = Node(entry["type"]),
-        ["author"] = entry["author_id"] is null ? null : new JsonObject {
-            ["id"] = Node(entry["author_id"]), ["username"] = Node(entry["username"]), ["discriminator"] = Node(entry["discriminator"]), ["avatar"] = Node(entry["avatar"]) },
-        ["content"] = Truncate(entry["content"] as string ?? "", 2000), ["sent_at"] = Node(entry["timestamp"]),
-        ["files"] = Node(entry["files"]), ["embeds"] = Node(entry["embeds"]), ["after"] = after
-    };
+        string content = entry["content"] as string ?? "";
+        object? files = entry["files"];
+        JsonObject? encrypted = null;
+        if (entry["encrypted"] is string envelope && IdOf(entry, "id") is long id)
+        {
+            DateTime? sent = entry["timestamp"] is DateTimeOffset stamp ? stamp.UtcDateTime : entry["timestamp"] as DateTime?;
+            keys.TryGetValue(id.ToString(CultureInfo.InvariantCulture), out var key);
+            var opened = await MessageEnvelope.OpenAsync(db, id, channelId, IdOf(entry, "author_id"), sent, entry["nonce"] as string, envelope, key, ct);
+            // contextEntry uses the opened text even when verification failed (empty), and only records verified.
+            content = opened.Content ?? "";
+            files = opened.Files.Count;
+            encrypted = new JsonObject { ["verified"] = opened.Verified };
+        }
+        var node = new JsonObject
+        {
+            ["id"] = Node(entry["id"]), ["type"] = Node(entry["type"]),
+            ["author"] = entry["author_id"] is null ? null : new JsonObject {
+                ["id"] = Node(entry["author_id"]), ["username"] = Node(entry["username"]), ["discriminator"] = Node(entry["discriminator"]), ["avatar"] = Node(entry["avatar"]) },
+            ["content"] = Truncate(content, 2000), ["sent_at"] = Node(entry["timestamp"]),
+            ["files"] = Node(files), ["embeds"] = Node(entry["embeds"]), ["after"] = after
+        };
+        if (encrypted is not null) node["encrypted"] = encrypted;
+        return node;
+    }
 
     /// <summary>Resolved report target and snapshot; written to dbo.reports by Create.</summary>
     private sealed record Target(long? GuildId, long? ChannelId, long? MessageId, long? ApplicationId, long? StageInstanceId,
@@ -130,7 +148,7 @@ internal static class ReportIntake
         // Each resolver returns the upstream-specific error (UNKNOWN_MESSAGE, UNKNOWN_GUILD, ...) rather than a generic 404.
         var (target, failure) = type switch
         {
-            "message" or "first_dm" => await MessageTarget(db, reporter, messageClaim, channelClaim, configuration, http.RequestServices, ct),
+            "message" or "first_dm" => await MessageTarget(db, reporter, messageClaim, channelClaim, body, configuration, http.RequestServices, ct),
             "guild" or "guild_discovery" or "guild_directory_entry" => await GuildTarget(db, reporter, type, guildClaim, channelClaim, ct),
             "guild_scheduled_event" => await EventTarget(db, reporter, eventClaim, guildClaim, ct),
             "stage_channel" => await StageTarget(db, reporter, stageClaim, channelClaim, guildClaim, userClaim, ct),
@@ -221,12 +239,12 @@ internal static class ReportIntake
         return await cmd.ExecuteScalarAsync(ct) is long existing ? existing : null;
     }
 
-    private static async Task<(Target? Target, IResult? Error)> MessageTarget(SqlConnection db, long reporter, long? messageId, long? channelId, IConfiguration configuration, IServiceProvider services, CancellationToken ct)
+    private static async Task<(Target? Target, IResult? Error)> MessageTarget(SqlConnection db, long reporter, long? messageId, long? channelId, JsonElement body, IConfiguration configuration, IServiceProvider services, CancellationToken ct)
     {
         if (messageId is not long mid || channelId is not long cid) return (null, UnknownMessage());
         Dictionary<string, object?>? message;
         await using (var lookup = AccountSql.Command(db, """
-            SELECT m.id,m.channel_id,m.guild_id,m.author_id,m.content,m.timestamp,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
+            SELECT m.id,m.channel_id,m.guild_id,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
               (SELECT u.username,u.discriminator,u.avatar FROM dbo.users u WHERE u.id=m.author_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) author
             FROM dbo.messages m WHERE m.id=@m AND m.channel_id=@c;
             """, null, ("m", mid), ("c", cid)))
@@ -249,15 +267,43 @@ internal static class ReportIntake
                     ["content_type"] = reader.IsDBNull(2) ? null : reader.GetString(2) });
         }
         snapshot["attachments"] = files;
-        snapshot["context"] = await Context(db, mid, cid, ct);
+        var keys = ContextKeys(body);
+        if (message["encrypted"] is string envelope)
+        {
+            // reports.ts: the reporter's e2ee_content_key opens the reported message. A failed
+            // check keeps the stored placeholder and records why; it does not reject the report.
+            // unverified: automodVerifiedReport (slur match, message delete, source "report") is not
+            // run. Native instance automod has no actOnVerifiedReports switch.
+            DateTime? sent = message["timestamp"] is DateTimeOffset stamp ? stamp.UtcDateTime : message["timestamp"] as DateTime?;
+            var opened = await MessageEnvelope.OpenAsync(db, mid, cid, IdOf(message, "author_id"), sent, message["nonce"] as string, envelope, ContentKey(body), ct);
+            snapshot["content"] = opened.Verified ? opened.Content ?? "" : message["content"] as string ?? "";
+            snapshot["attachments"] = new JsonArray();
+            var encrypted = new JsonObject { ["verified"] = opened.Verified };
+            if (opened.Reason is not null) encrypted["reason"] = opened.Reason;
+            if (opened.Files.Count > 0) encrypted["files"] = new JsonArray(opened.Files.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
+            snapshot["encrypted"] = encrypted;
+        }
+        snapshot["context"] = await Context(db, mid, cid, keys, ct);
         return (new Target(IdOf(message, "guild_id"), cid, mid, null, null, null, IdOf(message, "author_id"), null, snapshot), null);
     }
 
-    private static async Task<JsonArray> Context(SqlConnection db, long messageId, long channelId, CancellationToken ct)
+    private static string? ContentKey(JsonElement body) =>
+        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("e2ee_content_key", out var key) && key.ValueKind == JsonValueKind.String ? key.GetString() : null;
+
+    private static Dictionary<string, string> ContextKeys(JsonElement body)
+    {
+        var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("e2ee_context_keys", out var map) || map.ValueKind != JsonValueKind.Object) return keys;
+        foreach (var property in map.EnumerateObject())
+            if (property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() is string value) keys[property.Name] = value;
+        return keys;
+    }
+
+    private static async Task<JsonArray> Context(SqlConnection db, long messageId, long channelId, IReadOnlyDictionary<string, string> keys, CancellationToken ct)
     {
         // Up to 15 messages before and 10 after the reported one, taken independently like upstream, oldest first.
         const string columns = """
-            SELECT TOP (@take) m.id,m.type,m.author_id,m.content,m.timestamp,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,(SELECT COUNT(*) FROM dbo.attachments a WHERE a.message_id=m.id) files,
+            SELECT TOP (@take) m.id,m.type,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,(SELECT COUNT(*) FROM dbo.attachments a WHERE a.message_id=m.id) files,
               u.username,u.discriminator,u.avatar
             FROM dbo.messages m LEFT JOIN dbo.users u ON u.id=m.author_id WHERE m.channel_id=@c AND m.id {0} @m
             ORDER BY m.id {1};
@@ -272,7 +318,10 @@ internal static class ReportIntake
         }
         var before = (await Rows(ContextBefore, "<", "DESC")).AsEnumerable().Reverse();
         var after = await Rows(ContextAfter, ">", "ASC");
-        return new JsonArray(before.Select(r => (JsonNode)ContextEntry(r, false)).Concat(after.Select(r => (JsonNode)ContextEntry(r, true))).ToArray());
+        var entries = new JsonArray();
+        foreach (var row in before.Concat(after))
+            entries.Add(await ContextEntry(db, channelId, row, keys, after.Contains(row), ct));
+        return entries;
     }
 
     private static async Task<string?> ConfigValue(SqlConnection db, string key, CancellationToken ct)
@@ -351,11 +400,11 @@ internal static class ReportIntake
         }
         else if (guildClaim is long gid && await IsMember(db, reporter, gid, ct) && await IsMember(db, uid, gid, ct)) guild = gid;
         // A user report may attach the DM conversation with the reported user when the reporter is a participant.
-        if (type == "user" && channelClaim is long cid && await PrivateConversation(db, cid, reporter, uid, snapshot, ct)) channel = cid;
+        if (type == "user" && channelClaim is long cid && await PrivateConversation(db, cid, reporter, uid, snapshot, ContextKeys(body), ct)) channel = cid;
         return (new Target(guild, channel, null, null, null, null, uid, widgetId, snapshot), null);
     }
 
-    private static async Task<bool> PrivateConversation(SqlConnection db, long channelId, long reporter, long reported, JsonObject snapshot, CancellationToken ct)
+    private static async Task<bool> PrivateConversation(SqlConnection db, long channelId, long reporter, long reported, JsonObject snapshot, IReadOnlyDictionary<string, string> keys, CancellationToken ct)
     {
         await using var lookup = AccountSql.Command(db, """
             SELECT (SELECT COUNT(*) FROM dbo.channels c WHERE c.id=@c AND c.guild_id IS NULL AND c.type IN (1,3)) dm,
@@ -365,7 +414,7 @@ internal static class ReportIntake
         var row = await Read(lookup, ct);
         if (row is null || Int(row, "dm") == 0 || Int(row, "mine") == 0 || Int(row, "theirs") == 0) return false;
         await using var messages = AccountSql.Command(db, """
-            SELECT TOP (25) m.id,m.type,m.author_id,m.content,m.timestamp,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
+            SELECT TOP (25) m.id,m.type,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
               (SELECT COUNT(*) FROM dbo.attachments a WHERE a.message_id=m.id) files,u.username,u.discriminator,u.avatar
             FROM dbo.messages m LEFT JOIN dbo.users u ON u.id=m.author_id WHERE m.channel_id=@c ORDER BY m.id DESC;
             """, null, ("c", channelId));
@@ -373,7 +422,9 @@ internal static class ReportIntake
         await using (var reader = await messages.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct)) rows.Add(AccountSql.Row(reader));
         rows.Reverse();
-        snapshot["context"] = new JsonArray(rows.Select(r => (JsonNode)ContextEntry(r, false)).ToArray());
+        var context = new JsonArray();
+        foreach (var entry in rows) context.Add(await ContextEntry(db, channelId, entry, keys, false, ct));
+        snapshot["context"] = context;
         return true;
     }
 }

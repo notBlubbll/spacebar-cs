@@ -292,6 +292,140 @@ def run_contract(origin, datasource):
     assert embed["provider_url"] == origin + "/" and embed["thumbnail_width"] == embed["thumbnail_height"]
     checks += 1
 
+    # Admin store and sticker writes (discord-oss 5ca66ac3). Games POST/PATCH already live on /admin/games.
+    sql(datasource, f"UPDATE dbo.users SET rights = 1 WHERE id = {user_id};")
+    plain = other
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    _, denied = call("POST", "/admin/store/packs", plain, {"name": "Nope"}, expected=403)
+    assert denied["code"] == 50013, denied
+    checks += 1
+    _, missing_name = call("POST", "/admin/store/packs", owner, {}, expected=400)
+    assert missing_name["code"] == 50035 and missing_name["errors"]["name"]["_errors"][0]["code"] == "required", missing_name
+    checks += 1
+    _, blank_pack = call("POST", "/admin/store/packs", owner, {"name": "   "}, expected=400)
+    assert blank_pack["code"] == 400 and blank_pack["message"] == "A pack needs a name", blank_pack
+    checks += 1
+    _, long_pack = call("POST", "/admin/store/packs", owner, {"name": "n" * 101}, expected=400)
+    assert long_pack["errors"]["name"]["_errors"][0]["code"] == "BASE_TYPE_MAX_LENGTH", long_pack
+    checks += 1
+    _, created = call("POST", "/admin/store/packs", owner, {"name": "  Aurora  ", "summary": "Night", "position": 3}, expected=201)
+    assert created["name"] == "Aurora" and created["summary"] == "Night" and created["position"] == 3, created
+    assert created["banner"] is None and created["logo"] is None and created["items"] == []
+    pack_id = created["id"]
+    checks += 1
+    _, listing = call("GET", "/admin/store", owner)
+    found = next(row for row in listing["packs"] if row["id"] == pack_id)
+    assert found["summary"] == "Night" and "crimson" in listing["palettes"], found
+    checks += 1
+    _, patched = call("PATCH", f"/admin/store/packs/{pack_id}", owner, {"summary": "Day", "position": 1})
+    assert patched["name"] == "Aurora" and patched["summary"] == "Day" and patched["position"] == 1, patched
+    checks += 1
+    _, bare_item = call("POST", f"/admin/store/packs/{pack_id}/items", owner, {"type": 2, "name": "Plate"}, expected=400)
+    assert bare_item["message"] == "This item is missing its main art, see the art field for what each type needs", bare_item
+    checks += 1
+    _, bad_type = call("POST", f"/admin/store/packs/{pack_id}/items", owner, {"type": 9, "name": "Plate"}, expected=400)
+    assert bad_type["code"] == 50035 and bad_type["errors"]["type"]["_errors"][0]["code"] == "enum", bad_type
+    checks += 1
+    _, bad_palette = call("POST", f"/admin/store/packs/{pack_id}/items", owner, {
+        "type": 2, "name": "Plate", "palette": "nope", "art": {"static": png},
+    }, expected=400)
+    assert bad_palette["message"].startswith("palette must be one of "), bad_palette
+    checks += 1
+    _, item = call("POST", f"/admin/store/packs/{pack_id}/items", owner, {
+        "type": 2, "name": "  Nameplate  ", "summary": "Glow", "label": "A plate", "palette": "violet", "position": 2,
+        "art": {"static": png},
+    }, expected=201)
+    assert item["name"] == "Nameplate" and item["type"] == 2 and item["complete"] is True and item["palette"] == "violet", item
+    assert item["pack_id"] == pack_id and item["art"]["static"].startswith(f"/media/v1/collectibles-shop/{item['id']}/static?v=")
+    item_id = item["id"]
+    checks += 1
+    _, other_pack = call("POST", "/admin/store/packs", owner, {"name": "Second"}, expected=201)
+    _, updated = call("PATCH", f"/admin/store/items/{item_id}", owner, {"summary": "Brighter", "pack_id": other_pack["id"], "position": 0})
+    assert updated["summary"] == "Brighter" and updated["pack_id"] == other_pack["id"] and updated["complete"] is True, updated
+    checks += 1
+    _, reread = call("GET", "/admin/store", owner)
+    second = next(row for row in reread["packs"] if row["id"] == other_pack["id"])
+    assert second["items"][0]["id"] == item_id and second["items"][0]["summary"] == "Brighter", second
+    checks += 1
+    _, catalog = call("GET", "/admin/store/catalog", owner)
+    listed = next(row for row in catalog["items"] if row["sku_id"] == item_id)
+    assert listed == {"sku_id": item_id, "name": "Nameplate", "type": 2, "asset": f"nameplates/custom/{item_id}/", "pack": "Second"}, listed
+    checks += 1
+    _, unknown_builtin = call("PATCH", "/admin/store/builtin/1", owner, {"hidden": True}, expected=404)
+    assert unknown_builtin["message"] == "Unknown pack", unknown_builtin
+    checks += 1
+    _, builtin = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"hidden": True, "name": "Local Orbs"})
+    assert builtin["sku_id"] == ORBS and builtin["hidden"] is True and builtin["name"] == "Local Orbs" and builtin["customized"] is True, builtin
+    checks += 1
+    _, with_builtin = call("GET", "/admin/store", owner)
+    orbs_row = next(row for row in with_builtin["builtin"] if row["sku_id"] == ORBS)
+    assert orbs_row["hidden"] is True and orbs_row["name"] == "Local Orbs" and orbs_row["customized"] is True, orbs_row
+    checks += 1
+    _, restored = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"reset": True, "hidden": False})
+    assert restored["name"] == "Orbs Exclusives" and restored["hidden"] is False and restored["customized"] is False, restored
+    checks += 1
+    _, still_public = call("GET", "/collectibles-categories/v2", owner)
+    assert len(still_public["categories"]) == 1 and still_public["categories"][0]["sku_id"] == ORBS, still_public
+    checks += 1
+    call("DELETE", f"/admin/store/items/{item_id}", owner, expected=204)
+    _, gone_item = call("DELETE", f"/admin/store/items/{item_id}", owner, expected=404)
+    assert gone_item["message"] == "Unknown store item", gone_item
+    call("DELETE", f"/admin/store/packs/{pack_id}", owner, expected=204)
+    _, gone_pack = call("DELETE", f"/admin/store/packs/{pack_id}", owner, expected=404)
+    assert gone_pack["message"] == "Unknown store pack", gone_pack
+    call("DELETE", f"/admin/store/packs/{other_pack['id']}", owner, expected=204)
+    checks += 1
+
+    _, sticker_denied = call("POST", "/admin/sticker-packs", plain, {"name": "Nope"}, expected=403)
+    assert sticker_denied["code"] == 50013, sticker_denied
+    checks += 1
+    _, blank_stickers = call("POST", "/admin/sticker-packs", owner, {"name": " "}, expected=400)
+    assert blank_stickers["message"] == "A pack needs a name", blank_stickers
+    checks += 1
+    _, sticker_pack = call("POST", "/admin/sticker-packs", owner, {"name": "  Waves  ", "description": "Hi", "position": 4, "hidden": True}, expected=201)
+    assert sticker_pack["name"] == "Waves" and sticker_pack["description"] == "Hi" and sticker_pack["position"] == 4, sticker_pack
+    assert sticker_pack["hidden"] is True and sticker_pack["stickers"] == [] and sticker_pack["cover_sticker_id"] is None
+    sticker_pack_id = sticker_pack["id"]
+    checks += 1
+    _, bad_file = call("POST", f"/admin/sticker-packs/{sticker_pack_id}/stickers", owner, {"name": "wave", "file_data": "nope"}, expected=400)
+    assert bad_file["message"] == "file_data must be a base64 data: URI", bad_file
+    checks += 1
+    _, short_name = call("POST", f"/admin/sticker-packs/{sticker_pack_id}/stickers", owner, {"name": "  x", "file_data": png}, expected=400)
+    assert short_name["message"] == "A sticker name needs at least 2 characters", short_name
+    checks += 1
+    _, sticker = call("POST", f"/admin/sticker-packs/{sticker_pack_id}/stickers", owner, {
+        "name": "wave", "description": "hello", "tags": "ocean", "file_data": png,
+    }, expected=201)
+    assert sticker["name"] == "wave" and sticker["format_type"] == 1 and sticker["uploaded"] is True and sticker["sort_value"] == 0, sticker
+    assert sticker["pack_id"] == sticker_pack_id and sticker["url"].endswith(f"/stickers/{sticker['id']}?v=0")
+    sticker_id = sticker["id"]
+    checks += 1
+    _, bad_cover = call("PATCH", f"/admin/sticker-packs/{sticker_pack_id}", owner, {"cover_sticker_id": "1"}, expected=400)
+    assert bad_cover["message"] == "The cover has to be a sticker in this pack", bad_cover
+    checks += 1
+    _, covered = call("PATCH", f"/admin/sticker-packs/{sticker_pack_id}", owner, {
+        "hidden": False, "position": 2, "cover_sticker_id": sticker_id, "description": "",
+    })
+    assert covered["hidden"] is False and covered["position"] == 2 and covered["cover_sticker_id"] == sticker_id, covered
+    assert covered["description"] == "" and covered["stickers"][0]["id"] == sticker_id
+    checks += 1
+    _, edited = call("PATCH", f"/admin/sticker-packs/{sticker_pack_id}/stickers/{sticker_id}", owner, {"tags": "sea", "description": "yo"})
+    assert edited["tags"] == "sea" and edited["description"] == "yo" and edited["name"] == "wave", edited
+    checks += 1
+    _, admin_packs = call("GET", "/admin/sticker-packs", owner)
+    admin_pack = next(row for row in admin_packs["packs"] if row["id"] == sticker_pack_id)
+    assert admin_pack["position"] == 2 and admin_pack["hidden"] is False and admin_pack["stickers"][0]["tags"] == "sea", admin_pack
+    assert admin_pack["stickers"][0]["uploaded"] is True
+    checks += 1
+    _, public_pack = call("GET", f"/sticker-packs/{sticker_pack_id}", owner)
+    assert public_pack["position"] == 2 and public_pack["hidden"] is False and public_pack["sku_id"] is None, public_pack
+    assert public_pack["stickers"][0]["id"] == sticker_id and public_pack["stickers"][0]["version"] == 0
+    assert "pack_upload" not in public_pack["stickers"][0]
+    checks += 1
+    call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}/stickers/{sticker_id}", owner, expected=204)
+    call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}", owner, expected=204)
+    checks += 1
+
     print(f"PASS: {checks} store, directory, gif and badge checks")
 
 
@@ -301,6 +435,10 @@ def main(dll):
     with tempfile.TemporaryDirectory(prefix="spacebar-store-") as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
+            # Python's temp directory only carries OWNER RIGHTS. LocalDB's token does not match
+            # that ACE, so the database files are denied until the interactive user is granted.
+            account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            run("icacls", directory, "/grant", account + ":(OI)(CI)F")
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "

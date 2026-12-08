@@ -6,14 +6,16 @@ instance plus real WebSocket clients and the real unix event transport.
 
 Uses its own disposable "ZircordCheck<random>" LocalDB instance (same shape as
 Test/Spacebar.Server/smoke.py); never touches the user's real database. Requires Windows
-sqlcmd/sqllocaldb, a SQL Server 2022+ MSSQLLocalDB instance, pwsh (the unix-frame publisher on
-Windows Python) and Python's `websockets` and `cryptography` packages.
+sqlcmd/sqllocaldb, a SQL Server 2022+ MSSQLLocalDB instance, and Python's `websockets`
+and `cryptography` packages. Unix frames are published with pwsh when it is on PATH;
+otherwise `dotnet run` writes the same length-prefixed frames (this Python build has no AF_UNIX).
 """
 import argparse
 import base64
 import contextlib
 import json
 import os
+import shutil
 import socket as socket_module
 import struct
 import subprocess
@@ -142,7 +144,10 @@ def serve(dll, env, directory, origin):
 
 
 def sqlcmd(instance, statement):
-    run("sqlcmd", "-S", instance, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "90", "-Q", statement)
+    # Callers pass the bare ZircordCheck* instance name. sqlcmd only resolves LocalDB with the
+    # (localdb)\ prefix; a bare name waits out the login timeout and reports "Server is not found".
+    server = instance if instance.lower().startswith("(localdb)") else "(localdb)\\" + instance
+    run("sqlcmd", "-S", server, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "30", "-Q", statement)
 
 
 def unix_publish(folder, frames):
@@ -151,13 +156,42 @@ def unix_publish(folder, frames):
     for obj in frames:
         raw = json.dumps(obj).encode()
         wire.extend(struct.pack(">I", len(raw)) + raw)
-    script = '''$ErrorActionPreference='Stop'; $bytes=[Convert]::FromBase64String($env:TEST_EVENT_FRAME)
+    env = dict(os.environ, TEST_EVENT_FRAME=base64.b64encode(wire).decode("ascii"), TEST_EVENT_DIR=str(folder))
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        script = """$ErrorActionPreference='Stop'; $bytes=[Convert]::FromBase64String($env:TEST_EVENT_FRAME)
 foreach ($file in [IO.Directory]::EnumerateFileSystemEntries($env:TEST_EVENT_DIR,'*.sock')) {
   $s=[Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::Unix,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Unspecified)
   try { $s.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new($file)); $stream=[Net.Sockets.NetworkStream]::new($s); $stream.Write($bytes); $stream.Dispose() } finally { $s.Dispose() }
-}'''
-    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], check=True,
-                   env=dict(os.environ, TEST_EVENT_FRAME=base64.b64encode(wire).decode("ascii"), TEST_EVENT_DIR=str(folder)))
+}"""
+        subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], check=True, env=env)
+        return
+    publisher = Path(tempfile.gettempdir()) / "spacebar-unix-publish" / "publish.cs"
+    publisher.parent.mkdir(exist_ok=True)
+    source = """
+using System.Net.Sockets;
+var dir = Environment.GetEnvironmentVariable("TEST_EVENT_DIR") ?? "";
+var frame = Environment.GetEnvironmentVariable("TEST_EVENT_FRAME") ?? "";
+var bytes = Convert.FromBase64String(frame);
+var files = Directory.EnumerateFileSystemEntries(dir, "*.sock").ToArray();
+if (files.Length == 0)
+{
+    Console.Error.WriteLine("no unix listeners in " + dir);
+    Environment.Exit(2);
+}
+foreach (var file in files)
+{
+    using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+    socket.Connect(new UnixDomainSocketEndPoint(file));
+    using var stream = new NetworkStream(socket, ownsSocket: false);
+    stream.Write(bytes);
+    stream.Flush();
+    socket.Shutdown(SocketShutdown.Send);
+}
+"""
+    if not publisher.exists() or publisher.read_text(encoding="utf-8") != source:
+        publisher.write_text(source, encoding="utf-8")
+    subprocess.run(["dotnet", "run", "--file", str(publisher)], check=True, env=env)
 
 
 def envelope(name, data, scope, target, guild_id=None, transaction_id=None):
@@ -165,9 +199,14 @@ def envelope(name, data, scope, target, guild_id=None, transaction_id=None):
     evt = {"event": name, "data": data}
     if guild_id is not None:
         evt["guild_id"] = guild_id
+    elif scope == "recipient":
+        # Read accepts a recipient frame only when event.user_id equals spacebar_native.recipient.
+        evt["user_id"] = target
     if transaction_id is not None:
         evt["transaction_id"] = transaction_id
-    return {"id": target, "@event": evt,
+    # ReplicationEnvelope.Write emits the JSON key "event". C# "@event" is only the identifier;
+    # Read looks up "event" and drops a frame whose payload sits under "@event".
+    return {"id": target, "event": evt,
             "spacebar_native": {"v": 1, "source": uuid4().hex, "scope": scope, "recipient": target}}
 
 

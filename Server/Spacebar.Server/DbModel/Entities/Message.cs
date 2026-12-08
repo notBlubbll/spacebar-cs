@@ -93,4 +93,9 @@ public class Message
 
     [Column("thread_id")]
     public long? ThreadId { get; set; }
+
+    // discord-oss 5ca66ac3 Message.encrypted (E2eeEnvelope JSON). Null for plaintext rows.
+    // Database/0037_encrypted_reports.sql.
+    [Column("encrypted")]
+    public string? Encrypted { get; set; }
 }

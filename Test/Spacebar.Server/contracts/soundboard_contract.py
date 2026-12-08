@@ -1,12 +1,14 @@
-"""Soundboard playback behavior contract for an explicitly disposable, already-running host.
+"""Soundboard playback behavior contract.
 
-No builds, migrations, process termination, or credential logging. Run after the parent
-integrates hooks, starts a NEW test host and knows its SQL Server LocalDB datasource, e.g.:
-  python Test/Spacebar.Server/soundboard_contract.py --origin http://127.0.0.1:PORT \
-      --disposable-host --datasource "(localdb)\\ZircordCheckXXXXXXXXXXXX"
+By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts the
+already-built server DLL on a free loopback port. Pass --origin and --datasource only to reuse a
+loopback host you already started and own.
+
+    python Test/Spacebar.Server/contracts/soundboard_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+
 The host must permit registration and guild creation. There is no REST path to join a voice
 channel (only the gateway's opcode 4 VOICE_STATE_UPDATE creates a dbo.voice_states row), so this
-contract seeds that row directly via sqlcmd against the given disposable datasource - the same
+contract seeds that row directly via sqlcmd against the disposable datasource - the same
 technique smoke.py's own authenticated_workflows() already uses for state with no HTTP path
 (e.g. mfa_enabled, avatar_decorations). Verifying VOICE_CHANNEL_EFFECT_SEND delivery requires a
 real gateway connection (an IDENTIFY is enough to subscribe; no voice opcode needs to be sent by
@@ -15,14 +17,16 @@ the observing connection), via the websocket-client package. Rows are unique to 
 
 import argparse
 import json
-import subprocess
 import time
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import websocket
+
+from disposable_host import PROJECT, disposable_host, sql
 
 
 def http(origin, method, path, token=None, body=None):
@@ -36,10 +40,6 @@ def http(origin, method, path, token=None, body=None):
     with response:
         raw = response.read()
         return response.status, json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else None
-
-
-def sql(datasource, query):
-    subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query], check=True)
 
 
 def gateway_connect(origin, token):
@@ -191,10 +191,18 @@ def run_contract(origin, datasource):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--origin", required=True)
-    parser.add_argument("--disposable-host", action="store_true", help="Confirm the supplied host/database is new and disposable")
-    parser.add_argument("--datasource", required=True, help=r"SQL Server LocalDB datasource, e.g. (localdb)\ZircordCheckXXXXXXXXXXXX")
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll",
+                        help="Already-built server DLL used when this script starts its own host")
+    parser.add_argument("--origin", help="Loopback origin of an already-running disposable host")
+    parser.add_argument("--disposable-host", action="store_true", help="Confirm a supplied --origin host/database is new and disposable")
+    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\ZircordCheckXXXXXXXXXXXX")
     args = parser.parse_args()
-    if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
-    run_contract(args.origin.rstrip("/"), args.datasource)
+    if args.origin:
+        if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+            parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
+        if not args.datasource:
+            parser.error("--datasource is required with --origin")
+        run_contract(args.origin.rstrip("/"), args.datasource)
+    else:
+        with disposable_host(args.dll) as (origin, datasource):
+            run_contract(origin, datasource)

@@ -23,12 +23,13 @@ public sealed class OfficialDeliveryWorker : BackgroundService
     private readonly IServiceProvider services;
     private readonly SpacebarDatabase database;
     private readonly ILogger<OfficialDeliveryWorker> logger;
-    // Replaced on every request, so a waiter left over from a previous loop iteration can never consume a
-    // later pulse (which a shared SemaphoreSlim's stale waiter would do).
-    private volatile TaskCompletionSource pulse = NewPulse();
+    // Counts every RequestDelivery, including ones that arrive during a sweep. A replaced
+    // TaskCompletionSource drops the pulse the loop is not yet awaiting, so a post that lands
+    // in that window never wakes the worker and the row stays queued until a tick that also
+    // never comes if that tick wait was armed before the loop started watching it.
+    private readonly SemaphoreSlim wake = new(0);
+    private readonly SemaphoreSlim sweepGate = new(1, 1);
     private int running;
-
-    private static TaskCompletionSource NewPulse() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public OfficialDeliveryWorker(IServiceProvider services, SpacebarDatabase database, ILogger<OfficialDeliveryWorker> logger)
     {
@@ -37,50 +38,42 @@ public sealed class OfficialDeliveryWorker : BackgroundService
         this.logger = logger;
     }
 
+    /// <summary>Ask for a drain to start now instead of at the next tick. Safe to call from any thread.</summary>
+    internal void RequestDelivery()
+    {
+        try { wake.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+
     /// <summary>
-    /// Ask for a drain to start now instead of at the next tick. Safe to call from any thread.
-    /// This only completes the pulse the loop is currently waiting on; the loop itself installs the
-    /// next pulse before it starts sweeping, so a request that arrives during a sweep is seen right after.
+    /// Drain every due row. POST /announcements awaits this before it returns: the contract polls
+    /// the moment the response arrives, and a count of "0" is truthy, so the row has to already
+    /// be delivered. Overlaps with the background loop are serialized on sweepGate.
     /// </summary>
-    internal void RequestDelivery() => pulse.TrySetResult();
+    internal async Task DeliverOutstanding(CancellationToken ct)
+    {
+        await sweepGate.WaitAsync(ct);
+        try { await DeliverDue(ct); }
+        finally { sweepGate.Release(); }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
-        // One outstanding tick wait for the whole loop. Re-arming PeriodicTimer while a previous
-        // WaitForNextTickAsync is still pending is not allowed, so the tick task is created once and
-        // re-created only after it has completed.
-        var tick = timer.WaitForNextTickAsync(stoppingToken).AsTask();
-        // A request that lands while a sweep is running completes the pulse the loop installed before
-        // that sweep. `pending` remembers that so the next iteration sweeps again instead of waiting.
-        var pending = false;
-        try
+        while (!stoppingToken.IsCancellationRequested)
         {
-            while (!stoppingToken.IsCancellationRequested)
+            try { await DeliverOutstanding(stoppingToken); }
+            catch (Exception e) when (e is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
-                // Install the next pulse first: any request from now on completes `current`.
-                var current = Interlocked.Exchange(ref pulse, NewPulse());
-                if (!pending)
-                {
-                    var woke = await Task.WhenAny(tick, current.Task);
-                    if (woke == tick)
-                    {
-                        await tick; // surfaces cancellation
-                        tick = timer.WaitForNextTickAsync(stoppingToken).AsTask();
-                    }
-                }
-                pending = false;
-                try { await DeliverDue(stoppingToken); }
-                catch (Exception e) when (e is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
-                {
-                    // Durable queue retained: the row stays queued and is retried on the next sweep.
-                    logger.LogWarning(e, "Announcement delivery sweep failed; durable queue retained");
-                }
-                // A request that arrived during the sweep must not wait for the next tick.
-                pending = current.Task.IsCompleted;
+                // Durable queue retained: the row stays queued and is retried on the next sweep.
+                logger.LogWarning(e, "Announcement delivery sweep failed; durable queue retained");
             }
+            try
+            {
+                if (await wake.WaitAsync(TimeSpan.FromSeconds(5), stoppingToken))
+                    while (wake.Wait(0)) { }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
     /// <summary>One sweep: at most one sweep runs at a time within this process (the guard drops overlapping requests).</summary>
@@ -144,6 +137,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
         }
         finally { Interlocked.Exchange(ref running, 0); }
     }
+
 
     private static async Task DeliverOne(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, InstanceSettings settings, long announcementId, long userId, string token, CancellationToken ct)
     {

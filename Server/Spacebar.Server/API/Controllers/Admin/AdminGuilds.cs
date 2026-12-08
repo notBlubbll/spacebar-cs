@@ -27,6 +27,7 @@ using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -60,17 +61,14 @@ public static class AdminGuilds
 
     private static async Task RequireGuild(SqlConnection db, long guildId, CancellationToken ct)
     {
-        await using var cmd = AccountSql.Command(db, "SELECT 1 FROM dbo.guilds WHERE id = @g;", null, ("g", guildId));
-        if (await cmd.ExecuteScalarAsync(ct) is null) throw new AdminAccess.NotFound(10004, "Unknown server");
+        if (!await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().AnyAsync(g => g.Id == guildId, ct)))
+            throw new AdminAccess.NotFound(10004, "Unknown server");
     }
 
     private static async Task Publish(HttpContext http, SqlConnection db, long guildId, string name, object payload, CancellationToken ct)
     {
         // The same recipient rule Community/Request.Publish applies: every member of the guild.
-        var members = new List<long>();
-        await using (var cmd = AccountSql.Command(db, "SELECT id FROM dbo.members WHERE guild_id = @g;", null, ("g", guildId)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) members.Add(reader.GetInt64(0));
+        var members = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().Where(m => m.GuildId == guildId).Select(m => m.Id).ToListAsync(ct));
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         foreach (var member in members) events.PublishToUser(member, name, payload);
     }
@@ -169,11 +167,12 @@ public static class AdminGuilds
         var memberCounts = new Dictionary<long, long>();
         if (guildIds.Length > 0)
         {
-            var names = string.Join(',', guildIds.Select((_, i) => $"@g{i}"));
-            await using var cmd = AccountSql.Command(db, $"SELECT guild_id, COUNT_BIG(*) FROM dbo.members WHERE guild_id IN ({names}) GROUP BY guild_id;",
-                null, guildIds.Select((id, i) => ($"g{i}", (object?)id)).ToArray());
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) memberCounts[reader.GetInt64(0)] = reader.GetInt64(1);
+            var counted = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking()
+                .Where(m => guildIds.Contains(m.GuildId))
+                .GroupBy(m => m.GuildId)
+                .Select(g => new { g.Key, Count = g.LongCount() })
+                .ToListAsync(ct));
+            foreach (var row in counted) memberCounts[row.Key] = row.Count;
         }
 
         return Results.Json(new
@@ -198,15 +197,15 @@ public static class AdminGuilds
     {
         var result = new Dictionary<long, object>();
         if (ids.Count == 0) return result;
-        var names = string.Join(',', ids.Select((_, i) => $"@u{i}"));
-        await using var cmd = AccountSql.Command(db, $"SELECT id, username, discriminator, JSON_VALUE(data, '$.global_name'), avatar FROM dbo.users WHERE id IN ({names});",
-            tx, ids.Select((id, i) => ($"u{i}", (object?)id)).ToArray());
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            result[reader.GetInt64(0)] = new
+        var rows = await EfAdminReads.Read(db, tx, ctx => ctx.Users.AsNoTracking()
+            .Where(u => ids.Contains(u.Id))
+            .Select(u => new { u.Id, u.Username, u.Discriminator, u.Data, u.Avatar })
+            .ToListAsync(ct));
+        foreach (var row in rows)
+            result[row.Id] = new
             {
-                id = Snow(reader.GetInt64(0)), username = reader.GetString(1), discriminator = reader.GetString(2),
-                global_name = reader.IsDBNull(3) ? null : reader.GetString(3), avatar = reader.IsDBNull(4) ? null : reader.GetString(4)
+                id = Snow(row.Id), username = row.Username, discriminator = row.Discriminator,
+                global_name = OfficialCommunications.UserDataText(row.Data, "global_name"), avatar = row.Avatar
             };
         return result;
     }
@@ -224,27 +223,16 @@ public static class AdminGuilds
 
     private static async Task<(GuildRow Guild, long Members, long Channels, object? Owner)> Describe(SqlConnection db, long guildId, SqlTransaction? tx, CancellationToken ct)
     {
-        GuildRow guild;
-        await using (var cmd = AccountSql.Command(db, """
-            SELECT id, name, icon, banner, description, owner_id, features, verification_level, nsfw, premium_tier, splash, discovery_splash,
-                explicit_content_filter, default_message_notifications, preferred_locale, afk_timeout
-            FROM dbo.guilds WHERE id = @g;
-            """, tx, ("g", guildId)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) throw new AdminAccess.NotFound(10004, "Unknown server");
-            string? S(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
-            int? I(int i) => reader.IsDBNull(i) ? null : reader.GetInt32(i);
-            guild = new(reader.GetInt64(0), reader.GetString(1), S(2), S(3), S(4), reader.IsDBNull(5) ? null : reader.GetInt64(5), reader.GetString(6), I(7), reader.GetBoolean(8),
-                I(9), S(10), S(11), I(12), I(13), S(14), I(15));
-        }
-        long members = 0, channels = 0;
-        await using (var cmd = AccountSql.Command(db, "SELECT (SELECT COUNT_BIG(*) FROM dbo.members WHERE guild_id = @g), (SELECT COUNT_BIG(*) FROM dbo.channels WHERE guild_id = @g);", tx, ("g", guildId)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct)) { members = reader.GetInt64(0); channels = reader.GetInt64(1); }
+        var row = await EfAdminReads.Read(db, tx, ctx => ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId)
+            .Select(g => new GuildRow(g.Id, g.Name, g.Icon, g.Banner, g.Description, g.OwnerId, g.Features, g.VerificationLevel, g.Nsfw, g.PremiumTier, g.Splash, g.DiscoverySplash,
+                g.ExplicitContentFilter, g.DefaultMessageNotifications, g.PreferredLocale, g.AfkTimeout))
+            .FirstOrDefaultAsync(ct));
+        if (row is null) throw new AdminAccess.NotFound(10004, "Unknown server");
+        var members = await EfAdminReads.Read(db, tx, ctx => ctx.Members.AsNoTracking().LongCountAsync(m => m.GuildId == guildId, ct));
+        var channels = await EfAdminReads.Read(db, tx, ctx => ctx.Channels.AsNoTracking().LongCountAsync(c => c.GuildId == guildId, ct));
         object? owner = null;
-        if (guild.OwnerId.HasValue) owner = (await Owners(db, [guild.OwnerId.Value], tx, ct)).TryGetValue(guild.OwnerId.Value, out var value) ? value : new { id = Snow(guild.OwnerId.Value) };
-        return (guild, members, channels, owner);
+        if (row.OwnerId.HasValue) owner = (await Owners(db, [row.OwnerId.Value], tx, ct)).TryGetValue(row.OwnerId.Value, out var value) ? value : new { id = Snow(row.OwnerId.Value) };
+        return (row, members, channels, owner);
     }
 
     private static object Project(GuildRow g, long members, long channels, object? owner) => new
@@ -314,16 +302,38 @@ public static class AdminGuilds
             }
         }
         if (fields.Count > 0)
-        {
-            var setters = string.Join(", ", fields.Keys.Select(k => $"[{k}] = @{k}"));
-            await using (var update = AccountSql.Command(db, $"UPDATE dbo.guilds SET {setters} WHERE id = @g;", tx, [.. fields.Select(p => (p.Key, p.Value)), ("g", guildId)]))
-                await update.ExecuteNonQueryAsync(ct);
-        }
+            await EfAdminReads.Update(db, tx, ctx => ctx.Guilds.Where(g => g.Id == guildId), s =>
+            {
+                foreach (var (key, value) in fields) AssignGuild(s, key, value);
+            }, ct);
         await tx.CommitAsync(ct);
         var described = await Describe(db, guildId, ct);
         await Publish(http, db, guildId, "GUILD_UPDATE", new { id = Snow(guildId) }, ct);
         return Results.Json(Project(described.Guild, described.Members, described.Channels, described.Owner));
         });
+
+    private static void AssignGuild(EfAdminReads.Sets<Data.Entities.Guild> sets, string key, object? value)
+    {
+        switch (key)
+        {
+            case "owner_id": sets.Set(g => g.OwnerId, (long?)value); break;
+            case "name": sets.Set(g => g.Name, (string)value!); break;
+            case "description": sets.Set(g => g.Description, (string?)value); break;
+            case "features": sets.Set(g => g.Features, (string)value!); break;
+            case "icon": sets.Set(g => g.Icon, (string?)value); break;
+            case "banner": sets.Set(g => g.Banner, (string?)value); break;
+            case "splash": sets.Set(g => g.Splash, (string?)value); break;
+            case "discovery_splash": sets.Set(g => g.DiscoverySplash, (string?)value); break;
+            case "verification_level": sets.Set(g => g.VerificationLevel, (int?)value); break;
+            case "explicit_content_filter": sets.Set(g => g.ExplicitContentFilter, (int?)value); break;
+            case "default_message_notifications": sets.Set(g => g.DefaultMessageNotifications, (int?)value); break;
+            case "premium_tier": sets.Set(g => g.PremiumTier, (int)value!); break;
+            case "afk_timeout": sets.Set(g => g.AfkTimeout, (int?)value); break;
+            case "nsfw": sets.Set(g => g.Nsfw, value is true); break;
+            case "preferred_locale": sets.Set(g => g.PreferredLocale, (string?)value); break;
+            default: throw new AdminAccess.Invalid($"Unknown field: {key}");
+        }
+    }
 
     private static long Id(JsonElement value, string field) =>
         value.ValueKind is JsonValueKind.Number or JsonValueKind.String && long.TryParse(value.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0
@@ -336,8 +346,7 @@ public static class AdminGuilds
         await RequireGuild(db, guildId, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         // Guild.delete() cascades through dbo.tr_guilds_delete, the trigger the public DELETE /guilds/{id} relies on.
-        await using (var delete = AccountSql.Command(db, "DELETE FROM dbo.guilds WHERE id = @g;", tx, ("g", guildId)))
-            await delete.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Write(db, tx, ctx => ctx.Guilds.Where(g => g.Id == guildId).ExecuteDeleteAsync(ct));
         await tx.CommitAsync(ct);
         await Publish(http, db, guildId, "GUILD_DELETE", new { id = Snow(guildId) }, ct);
         return Results.NoContent();
@@ -357,6 +366,7 @@ public static class AdminGuilds
         await RequireGuild(db, guildId, ct);
 
         // "user_id IS DISTINCT FROM executor_id": a ban row whose executor is the banned user is not listed.
+        // Retained raw: the filter is JSON_VALUE(...) LIKE, which EF Core 9 cannot translate.
         var where = "b.guild_id = @g AND (b.executor_id IS NULL OR b.executor_id <> b.user_id)";
         var parameters = new List<(string, object?)> { ("g", guildId), ("limit", limit + 1) };
         if (after.HasValue) { where += " AND b.user_id > @after"; parameters.Add(("after", after.Value)); }
@@ -403,9 +413,7 @@ public static class AdminGuilds
     private static async Task<(long OwnerId, AdminAccess.Access Target)> Target(SqlConnection db, HttpContext http, long guildId, long userId, CancellationToken ct)
     {
         await RequireGuild(db, guildId, ct);
-        long? owner;
-        await using (var cmd = AccountSql.Command(db, "SELECT owner_id FROM dbo.guilds WHERE id = @g;", null, ("g", guildId)))
-            owner = await cmd.ExecuteScalarAsync(ct) as long?;
+        var owner = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId).Select(g => g.OwnerId).FirstOrDefaultAsync(ct));
         if (!await EfAccountReads.UserExists(http, userId, ct)) throw new AdminAccess.NotFound(10013, "Unknown User");
         var target = await AdminAccess.Of(db, userId, ct);
         var actor = await AdminAccess.ActorAsync(db, ClientCompatibility.UserId(http), ct);
@@ -429,15 +437,19 @@ public static class AdminGuilds
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         await using (var exists = AccountSql.Command(db, "SELECT 1 FROM dbo.bans WITH (UPDLOCK, HOLDLOCK) WHERE guild_id = @g AND user_id = @u;", tx, ("g", guildId), ("u", userId)))
             if (await exists.ExecuteScalarAsync(ct) is not null) throw new AdminAccess.Invalid("This account is already banned from the server", 409);
-        await using (var insert = AccountSql.Command(db, "INSERT INTO dbo.bans (id, user_id, guild_id, executor_id, reason) VALUES (@id, @u, @g, @e, @r);", tx,
-            ("id", http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next()), ("u", userId), ("g", guildId), ("e", actorId), ("r", reason)))
-            await insert.ExecuteNonQueryAsync(ct);
+        var banId = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
+        await EfAdminReads.Write(db, tx, ctx =>
+        {
+            ctx.Bans.Add(new Data.Entities.Ban { Id = banId, UserId = userId, GuildId = guildId, ExecutorId = actorId, Reason = reason });
+            return ctx.SaveChangesAsync(ct);
+        });
         // Remove the account from the server if it is a member (Member.removeFromGuild).
-        await using (var remove = AccountSql.Command(db, """
-            DELETE FROM dbo.members WHERE guild_id = @g AND id = @u;
-            UPDATE dbo.guilds SET member_count = CASE WHEN member_count > 0 THEN member_count - 1 ELSE 0 END WHERE id = @g;
-            """, tx, ("g", guildId), ("u", userId)))
-            await remove.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Write(db, tx, async ctx =>
+        {
+            await ctx.Members.Where(m => m.GuildId == guildId && m.Id == userId).ExecuteDeleteAsync(ct);
+            return await ctx.Guilds.Where(g => g.Id == guildId).ExecuteUpdateAsync(
+                s => s.SetProperty(g => g.MemberCount, g => g.MemberCount > 0 ? g.MemberCount - 1 : 0), ct);
+        });
         await Audit(db, http, guildId, userId, MemberBanAdd, reason, tx: tx, ct: ct);
         await tx.CommitAsync(ct);
 
@@ -458,8 +470,7 @@ public static class AdminGuilds
         await using (var reader = await found.ExecuteReaderAsync(ct))
             if (await reader.ReadAsync(ct)) { exists = true; executor = reader.IsDBNull(0) ? null : reader.GetInt64(0); }
         if (!exists || executor == userId) throw new AdminAccess.NotFound(10026, "This account isn't banned from the server");
-        await using (var delete = AccountSql.Command(db, "DELETE FROM dbo.bans WHERE guild_id = @g AND user_id = @u;", tx, ("g", guildId), ("u", userId)))
-            await delete.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Write(db, tx, ctx => ctx.Bans.Where(b => b.GuildId == guildId && b.UserId == userId).ExecuteDeleteAsync(ct));
         await Audit(db, http, guildId, userId, MemberBanRemove, Reason(http), tx: tx, ct: ct);
         await tx.CommitAsync(ct);
         var user = await Owners(db, [userId], ct);
@@ -479,11 +490,10 @@ public static class AdminGuilds
         var limit = AdminAccess.CursorLimit(Q(http, "limit"), 50, 100);
         await using var db = await database.OpenAsync(ct);
         await RequireGuild(db, guildId, ct);
-        long? owner;
-        await using (var cmd = AccountSql.Command(db, "SELECT owner_id FROM dbo.guilds WHERE id = @g;", null, ("g", guildId)))
-            owner = await cmd.ExecuteScalarAsync(ct) as long?;
+        var owner = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId).Select(g => g.OwnerId).FirstOrDefaultAsync(ct));
 
         // Oldest account first (member id ascending), page of ids, then the member rows for that page.
+        // The page filter is retained raw: it ORs a JSON_VALUE LIKE that EF Core 9 cannot translate.
         var where = "m.guild_id = @g"; var parameters = new List<(string, object?)> { ("g", guildId), ("limit", limit + 1) };
         if (after.HasValue) { where += " AND m.id > @after"; parameters.Add(("after", after.Value)); }
         if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$")) { where += " AND m.id = @exact"; parameters.Add(("exact", long.Parse(q, CultureInfo.InvariantCulture))); }
@@ -498,43 +508,38 @@ public static class AdminGuilds
             while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
         var more = ids.Count > limit;
         var page = more ? ids.Take(limit).ToList() : ids;
-        long? total = null;
-        if (q.Length == 0)
-        {
-            await using (var count = AccountSql.Command(db, "SELECT COUNT_BIG(*) FROM dbo.members WHERE guild_id = @g;", null, ("g", guildId)))
-                total = Convert.ToInt64(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        }
+        long? total = q.Length == 0
+            ? await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().LongCountAsync(m => m.GuildId == guildId, ct))
+            : null;
 
-        var rows = new List<(long Id, string? Nick, DateTime? Joined, DateTime? Timeout, bool Pending, int Index)>();
-        if (page.Count > 0)
-        {
-            var names = string.Join(',', page.Select((_, i) => $"@m{i}"));
-            await using (var cmd = AccountSql.Command(db, """
-                SELECT m.id, m.nick, m.joined_at, m.communication_disabled_until, m.pending, m.[index] FROM dbo.members m
-                """ + $" WHERE m.guild_id = @g AND m.id IN ({names}) ORDER BY m.id;", null, [.. page.Select((id, i) => ($"m{i}", (object?)id)), ("g", guildId)]))
-            await using (var reader = await cmd.ExecuteReaderAsync(ct))
-                while (await reader.ReadAsync(ct))
-                    rows.Add((reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? null : DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc),
-                        reader.IsDBNull(3) ? null : DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc), reader.GetBoolean(4), reader.GetInt32(5)));
-        }
+        var rows = page.Count == 0 ? [] : await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking()
+            .Where(m => m.GuildId == guildId && page.Contains(m.Id))
+            .OrderBy(m => m.Id)
+            .Select(m => new { m.Id, m.Nick, m.JoinedAt, m.CommunicationDisabledUntil, m.Pending, m.Index })
+            .ToListAsync(ct));
+
         var users = await Owners(db, page, ct);
         var actor = await AdminAccess.ActorAsync(db, ClientCompatibility.UserId(http), ct);
         var members = new List<object>();
         foreach (var row in rows)
         {
-            var roleIds = new List<string>();
-            await using (var roles = AccountSql.Command(db, "SELECT mr.role_id FROM dbo.member_roles mr JOIN dbo.roles r ON r.id = mr.role_id WHERE mr.[index] = @i ORDER BY r.position DESC;", null, ("i", row.Index)))
-            await using (var reader = await roles.ExecuteReaderAsync(ct))
-                while (await reader.ReadAsync(ct)) roleIds.Add(Snow(reader.GetInt64(0)));
+            var roleIds = await EfAdminReads.Read(db, null, ctx =>
+                (from mr in ctx.MemberRoles.AsNoTracking()
+                 join r in ctx.Roles.AsNoTracking() on mr.RoleId equals r.Id
+                 where mr.Index == row.Index
+                 orderby r.Position descending
+                 select mr.RoleId).ToListAsync(ct));
             var targetAccess = await AdminAccess.Of(db, row.Id, ct);
-            var timeout = row.Timeout.HasValue && row.Timeout.Value > DateTime.UtcNow ? row.Timeout.Value.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) : null;
+            var joined = DateTime.SpecifyKind(row.JoinedAt, DateTimeKind.Utc);
+            var until = row.CommunicationDisabledUntil is { } raw ? DateTime.SpecifyKind(raw, DateTimeKind.Utc) : (DateTime?)null;
+            var timeout = until.HasValue && until.Value > DateTime.UtcNow ? until.Value.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) : null;
             members.Add(new
             {
                 id = Snow(row.Id),
                 user = users.TryGetValue(row.Id, out var user) ? user : new { id = Snow(row.Id) },
                 nick = row.Nick,
-                roles = roleIds.Where(r => r != Snow(guildId)),
-                joined_at = row.Joined,
+                roles = roleIds.Select(Snow).Where(r => r != Snow(guildId)),
+                joined_at = joined,
                 pending = row.Pending,
                 communication_disabled_until = timeout,
                 owner = owner == row.Id,
@@ -548,8 +553,8 @@ public static class AdminGuilds
     private static async Task<int> RequireMember(SqlConnection db, HttpContext http, long guildId, long userId, CancellationToken ct)
     {
         await Target(db, http, guildId, userId, ct);
-        await using (var cmd = AccountSql.Command(db, "SELECT [index] FROM dbo.members WHERE guild_id = @g AND id = @u;", null, ("g", guildId), ("u", userId)))
-            return await cmd.ExecuteScalarAsync(ct) is int index ? index : throw new AdminAccess.NotFound(10007, "This account isn't a member of the server");
+        var index = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().Where(m => m.GuildId == guildId && m.Id == userId).Select(m => (int?)m.Index).FirstOrDefaultAsync(ct));
+        return index ?? throw new AdminAccess.NotFound(10007, "This account isn't a member of the server");
     }
 
     private static async Task<IResult> PatchMember(long guildId, long userId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
@@ -558,24 +563,20 @@ public static class AdminGuilds
         await using var db = await database.OpenAsync(ct);
         var index = await RequireMember(db, http, guildId, userId, ct);
         if (!body.EnumerateObject().Any()) throw new AdminAccess.Invalid("No fields to update");
-        long? owner;
-        await using (var cmd = AccountSql.Command(db, "SELECT owner_id FROM dbo.guilds WHERE id = @g;", null, ("g", guildId)))
-            owner = await cmd.ExecuteScalarAsync(ct) as long?;
+        var owner = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId).Select(g => g.OwnerId).FirstOrDefaultAsync(ct));
         var reason = Reason(http);
 
         var before = new Dictionary<string, object?> { ["nick"] = null, ["communication_disabled_until"] = null };
-        var rolesBefore = new List<string>();
-        await using (var read = AccountSql.Command(db, "SELECT nick, communication_disabled_until FROM dbo.members WHERE [index] = @i;", null, ("i", index)))
-        await using (var reader = await read.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct))
-            {
-                before["nick"] = reader.IsDBNull(0) ? null : reader.GetString(0);
-                before["communication_disabled_until"] = reader.IsDBNull(1) ? null : DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
-            }
-        await using (var roles = AccountSql.Command(db, "SELECT mr.role_id FROM dbo.member_roles mr WHERE mr.[index] = @i;", null, ("i", index)))
-        await using (var reader = await roles.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) rolesBefore.Add(Snow(reader.GetInt64(0)));
-        rolesBefore = rolesBefore.Where(r => r != Snow(guildId)).ToList();
+        var current = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().Where(m => m.Index == index)
+            .Select(m => new { m.Nick, m.CommunicationDisabledUntil }).FirstOrDefaultAsync(ct));
+        if (current != null)
+        {
+            before["nick"] = current.Nick;
+            before["communication_disabled_until"] = current.CommunicationDisabledUntil is { } until
+                ? DateTime.SpecifyKind(until, DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) : null;
+        }
+        var rolesBefore = (await EfAdminReads.Read(db, null, ctx => ctx.MemberRoles.AsNoTracking().Where(mr => mr.Index == index).Select(mr => mr.RoleId).ToListAsync(ct)))
+            .Select(Snow).Where(r => r != Snow(guildId)).ToList();
 
         var fields = new Dictionary<string, object?>();
         List<string>? requestedRoles = null;
@@ -595,12 +596,14 @@ public static class AdminGuilds
                         if (until > DateTimeOffset.UtcNow)
                         {
                             if (owner == userId) throw new AdminAccess.Invalid("The server owner can't be timed out");
-                            // A role granting ADMINISTRATOR ignores timeouts.
-                            await using (var admin = AccountSql.Command(db, """
-                                SELECT TOP (1) 1 FROM dbo.member_roles mr JOIN dbo.roles r ON r.id = mr.role_id
-                                WHERE mr.[index] = @i AND (CONVERT(bigint, r.permissions) & 8) = 8;
-                                """, null, ("i", index)))
-                                if (await admin.ExecuteScalarAsync(ct) is not null) throw new AdminAccess.Invalid("Members with the Administrator permission ignore timeouts. Remove the role that grants it first");
+                            // A role granting ADMINISTRATOR ignores timeouts. permissions is a numeric string.
+                            var permissions = await EfAdminReads.Read(db, null, ctx =>
+                                (from mr in ctx.MemberRoles.AsNoTracking()
+                                 join r in ctx.Roles.AsNoTracking() on mr.RoleId equals r.Id
+                                 where mr.Index == index
+                                 select r.Permissions).ToListAsync(ct));
+                            if (permissions.Any(p => (Convert.ToInt64(p, CultureInfo.InvariantCulture) & 8) == 8))
+                                throw new AdminAccess.Invalid("Members with the Administrator permission ignore timeouts. Remove the role that grants it first");
                         }
                         fields["communication_disabled_until"] = until > DateTimeOffset.UtcNow ? until.UtcDateTime : null;
                     }
@@ -612,11 +615,10 @@ public static class AdminGuilds
 
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         if (fields.Count > 0)
-        {
-            var setters = string.Join(", ", fields.Keys.Select(k => $"[{k}] = @{k}"));
-            await using (var update = AccountSql.Command(db, $"UPDATE dbo.members SET {setters} WHERE [index] = @i;", tx, [.. fields.Select(p => (p.Key, p.Value)), ("i", index)]))
-                await update.ExecuteNonQueryAsync(ct);
-        }
+            await EfAdminReads.Update(db, tx, ctx => ctx.Members.Where(m => m.Index == index), s =>
+            {
+                foreach (var (key, value) in fields) AssignMember(s, key, value);
+            }, ct);
         var rolesAfter = rolesBefore;
         if (requestedRoles != null)
         {
@@ -624,16 +626,20 @@ public static class AdminGuilds
             foreach (var roleId in requestedRoles.Concat(rolesBefore).Distinct())
             {
                 long parsed = long.Parse(roleId, CultureInfo.InvariantCulture);
-                await using (var role = AccountSql.Command(db, "SELECT managed FROM dbo.roles WHERE guild_id = @g AND id = @r;", tx, ("g", guildId), ("r", parsed)))
-                    if (await role.ExecuteScalarAsync(ct) is not bool managed) throw new AdminAccess.Invalid($"These roles aren't in the server: {roleId}");
-                    else if (managed && requestedRoles.Contains(roleId) != rolesBefore.Contains(roleId)) throw new AdminAccess.Invalid("Integration-managed roles must be changed through their integration");
+                var managed = await EfAdminReads.Read(db, tx, ctx => ctx.Roles.AsNoTracking().Where(r => r.GuildId == guildId && r.Id == parsed).Select(r => (bool?)r.Managed).FirstOrDefaultAsync(ct));
+                if (managed is not bool flag) throw new AdminAccess.Invalid($"These roles aren't in the server: {roleId}");
+                if (flag && requestedRoles.Contains(roleId) != rolesBefore.Contains(roleId)) throw new AdminAccess.Invalid("Integration-managed roles must be changed through their integration");
             }
             foreach (var roleId in requestedRoles.Except(rolesBefore))
-                await using (var add = AccountSql.Command(db, "INSERT INTO dbo.member_roles ([index], role_id) VALUES (@i, @r);", tx, ("i", index), ("r", long.Parse(roleId, CultureInfo.InvariantCulture))))
-                    await add.ExecuteNonQueryAsync(ct);
+            {
+                var parsed = long.Parse(roleId, CultureInfo.InvariantCulture);
+                await EfAdminReads.Write(db, tx, ctx => { ctx.MemberRoles.Add(new Data.Entities.MemberRole { Index = index, RoleId = parsed }); return ctx.SaveChangesAsync(ct); });
+            }
             foreach (var roleId in rolesBefore.Except(requestedRoles))
-                await using (var remove = AccountSql.Command(db, "DELETE FROM dbo.member_roles WHERE [index] = @i AND role_id = @r;", tx, ("i", index), ("r", long.Parse(roleId, CultureInfo.InvariantCulture))))
-                    await remove.ExecuteNonQueryAsync(ct);
+            {
+                var parsed = long.Parse(roleId, CultureInfo.InvariantCulture);
+                await EfAdminReads.Write(db, tx, ctx => ctx.MemberRoles.Where(mr => mr.Index == index && mr.RoleId == parsed).ExecuteDeleteAsync(ct));
+            }
             rolesAfter = requestedRoles;
         }
         // The audit entries the public route writes for the same changes.
@@ -658,6 +664,17 @@ public static class AdminGuilds
         return Results.Json(new { id = Snow(userId), nick = after["nick"], roles = rolesAfter, communication_disabled_until = finalTimeout });
         });
 
+
+    private static void AssignMember(EfAdminReads.Sets<Data.Entities.Member> sets, string key, object? value)
+    {
+        switch (key)
+        {
+            case "nick": sets.Set(m => m.Nick, (string?)value); break;
+            case "communication_disabled_until": sets.Set(m => m.CommunicationDisabledUntil, (DateTime?)value); break;
+            default: throw new AdminAccess.Invalid($"Unknown field: {key}");
+        }
+    }
+
     private static List<object> Diff(Dictionary<string, object?> before, Dictionary<string, object?> after, string[] keys)
     {
         var changes = new List<object>();
@@ -672,8 +689,8 @@ public static class AdminGuilds
         var names = new Dictionary<string, string?>();
         foreach (var roleId in added.Concat(removed).Distinct())
         {
-            await using (var cmd = AccountSql.Command(db, "SELECT name FROM dbo.roles WHERE guild_id = @g AND id = @r;", tx, ("g", guildId), ("r", long.Parse(roleId, CultureInfo.InvariantCulture))))
-                names[roleId] = await cmd.ExecuteScalarAsync(ct) as string;
+            var parsed = long.Parse(roleId, CultureInfo.InvariantCulture);
+            names[roleId] = await EfAdminReads.Read(db, tx, ctx => ctx.Roles.AsNoTracking().Where(r => r.GuildId == guildId && r.Id == parsed).Select(r => r.Name).FirstOrDefaultAsync(ct));
         }
         var changes = new List<object>();
         if (added.Count > 0) changes.Add(new { key = "$add", new_value = added.Select(r => new { id = r, name = names.GetValueOrDefault(r) }) });
@@ -687,15 +704,16 @@ public static class AdminGuilds
         await using var db = await database.OpenAsync(ct);
         var (owner, _) = await Target(db, http, guildId, userId, ct);
         // A member row must exist (member_roles cascade from dbo.members).
-        await using (var member = AccountSql.Command(db, "SELECT 1 FROM dbo.members WHERE guild_id = @g AND id = @u;", null, ("g", guildId), ("u", userId)))
-            if (await member.ExecuteScalarAsync(ct) is null) throw new AdminAccess.NotFound(10007, "This account isn't a member of the server");
+        if (!await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().AnyAsync(m => m.GuildId == guildId && m.Id == userId, ct)))
+            throw new AdminAccess.NotFound(10007, "This account isn't a member of the server");
         if (owner == userId) throw new AdminAccess.Invalid("Transfer the server to someone else before removing its owner");
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using (var delete = AccountSql.Command(db, """
-            DELETE FROM dbo.members WHERE guild_id = @g AND id = @u;
-            UPDATE dbo.guilds SET member_count = CASE WHEN member_count > 0 THEN member_count - 1 ELSE 0 END WHERE id = @g;
-            """, tx, ("g", guildId), ("u", userId)))
-            await delete.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Write(db, tx, async ctx =>
+        {
+            await ctx.Members.Where(m => m.GuildId == guildId && m.Id == userId).ExecuteDeleteAsync(ct);
+            return await ctx.Guilds.Where(g => g.Id == guildId).ExecuteUpdateAsync(
+                s => s.SetProperty(g => g.MemberCount, g => g.MemberCount > 0 ? g.MemberCount - 1 : 0), ct);
+        });
         await Audit(db, http, guildId, userId, MemberKick, Reason(http), tx: tx, ct: ct);
         await tx.CommitAsync(ct);
         var user = await Owners(db, [userId], ct);

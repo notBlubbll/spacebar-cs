@@ -13,6 +13,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageReference Include="BCrypt.Net-Next" Version="4.2.1" />
+    <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="9.0.4" />
     <EmbeddedResource Include="Database/*.sql" />
     <EmbeddedResource Include="API/Resources/Assets/**/*" />

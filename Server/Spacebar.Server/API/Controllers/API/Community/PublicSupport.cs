@@ -145,11 +145,17 @@ public static partial class PublicSupport
         return await ArticlePage(http, db, settings, slug, voted);
     }
 
-    /// <summary>support.ts votedArticles: the ids in the help_votes cookie ("1.2.3").</summary>
+    /// <summary>
+    /// support.ts votedArticles: the ids in the help_votes cookie ("1.2.3"). Request.Cookies already
+    /// decoded the value, so a bare "1.2.3" is the normal input; a raw "help_votes=1.2.3; other=x"
+    /// header (what the upstream parser reads) is accepted too.
+    /// </summary>
     internal static HashSet<long> VotedArticles(string? header)
     {
         var result = new HashSet<long>();
-        var value = header?.Split(';').Select(part => part.Trim()).FirstOrDefault(part => part.StartsWith(VoteCookie + "=", StringComparison.Ordinal))?[ (VoteCookie.Length + 1)..] ?? "";
+        var raw = header ?? "";
+        var named = raw.Split(';').Select(part => part.Trim()).FirstOrDefault(part => part.StartsWith(VoteCookie + "=", StringComparison.Ordinal));
+        var value = named is null ? raw : named[(VoteCookie.Length + 1)..];
         foreach (var id in value.Split('.', StringSplitOptions.RemoveEmptyEntries))
             // Upstream's regex allows up to 20 digits, which overflows a 64-bit id: ignore anything unparseable
             // rather than letting a hand-crafted cookie turn the page into a 500.
@@ -226,7 +232,9 @@ public static partial class PublicSupport
             var section = sections.FirstOrDefault(s => s.Id == article.SectionId);
             var category = section is null ? null : categories.FirstOrDefault(c => c.Id == section.CategoryId);
             var pathLabel = string.Join(" › ", new[] { category?.Name, section?.Name }.Where(part => part is not null).Select(part => Text(settings, part!)));
-            rows.Append($$"""<li><h2><a href="{{ArticleUrl(article)}}">{{Text(settings, article.Title)}}</a></h2>{{(pathLabel.Length > 0 ? $"""<span class="path">{pathLabel}</span>""" : "")}}<p>{{Highlight(settings, AdminPublishing.MarkdownText(PlainText(settings, article.Body)), query)}}</p></li>""");
+            // highlight() wraps each piece in instanceText, which substitutes {instance}. Substituting first
+            // would hide the token and shift the match window (and drop the <mark>) for a hit inside it.
+            rows.Append($$"""<li><h2><a href="{{ArticleUrl(article)}}">{{Text(settings, article.Title)}}</a></h2>{{(pathLabel.Length > 0 ? $"""<span class="path">{pathLabel}</span>""" : "")}}<p>{{Highlight(settings, AdminPublishing.MarkdownText(article.Body), query)}}</p></li>""");
         }
         var shown = AdminPublishing.EscapeMarkup(query);
         var summary = query.Length == 0 ? "Type a word or two to search every published article."
@@ -279,7 +287,10 @@ public static partial class PublicSupport
             http.Response.Cookies.Append(VoteCookie, string.Join('.', voted.Select(id => id.ToString(CultureInfo.InvariantCulture)).TakeLast(100)),
                 new CookieOptions { Path = "/support", MaxAge = TimeSpan.FromDays(365), HttpOnly = true, SameSite = SameSiteMode.Lax });
         }
-        return Results.Redirect($"/support/articles/{article.Slug}#feedback", permanent: false, preserveMethod: true);
+        // support.ts res.redirect(303): See Other, so a browser follows with GET.
+        // Results.Redirect only emits 302 or 307, never 303.
+        http.Response.Headers.Location = $"/support/articles/{article.Slug}#feedback";
+        return Results.StatusCode(StatusCodes.Status303SeeOther);
     }
 
     /// <summary>

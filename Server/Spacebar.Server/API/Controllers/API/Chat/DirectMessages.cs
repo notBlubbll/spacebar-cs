@@ -15,7 +15,7 @@ public static partial class ChatEndpoints
     {
         return await r.Rows($"""
             SELECT c.id,c.type,c.last_message_id,c.owner_id,c.icon,c.name,
-              (SELECT {UserFields} FROM dbo.recipients rc JOIN dbo.users u ON u.id=rc.user_id
+              (SELECT {UserFields},u.[system] FROM dbo.recipients rc JOIN dbo.users u ON u.id=rc.user_id
                WHERE rc.channel_id=c.id ORDER BY rc.id FOR JSON PATH,INCLUDE_NULL_VALUES)
             FROM dbo.channels c WHERE c.guild_id IS NULL AND c.type IN (1,3) AND (@c IS NULL OR c.id=@c)
               AND (@u IS NULL OR EXISTS(SELECT 1 FROM dbo.recipients a WHERE a.channel_id=c.id AND a.user_id=@u AND a.closed=0))

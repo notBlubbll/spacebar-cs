@@ -97,6 +97,7 @@ public static partial class AdminPublishing
         // Malformed JSON is a 400 like upstream's AJV rejection, never a 500. Bodies that are valid JSON but
         // not an object are rejected by ObjectBody before anything else reads them.
         catch (JsonException) { return Bad("Invalid request body").ToResult(); }
+
     }
 
     /// <summary>Parses a JSON object body; anything else is a 400 through SiteError.</summary>

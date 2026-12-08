@@ -70,19 +70,26 @@ internal static class OAuth2Routes
 
     private static async Task<IResult> BuildUserInfo(SqlConnection db, long userId, bool emailAllowed, InstanceSettings settings, HttpContext http, CancellationToken ct)
     {
-        await using var users = EfApplicationReads.Bound(db);
-        var row = await users.Users.AsNoTracking().Where(u => u.Id == userId && !u.Disabled && !u.Deleted)
-            .Select(u => new
-            {
-                u.Username, u.Avatar, u.Email, u.Verified,
-                Locale = users.UserSettings.Where(s => (int?)s.Index == u.SettingsIndex).Select(s => s.Locale).FirstOrDefault()
-            }).FirstOrDefaultAsync(ct);
-        if (row is null) return SpacebarHttp.Unauthenticated(http.Request);
-        string username = row.Username;
-        string? avatar = row.Avatar;
-        string? email = emailAllowed ? row.Email : null;
-        bool verified = emailAllowed && row.Verified;
-        string locale = row.Locale ?? "en-US";
+        // generateCompactToken's assertNotSuspended: an active age_restricted_until refuses the credential
+        // the same way a disabled or deleted account does. The userinfo document is that credential.
+        // age_restricted_until is not mapped on the User entity, so the predicate stays in SQL.
+        await using var users = AccountSql.Command(db, """
+            SELECT u.username,u.avatar,u.email,u.verified,s.locale
+            FROM dbo.users u
+            LEFT JOIN dbo.user_settings s ON s.[index]=u.settings_index
+            WHERE u.id=@id AND u.disabled=0 AND u.deleted=0
+              AND (u.age_restricted_until IS NULL OR u.age_restricted_until<=SYSUTCDATETIME());
+            """, null, ("id", userId));
+        string username, locale; string? avatar, email; bool verified;
+        await using (var reader = await users.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return SpacebarHttp.Unauthenticated(http.Request);
+            username = reader.GetString(0);
+            avatar = reader.IsDBNull(1) ? null : reader.GetString(1);
+            email = emailAllowed && !reader.IsDBNull(2) ? reader.GetString(2) : null;
+            verified = emailAllowed && reader.GetBoolean(3);
+            locale = reader.IsDBNull(4) ? "en-US" : reader.GetString(4);
+        }
         string picture = avatar is not null
             ? $"{settings.Cdn}/avatars/{userId}/{Uri.EscapeDataString(avatar)}.png"
             : $"{settings.Cdn}/embed/avatars/{userId % 6}.png";
@@ -263,8 +270,18 @@ internal static class OAuth2Routes
         // the user's standing, and (when this token came from a user consent) that the consent is
         // still in force and the token's scopes still fit within it.
         if (appId != client.Id) throw OAuthError("invalid_grant", "Invalid refresh_token");
-        await using var owners = EfApplicationReads.Bound(db, tx);
-        if (!await owners.Users.AsNoTracking().AnyAsync(u => u.Id == userId && !u.Disabled && !u.Deleted && !owners.InstanceBans.Any(b => !b.IsAllowlisted && b.UserId == userId), ct))
+        // Same standing check as SpacebarSessions.EnsureCompactIssuable: an active age_restricted_until
+        // makes a previously issued grant no longer honorable, exactly like disabled/deleted/banned.
+        // age_restricted_until is not mapped on the User entity, so the predicate stays in SQL.
+        await using var owners = AccountSql.Command(db, """
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.users u
+                WHERE u.id=@id AND u.disabled=0 AND u.deleted=0
+                  AND (u.age_restricted_until IS NULL OR u.age_restricted_until<=SYSUTCDATETIME())
+                  AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans b WHERE b.is_allowlisted=0 AND b.user_id=u.id)
+            ) THEN 1 ELSE 0 END;
+            """, tx, ("id", userId));
+        if (await owners.ExecuteScalarAsync(ct) is not int eligible || eligible != 1)
             throw OAuthError("invalid_grant", "The resource owner is no longer eligible for this grant");
         var scopes = JsonSerializer.Deserialize<string[]>(scopesJson) ?? [];
         if (authorization is long authorizationId)

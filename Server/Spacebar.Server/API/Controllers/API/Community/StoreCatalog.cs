@@ -117,30 +117,19 @@ public static partial class CommunityEndpoints
         var raw = r.Param("pack_id");
         if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0 || Id(id) != raw)
             throw new Failure(404, 0, "Unknown sticker pack");
-        // dbo.sticker_packs has no sku_id/position/hidden columns. Those entity defaults are filled below
-        // so the JSON still has the keys findStickerPack's toJSON emits. unverified: they are not stored.
         var pack = (await r.Rows("""
             SELECT CONVERT(varchar(20),id) id,name,description,banner_asset_id,
-                   COALESCE(cover_sticker_id,CONVERT(varchar(20),cover_sticker_fk_id)) cover_sticker_id
+                   COALESCE(cover_sticker_id,CONVERT(varchar(20),cover_sticker_fk_id)) cover_sticker_id,
+                   CONVERT(varchar(20),sku_id) sku_id, position, hidden
             FROM dbo.sticker_packs WHERE id=@id
             """, ("id", id))).SingleOrDefault() ?? throw new Failure(404, 0, "Unknown sticker pack");
-        // StickerPack.toJSON columns that this schema does not store. sku_id is nullable; position and hidden
-        // use the entity defaults (0 / false). unverified: they are not persisted.
-        pack["sku_id"] = null;
-        pack["position"] = 0;
-        pack["hidden"] = false;
         var stickers = await r.Rows("""
             SELECT CONVERT(varchar(20),id) id,name,description,available,tags,CONVERT(varchar(20),pack_id) pack_id,
-                   CONVERT(varchar(20),guild_id) guild_id,CONVERT(varchar(20),user_id) user_id,type,format_type
-            FROM dbo.stickers WHERE pack_id=@id ORDER BY id
+                   CONVERT(varchar(20),guild_id) guild_id,CONVERT(varchar(20),user_id) user_id,type,format_type,
+                   sort_value, version
+            FROM dbo.stickers WHERE pack_id=@id ORDER BY sort_value, id
             """, ("id", id));
-        // Sticker.toJSON drops pack_upload and includes version (default 0) and sort_value. Neither column
-        // exists here, and the user relation is not loaded, so `user` stays absent (JSON omits undefined).
-        foreach (var sticker in stickers)
-        {
-            sticker["version"] = 0;
-            sticker["sort_value"] = null;
-        }
+        // Sticker.toJSON drops pack_upload. The user relation is not loaded, so user stays absent.
         pack["stickers"] = stickers;
         return Results.Json(pack, DirectoryJson);
     }

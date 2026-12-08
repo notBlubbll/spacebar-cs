@@ -2,8 +2,11 @@
 // discord-oss e9d908f3 src/util/connections/LastFm.ts. The API key stays in the query to
 // ws.audioscrobbler.com and is never written into a log or an error response.
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.WebUtilities;
 
 namespace Spacebar.Server;
 
@@ -21,6 +24,98 @@ internal static class LastFmNowPlaying
 
     internal static bool SafeKey(string? key) => key is { Length: > 0 and <= 128 } && key.All(char.IsAsciiLetterOrDigit);
     internal static bool SafeUser(string? name) => name is { Length: > 0 and <= 64 } && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+    private static readonly Regex SessionToken = new("^[A-Za-z0-9_-]{1,128}$", RegexOptions.CultureInvariant);
+    private const string AuthorizeUrl = "https://www.last.fm/api/auth/";
+
+    // auth.getSession signs every parameter except format/callback, in key order, then MD5(base + secret).
+    // The secret is only appended for the digest. It is never placed in the query or an error body.
+    internal static string Signature(IEnumerable<KeyValuePair<string, string>> parameters, string secret)
+    {
+        var ordered = parameters.Where(pair => pair.Key is not ("format" or "callback")).OrderBy(pair => pair.Key, StringComparer.Ordinal);
+        var text = string.Concat(ordered.Select(pair => pair.Key + pair.Value)) + secret;
+        return Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    }
+
+    // LastFm/index.ts getAuthorizationUrl. No outbound call: the browser is sent to last.fm/api/auth.
+    internal static async Task<IResult> AuthorizeAsync(HttpContext http, IntegrationSettings settings, ConnectionState states, CancellationToken ct)
+    {
+        var (available, apiKey, _) = await settings.LastFmAsync(ct);
+        if (!available || apiKey is null) return IntegrationEndpoints.DisabledProvider(http.Request);
+        var redirect = await settings.RedirectUriAsync("lastfm", ct);
+        if (redirect is null) return IntegrationEndpoints.FieldError(http.Request, "provider_id", "This connection has no valid frontend callback configured.");
+        var state = states.Issue("lastfm", new ConnectionGrant(ClientCompatibility.UserId(http), apiKey, redirect, null));
+        if (state is null) return IntegrationEndpoints.Error(http.Request, 429, 0, "Too many pending connection requests.");
+        var callback = QueryHelpers.AddQueryString(redirect, "state", state);
+        var url = QueryHelpers.AddQueryString(AuthorizeUrl, new Dictionary<string, string?> { ["api_key"] = apiKey, ["cb"] = callback });
+        http.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new { url });
+    }
+
+    // LastFm/index.ts handleCallback. A token that is not Last.fm's shape never leaves the process.
+    // A well-formed token is exchanged with auth.getSession. The session key is discarded: the link
+    // stores only the account name, matching the upstream createConnection call.
+    internal static async Task<IResult> CallbackAsync(HttpContext http, IntegrationSettings settings, ConnectionState states,
+        IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, CancellationToken ct)
+    {
+        var (available, apiKey, secret) = await settings.LastFmAsync(ct);
+        if (!available || apiKey is null || secret is null) return IntegrationEndpoints.DisabledProvider(http.Request);
+        if (!http.Request.HasJsonContentType()) return Results.StatusCode(415);
+        JsonElement body;
+        try { body = await http.Request.ReadFromJsonAsync<JsonElement>(ct); }
+        catch (JsonException) { return IntegrationEndpoints.Error(http.Request, 400, 50109, "The request body contains invalid JSON."); }
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("state", out var stateEl) || stateEl.ValueKind != JsonValueKind.String)
+            return IntegrationEndpoints.FieldError(http.Request, "state", "A state is required.");
+        if (!body.TryGetProperty("friend_sync", out var sync) || sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return IntegrationEndpoints.FieldError(http.Request, "friend_sync", "Expected a boolean.");
+        var grant = states.Take("lastfm", stateEl.GetString()!);
+        if (grant is null || grant.ClientId != apiKey) return IntegrationEndpoints.Error(http.Request, 400, 50012, "Invalid OAuth2 state");
+        var token = body.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String ? code.GetString() : null;
+        if (token is null || !SessionToken.IsMatch(token))
+            return IntegrationEndpoints.Error(http.Request, 400, 0, "Last.fm: the sign in was cancelled.");
+        var query = new Dictionary<string, string> { ["method"] = "auth.getSession", ["api_key"] = apiKey, ["token"] = token };
+        query["api_sig"] = Signature(query, secret);
+        string? name;
+        try
+        {
+            using var client = clients.CreateClient(ProviderHttp.ClientName);
+            using var document = await GetAsync(client, query, ct);
+            name = document.RootElement.TryGetProperty("session", out var session) && session.TryGetProperty("name", out var raw) && raw.ValueKind == JsonValueKind.String
+                ? raw.GetString()?.Trim() : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or JsonException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            name = null;
+        }
+        if (!SafeUser(name)) return IntegrationEndpoints.Error(http.Request, 400, 0, "Last.fm: the sign in couldn't be confirmed. Try again.");
+        return await LinkAccount(http, database, snowflakes, events, grant.UserId, "lastfm", name!, name!, sync.GetBoolean(), showActivity: 1, verified: true, ct);
+    }
+
+    private static async Task<IResult> LinkAccount(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events,
+        long userId, string provider, string externalId, string name, bool friendSync, int showActivity, bool verified, CancellationToken ct)
+    {
+        var id = snowflakes.Next();
+        await using var db = await database.OpenAsync(ct);
+        await using var tx = db.BeginTransaction();
+        await using var command = AccountSql.Command(db, """
+            IF EXISTS (SELECT 1 FROM dbo.users WITH (UPDLOCK, ROWLOCK) WHERE id=@user AND deleted=0 AND disabled=0)
+                INSERT INTO dbo.connected_accounts (id,user_id,external_id,type,name,friend_sync,revoked,show_activity,verified,
+                                                    visibility,integrations,metadata_visibility,two_way_link)
+                OUTPUT inserted.id
+                SELECT @id,@user,@external,@provider,@name,@sync,0,@activity,@verified,1,N'[]',0,0
+                WHERE NOT EXISTS (SELECT 1 FROM dbo.connected_accounts WHERE user_id=@user AND type=@provider AND external_id=@external);
+            """, tx, ("id", id), ("user", userId), ("external", externalId), ("provider", provider), ("name", name),
+            ("sync", friendSync), ("activity", showActivity), ("verified", verified));
+        var inserted = await command.ExecuteScalarAsync(ct) is long;
+        await tx.CommitAsync(ct);
+        if (inserted)
+            events.PublishToUser(userId, "USER_CONNECTIONS_UPDATE", new
+            {
+                id = AccountSql.Id(id), user_id = AccountSql.Id(userId), external_id = externalId, type = provider, name,
+                friend_sync = friendSync, verified, revoked = false, show_activity = showActivity,
+                visibility = 1, integrations = Array.Empty<string>(), metadata_visibility = 0, two_way_link = false
+            });
+        return Results.NoContent();
+    }
 
     internal static async Task<Dictionary<string, object?>?> TrackAsync(HttpClient client, string username, string apiKey, CancellationToken ct)
     {

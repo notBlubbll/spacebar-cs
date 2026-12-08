@@ -11,7 +11,10 @@ Usage (from repo root, after a normal build):
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -35,10 +38,17 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def http(origin, method, path, token=None, body=None, raw=False):
+def totp(secret):
+    """Current 6-digit TOTP for a raw secret, the same HMAC-SHA1 step the server checks."""
+    digest = hmac.new(secret, (int(time.time()) // 30).to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    return str((int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF) % 1_000_000).zfill(6)
+
+
+def http(origin, method, path, token=None, body=None, raw=False, headers=None):
     data = None if body is None else json.dumps(body).encode()
     request = Request(origin + "/api/v9" + path, data=data, method=method,
-                       headers={"Content-Type": "application/json", **({"Authorization": token} if token else {})})
+                       headers={"Content-Type": "application/json", **(headers or {}), **({"Authorization": token} if token else {})})
     try:
         response = urlopen(request, timeout=30)
     except HTTPError as error:
@@ -134,26 +144,28 @@ def valid_png(payload):
 def run_contract(origin, datasource):
     checks = 0
 
-    def call(method, path, token=None, body=None, expected=200):
+    def call(method, path, token=None, body=None, expected=200, headers=None):
         nonlocal checks
-        status, result = http(origin, method, path, token, body)
+        status, result = http(origin, method, path, token, body, headers=headers)
         assert status == expected, (method, path, status, result if isinstance(result, dict) else result)
         checks += 1
         return result
 
     def register(label):
         name = "Gd" + label + uuid4().hex[:8]
-        result = call("POST", "/auth/register", body={"username": name, "email": name.lower() + "@example.org",
-                      "password": "Test!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True})
+        password = "Test!9" + uuid4().hex
+        email = name.lower() + "@example.org"
+        result = call("POST", "/auth/register", body={"username": name, "email": email,
+                      "password": password, "date_of_birth": "1990-01-01", "consent": True})
         token = result["token"]
-        return token, call("GET", "/auth/whoami", token)["id"]
+        return token, call("GET", "/auth/whoami", token)["id"], email, password
 
-    owner, owner_id = register("Owner")
-    member, member_id = register("Member")
-    outsider, outsider_id = register("Outsider")
+    owner, owner_id, owner_email, owner_password = register("Owner")
+    member, member_id, _, _ = register("Member")
+    outsider, outsider_id, _, _ = register("Outsider")
     # The outsider is approved into the guild by the join-request flow below; keep a separate
     # account that never joins for the non-member discovery/visibility checks.
-    stranger, stranger_id = register("Stranger")
+    stranger, stranger_id, _, _ = register("Stranger")
 
     guild = call("POST", "/guilds", owner, {"name": "DepthGuild-" + uuid4().hex[:6]}, expected=201)
     gid = guild["id"]
@@ -240,7 +252,7 @@ def run_contract(origin, datasource):
         call("GET", f"/guilds/{gid}/members/{outsider_id}", owner)
 
         # ---- part 4: join-request guilds / own member / integration ids ----------------------------
-        applicant, applicant_id = register("Applicant")
+        applicant, applicant_id, _, _ = register("Applicant")
         sql(datasource, "UPDATE dbo.guilds SET features = N'[' + CHAR(34) + N'MEMBER_VERIFICATION_GATE_ENABLED' + CHAR(34) "
                         f"+ N',' + CHAR(34) + N'MEMBER_VERIFICATION_MANUAL_APPROVAL' + CHAR(34) + N']' WHERE id={gid};")
         call("POST", "/invites/" + invite["code"], applicant)
@@ -345,9 +357,21 @@ def run_contract(origin, datasource):
         role_query = call("POST", f"/guilds/{gid}/members-search", owner, {"or_query": {"role_ids": {"or_query": [role["id"]]}}})
         assert role_query["total_result_count"] == 0, role_query
         assert call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 1001})["total_result_count"] >= 1  # clamped to 1000
-        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 1}) == {"level": 1}
+        # mfa.ts refuses ELEVATED (level 1) unless the guild owner has MFA, and requireMfa demands a
+        # recent mfa_verified ticket from the caller. Enable TOTP on the owner (session stays valid),
+        # then log in and finish MFA so the guild call can present that ticket.
+        secret = os.urandom(20)
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1,totp_secret=N'{base64.b32encode(secret).decode()}',totp_last_ticket=NULL WHERE id={owner_id};")
+        if time.time() % 30 > 27:
+            time.sleep(30 - (time.time() % 30) + 0.3)
+        challenge = call("POST", "/auth/login", body={"login": owner_email, "password": owner_password})
+        assert challenge.get("mfa") is True and challenge.get("ticket"), challenge
+        recent = call("POST", "/mfa/finish", owner, {"ticket": challenge["ticket"], "mfa_type": "totp", "data": totp(secret)})
+        assert recent.get("token"), recent
+        mfa_headers = {"X-Discord-MFA-Authorization": recent["token"]}
+        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 1}, headers=mfa_headers) == {"level": 1}
         assert call("GET", f"/guilds/{gid}", owner)["mfa_level"] == 1
-        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 0}) == {"level": 0}
+        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 0}, headers=mfa_headers) == {"level": 0}
         call("POST", f"/guilds/{gid}/mfa", owner, {"level": 2}, expected=400)
         call("POST", f"/guilds/{gid}/mfa", member, {"level": 1}, expected=403)
         call("POST", f"/guilds/{gid}/ack/21/{cid}", member, expected=204)
@@ -379,7 +403,10 @@ def run_contract(origin, datasource):
         assert plain["max_age"] == 86400 and plain["temporary"] is False, plain
         forever = call("POST", f"/channels/{cid}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
         assert forever["max_age"] == 0 and forever["expires_at"] is None, forever
-        group = call("POST", "/users/@me/channels", owner, {"recipients": [member_id]})
+        # A group DM needs the creator plus two others (one other is a plain DM, which cannot host an invite).
+        # The outsider stays out of it so the non-recipient invite attempt below is UNKNOWN_CHANNEL.
+        group = call("POST", "/users/@me/channels", owner, {"recipients": [member_id, stranger_id]})
+        assert group["type"] == 3, group
         group_invite = call("POST", f"/channels/{group['id']}/invites", owner, {}, expected=201)
         assert len(group_invite["code"]) == 8 and group_invite["channel"]["id"] == group["id"] and group_invite["inviter"]["id"] == owner_id, group_invite
         call("POST", f"/channels/{group['id']}/invites", outsider, expected=404)
@@ -389,7 +416,8 @@ def run_contract(origin, datasource):
 
         # ---- part 5: templates (hydrated guild + template settings) ---------------------------------
         call("PATCH", f"/guilds/{gid}", owner, {"description": "Templated", "verification_level": 3, "afk_timeout": 900})
-        template = call("POST", f"/guilds/{gid}/templates", owner, {"name": "DepthTemplate", "description": "x"}, expected=201)
+        # templates.ts documents 200 for POST (res.json), unlike guild/channel creation.
+        template = call("POST", f"/guilds/{gid}/templates", owner, {"name": "DepthTemplate", "description": "x"})
         created = call("POST", "/guilds/templates/" + template["code"], member, {"name": "FromTemplate-" + uuid4().hex[:6]}, expected=201)
         assert created["description"] == "Templated" and created["verification_level"] == 3 and created["afk_timeout"] == 900, (created["description"], created["verification_level"], created["afk_timeout"])
         assert created["roles"] and created["channels"] and created["members"][0]["user"]["id"] == member_id, created.keys()
@@ -397,7 +425,8 @@ def run_contract(origin, datasource):
         call("DELETE", f"/guilds/{created['id']}", member, expected=204)
 
         # ---- part 5: sticker packs are ensured ------------------------------------------------------
-        packs = call("GET", "/sticker-packs")
+        # sticker-packs/index.ts uses route() with the default required authentication.
+        packs = call("GET", "/sticker-packs", owner)
         assert isinstance(packs["sticker_packs"], list), packs
         print(f"PASS: {checks} guild depth HTTP checks (widget PNG/JSON/shield, integrations, 13 analytics "
               "reports, guild/member/role/channel/theme/verification/invite/template/discovery round-trips)")

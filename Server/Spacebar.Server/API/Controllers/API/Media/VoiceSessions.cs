@@ -114,12 +114,19 @@ internal sealed partial class VoiceEndpoint
         resumeIndex.Values.FirstOrDefault(s => ReferenceEquals(s.PionClient, client) && !s.SessionEnded);
 
     /// <summary>Port of VoiceSessions.register: an Identify for an existing (server, session) key
-    /// ends the previous session and closes its socket with 4006 "Session replaced".</summary>
+    /// ends the previous session and closes its socket with 4006 "Session replaced". The index
+    /// swap is published before <see cref="EndSession"/> so the previous session's cleanup sees
+    /// the successor and does not delete it (upstream <c>sessions.set</c> then <c>end</c>, and
+    /// <c>end</c> only deletes when <c>sessions.get(key) === socket</c>).</summary>
     private async Task RegisterSession(VoiceSession socket)
     {
-        var key = SessionKey(socket.ServerId, socket.SessionId);
-        var previous = resumeIndex.GetValueOrDefault(key);
-        resumeIndex[key] = socket;
+        VoiceSession? previous;
+        lock (roomLock)
+        {
+            var key = SessionKey(socket.ServerId, socket.SessionId);
+            resumeIndex.TryGetValue(key, out previous);
+            resumeIndex[key] = socket;
+        }
         if (previous is not null && !ReferenceEquals(previous, socket))
         {
             await EndSession(previous, notify: previous.ChannelId != socket.ChannelId);
@@ -139,24 +146,41 @@ internal sealed partial class VoiceEndpoint
     }
 
     /// <summary>Port of VoiceSessions.end: detach the media client, run the cleanups (ticket release)
-    /// and, with notify, tell the remaining room that this user left.</summary>
+    /// and, with notify, tell the remaining room that this user left. A successor already published
+    /// under the same key (replacement identify, or resume) keeps the index entry, and cleanups or
+    /// media objects it adopted are left alone — otherwise the old session's teardown deletes the
+    /// new session and its row.</summary>
     private async Task EndSession(VoiceSession socket, bool notify)
     {
-        if (socket.SessionEnded || socket.ResumedBy is not null) return;
-        socket.SessionEnded = true;
-        resumeIndex.TryRemove(SessionKey(socket.ServerId, socket.SessionId), out _);
+        Pion.PionClient? client;
+        RtcAudioPeer? peer;
+        List<Func<Task>> cleanups;
         VoiceSession? partner = null;
         lock (roomLock)
         {
+            if (socket.SessionEnded || socket.ResumedBy is not null) return;
+            socket.SessionEnded = true;
+            var key = SessionKey(socket.ServerId, socket.SessionId);
+            // Upstream: if (sessions.get(key) === socket) sessions.delete(key).
+            var replaced = resumeIndex.TryGetValue(key, out var indexed) && !ReferenceEquals(indexed, socket);
+            if (!replaced) resumeIndex.TryRemove(key, out _);
             if (usersByUser.TryGetValue(socket.UserId, out var current) && ReferenceEquals(current, socket)) usersByUser.Remove(socket.UserId);
-            if (socket.TwoPeer is { } leaving)
+            client = socket.PionClient;
+            peer = socket.TwoPeer;
+            cleanups = socket.SessionCleanups;
+            if (replaced && indexed is not null)
+            {
+                if (ReferenceEquals(indexed.PionClient, client)) client = null;
+                if (ReferenceEquals(indexed.TwoPeer, peer)) peer = null;
+                if (ReferenceEquals(indexed.SessionCleanups, cleanups)) cleanups = [];
+            }
+            if (peer is { } leaving)
             {
                 partner = usersByUser.Values.FirstOrDefault(c => c.TwoPeer is { } p && ReferenceEquals(p.Partner, leaving));
                 leaving.Partner = null;
                 if (partner?.TwoPeer is { } mate) mate.Partner = null;
             }
         }
-        var client = socket.PionClient;
         if (client is not null && pion is not null)
         {
             try { await pion.OnClientCloseAsync(client, CancellationToken.None); } catch { }
@@ -171,10 +195,10 @@ internal sealed partial class VoiceEndpoint
                 }
             }
         }
-        else socket.TwoPeer?.Dispose();
+        else peer?.Dispose();
         voiceDave.Leave(socket);
         if (notify && partner is { } mateSession) await Notify(mateSession, 13, new { user_id = socket.UserId.ToString() }, CancellationToken.None);
-        foreach (var cleanup in socket.SessionCleanups)
+        foreach (var cleanup in cleanups)
             try { await cleanup(); }
             catch (Exception e) { Console.Error.WriteLine("[WebRTC] session cleanup failed: " + e.Message); }
     }
@@ -221,9 +245,12 @@ internal sealed partial class VoiceEndpoint
         socket.VoiceProtocol = previous.VoiceProtocol; socket.VideoStream = previous.VideoStream;
         resumeIndex[SessionKey(socket.ServerId, socket.SessionId)] = socket;
         lock (roomLock) usersByUser[socket.UserId] = socket;
-        if (previous.LiveSocket is { } old) await Close(old.Ws, 4000, "Session resumed elsewhere");
+        // Upstream closes `previous` when its socket is still open (readyState === 1). Do not use
+        // LiveSocket here: ResumedBy already points at the new session, so that walk closes the
+        // connection that is trying to resume.
+        if (previous.Socket is { Open: true } old && !ReferenceEquals(old, socket.Socket)) await Close(old.Ws, 4000, "Session resumed elsewhere");
         voiceDave.Rebind(previous, socket);
-        await Send(socket, 9, "{\"d\":null}", CancellationToken.None);
+        await Send(socket, 9, null!, CancellationToken.None); // RESUMED d is null (upstream Send RESUMED)
         return await Replay(socket, seqAck);
     }
 

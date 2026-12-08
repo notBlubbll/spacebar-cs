@@ -94,9 +94,9 @@ internal sealed class IntegrationSettings(SpacebarDatabase database, IConfigurat
     }
 
     // Last.fm needs apiKey and sharedSecret (LastFm/index.ts). enabled defaults to false.
-    internal async Task<(bool Available, string? ApiKey)> LastFmAsync(CancellationToken ct)
+    internal async Task<(bool Available, string? ApiKey, string? SharedSecret)> LastFmAsync(CancellationToken ct)
     {
-        if (!await ThirdPartyAsync(ct)) return (false, null);
+        if (!await ThirdPartyAsync(ct)) return (false, null, null);
         var rows = await ReadSettingsAsync("""
             SELECT [key],[value] FROM dbo.connection_config
             WHERE [key] IN (N'lastfm_enabled', N'lastfm_apiKey', N'lastfm_sharedSecret')
@@ -106,7 +106,7 @@ internal sealed class IntegrationSettings(SpacebarDatabase database, IConfigurat
         var enabled = enabledText is not null && bool.TryParse(enabledText, out var on) && on;
         var apiKey = Leaf("apiKey");
         var secret = Leaf("sharedSecret");
-        return enabled && LastFmNowPlaying.SafeKey(apiKey) && LastFmNowPlaying.SafeKey(secret) ? (true, apiKey) : (false, null);
+        return enabled && LastFmNowPlaying.SafeKey(apiKey) && LastFmNowPlaying.SafeKey(secret) ? (true, apiKey, secret) : (false, null, null);
     }
 
     internal static string? OriginOf(string? value, bool bareHttps)

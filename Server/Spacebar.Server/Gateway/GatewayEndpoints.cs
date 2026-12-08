@@ -200,7 +200,20 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 if (queued?.IsCompletedSuccessfully == true && sub is { Resync: false, Overflow: false })
                 {
                     queued = null;
-                    await CheckIdentity(credential);
+                    try { await CheckIdentity(credential); }
+                    catch (GatewayError error) when (error.Code == 4004)
+                    {
+                        // SessionEndpoints deletes dbo.sessions before it publishes SB_SESSION_REMOVE,
+                        // so the live revalidation above can fail before the queued control frame is
+                        // drained. Deliver that frame (op 9 + 4006) instead of closing with a bare 4004.
+                        bool removed = false;
+                        while (sub.Queue.Reader.TryRead(out var pending))
+                            if (pending.SessionControl) { removed = true; break; }
+                        if (!removed) throw;
+                        terminalClose = true;
+                        await Send(new { op = 9, s = sequence++ });
+                        throw new GatewayError(4006, "Session removed");
+                    }
                     for (int i = 0; i < 32 && sub.Queue.Reader.TryRead(out var item); i++)
                     {
                         if (item.Access != null)

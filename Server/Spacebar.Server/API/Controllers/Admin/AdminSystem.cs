@@ -30,6 +30,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -75,14 +76,13 @@ public static class AdminSystem
         var now = DateTimeOffset.UtcNow;
 
         // rolesOf(): the caller's staff roles, highest position first.
-        var roles = new List<object>();
-        await using (var cmd = AccountSql.Command(db, """
-            SELECT r.id, r.name, r.color, r.position FROM dbo.staff_role_members m
-            JOIN dbo.staff_roles r ON r.id = m.role_id WHERE m.user_id = @id ORDER BY r.position DESC, r.id;
-            """, null, ("id", ClientCompatibility.UserId(http))))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                roles.Add(new { id = AccountSql.Id(reader.GetInt64(0)), name = reader.GetString(1), color = reader.IsDBNull(2) ? null : (int?)reader.GetInt32(2), position = reader.GetInt32(3) });
+        var roleRows = await EfAdminReads.Read(db, null, ctx =>
+            (from m in ctx.StaffRoleMembers.AsNoTracking()
+             join r in ctx.StaffRoles.AsNoTracking() on m.RoleId equals r.Id
+             where m.UserId == ClientCompatibility.UserId(http)
+             orderby r.Position descending, r.Id
+             select new { r.Id, r.Name, r.Color, r.Position }).ToListAsync(ct));
+        var roles = roleRows.Select(r => (object)new { id = AccountSql.Id(r.Id), name = r.Name, color = r.Color, position = r.Position }).ToList();
 
         return Results.Json(new
         {
@@ -126,24 +126,20 @@ public static class AdminSystem
     /// <summary>adminCounts(): users (non-bot), guilds, messages, members, disabled users, open incidents, open reports, online.</summary>
     private static async Task<object> ReadCounts(SqlConnection db, CancellationToken ct)
     {
-        async Task<long> Count(string sql)
-        {
-            await using var cmd = AccountSql.Command(db, sql, null);
-            return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        }
-        // online: distinct non-admin sessions seen in the last PRESENCE_STALE_AFTER_MS (5 min)
-        // that are not offline, matching upstream's Session count.
-        var users = await Count("SELECT COUNT_BIG(*) FROM dbo.users WHERE bot = 0;");
-        var guilds = await Count("SELECT COUNT_BIG(*) FROM dbo.guilds;");
-        var messages = await Count("SELECT COUNT_BIG(*) FROM dbo.messages;");
-        var members = await Count("SELECT COUNT_BIG(*) FROM dbo.members;");
-        var disabled = await Count("SELECT COUNT_BIG(*) FROM dbo.users WHERE disabled = 1;");
-        var openIncidents = await Count("SELECT COUNT_BIG(*) FROM dbo.status_incidents WHERE status NOT IN ('resolved', 'completed');");
-        var openReports = await Count("SELECT COUNT_BIG(*) FROM dbo.reports WHERE status = 'open';");
-        var online = await Count("""
-            SELECT COUNT(DISTINCT s.user_id) FROM dbo.sessions s JOIN dbo.users u ON u.id = s.user_id
-            WHERE s.status <> 'offline' AND s.is_admin_session = 0 AND s.last_seen > DATEADD(second, -300, SYSUTCDATETIME()) AND u.deleted = 0;
-            """);
+        var users = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().LongCountAsync(u => !u.Bot, ct));
+        var guilds = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().LongCountAsync(ct));
+        var messages = await EfAdminReads.Read(db, null, ctx => ctx.Messages.AsNoTracking().LongCountAsync(ct));
+        var members = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking().LongCountAsync(ct));
+        var disabled = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().LongCountAsync(u => u.Disabled, ct));
+        var openIncidents = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking().LongCountAsync(i => i.Status != "resolved" && i.Status != "completed", ct));
+        var openReports = await EfAdminReads.Read(db, null, ctx => ctx.Reports.AsNoTracking().LongCountAsync(r => r.Status == "open", ct));
+        // online: distinct non-admin sessions seen in the last PRESENCE_STALE_AFTER_MS (5 min) that are not offline.
+        var staleBefore = DateTime.UtcNow.AddSeconds(-300);
+        var online = await EfAdminReads.Read(db, null, ctx =>
+            (from s in ctx.Sessions.AsNoTracking()
+             join u in ctx.Users.AsNoTracking() on s.UserId equals u.Id
+             where s.Status != "offline" && !s.IsAdminSession && s.LastSeen > staleBefore && !u.Deleted
+             select s.UserId).Distinct().LongCountAsync(ct));
         return new { users, guilds, messages, members, disabled_users = disabled, open_incidents = openIncidents, open_reports = openReports, online };
     }
 
@@ -183,30 +179,28 @@ public static class AdminSystem
 
         await using var db = await database.OpenAsync(ct);
         // Newest first, limit+1 rows so has_more is known; each optional filter is a parameter.
-        var where = new List<string>();
-        var parameters = new List<(string, object?)> { ("take", limit + 1) };
-        if (actor is long a) { where.Add("actor_id = @actor"); parameters.Add(("actor", a)); }
-        if (target is long t) { where.Add("target_id = @target"); parameters.Add(("target", AdminAccess.Id(t))); }
-        if (beforeId is long b) { where.Add("id < @beforeId"); parameters.Add(("beforeId", b)); }
-        if (after is string af) { where.Add("id >= @afterId"); parameters.Add(("afterId", long.Parse(af, CultureInfo.InvariantCulture))); }
-        if (before is string bf) { where.Add("id < @beforeTime"); parameters.Add(("beforeTime", long.Parse(bf, CultureInfo.InvariantCulture))); }
-        if (area is string ar) { where.Add("area = @area"); parameters.Add(("area", ar)); }
-        if (action is string ac) { where.Add("action = @action"); parameters.Add(("action", ac)); }
-        var sql = "SELECT TOP (@take) id, actor_id, action, area, action_type, target_id, options, changes, created_at FROM dbo.staff_audit_log"
-            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "") + " ORDER BY id DESC;";
+        var rows = await EfAdminReads.Read(db, null, ctx =>
+        {
+            var query = ctx.StaffAuditLogs.AsNoTracking().AsQueryable();
+            if (actor is long a) query = query.Where(x => x.ActorId == a);
+            if (target is long t) query = query.Where(x => x.TargetId == AdminAccess.Id(t));
+            if (beforeId is long b) query = query.Where(x => x.Id < b);
+            if (after is string af) { var afterId = long.Parse(af, CultureInfo.InvariantCulture); query = query.Where(x => x.Id >= afterId); }
+            if (before is string bf) { var beforeTime = long.Parse(bf, CultureInfo.InvariantCulture); query = query.Where(x => x.Id < beforeTime); }
+            if (area is string ar) query = query.Where(x => x.Area == ar);
+            if (action is string ac) query = query.Where(x => x.Action == ac);
+            return query.OrderByDescending(x => x.Id).Take(limit + 1)
+                .Select(x => new { x.Id, x.ActorId, x.Action, x.Area, x.ActionType, x.TargetId, x.Options, x.Changes, x.CreatedAt })
+                .ToListAsync(ct);
+        });
+        var shaped = rows.Select(row => (
+            row.Id, Actor: row.ActorId, row.Action, row.Area, Type: row.ActionType, row.TargetId,
+            Options: row.Options is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(row.Options),
+            Changes: row.Changes is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(row.Changes),
+            Created: DateTime.SpecifyKind(row.CreatedAt, DateTimeKind.Utc))).ToList();
 
-        var rows = new List<(long Id, long Actor, string Action, string Area, int Type, string? TargetId, JsonElement? Options, JsonElement? Changes, DateTime Created)>();
-        await using (var cmd = AccountSql.Command(db, sql, null, parameters.ToArray()))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                rows.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4),
-                    reader.IsDBNull(5) ? null : reader.GetString(5),
-                    reader.IsDBNull(6) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(6)),
-                    reader.IsDBNull(7) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(7)),
-                    DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)));
-
-        var hasMore = rows.Count > limit;
-        var page = rows.Take(limit).ToList();
+        var hasMore = shaped.Count > limit;
+        var page = shaped.Take(limit).ToList();
 
         // The actor and target users named on the page (actor is an id; target is a string id when numeric).
         var userIds = new List<long>();
@@ -260,18 +254,14 @@ public static class AdminSystem
     {
         var result = new Dictionary<long, object>();
         if (ids.Count == 0) return result;
-        var parameters = new List<(string, object?)>();
-        var placeholders = new string[ids.Count];
-        for (int i = 0; i < ids.Count; i++) { placeholders[i] = $"@u{i}"; parameters.Add(($"u{i}", ids[i])); }
-        await using var cmd = AccountSql.Command(db, $"""
-            SELECT id, username, discriminator, JSON_VALUE(data, '$.global_name'), avatar FROM dbo.users WHERE id IN ({string.Join(",", placeholders)});
-            """, null, parameters.ToArray());
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            result[reader.GetInt64(0)] = new
+        var rows = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => ids.Contains(u.Id))
+            .Select(u => new { u.Id, u.Username, u.Discriminator, u.Data, u.Avatar })
+            .ToListAsync(ct));
+        foreach (var row in rows)
+            result[row.Id] = new
             {
-                id = AccountSql.Id(reader.GetInt64(0)), username = reader.GetString(1), discriminator = reader.GetString(2),
-                global_name = reader.IsDBNull(3) ? null : reader.GetString(3), avatar = reader.IsDBNull(4) ? null : reader.GetString(4)
+                id = AccountSql.Id(row.Id), username = row.Username, discriminator = row.Discriminator,
+                global_name = OfficialCommunications.UserDataText(row.Data, "global_name"), avatar = row.Avatar
             };
         return result;
     }
@@ -547,19 +537,17 @@ public static class AdminSystem
         {
         await using var db = await database.OpenAsync(ct);
         var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
-        await using var cmd = AccountSql.Command(db, """
-            SELECT CONVERT(bigint, COUNT(*)), CONVERT(bigint, COUNT(DISTINCT channel_id)),
-                CONVERT(bigint, COUNT(DISTINCT CASE WHEN guild_id IS NULL THEN channel_id END)),
-                CONVERT(bigint, COALESCE(SUM(CASE WHEN self_video = 1 THEN 1 ELSE 0 END), 0)),
-                CONVERT(bigint, COALESCE(SUM(CASE WHEN self_stream = 1 THEN 1 ELSE 0 END), 0))
-            FROM dbo.voice_states WHERE channel_id IS NOT NULL;
-            """, null);
-        long users = 0, channels = 0, dmCalls = 0, video = 0, streams = 0;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct))
+        var voice = await EfAdminReads.Read(db, null, ctx => ctx.VoiceStates.AsNoTracking().Where(v => v.ChannelId != null)
+            .GroupBy(_ => 1)
+            .Select(g => new
             {
-                users = reader.GetInt64(0); channels = reader.GetInt64(1); dmCalls = reader.GetInt64(2); video = reader.GetInt64(3); streams = reader.GetInt64(4);
-            }
+                Users = g.LongCount(),
+                Channels = g.Select(v => v.ChannelId).Distinct().LongCount(),
+                DmCalls = g.Where(v => v.GuildId == null).Select(v => v.ChannelId).Distinct().LongCount(),
+                Video = g.LongCount(v => v.SelfVideo),
+                Streams = g.LongCount(v => v.SelfStream == true)
+            }).FirstOrDefaultAsync(ct));
+        long users = voice?.Users ?? 0, channels = voice?.Channels ?? 0, dmCalls = voice?.DmCalls ?? 0, video = voice?.Video ?? 0, streams = voice?.Streams ?? 0;
 
         var defaultRegion = configuration["Spacebar:regions:default"] ?? "spacebar";
         var available = configuration.GetSection("Spacebar:regions:available").GetChildren()

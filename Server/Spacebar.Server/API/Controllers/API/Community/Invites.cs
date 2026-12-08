@@ -224,6 +224,13 @@ public static partial class CommunityEndpoints
             """,("code",code),("temp",temporary),("max",max),("age",age),("g",guild),("c",channel),("u",r.User),("flags",flags),
             ("roles",JsonSerializer.Serialize(roleIds)))).Single();
         var invite = await PublicInvite(r,code);
+        // Create returns the metadata invite plus the caller's own limits (toMetadataJSON).
+        // PublicInvite omits them; the INSERT OUTPUT row has the stored values.
+        invite["uses"] = raw["uses"];
+        invite["max_uses"] = raw["max_uses"];
+        invite["max_age"] = raw["max_age"];
+        invite["temporary"] = raw["temporary"];
+        invite["created_at"] = raw["created_at"];
         raw["type"]=0;
         raw["role_ids"]=roleIds;
         raw["inviter"]=invite["inviter"];

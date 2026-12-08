@@ -1,20 +1,26 @@
-"""Scheduled-event behavior contract for an explicitly disposable, already-running host.
+"""Scheduled-event behavior contract.
 
-No builds, migrations, SQL connections, process termination, or credential logging.
-Run after the parent integrates hooks and starts a NEW test host, for example:
-  python Test/Spacebar.Server/scheduled_events_contract.py --origin http://127.0.0.1:PORT --disposable-host
-The host must permit registration, guild creation and public-guild joins. Rows are
-unique to this test. An optional --capacity pass also checks the 100-open-event cap.
+By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts the
+already-built server DLL on a free loopback port. Pass --origin only to reuse a loopback host
+you already started and own.
+
+    python Test/Spacebar.Server/contracts/scheduled_events_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+
+The host must permit registration, guild creation and public-guild joins. Rows are unique to
+this test. An optional --capacity pass also checks the 100-open-event cap.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+from disposable_host import PROJECT, disposable_host
 
 
 def http(origin, method, path, token=None, body=None):
@@ -223,11 +229,17 @@ def run_contract(origin, capacity=False, sweep=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", required=True)
-    parser.add_argument("--disposable-host", action="store_true", help="Confirm the supplied host/database is new and disposable")
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll",
+                        help="Already-built server DLL used when this script starts its own host")
+    parser.add_argument("--origin", help="Loopback origin of an already-running disposable host")
+    parser.add_argument("--disposable-host", action="store_true", help="Confirm a supplied --origin host/database is new and disposable")
     parser.add_argument("--capacity", action="store_true", help="Also create 100 events to check transactional capacity")
     parser.add_argument("--sweep", action="store_true", help="Also wait for the real 30-second background sweeper")
     args = parser.parse_args()
-    if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
-    run_contract(args.origin.rstrip("/"), args.capacity, args.sweep)
+    if args.origin:
+        if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+            parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
+        run_contract(args.origin.rstrip("/"), args.capacity, args.sweep)
+    else:
+        with disposable_host(args.dll) as (origin, _datasource):
+            run_contract(origin, args.capacity, args.sweep)

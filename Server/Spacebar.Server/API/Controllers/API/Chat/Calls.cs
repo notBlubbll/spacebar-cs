@@ -139,8 +139,12 @@ public static partial class ChatEndpoints
             await using var db = await services.GetRequiredService<SpacebarDatabase>().OpenAsync(CancellationToken.None);
             var store = new GuildStore(db, null, CancellationToken.None);
             var raw = (await store.Rows("SELECT ringing FROM dbo.private_calls WITH (UPDLOCK,HOLDLOCK) WHERE channel_id=@c", ("c", channelId))).SingleOrDefault()?["ringing"] as string;
+            // ParseRinging drops timestamps that have already passed. The timer fires at that same
+            // instant, so the user is often gone before Remove and the emptied CALL_UPDATE is skipped.
+            var original = string.IsNullOrEmpty(raw) ? [] : JsonSerializer.Deserialize<Dictionary<string, DateTime>>(raw) ?? [];
+            if (!original.ContainsKey(userId)) return;
             var state = ParseRinging(raw);
-            if (!state.Remove(userId)) return;
+            state.Remove(userId);
             await store.Write("UPDATE dbo.private_calls SET ringing=@r,updated_at=SYSUTCDATETIME() WHERE channel_id=@c",
                 ("c", channelId), ("r", JsonSerializer.Serialize(state)));
             await PublishCallUpdateTo(services, channelId, state);

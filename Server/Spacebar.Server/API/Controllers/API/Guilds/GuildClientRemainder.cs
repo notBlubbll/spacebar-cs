@@ -359,19 +359,40 @@ public static partial class GuildEndpoints
         long owner = guild.Id("owner_id");
         bool ownerMfa = await r.Db.Scalar("SELECT mfa_enabled FROM dbo.users WHERE id=@u", ("u", owner)) is true;
         if (requested == 1 && !ownerMfa) throw new GuildError(400, 60008, "Two factor is required for this operation");
-        // requireMfa: a caller with MFA on must present a recent MFA ticket (X-Discord-MFA-Context header).
-        if (await r.Db.Scalar("SELECT mfa_enabled FROM dbo.users WHERE id=@u", ("u", r.User)) is true &&
-            r.Http.Request.Headers.ContainsKey("X-Discord-MFA-Context") == false)
-            throw new GuildError(400, 60012, "MFA ticket is required");
+        // requireMfa (api/util/utility/mfa.ts): a caller with MFA on must present a recent mfa_verified
+        // ticket via X-Discord-MFA-Authorization or the __Secure-recent_mfa cookie. An unrelated header
+        // is not a ticket, and a missing one is 401/60003, not a body error.
+        if (await r.Db.Scalar("SELECT mfa_enabled FROM dbo.users WHERE id=@u", ("u", r.User)) is true && !await HasRecentMfa(r))
+            throw new GuildError(401, 60003, "Two factor is required for this operation");
         if (await r.Db.Scalar("SELECT mfa_level FROM dbo.guilds WHERE id=@g", ("g", gid)) is int current && current != requested)
-            await r.Db.Write("INSERT dbo.audit_logs(id,guild_id,target_id,user_id,action_type,changes,options,reason) VALUES(@id,@g,@g,@u,1,@c,N'{}',@reason)",
+            // target_id is a bigint user FK, so a guild update stores the guild snowflake in options._target
+            // (same shape as GuildMiscExtra's GUILD_UPDATE audit), never in target_id.
+            await r.Db.Write("INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason) VALUES(@id,@g,@u,NULL,1,@c,@opts,@reason)",
                 ("id", r.Next()), ("g", Snow(gid)), ("u", r.User), ("c", JsonSerializer.Serialize(new[] { new { key = "mfa_level", old_value = current, new_value = requested } })),
-                ("reason", Reason(r)));
+                ("opts", JsonSerializer.Serialize(new { _target = Snow(gid) })), ("reason", Reason(r)));
         await r.Db.Write("UPDATE dbo.guilds SET mfa_level=@level WHERE id=@g", ("g", gid), ("level", requested));
         var update = await LoadGuild(r, gid, true);
         update.Remove("joined_at");
         r.Emit(await r.Audience(gid), "GUILD_UPDATE", update);
         return Results.Json(new { level = requested });
+    }
+
+    // hasRecentMfa: X-Discord-MFA-Authorization, else the __Secure-recent_mfa cookie, must be a live
+    // mfa_verified ticket whose uid is the caller (api/util/utility/mfa.ts recentMfaToken + readTicket).
+    private static async Task<bool> HasRecentMfa(GuildRequest r)
+    {
+        string header = r.Http.Request.Headers["X-Discord-MFA-Authorization"].ToString();
+        string token = header;
+        if (token.Length == 0 && r.Http.Request.Headers.Cookie.ToString() is string cookie && cookie.Length > 0)
+        {
+            foreach (var part in cookie.Split("; ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                if (part.StartsWith("__Secure-recent_mfa=", StringComparison.Ordinal))
+                    token = part["__Secure-recent_mfa=".Length..];
+        }
+        if (token.Length == 0) return false;
+        var secret = await SignedTicket.Secret(r.Db.Connection, r.Db.Transaction, "security_accountTicketKey", r.Http.RequestAborted);
+        var claims = SignedTicket.Read(secret, "mfa_verified", token);
+        return claims != null && claims.TryGetValue("uid", out var uid) && uid == Snow(r.User);
     }
 
     private static string? Reason(GuildRequest r)
@@ -505,10 +526,11 @@ public static partial class GuildEndpoints
         return Results.NoContent();
     }
 
-    private static Task<IResult> MigrateCommandScope(GuildRequest r)
+    private static async Task<IResult> MigrateCommandScope(GuildRequest r)
     {
-        // Upstream returns a fixed empty list under MANAGE_GUILD: there is no command scope to migrate.
-        return Task.FromResult<IResult>(Results.Json(new { integration_ids_with_app_commands = Array.Empty<string>() }));
+        // Upstream route({ permission: "MANAGE_GUILD" }) then a fixed empty list: there is no command scope to migrate.
+        await r.Authority(r.Guild, GuildPerm.Guild);
+        return Results.Json(new { integration_ids_with_app_commands = Array.Empty<string>() });
     }
 
     // ---- role connection configuration (roles/#role_id/connections/configuration.ts) -------------------------

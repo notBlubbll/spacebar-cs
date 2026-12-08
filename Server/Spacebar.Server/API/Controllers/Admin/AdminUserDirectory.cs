@@ -20,6 +20,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -269,8 +270,8 @@ public static class AdminUserDirectory
         var actorId = ClientCompatibility.UserId(http);
         if (reason == null)
         {
-            await using var name = AccountSql.Command(db, "SELECT username FROM dbo.users WHERE id = @id;", null, ("id", actorId));
-            reason = $"Bulk {(action == "delete" ? "deleted" : "disabled")} from the admin dashboard by {await name.ExecuteScalarAsync(ct) ?? actorId}";
+            var name = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == actorId).Select(u => u.Username).FirstOrDefaultAsync(ct));
+            reason = $"Bulk {(action == "delete" ? "deleted" : "disabled")} from the admin dashboard by {name ?? actorId.ToString(CultureInfo.InvariantCulture)}";
         }
 
         if (action == "delete")
@@ -281,9 +282,7 @@ public static class AdminUserDirectory
             return AdminAccess.BadRequest("Bulk account deletion is not available; disable the accounts or delete them one at a time through DELETE /users/{id}/delete.");
 
         // bulkRemoveAccounts(): unknown, self and protected-staff accounts are skipped.
-        var known = new HashSet<long>();
-        foreach (var id in ids)
-            if (await AccountSql.Command(db, "SELECT 1 FROM dbo.users WHERE id = @id;", null, ("id", id)).ExecuteScalarAsync(ct) is not null) known.Add(id);
+        var known = (await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => ids.Contains(u.Id)).Select(u => u.Id).ToListAsync(ct))).ToHashSet();
         var skipped = new List<object>();
         var targets = new List<long>();
         foreach (var id in ids)
@@ -297,24 +296,18 @@ public static class AdminUserDirectory
         long messagesDeleted = 0, sessionsEnded = 0;
         if (targets.Count > 0)
         {
-            var (placeholders, parameters) = InClause("u", targets);
+            const long disabledFlag = 1L << 18;
             // staffDisableColumns(): disabled = true and the DISABLED flag set.
-            await using (var update = AccountSql.Command(db, $"UPDATE dbo.users SET disabled = 1, flags = flags | @flag WHERE id IN ({placeholders});", null, [.. parameters, ("flag", 1L << 18)]))
-                await update.ExecuteNonQueryAsync(ct);
-            var ended = new List<(long User, string Session)>();
-            await using (var sessions = AccountSql.Command(db, "SELECT user_id, session_id FROM dbo.sessions WHERE user_id IN (" + placeholders + ") AND is_admin_session = 0;", null, parameters))
-            await using (var reader = await sessions.ExecuteReaderAsync(ct))
-                while (await reader.ReadAsync(ct)) ended.Add((reader.GetInt64(0), reader.GetString(1)));
-            await using (var delete = AccountSql.Command(db, $"DELETE FROM dbo.sessions WHERE user_id IN ({placeholders}) AND is_admin_session = 0;", null, parameters))
-                sessionsEnded = await delete.ExecuteNonQueryAsync(ct);
+            await EfAdminReads.Write(db, null, ctx => ctx.Users.Where(u => targets.Contains(u.Id))
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.Disabled, true).SetProperty(u => u.Flags, u => u.Flags | disabledFlag), ct));
+            var ended = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking()
+                .Where(s => targets.Contains(s.UserId) && !s.IsAdminSession)
+                .Select(s => new { s.UserId, s.SessionId }).ToListAsync(ct));
+            sessionsEnded = await EfAdminReads.Write(db, null, ctx => ctx.Sessions.Where(s => targets.Contains(s.UserId) && !s.IsAdminSession).ExecuteDeleteAsync(ct));
             var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
-            foreach (var (user, session) in ended) events.PublishToSession(user, session, "SB_SESSION_REMOVE", new { });
+            foreach (var row in ended) events.PublishToSession(row.UserId, row.SessionId, "SB_SESSION_REMOVE", new { });
             if (deleteMessages)
-            {
-                var (mplaceholders, mparameters) = InClause("a", targets);
-                await using var messages = AccountSql.Command(db, $"DELETE FROM dbo.messages WHERE author_id IN ({mplaceholders});", null, mparameters);
-                messagesDeleted = await messages.ExecuteNonQueryAsync(ct);
-            }
+                messagesDeleted = await EfAdminReads.Write(db, null, ctx => ctx.Messages.Where(m => m.AuthorId != null && targets.Contains(m.AuthorId.Value)).ExecuteDeleteAsync(ct));
             processed = targets.Select(AdminAccess.Id).ToList();
             foreach (var id in targets) http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(id, "USER_UPDATE", new { id = AdminAccess.Id(id) });
         }
@@ -373,13 +366,10 @@ public static class AdminUserDirectory
             {
                 "verified_bot" or "verified_ai" => TagVerified, "ai" or "verified_ai" => TagAi, "official" => TagOfficial, "system" => TagSystem, _ => 0L
             };
-            await using var read = AccountSql.Command(db, "SELECT public_flags, flags FROM dbo.users WHERE id = @id;", null, ("id", userId));
-            await using (var reader = await read.ExecuteReaderAsync(ct))
-            {
-                if (!await reader.ReadAsync(ct)) throw new AdminAccess.NotFound(10013, "Unknown User");
-                publicFlags = (reader.IsDBNull(0) ? 0 : reader.GetInt64(0)) & ~TagMask | wanted;
-                flags = (reader.IsDBNull(1) ? 0 : reader.GetInt64(1)) & ~TagMask | wanted;
-            }
+            var stored = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => new { u.PublicFlags, u.Flags }).FirstOrDefaultAsync(ct))
+                ?? throw new AdminAccess.NotFound(10013, "Unknown User");
+            publicFlags = stored.PublicFlags & ~TagMask | wanted;
+            flags = stored.Flags & ~TagMask | wanted;
             fields["public_flags"] = publicFlags.Value;
             fields["flags"] = flags.Value;
         }
@@ -406,15 +396,27 @@ public static class AdminUserDirectory
             fields["flags"] = (parsedFlags & ~TagMask) | (kept & TagMask);
         }
         if (fields.Count == 0) throw new AdminAccess.Invalid("No fields to update");
-        var setters = string.Join(", ", fields.Keys.Select(k => $"[{k}] = @{k}"));
-        await using (var update = AccountSql.Command(db, $"UPDATE dbo.users SET {setters} WHERE id = @id;", null, [.. fields.Select(p => (p.Key, p.Value)), ("id", userId)]))
-            await update.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Update(db, null, ctx => ctx.Users.Where(u => u.Id == userId), s =>
+        {
+            foreach (var (key, value) in fields) AssignUser(s, key, value);
+        }, ct);
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(userId, "USER_UPDATE", new { id = AdminAccess.Id(userId) });
         return await Get(userId, http, database, ct);
         });
 
+    private static void AssignUser(EfAdminReads.Sets<Data.Entities.User> sets, string key, object? value)
+    {
+        switch (key)
+        {
+            case "public_flags": sets.Set(u => u.PublicFlags, (long)value!); break;
+            case "flags": sets.Set(u => u.Flags, (long)value!); break;
+            case "rights": sets.Set(u => u.Rights, (long)value!); break;
+            default: throw new AdminAccess.Invalid($"Unknown field: {key}");
+        }
+    }
+
     private static async Task<long> StoredFlags(SqlConnection db, long userId, CancellationToken ct) =>
-        await AccountSql.Command(db, "SELECT flags FROM dbo.users WHERE id = @id;", null, ("id", userId)).ExecuteScalarAsync(ct) is long value ? value : 0;
+        await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => (long?)u.Flags).FirstOrDefaultAsync(ct)) ?? 0;
 
     // =========================================================================
     // GET /api/admin/users/{userId}/mfa
@@ -426,18 +428,12 @@ public static class AdminUserDirectory
         await using var db = await database.OpenAsync(ct);
         await Viewable(db, http, userId, "view", ct);
         // mfa_enabled, totp, security_keys, backup_codes (not expired, not consumed).
-        bool enabled, totp; long keys, codes;
-        await using (var cmd = AccountSql.Command(db, """
-            SELECT u.mfa_enabled, CASE WHEN u.totp_secret IS NULL OR u.totp_secret = '' THEN 0 ELSE 1 END,
-                (SELECT COUNT_BIG(*) FROM dbo.security_keys k WHERE k.user_id = u.id),
-                (SELECT COUNT_BIG(*) FROM dbo.backup_codes b WHERE b.user_id = u.id AND b.expired = 0 AND b.consumed = 0)
-            FROM dbo.users u WHERE u.id = @id;
-            """, null, ("id", userId)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) throw new AdminAccess.NotFound(10013, "Unknown User");
-            enabled = reader.GetBoolean(0); totp = reader.GetInt32(1) != 0; keys = reader.GetInt64(2); codes = reader.GetInt64(3);
-        }
+        var account = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => new { u.MfaEnabled, u.TotpSecret }).FirstOrDefaultAsync(ct))
+            ?? throw new AdminAccess.NotFound(10013, "Unknown User");
+        bool enabled = account.MfaEnabled;
+        bool totp = !string.IsNullOrEmpty(account.TotpSecret);
+        var keys = await EfAdminReads.Read(db, null, ctx => ctx.SecurityKeys.AsNoTracking().LongCountAsync(k => k.UserId == userId, ct));
+        var codes = await EfAdminReads.Read(db, null, ctx => ctx.BackupCodes.AsNoTracking().LongCountAsync(b => b.UserId == userId && !b.Expired && !b.Consumed, ct));
         return Results.Json(new { mfa_enabled = enabled, totp, security_keys = keys, backup_codes = codes });
         });
 
@@ -455,22 +451,66 @@ public static class AdminUserDirectory
         {
         await using var db = await database.OpenAsync(ct);
         await Viewable(db, http, userId, "view", ct);
-        await using (var bot = AccountSql.Command(db, "SELECT bot FROM dbo.users WHERE id = @id;", null, ("id", userId)))
-            if (await bot.ExecuteScalarAsync(ct) is true) throw new AdminAccess.Invalid("Bot accounts do not have client preferences");
+        if (await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Bot).FirstOrDefaultAsync(ct)))
+            throw new AdminAccess.Invalid("Bot accounts do not have client preferences");
         var settings = await ReadSettings(db, userId, ct);
         return Results.Json(settings);
         });
 
     private static async Task<Dictionary<string, object?>> ReadSettings(SqlConnection db, long userId, CancellationToken ct)
     {
-        var columns = string.Join(",", SettingColumns.Split(',').Select(c => "s.[" + c + "]"));
-        await using var cmd = AccountSql.Command(db, $"SELECT {columns} FROM dbo.users u JOIN dbo.user_settings s ON s.[index] = u.settings_index WHERE u.id = @id;", null, ("id", userId));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var row = await EfAdminReads.Read(db, null, ctx =>
+            (from u in ctx.Users.AsNoTracking()
+             join s in ctx.UserSettings.AsNoTracking() on u.SettingsIndex equals s.Index
+             where u.Id == userId
+             select s).FirstOrDefaultAsync(ct));
         var values = new Dictionary<string, object?>();
-        if (!await reader.ReadAsync(ct)) return values;
-        var row = AccountSql.Row(reader, SettingJson);
-        foreach (var (key, value) in row) values[key] = value;
+        if (row is null) return values;
+        foreach (var column in SettingColumns.Split(',')) values[column] = SettingValue(row, column);
         return values;
+    }
+
+    private static object? SettingValue(Data.Entities.UserSetting row, string column)
+    {
+        object? value = column switch
+        {
+            "afk_timeout" => row.AfkTimeout,
+            "allow_accessibility_detection" => row.AllowAccessibilityDetection,
+            "animate_emoji" => row.AnimateEmoji,
+            "animate_stickers" => row.AnimateStickers,
+            "contact_sync_enabled" => row.ContactSyncEnabled,
+            "convert_emoticons" => row.ConvertEmoticons,
+            "custom_status" => row.CustomStatus,
+            "default_guilds_restricted" => row.DefaultGuildsRestricted,
+            "detect_platform_accounts" => row.DetectPlatformAccounts,
+            "developer_mode" => row.DeveloperMode,
+            "disable_games_tab" => row.DisableGamesTab,
+            "enable_tts_command" => row.EnableTtsCommand,
+            "explicit_content_filter" => row.ExplicitContentFilter,
+            "friend_discovery_flags" => row.FriendDiscoveryFlags,
+            "friend_source_flags" => row.FriendSourceFlags,
+            "gateway_connected" => row.GatewayConnected,
+            "gif_auto_play" => row.GifAutoPlay,
+            "guild_folders" => row.GuildFolders,
+            "guild_positions" => row.GuildPositions,
+            "inline_attachment_media" => row.InlineAttachmentMedia,
+            "inline_embed_media" => row.InlineEmbedMedia,
+            "locale" => row.Locale,
+            "message_display_compact" => row.MessageDisplayCompact,
+            "native_phone_integration_enabled" => row.NativePhoneIntegrationEnabled,
+            "render_embeds" => row.RenderEmbeds,
+            "render_reactions" => row.RenderReactions,
+            "restricted_guilds" => row.RestrictedGuilds,
+            "show_current_game" => row.ShowCurrentGame,
+            "status" => row.Status,
+            "stream_notifications_enabled" => row.StreamNotificationsEnabled,
+            "theme" => row.Theme,
+            "timezone_offset" => row.TimezoneOffset,
+            "view_nsfw_guilds" => row.ViewNsfwGuilds,
+            _ => null
+        };
+        // AccountSql.Row deserializes the JSON columns and leaves the scalar nulls as null.
+        return value is string json && SettingJson.Contains(column) ? JsonSerializer.Deserialize<JsonElement>(json) : value;
     }
 
     private static async Task<IResult> PatchSettings(long userId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
@@ -478,8 +518,8 @@ public static class AdminUserDirectory
         {
         await using var db = await database.OpenAsync(ct);
         await Viewable(db, http, userId, "edit", ct);
-        await using (var bot = AccountSql.Command(db, "SELECT bot FROM dbo.users WHERE id = @id;", null, ("id", userId)))
-            if (await bot.ExecuteScalarAsync(ct) is true) throw new AdminAccess.Invalid("Bot accounts do not have client preferences");
+        if (await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Bot).FirstOrDefaultAsync(ct)))
+            throw new AdminAccess.Invalid("Bot accounts do not have client preferences");
 
         var fields = new Dictionary<string, object?>();
         foreach (var property in body.EnumerateObject())
@@ -537,17 +577,59 @@ public static class AdminUserDirectory
                     var names = string.Join(',', defaults.Keys.Select(c => $"@{c}"));
                     await using var create = AccountSql.Command(db, $"INSERT INTO dbo.user_settings ({columns}) OUTPUT inserted.[index] VALUES ({names});", tx, defaults.Select(p => (p.Key, p.Value)).ToArray());
                     index = Convert.ToInt32(await create.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-                    await using var link = AccountSql.Command(db, "UPDATE dbo.users SET settings_index = @s WHERE id = @id;", tx, ("s", index), ("id", userId));
-                    await link.ExecuteNonQueryAsync(ct);
+                    await EfAdminReads.Write(db, tx, ctx => ctx.Users.Where(u => u.Id == userId).ExecuteUpdateAsync(s => s.SetProperty(u => u.SettingsIndex, index), ct));
                 }
-                var setters = string.Join(',', fields.Keys.Select(k => $"[{k}] = @{k}"));
-                await using (var update = AccountSql.Command(db, $"UPDATE dbo.user_settings SET {setters} WHERE [index] = @s;", tx, [.. fields.Select(p => (p.Key, p.Value)), ("s", index)]))
-                    await update.ExecuteNonQueryAsync(ct);
+                await EfAdminReads.Update(db, tx, ctx => ctx.UserSettings.Where(s => s.Index == index), sets =>
+                {
+                    foreach (var (key, value) in fields) AssignSetting(sets, key, value);
+                }, ct);
             }
             await tx.CommitAsync(ct);
         }
         return Results.Json(await ReadSettings(db, userId, ct));
         });
+
+
+    private static void AssignSetting(EfAdminReads.Sets<Data.Entities.UserSetting> sets, string key, object? value)
+    {
+        switch (key)
+        {
+            case "afk_timeout": sets.Set(s => s.AfkTimeout, (int?)value); break;
+            case "allow_accessibility_detection": sets.Set(s => s.AllowAccessibilityDetection, (bool?)value); break;
+            case "animate_emoji": sets.Set(s => s.AnimateEmoji, (bool?)value); break;
+            case "animate_stickers": sets.Set(s => s.AnimateStickers, (int?)value); break;
+            case "contact_sync_enabled": sets.Set(s => s.ContactSyncEnabled, (bool?)value); break;
+            case "convert_emoticons": sets.Set(s => s.ConvertEmoticons, (bool?)value); break;
+            case "custom_status": sets.Set(s => s.CustomStatus, (string?)value); break;
+            case "default_guilds_restricted": sets.Set(s => s.DefaultGuildsRestricted, (bool?)value); break;
+            case "detect_platform_accounts": sets.Set(s => s.DetectPlatformAccounts, (bool?)value); break;
+            case "developer_mode": sets.Set(s => s.DeveloperMode, (bool?)value); break;
+            case "disable_games_tab": sets.Set(s => s.DisableGamesTab, (bool?)value); break;
+            case "enable_tts_command": sets.Set(s => s.EnableTtsCommand, (bool?)value); break;
+            case "explicit_content_filter": sets.Set(s => s.ExplicitContentFilter, (int?)value); break;
+            case "friend_discovery_flags": sets.Set(s => s.FriendDiscoveryFlags, (int?)value); break;
+            case "friend_source_flags": sets.Set(s => s.FriendSourceFlags, (string?)value); break;
+            case "gateway_connected": sets.Set(s => s.GatewayConnected, (bool?)value); break;
+            case "gif_auto_play": sets.Set(s => s.GifAutoPlay, (bool?)value); break;
+            case "guild_folders": sets.Set(s => s.GuildFolders, (string?)value); break;
+            case "guild_positions": sets.Set(s => s.GuildPositions, (string?)value); break;
+            case "inline_attachment_media": sets.Set(s => s.InlineAttachmentMedia, (bool?)value); break;
+            case "inline_embed_media": sets.Set(s => s.InlineEmbedMedia, (bool?)value); break;
+            case "locale": sets.Set(s => s.Locale, (string?)value); break;
+            case "message_display_compact": sets.Set(s => s.MessageDisplayCompact, (bool?)value); break;
+            case "native_phone_integration_enabled": sets.Set(s => s.NativePhoneIntegrationEnabled, (bool?)value); break;
+            case "render_embeds": sets.Set(s => s.RenderEmbeds, (bool?)value); break;
+            case "render_reactions": sets.Set(s => s.RenderReactions, (bool?)value); break;
+            case "restricted_guilds": sets.Set(s => s.RestrictedGuilds, (string?)value); break;
+            case "show_current_game": sets.Set(s => s.ShowCurrentGame, (bool?)value); break;
+            case "status": sets.Set(s => s.Status, (string?)value); break;
+            case "stream_notifications_enabled": sets.Set(s => s.StreamNotificationsEnabled, (bool?)value); break;
+            case "theme": sets.Set(s => s.Theme, (string?)value); break;
+            case "timezone_offset": sets.Set(s => s.TimezoneOffset, (int?)value); break;
+            case "view_nsfw_guilds": sets.Set(s => s.ViewNsfwGuilds, (bool?)value); break;
+            default: throw new AdminAccess.Invalid($"Unknown user setting: {key}");
+        }
+    }
 
     // =========================================================================
     // GET /api/admin/users/{userId}/staff-roles
@@ -559,18 +641,13 @@ public static class AdminUserDirectory
         await using var db = await database.OpenAsync(ct);
         await Viewable(db, http, userId, "view", ct);
         // describe(): rolesOf(), highest position first.
-        var roles = new List<object>();
-        await using var cmd = AccountSql.Command(db, """
-            SELECT r.id, r.name, r.color, r.position, r.show_badge FROM dbo.staff_role_members m
-            JOIN dbo.staff_roles r ON r.id = m.role_id WHERE m.user_id = @id ORDER BY r.position DESC, r.id;
-            """, null, ("id", userId));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            roles.Add(new
-            {
-                id = AdminAccess.Id(reader.GetInt64(0)), name = reader.GetString(1), color = reader.IsDBNull(2) ? null : (int?)reader.GetInt32(2),
-                position = reader.GetInt32(3), show_badge = reader.GetBoolean(4)
-            });
+        var rows = await EfAdminReads.Read(db, null, ctx =>
+            (from m in ctx.StaffRoleMembers.AsNoTracking()
+             join r in ctx.StaffRoles.AsNoTracking() on m.RoleId equals r.Id
+             where m.UserId == userId
+             orderby r.Position descending, r.Id
+             select new { r.Id, r.Name, r.Color, r.Position, r.ShowBadge }).ToListAsync(ct));
+        var roles = rows.Select(r => (object)new { id = AdminAccess.Id(r.Id), name = r.Name, color = r.Color, position = r.Position, show_badge = r.ShowBadge }).ToList();
         return Results.Json(new { roles });
         });
 
@@ -586,10 +663,8 @@ public static class AdminUserDirectory
         await using var tx = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync(ct);
         await using (var found = AccountSql.Command(db, "SELECT 1 FROM dbo.instance_bans WITH (UPDLOCK, HOLDLOCK) WHERE id = @id AND user_id = @user;", tx, ("id", banId), ("user", userId)))
             if (await found.ExecuteScalarAsync(ct) is null) throw new AdminAccess.NotFound(0, "Unknown instance ban");
-        await using (var spread = AccountSql.Command(db, "DELETE FROM dbo.instance_bans WHERE origin_instance_ban_id = @id AND is_from_other_instance_ban = 1;", tx, ("id", banId)))
-            await spread.ExecuteNonQueryAsync(ct);
-        await using (var delete = AccountSql.Command(db, "DELETE FROM dbo.instance_bans WHERE id = @id;", tx, ("id", banId)))
-            await delete.ExecuteNonQueryAsync(ct);
+        await EfAdminReads.Write(db, tx, ctx => ctx.InstanceBans.Where(b => b.OriginInstanceBanId == banId && b.IsFromOtherInstanceBan).ExecuteDeleteAsync(ct));
+        await EfAdminReads.Write(db, tx, ctx => ctx.InstanceBans.Where(b => b.Id == banId).ExecuteDeleteAsync(ct));
         await tx.CommitAsync(ct);
         return Results.NoContent();
         });
