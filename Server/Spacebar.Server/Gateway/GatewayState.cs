@@ -56,17 +56,17 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         user["rights"] = identity.Rights.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var settings = (Dictionary<string, object?>)user["settings"]!;
         var relatedUsers = new Dictionary<string, JsonNode?>();
+        // The relationship and peer rows embed a FOR JSON public-user document, which stays raw.
         var relationships = await Rows($"""
             SELECT r.to_id id,r.type,r.nickname,r.user_ignored,r.note,r.stranger_request,r.is_spam_request,r.since,{PublicUser} [user]
             FROM dbo.relationships r JOIN dbo.users u ON u.id=r.to_id WHERE r.from_id=@u ORDER BY r.id
             """, ["user"], ("u", User));
         foreach (var relationship in relationships) relatedUsers[relationship["id"]!.ToString()] = relationship["user"];
 
-        var privateChannels = await Rows("""
-            SELECT c.id,c.type,c.flags,c.last_message_id,c.icon,c.name,c.owner_id FROM dbo.channels c
-            JOIN dbo.recipients mine ON mine.channel_id=c.id AND mine.user_id=@u AND mine.closed=0
-            WHERE c.guild_id IS NULL AND c.type IN (1,3) ORDER BY c.id
-            """, [], ("u", User));
+        List<JsonObject> privateChannels;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            privateChannels = await EfGatewayReads.PrivateChannels(ef, ct, User);
+        // Peer rows embed the FOR JSON public-user document, which stays raw.
         var recipients = (await Rows($"""
             SELECT p.channel_id,{PublicUser} [user] FROM dbo.recipients p JOIN dbo.users u ON u.id=p.user_id
             JOIN dbo.recipients mine ON mine.channel_id=p.channel_id AND mine.user_id=@u AND mine.closed=0
@@ -82,7 +82,9 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             foreach (var peer in users) relatedUsers[peer["id"]!.ToString()] = peer;
         }
 
-        var readStates = await Rows("SELECT channel_id id,channel_id,last_message_id,last_pin_timestamp,mention_count FROM dbo.read_states WHERE user_id=@u", [], ("u", User));
+        List<JsonObject> readStates;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            readStates = await EfGatewayReads.ReadStates(ef, ct, User);
         // Plain two-column/single-table probe: safe EF twin (dbo.read_states has no entity and stays raw).
         var memberships = await EfGatewayReads.Memberships(EfGatewayReads.Context(http), ct, User);
         var guildSettings = new List<object>();
@@ -155,7 +157,10 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         };
         var app = await EfGatewayReads.Application(EfGatewayReads.Context(http), ct, User);
         if (app != null) ready["application"] = app;
-        if (await store.Scalar("SELECT user_settings FROM dbo.user_settings_protos WHERE user_id=@u", ("u", User)) is string stored)
+        string? stored;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            stored = await EfGatewayReads.UserSettingsProto(ef, ct, User);
+        if (stored is not null)
         {
             var preloaded = SettingsProtoEndpoints.PreloadedFromStorage(stored);
             ready["user_settings_proto"] = preloaded.Base64;

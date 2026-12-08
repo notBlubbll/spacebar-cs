@@ -10,6 +10,8 @@ import socket
 import subprocess
 import tempfile
 import time
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent / "contracts"))
 from chat_contract import capture_chat
 from oauth2_contract import run_oauth2_workflows
 from urllib.error import HTTPError, URLError
@@ -179,7 +181,7 @@ def smoke(dll, reference, workflows=False):
                 assert http(origin, "/healthz") == (200, b"OK")
                 assert http(origin, "/api/-/readyz") == (200, b"OK")
                 assert b"Spacebar" in http(origin, "/")[1]
-                assert http(origin, "/_spacebar/api/openapi.json")[1] == json.loads((PROJECT / "Protocol/Assets/openapi.json").read_bytes())
+                assert http(origin, "/_spacebar/api/openapi.json")[1] == json.loads((PROJECT / "API/Resources/Assets/openapi.json").read_bytes())
                 assert http(origin, "/api/science", "POST")[0] == 204
                 status, error = http(origin, "/api/v9/policies/stats")
                 assert status == 400 and error["code"] == 40001, (status, error)

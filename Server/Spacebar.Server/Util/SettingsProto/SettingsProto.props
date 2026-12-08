@@ -1,0 +1,27 @@
+<Project>
+  <PropertyGroup>
+    <SettingsProtoRoot>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', 'Schemas'))</SettingsProtoRoot>
+  </PropertyGroup>
+  <!-- protoc's Windows I/O implementation does not support UNC filenames, even absolute
+       ones. For UNC projects only, stage its inputs and generated intermediates together. -->
+  <PropertyGroup Condition="'$(OS)' == 'Windows_NT' and $(MSBuildProjectDirectory.StartsWith('\\'))">
+    <_SettingsProtoProjectKey>$([MSBuild]::StableStringHash('$(MSBuildProjectFullPath)|$(BaseIntermediateOutputPath)'))</_SettingsProtoProjectKey>
+    <_SettingsProtoLocalRoot>$([MSBuild]::NormalizeDirectory('$([System.IO.Path]::GetTempPath())', 'Spacebar-protoc/$(_SettingsProtoProjectKey)/$(Configuration)/$(TargetFramework)/$(RuntimeIdentifier)'))</_SettingsProtoLocalRoot>
+    <SettingsProtoRoot>$(_SettingsProtoLocalRoot)source</SettingsProtoRoot>
+    <Protobuf_IntermediatePath>$(_SettingsProtoLocalRoot)generated</Protobuf_IntermediatePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+    <_SettingsProtoSchema Include="$(MSBuildThisFileDirectory)Schemas/*.proto" />
+    <Protobuf Include="@(_SettingsProtoSchema->'$(SettingsProtoRoot)/%(Filename)%(Extension)')" ProtoRoot="$(SettingsProtoRoot)" GrpcServices="None" />
+    <Content Remove="$(MSBuildThisFileDirectory)Tests/**/*" />
+    <None Update="$(MSBuildThisFileDirectory)Schemas/LICENSE;$(MSBuildThisFileDirectory)Google.Protobuf.LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="StageSettingsProtoForUNC" BeforeTargets="Protobuf_BeforeCompile" Condition="'$(_SettingsProtoLocalRoot)' != ''">
+    <Copy SourceFiles="@(_SettingsProtoSchema)" DestinationFolder="$(SettingsProtoRoot)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CleanSettingsProtoForUNC" AfterTargets="Clean" Condition="'$(_SettingsProtoLocalRoot)' != ''">
+    <RemoveDir Directories="$(_SettingsProtoLocalRoot)" />
+  </Target>
+</Project>

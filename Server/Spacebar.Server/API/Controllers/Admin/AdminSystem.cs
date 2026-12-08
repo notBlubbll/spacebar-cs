@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Admin system surface, ported from discord-oss 5ca66ac39edc4083cf2c20243ae1d5972e2a2577
+// src/api/routes/admin/index.ts, audit-log.ts, stats/timeseries.ts and system/*.ts:
+//   GET  /api/admin                      dashboard overview + which areas the caller may open
+//   GET  /api/admin/audit-log            staff actions, newest first, filtered and paged
+//   GET  /api/admin/stats/timeseries     one metric over 24h/7d/30d/90d in hourly/daily buckets
+//   GET  /api/admin/system/client        test-client / Vencord / patch-check status
+//   GET  /api/admin/system/collectibles  Shop catalogue source and refresh state
+//   POST /api/admin/system/collectibles/refresh
+//   GET  /api/admin/system/network       outbound proxy and link-preview health
+//   GET  /api/admin/system/performance   process memory, event loop and DB round trip
+//   GET  /api/admin/system/voice         voice server and SFU health
+//
+// Gates are upstream's: `/` and `/stats/timeseries` need any ADMIN_PANEL_RIGHTS, each
+// timeseries metric additionally needs its own right, `/audit-log` needs VIEW_AUDIT_LOG
+// and every `/system/*` route needs OPERATOR.
+//
+// Differences forced by what this port has (see .opencode-findings/admin-surface-implementation.md):
+//  * upstream reads staff actions from `audit_logs` (guild_id IS NULL, action_type in
+//    STAFF_AUDIT_ACTIONS). This port's staff actions are written to dbo.staff_audit_log
+//    (Admin/StaffEndpoints.cs, Community/AdminUsersAndConfig.cs), so that table is read
+//    and projected into the same response shape.
+//  * there is no test-client asset cache, Vencord build, SOCKS transport, collectibles
+//    catalogue engine or storage-quota accounting in this port. Those reports keep the
+//    upstream shape and say so with null/false/"not configured" values instead of
+//    inventing numbers.
+using System.Data;
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
+
+namespace Spacebar.Server;
+
+public static class AdminSystem
+{
+    public static void MapAdminSystem(this WebApplication app)
+    {
+        var admin = app.MapGroup("/api/admin").AddEndpointFilter(InstanceEndpoints.RequireSession);
+        admin.MapGet("/", Overview).AddEndpointFilter(AdminAccess.Gate(AdminAccess.AdminPanel));
+        admin.MapGet("/audit-log", AuditLog).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewAuditLog));
+        admin.MapGet("/stats/timeseries", Timeseries).AddEndpointFilter(AdminAccess.Gate(AdminAccess.AdminPanel));
+
+        var system = app.MapGroup("/api/admin/system").AddEndpointFilter(InstanceEndpoints.RequireSession);
+        // A method group whose only parameter is HttpContext binds as RequestDelegate and its
+        // Task<IResult> is discarded (ASP0016); cast to Delegate so the result is written.
+        system.MapGet("/client", (Delegate)Client).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        system.MapGet("/collectibles", (Delegate)Collectibles).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        system.MapPost("/collectibles/refresh", (Delegate)CollectiblesRefresh).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        system.MapGet("/network", (Delegate)Network).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        system.MapGet("/performance", (Delegate)Performance).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        system.MapGet("/voice", (Delegate)Voice).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        // Program.cs already calls MapAdminSystem, so the store catalogue and the scam-list
+        // refresh ride along without a new registration line.
+        AdminCommerce.Map(app);
+        ScamListRefresh.Start(app);
+    }
+
+    // =========================================================================
+    // GET /api/admin -- instance overview
+    // =========================================================================
+
+    private static async Task<IResult> Overview(HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct) =>
+        await AdminAccess.Guard(async () =>
+        {
+        await using var db = await database.OpenAsync(ct);
+        var actor = AdminAccess.Actor(http);
+        var rights = actor.Effective;
+        bool Has(long right) => (rights & right) != 0;
+
+        // adminCounts(): eight figures. upstream caches them for 30s; here they are read
+        // per request, so counts_sampled_at is "now" and the refresh figure is reported as 0.
+        var counts = await ReadCounts(db, ct);
+        var now = DateTimeOffset.UtcNow;
+
+        // rolesOf(): the caller's staff roles, highest position first.
+        var roles = new List<object>();
+        await using (var cmd = AccountSql.Command(db, """
+            SELECT r.id, r.name, r.color, r.position FROM dbo.staff_role_members m
+            JOIN dbo.staff_roles r ON r.id = m.role_id WHERE m.user_id = @id ORDER BY r.position DESC, r.id;
+            """, null, ("id", ClientCompatibility.UserId(http))))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                roles.Add(new { id = AccountSql.Id(reader.GetInt64(0)), name = reader.GetString(1), color = reader.IsDBNull(2) ? null : (int?)reader.GetInt32(2), position = reader.GetInt32(3) });
+
+        return Results.Json(new
+        {
+            instance = new
+            {
+                id = settings.Id,
+                name = settings.Name,
+                description = settings.Description,
+                image = settings.Get("image") ?? $"{{\"cdn\": \"{settings.Cdn}\", \"id\": \"default\"}}"
+            },
+            counts,
+            counts_sampled_at = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+            counts_refresh_seconds = 0,
+            uptime = UpTime().TotalSeconds,
+            revision = "5ca66ac39edc4083cf2c20243ae1d5972e2a2577",
+            access = new
+            {
+                @operator = Has(AdminAccess.Operator),
+                settings = Has(AdminAccess.Operator),
+                status = Has(AdminAccess.Operator),
+                users = Has(AdminAccess.ViewUsers),
+                manage_users = Has(AdminAccess.ManageUsers),
+                moderate = Has(AdminAccess.ModerateUsers),
+                support = Has(AdminAccess.SupportUsers),
+                guilds = Has(AdminAccess.ManageGuilds),
+                reports = Has(AdminAccess.ViewModeration),
+                messages = Has(AdminAccess.ManageMessages),
+                staff = Has(AdminAccess.ManageStaff),
+                audit = Has(AdminAccess.ViewAuditLog),
+                system = Has(AdminAccess.Operator)
+            },
+            rights = rights.ToString(CultureInfo.InvariantCulture),
+            staff_roles = roles
+        });
+        });
+
+    // Process uptime: milliseconds since this process started, from the same monotonic clock.
+    private static readonly long ProcessStartMs = Environment.TickCount64;
+    private static TimeSpan UpTime() => TimeSpan.FromMilliseconds(Environment.TickCount64 - ProcessStartMs);
+
+    /// <summary>adminCounts(): users (non-bot), guilds, messages, members, disabled users, open incidents, open reports, online.</summary>
+    private static async Task<object> ReadCounts(SqlConnection db, CancellationToken ct)
+    {
+        async Task<long> Count(string sql)
+        {
+            await using var cmd = AccountSql.Command(db, sql, null);
+            return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+        }
+        // online: distinct non-admin sessions seen in the last PRESENCE_STALE_AFTER_MS (5 min)
+        // that are not offline, matching upstream's Session count.
+        var users = await Count("SELECT COUNT_BIG(*) FROM dbo.users WHERE bot = 0;");
+        var guilds = await Count("SELECT COUNT_BIG(*) FROM dbo.guilds;");
+        var messages = await Count("SELECT COUNT_BIG(*) FROM dbo.messages;");
+        var members = await Count("SELECT COUNT_BIG(*) FROM dbo.members;");
+        var disabled = await Count("SELECT COUNT_BIG(*) FROM dbo.users WHERE disabled = 1;");
+        var openIncidents = await Count("SELECT COUNT_BIG(*) FROM dbo.status_incidents WHERE status NOT IN ('resolved', 'completed');");
+        var openReports = await Count("SELECT COUNT_BIG(*) FROM dbo.reports WHERE status = 'open';");
+        var online = await Count("""
+            SELECT COUNT(DISTINCT s.user_id) FROM dbo.sessions s JOIN dbo.users u ON u.id = s.user_id
+            WHERE s.status <> 'offline' AND s.is_admin_session = 0 AND s.last_seen > DATEADD(second, -300, SYSUTCDATETIME()) AND u.deleted = 0;
+            """);
+        return new { users, guilds, messages, members, disabled_users = disabled, open_incidents = openIncidents, open_reports = openReports, online };
+    }
+
+    // =========================================================================
+    // GET /api/admin/audit-log
+    // =========================================================================
+
+    // audit-log.ts TARGET_TYPES: the `params` option names a target's kind.
+    private static readonly Dictionary<string, string> TargetTypes = new(StringComparer.Ordinal)
+    {
+        ["user_id"] = "user", ["member_id"] = "user", ["guild_id"] = "guild", ["report_id"] = "report",
+        ["action_id"] = "automod_action", ["incident_id"] = "raid", ["violation_id"] = "violation",
+        ["role_id"] = "role", ["ban_id"] = "ban", ["channel_id"] = "channel", ["message_id"] = "message",
+    };
+
+    private static string? TargetType(string? targetId, string? parameters, bool isUser)
+    {
+        if (targetId == null) return null;
+        var named = (parameters ?? "").Split(',').Select(pair => pair.Split('=')).FirstOrDefault(pair => pair.Length == 2 && pair[1] == targetId);
+        if (named != null && TargetTypes.TryGetValue(named[0], out var type)) return type;
+        return isUser ? "user" : null;
+    }
+
+    private static async Task<IResult> AuditLog(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        await AdminAccess.Guard(async () =>
+        {
+        var actor = AdminAccess.QuerySnowflake(http.Request.Query["actor_id"], "actor_id");
+        var target = AdminAccess.QuerySnowflake(http.Request.Query["target_id"], "target_id");
+        var beforeId = AdminAccess.QuerySnowflake(http.Request.Query["before_id"], "before_id");
+        var area = AdminAccess.QueryText(http.Request.Query["area"], "area");
+        var action = AdminAccess.QueryText(http.Request.Query["action"], "action");
+        var after = TimeBound(http.Request.Query["after"], "after");
+        var before = TimeBound(http.Request.Query["before"], "before");
+        var limitText = AdminAccess.QueryText(http.Request.Query["limit"], "limit") ?? "50";
+        if (!Regex.IsMatch(limitText, @"^\d{1,3}$")) throw new AdminAccess.Invalid("limit must be a number");
+        var limit = Math.Clamp(int.Parse(limitText, CultureInfo.InvariantCulture), 1, 100);
+
+        await using var db = await database.OpenAsync(ct);
+        // Newest first, limit+1 rows so has_more is known; each optional filter is a parameter.
+        var where = new List<string>();
+        var parameters = new List<(string, object?)> { ("take", limit + 1) };
+        if (actor is long a) { where.Add("actor_id = @actor"); parameters.Add(("actor", a)); }
+        if (target is long t) { where.Add("target_id = @target"); parameters.Add(("target", AdminAccess.Id(t))); }
+        if (beforeId is long b) { where.Add("id < @beforeId"); parameters.Add(("beforeId", b)); }
+        if (after is string af) { where.Add("id >= @afterId"); parameters.Add(("afterId", long.Parse(af, CultureInfo.InvariantCulture))); }
+        if (before is string bf) { where.Add("id < @beforeTime"); parameters.Add(("beforeTime", long.Parse(bf, CultureInfo.InvariantCulture))); }
+        if (area is string ar) { where.Add("area = @area"); parameters.Add(("area", ar)); }
+        if (action is string ac) { where.Add("action = @action"); parameters.Add(("action", ac)); }
+        var sql = "SELECT TOP (@take) id, actor_id, action, area, action_type, target_id, options, changes, created_at FROM dbo.staff_audit_log"
+            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "") + " ORDER BY id DESC;";
+
+        var rows = new List<(long Id, long Actor, string Action, string Area, int Type, string? TargetId, JsonElement? Options, JsonElement? Changes, DateTime Created)>();
+        await using (var cmd = AccountSql.Command(db, sql, null, parameters.ToArray()))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                rows.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(6)),
+                    reader.IsDBNull(7) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(7)),
+                    DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)));
+
+        var hasMore = rows.Count > limit;
+        var page = rows.Take(limit).ToList();
+
+        // The actor and target users named on the page (actor is an id; target is a string id when numeric).
+        var userIds = new List<long>();
+        foreach (var row in page)
+        {
+            userIds.Add(row.Actor);
+            if (row.TargetId != null && long.TryParse(row.TargetId, NumberStyles.None, CultureInfo.InvariantCulture, out var targetNumber)) userIds.Add(targetNumber);
+        }
+        var users = await Summaries(db, userIds.Distinct().ToArray(), ct);
+
+        var entries = page.Select(row =>
+        {
+            var options = row.Options is JsonElement o && o.ValueKind == JsonValueKind.Object ? o : JsonSerializer.SerializeToElement(new { });
+            var parametersJson = options.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            var targetId = row.TargetId;
+            long.TryParse(targetId, NumberStyles.None, CultureInfo.InvariantCulture, out var targetNumber);
+            var targetType = TargetType(targetId, parametersJson, users.ContainsKey(targetNumber));
+            return (object)new
+            {
+                id = AccountSql.Id(row.Id),
+                created_at = new DateTimeOffset(row.Created, TimeSpan.Zero).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+                action_type = row.Type,
+                action = options.TryGetProperty("action", out var act) && act.ValueKind == JsonValueKind.String ? act.GetString() : row.Action,
+                area = options.TryGetProperty("area", out var ar) && ar.ValueKind == JsonValueKind.String ? ar.GetString() : row.Area,
+                actor = users.TryGetValue(row.Actor, out var actorSummary) ? actorSummary : (object)new { id = AccountSql.Id(row.Actor) },
+                target_id = targetId,
+                target_type = (object?)targetType,
+                target = targetType == "user" && targetId != null && users.TryGetValue(targetNumber, out var targetSummary) ? targetSummary : null,
+                target_guild = (object?)null,
+                options,
+                changes = row.Changes is JsonElement c && c.ValueKind == JsonValueKind.Array ? c : JsonSerializer.SerializeToElement(Array.Empty<object>()),
+                reason = (string?)null
+            };
+        }).ToList();
+
+        return Results.Json(new { entries, has_more = hasMore });
+        });
+
+    // audit-log.ts timeBound(): a date becomes the first snowflake id carrying that timestamp.
+    private static string? TimeBound(string? value, string name)
+    {
+        var raw = AdminAccess.QueryText(value, name);
+        if (raw is null) return null;
+        if (!DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time))
+            throw new AdminAccess.Invalid($"{name} must be a date");
+        const long epoch = 1420070400000L;
+        return ((Math.Max(time.ToUnixTimeMilliseconds(), epoch) - epoch) << 22).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<Dictionary<long, object>> Summaries(SqlConnection db, IReadOnlyList<long> ids, CancellationToken ct)
+    {
+        var result = new Dictionary<long, object>();
+        if (ids.Count == 0) return result;
+        var parameters = new List<(string, object?)>();
+        var placeholders = new string[ids.Count];
+        for (int i = 0; i < ids.Count; i++) { placeholders[i] = $"@u{i}"; parameters.Add(($"u{i}", ids[i])); }
+        await using var cmd = AccountSql.Command(db, $"""
+            SELECT id, username, discriminator, JSON_VALUE(data, '$.global_name'), avatar FROM dbo.users WHERE id IN ({string.Join(",", placeholders)});
+            """, null, parameters.ToArray());
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            result[reader.GetInt64(0)] = new
+            {
+                id = AccountSql.Id(reader.GetInt64(0)), username = reader.GetString(1), discriminator = reader.GetString(2),
+                global_name = reader.IsDBNull(3) ? null : reader.GetString(3), avatar = reader.IsDBNull(4) ? null : reader.GetString(4)
+            };
+        return result;
+    }
+
+    // =========================================================================
+    // GET /api/admin/stats/timeseries
+    // =========================================================================
+
+    // adminTimeseries.ts TIMESERIES_METRICS / TIMESERIES_RANGES.
+    private static readonly Dictionary<string, (string Access, string Unit)> Metrics = new(StringComparer.Ordinal)
+    {
+        ["accounts"] = ("ADMIN_PANEL", "count"), ["messages"] = ("ADMIN_PANEL", "count"), ["active_users"] = ("ADMIN_PANEL", "count"),
+        ["servers"] = ("ADMIN_PANEL", "count"), ["reports_opened"] = ("VIEW_MODERATION", "count"), ["reports_closed"] = ("VIEW_MODERATION", "count"),
+        ["automod_actions"] = ("VIEW_MODERATION", "count"), ["attachment_bytes"] = ("OPERATOR", "bytes"),
+    };
+    private static readonly Dictionary<string, (int Buckets, long BucketMs, string Bucket)> Ranges = new(StringComparer.Ordinal)
+    {
+        ["24h"] = (24, 3600000, "hour"), ["7d"] = (7, 86400000, "day"), ["30d"] = (30, 86400000, "day"), ["90d"] = (90, 86400000, "day"),
+    };
+
+    private static async Task<IResult> Timeseries(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        await AdminAccess.Guard(async () =>
+        {
+        var query = http.Request.Query;
+        var metric = AdminAccess.QueryText(query["metric"], "metric");
+        if (metric is null || !Metrics.ContainsKey(metric))
+            throw new AdminAccess.Invalid($"metric must be one of {string.Join(", ", Metrics.Keys)}");
+        var range = AdminAccess.QueryText(query["range"], "range") ?? "7d";
+        if (!Ranges.ContainsKey(range)) throw new AdminAccess.Invalid($"range must be one of {string.Join(", ", Ranges.Keys)}");
+        var rawOffset = AdminAccess.QueryText(query["utc_offset"], "utc_offset") ?? "0";
+        if (!Regex.IsMatch(rawOffset, @"^-?\d{1,3}$") || !int.TryParse(rawOffset, NumberStyles.Integer, CultureInfo.InvariantCulture, out var offset))
+            throw new AdminAccess.Invalid("utc_offset must be a whole number of minutes between -720 and 840 in steps of 15");
+        if (offset is < -720 or > 840 || offset % 15 != 0)
+            throw new AdminAccess.Invalid("utc_offset must be a whole number of minutes between -720 and 840 in steps of 15");
+
+        // canReadMetric(): the dashboard gate already ran; each metric needs its own right.
+        var actor = AdminAccess.Actor(http);
+        var access = Metrics[metric].Access;
+        if (access == "OPERATOR" && !actor.IsOperator) throw new AdminAccess.Invalid("This account can't read this metric", 403);
+        if (access == "VIEW_MODERATION" && !actor.IsOperator && (actor.Effective & AdminAccess.ViewModeration) == 0)
+            throw new AdminAccess.Invalid("This account can't read this metric", 403);
+
+        await using var db = await database.OpenAsync(ct);
+        var result = await LoadTimeseries(db, metric, range, offset, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+        return Results.Json(result);
+        });
+
+    private const long SnowflakeEpoch = 1420070400000L;
+    private static string SnowflakeAt(long time) => ((Math.Max(time, SnowflakeEpoch) - SnowflakeEpoch) << 22).ToString(CultureInfo.InvariantCulture);
+
+    // SNOWFLAKE_SOURCES: metric -> table, id column, aggregate and filter. `automod_actions`
+    // and `attachments` have no such table in this port; see the notes in LoadTimeseries.
+    private static readonly Dictionary<string, (string Table, string Value, string? Filter)> Sources = new(StringComparer.Ordinal)
+    {
+        ["accounts"] = ("users", "COUNT(*)", "bot = 0"), ["messages"] = ("messages", "COUNT(*)", null),
+        ["active_users"] = ("messages", "COUNT(DISTINCT author_id)", null), ["servers"] = ("guilds", "COUNT(*)", null),
+        ["reports_opened"] = ("reports", "COUNT(*)", null),
+    };
+
+    private static int[] FillBuckets(int buckets, long start, long bucketMs, IEnumerable<(long? Bucket, long Value)> rows)
+    {
+        var points = new int[buckets];
+        foreach (var (bucket, value) in rows)
+        {
+            if (bucket == null || bucket < 0 || bucket >= buckets) continue;
+            points[bucket.Value] += (int)Math.Min(value, int.MaxValue);
+        }
+        return points;
+    }
+
+    private static string Iso(long unixMs) => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+
+    private static async Task<object> LoadTimeseries(SqlConnection db, string metric, string range, int utcOffset, long now, CancellationToken ct)
+    {
+        var (buckets, bucketMs, bucket) = Ranges[range];
+        // timeseriesWindow(): the current (utc_offset shifted) bucket plus the preceding ones.
+        var offsetMs = utcOffset * 60000L;
+        var current = (long)Math.Floor((decimal)(now + offsetMs) / bucketMs) * bucketMs - offsetMs;
+        var start = current - (buckets - 1) * bucketMs;
+        var span = (long)buckets * bucketMs;
+        var previousStart = start - span;
+        var previousEnd = now - span;
+
+        async Task<List<(long? Bucket, long Value)>> Rows(string sql, params (string, object?)[] parameters)
+        {
+            var rows = new List<(long?, long)>();
+            await using var cmd = AccountSql.Command(db, sql, null, parameters);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                rows.Add((reader.IsDBNull(0) ? null : Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
+                    Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
+            return rows;
+        }
+
+        int[] points;
+        long total, previousTotal;
+        var seriesKey = metric;
+        if (Sources.TryGetValue(metric, out var source))
+        {
+            // snowflakeRange(): ids are timestamps shifted 22 bits, so a bucket is (id >> 22 - ms) / bucketMs.
+            // bigint division is integer division, exactly like Postgres here.
+            var rangeClause = $"{source.Table}.id >= {SnowflakeAt(start)} AND {source.Table}.id < {SnowflakeAt(now + 1)}";
+            var filter = source.Filter is string f ? " AND " + f : "";
+            var bucketExpression = $"({source.Table}.id / 4194304 - CAST({start - SnowflakeEpoch} AS bigint)) / CAST({bucketMs} AS bigint)";
+            var rows = await Rows($"SELECT {bucketExpression} AS bucket, {source.Value} AS value FROM {source.Table} WHERE {rangeClause}{filter} GROUP BY {bucketExpression};");
+            points = FillBuckets(buckets, start, bucketMs, rows);
+            if (source.Value.Contains("DISTINCT", StringComparison.Ordinal))
+            {
+                var totals = await Rows($"SELECT NULL, {source.Value} FROM {source.Table} WHERE {rangeClause}{filter};");
+                total = totals.Count > 0 ? totals[0].Value : 0;
+            }
+            else total = points.Select(p => (long)p).Sum();
+            var previous = await Rows($"SELECT NULL, {source.Value} FROM {source.Table} WHERE {source.Table}.id >= {SnowflakeAt(previousStart)} AND {source.Table}.id < {SnowflakeAt(previousEnd + 1)}{filter};");
+            previousTotal = previous.Count > 0 ? previous[0].Value : 0;
+        }
+        else if (metric == "reports_closed")
+        {
+            // reportsClosed(): by resolved_at, status not open.
+            var from = DateTimeOffset.FromUnixTimeMilliseconds(start).UtcDateTime;
+            var to = DateTimeOffset.FromUnixTimeMilliseconds(now + 1).UtcDateTime;
+            var rows = await Rows("SELECT (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs AS bucket, COUNT(*) AS value FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open' GROUP BY (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs;",
+                ("bucketMs", bucketMs), ("start", DateTimeOffset.FromUnixTimeMilliseconds(start).UtcDateTime), ("from", from), ("to", to));
+            points = FillBuckets(buckets, start, bucketMs, rows);
+            total = points.Select(p => (long)p).Sum();
+            var previous = await Rows("SELECT NULL, COUNT(*) FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open';",
+                ("from", DateTimeOffset.FromUnixTimeMilliseconds(previousStart).UtcDateTime), ("to", DateTimeOffset.FromUnixTimeMilliseconds(previousEnd + 1).UtcDateTime));
+            previousTotal = previous.Count > 0 ? previous[0].Value : 0;
+        }
+        else
+        {
+            // automod_actions (no dbo.automod_actions table in this port) and attachment_bytes (no
+            // dbo.attachments size accounting for this metric): reported as an empty series rather
+            // than a fabricated one. The audit log that does exist is instance_automod_log; it is a
+            // different ledger, so it is not substituted.
+            points = new int[buckets];
+            total = 0;
+            previousTotal = 0;
+        }
+
+        var bucketStarts = Enumerable.Range(0, buckets).Select(i => Iso(start + i * bucketMs)).ToList();
+        var series = new List<object> { new { key = seriesKey, points, total, previous_total = previousTotal } };
+        var response = new Dictionary<string, object?>
+        {
+            ["metric"] = metric, ["range"] = range, ["bucket"] = bucket, ["unit"] = Metrics[metric].Unit, ["utc_offset"] = utcOffset,
+            ["start"] = Iso(start), ["end"] = Iso(now), ["buckets"] = bucketStarts, ["series"] = series
+        };
+        // storedBytes(): storage_quota_accounts does not exist here; the key is reported as absent.
+        if (metric == "attachment_bytes") response["stored_bytes"] = null;
+        return response;
+    }
+
+    // =========================================================================
+    // /api/admin/system/* -- OPERATOR-only diagnostics
+    // =========================================================================
+
+    private static async Task<IResult> Client(HttpContext http) =>
+        await AdminAccess.Guard(async () =>
+        {
+        await Task.CompletedTask;
+        var contentRoot = http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath;
+        // upstream reads the test-client cache under ASSETS_FOLDER/cache. This port serves the
+        // built-in client from Protocol/Assets; none of those optional files exist here.
+        var index = Path.Combine(contentRoot, "assets", "cache", "index.html");
+        bool present = File.Exists(index);
+        string? versionHash = null; int? buildNumber = null; string? generatedAt = null;
+        if (present)
+        {
+            var html = await File.ReadAllTextAsync(index, http.RequestAborted);
+            var build = Regex.Match(html, "\"BUILD_NUMBER\":\"(\\d+)\"");
+            buildNumber = build.Success ? int.Parse(build.Groups[1].Value, CultureInfo.InvariantCulture) : null;
+            var hash = Regex.Match(html, "\"VERSION_HASH\":\"(\\w+)\"");
+            versionHash = hash.Success ? hash.Groups[1].Value : null;
+            generatedAt = new DateTimeOffset(File.GetLastWriteTimeUtc(index), TimeSpan.Zero).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        }
+        int? Count(string relative)
+        {
+            var path = Path.Combine(contentRoot, relative);
+            return Directory.Exists(path) ? Directory.EnumerateFiles(path).Count() : null;
+        }
+        return Results.Json(new
+        {
+            client = new
+            {
+                enabled = false,
+                present,
+                build_number = buildNumber,
+                version_hash = versionHash,
+                generated_at = generatedAt,
+                files = Count(Path.Combine("assets", "cache")),
+                compressed_files = Count(Path.Combine("assets", "cache_compressed")),
+                failures = new { count = 0, items = Array.Empty<string>() },
+                misses = new { count = 0, items = Array.Empty<string>() },
+                patches = Array.Empty<string>()
+            },
+            vencord = new { present = false, size = (long?)null, commit = (string?)null, version = (string?)null, plugins = Array.Empty<string>(), built_at = (string?)null, reporter_built_at = (string?)null },
+            patch_check = (object?)null
+        });
+        });
+
+    private static IResult CollectiblesStatus() => Results.Json(new
+    {
+        catalog = new { url = (string?)null, external_refresh_enabled = false, file = (string?)null, size = (long?)null, updated_at = (string?)null },
+        effects = new { url = (string?)null, external_refresh_enabled = false, file = (string?)null, size = (long?)null, updated_at = (string?)null },
+        refresh_interval_hours = 6,
+        loaded = new { categories = 0, products = 0, items = 0 },
+        last_refresh = (object?)null,
+        cache = new { bytes = 0, objects = 0, limit_bytes = (long?)null, limit_objects = (int?)null, evicted_objects = 0, evicted_bytes = 0, last_evicted_at = (string?)null }
+    });
+
+    private static Task<IResult> Collectibles(HttpContext http) => AdminAccess.Guard(async () => CollectiblesStatus());
+
+    private static Task<IResult> CollectiblesRefresh(HttpContext http) =>
+        AdminAccess.Guard(async () =>
+        {
+        // Collectibles.refresh() downloads a catalogue this port does not ship or configure;
+        // the refresh is reported as refused for that reason instead of pretending to succeed.
+        return Results.Json(new
+        {
+            catalog = new { url = (string?)null, external_refresh_enabled = false, file = (string?)null, size = (long?)null, updated_at = (string?)null },
+            effects = new { url = (string?)null, external_refresh_enabled = false, file = (string?)null, size = (long?)null, updated_at = (string?)null },
+            refresh_interval_hours = 6,
+            loaded = new { categories = 0, products = 0, items = 0 },
+            last_refresh = new { at = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture), ok = false, error = "No collectibles catalogue source is configured on this instance" },
+            cache = new { bytes = 0, objects = 0, limit_bytes = (long?)null, limit_objects = (int?)null, evicted_objects = 0, evicted_bytes = 0, last_evicted_at = (string?)null }
+        });
+        });
+
+    private static Task<IResult> Network(HttpContext http) =>
+        AdminAccess.Guard(async () =>
+        {
+        await Task.CompletedTask;
+        // network.ts: no SOCKS proxy transport exists in this port, so mode is "direct",
+        // nothing to probe, and third_party comes from the instance's external-request policy.
+        var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
+        var thirdParty = configuration["Spacebar:externalRequests:thirdParty"] ?? "0";
+        return Results.Json(new { mode = "direct", proxy = (string?)null, reachable = (bool?)null, problem = (string?)null, third_party = int.TryParse(thirdParty, out var value) ? value : 0 });
+        });
+
+    private static async Task<IResult> Performance(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        await AdminAccess.Guard(async () =>
+        {
+        var started = Stopwatch.GetTimestamp();
+        bool connected; double roundTrip;
+        try
+        {
+            await using var db = await database.OpenAsync(ct);
+            await using var cmd = AccountSql.Command(db, "SELECT 1;", null);
+            await cmd.ExecuteScalarAsync(ct);
+            connected = true;
+        }
+        catch (SqlException) { connected = false; }
+        roundTrip = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+        // Monitoring.snapshot(): process memory and uptime are the figures .NET exposes;
+        // there is no JS event loop, so event_loop_ms is reported as absent.
+        var process = Process.GetCurrentProcess();
+        try
+        {
+            return Results.Json(new
+            {
+                memory = new { rss_bytes = process.WorkingSet64, heap_bytes = GC.GetGCMemoryInfo().HeapSizeBytes, heap_used_bytes = GC.GetTotalMemory(false) },
+                event_loop_ms = (double?)null,
+                uptime_seconds = UpTime().TotalSeconds,
+                requests = (object?)null,
+                database = new { connected, round_trip_ms = Math.Round(roundTrip, 3) }
+            });
+        }
+        finally { process.Dispose(); }
+        });
+
+    private static async Task<IResult> Voice(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        await AdminAccess.Guard(async () =>
+        {
+        await using var db = await database.OpenAsync(ct);
+        var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
+        await using var cmd = AccountSql.Command(db, """
+            SELECT CONVERT(bigint, COUNT(*)), CONVERT(bigint, COUNT(DISTINCT channel_id)),
+                CONVERT(bigint, COUNT(DISTINCT CASE WHEN guild_id IS NULL THEN channel_id END)),
+                CONVERT(bigint, COALESCE(SUM(CASE WHEN self_video = 1 THEN 1 ELSE 0 END), 0)),
+                CONVERT(bigint, COALESCE(SUM(CASE WHEN self_stream = 1 THEN 1 ELSE 0 END), 0))
+            FROM dbo.voice_states WHERE channel_id IS NOT NULL;
+            """, null);
+        long users = 0, channels = 0, dmCalls = 0, video = 0, streams = 0;
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            if (await reader.ReadAsync(ct))
+            {
+                users = reader.GetInt64(0); channels = reader.GetInt64(1); dmCalls = reader.GetInt64(2); video = reader.GetInt64(3); streams = reader.GetInt64(4);
+            }
+
+        var defaultRegion = configuration["Spacebar:regions:default"] ?? "spacebar";
+        var available = configuration.GetSection("Spacebar:regions:available").GetChildren()
+            .Select(section => new { id = section["id"] ?? section.Key, name = section["name"] ?? section.Key, endpoint = section["endpoint"], deprecated = bool.TryParse(section["deprecated"], out var deprecated) && deprecated })
+            .ToList();
+        return Results.Json(new
+        {
+            in_process = true,
+            server = new { enabled = true, library = "pion", reason = (string?)null },
+            voice_states = new { users, channels, dm_calls = dmCalls, video, streams },
+            regions = new { @default = defaultRegion, available }
+        });
+        });
+}

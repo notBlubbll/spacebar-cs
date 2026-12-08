@@ -1,0 +1,212 @@
+"""App-channel (GUILD_APP / embedded-applications) contract on a disposable LocalDB host.
+
+Covers discord-oss e9d908f3 guild channel create/patch and
+GET /guilds/:id/embedded-applications:
+
+  - a type-21 channel accepts an installed, published application's id
+  - application_id is stored and returned only for type 21; other types drop it
+  - flag bit 30 (LIVING_ROOM_DISABLED) is rejected off a voice channel and kept on type 2
+  - surface=1 lists installed published activities; every other surface is an empty list
+  - the picker and channel create both require MANAGE_CHANNELS
+
+Spins up its own ZircordCheck<random> instance and never touches a shared database.
+Run from the repo root after building:
+
+  python Test/Spacebar.Server/app_channels_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+"""
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.request import urlopen
+from uuid import uuid4
+
+from accounts_apps_extra_contract import register
+from calls_search_contract import http, sql, sql_scalar
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+EMBEDDED = 1 << 17
+ROOM_DISABLED = 1 << 30
+
+
+def stored_application(datasource, channel_id):
+    assert str(channel_id).isdigit(), channel_id
+    value = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT application_id FROM dbo.channels WHERE id={channel_id}")
+    if value is None:
+        return None
+    line = next((item.strip() for item in value.splitlines() if item.strip() and not item.strip().startswith("(")), "")
+    return None if line == "" or line.upper() == "NULL" else line
+
+
+def contract(origin, datasource):
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, expected, status, result)
+        checks += 1
+        return result
+
+    def expect_code(method, path, token, body, status, code):
+        result = call(method, path, token, body, expected=status)
+        assert result["code"] == code, (method, path, result)
+        return result
+
+    owner, _, _ = register(origin, "AppChOwn")
+    member, _, _ = register(origin, "AppChMem")
+    outsider, _, _ = register(origin, "AppChOut")
+    guild = call("POST", "/guilds", owner, {"name": "AppChannels"}, expected=201)
+    gid = guild["id"]
+    call("PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
+    call("PUT", f"/guilds/{gid}/members/@me", member)
+
+    def publish(label, install):
+        app_id = call("POST", "/applications", owner, {"name": "AppCh" + label})["id"]
+        call("POST", f"/applications/{app_id}/bot", owner, {})
+        assert str(app_id).isdigit(), app_id
+        sql(datasource, f"UPDATE dbo.applications SET flags=flags|{EMBEDDED} WHERE id={app_id};"
+            f"INSERT dbo.embedded_activities(application_id,on_shelf) VALUES({app_id},1);")
+        if install:
+            granted = call("POST", f"/oauth2/authorize?client_id={app_id}&scope=bot", owner,
+                           {"authorize": True, "guild_id": gid})
+            assert granted["location"] == "/oauth2/authorized", granted
+        return app_id
+
+    installed = publish("Yes", True)
+    absent = publish("No", False)
+    unpublished = call("POST", "/applications", owner, {"name": "AppChDraft"})["id"]
+    call("POST", f"/applications/{unpublished}/bot", owner, {})
+    assert str(unpublished).isdigit()
+    sql(datasource, f"UPDATE dbo.applications SET flags=flags|{EMBEDDED} WHERE id={unpublished};"
+        f"INSERT dbo.embedded_activities(application_id,on_shelf) VALUES({unpublished},0);")
+    call("POST", f"/oauth2/authorize?client_id={unpublished}&scope=bot", owner,
+         {"authorize": True, "guild_id": gid})
+
+    text = call("POST", f"/guilds/{gid}/channels", owner, {"name": "text", "type": 0}, expected=201)
+    assert "application_id" not in text, text
+    carried = call("POST", f"/guilds/{gid}/channels", owner,
+                   {"name": "carry", "type": 0, "application_id": installed}, expected=201)
+    assert "application_id" not in carried, carried
+    assert stored_application(datasource, carried["id"]) is None, carried["id"]
+    patched = call("PATCH", f"/channels/{carried['id']}", owner, {"application_id": installed})
+    assert "application_id" not in patched and stored_application(datasource, carried["id"]) is None, patched
+
+    rejected_flags = expect_code("POST", f"/guilds/{gid}/channels", owner, {"name": "badflags", "type": 0, "flags": ROOM_DISABLED}, 400, 50035)
+    assert "flags" in rejected_flags["message"], rejected_flags
+    voice = call("POST", f"/guilds/{gid}/channels", owner,
+                 {"name": "living", "type": 2, "flags": ROOM_DISABLED}, expected=201)
+    assert voice["flags"] & ROOM_DISABLED and "application_id" not in voice, voice
+    expect_code("PATCH", f"/channels/{text['id']}", owner, {"flags": ROOM_DISABLED}, 400, 50035)
+
+    for body in ({"name": "needs-app", "type": 21},
+                 {"name": "stray-app", "type": 21, "application_id": absent},
+                 {"name": "draft-app", "type": 21, "application_id": unpublished}):
+        rejected_app = expect_code("POST", f"/guilds/{gid}/channels", owner, body, 400, 50035)
+        assert "application_id" in rejected_app["message"], rejected_app
+    app_channel = call("POST", f"/guilds/{gid}/channels", owner,
+                       {"name": "activity", "type": 21, "application_id": installed}, expected=201)
+    assert app_channel["type"] == 21 and app_channel["application_id"] == installed, app_channel
+    assert stored_application(datasource, app_channel["id"]) == installed
+    again = call("GET", f"/channels/{app_channel['id']}", owner)
+    assert again["application_id"] == installed, again
+    listed = call("GET", f"/guilds/{gid}/channels", owner)
+    by_id = {row["id"]: row for row in listed}
+    assert by_id[app_channel["id"]]["application_id"] == installed
+    assert "application_id" not in by_id[text["id"]] and "application_id" not in by_id[voice["id"]]
+    assert "application_id" not in by_id[carried["id"]]
+
+    picker = f"/guilds/{gid}/embedded-applications"
+    items = call("GET", picker + "?surface=1", owner)["items"]
+    assert [item["application"]["id"] for item in items] == [installed], items
+    assert items[0]["status"] == {"supported": True} and items[0]["application"]["embedded_surfaces"] == [0, 1], items[0]
+    for surface in ("", "?surface=0", "?surface=01", "?surface=2", "?surface=1.0"):
+        assert call("GET", picker + surface, owner)["items"] == [], surface
+    expect_code("GET", picker + "?surface=1", member, None, 403, 50013)
+    expect_code("GET", picker + "?surface=1", outsider, None, 403, 50001)
+    expect_code("GET", picker + "?surface=1", None, None, 400, 40001)
+    expect_code("POST", f"/guilds/{gid}/channels", member, {"name": "nope", "type": 0}, 403, 50013)
+    # Contract validation answers a missing token before the guild handler's 401.
+    expect_code("POST", f"/guilds/{gid}/channels", None, {"name": "nope", "type": 0}, 400, 40001)
+    # GUILD_APP launches only its own application. A different embedded app is UNKNOWN_APPLICATION,
+    # not CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE. The channel is voiceless, so a client session id is enough.
+    expect_code("POST", f"/activities/{app_channel['id']}/{unpublished}", owner, {"session_id": "activity1"}, 404, 10002)
+    launched = call("POST", f"/activities/{app_channel['id']}/{installed}", owner, {"session_id": "activity1"})
+    assert launched["application_id"] == installed, launched
+    print(f"PASS: {checks} app-channel HTTP checks")
+
+
+@contextmanager
+def disposable_host(dll):
+    """Same ZircordCheck<random> host as calls_search_contract.disposable_host, with a longer ready
+    wait. The shared helper gives up at 60s; EF model warmup from this mapped drive can outlive that
+    and the child has not flushed a single log line yet, so the failure looks empty."""
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix="spacebar-app-channels-") as directory:
+        subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                            f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
+                            f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');"], check=True)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            key_path = Path(directory) / "instance.pem"
+            key_path.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({
+                "ASPNETCORE_URLS": origin,
+                "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
+                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "Spacebar__Auth__PrivateKeyPath": str(key_path),
+                "Spacebar__register__defaultRights": "875069521787905",
+                "Spacebar__Limits__Rate__Enabled": "false",
+            })
+            subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
+            with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
+                    ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
+                try:
+                    deadline = time.monotonic() + 180
+                    while True:
+                        try:
+                            with urlopen(origin + "/readyz", timeout=1) as resp:
+                                if resp.status == 200:
+                                    break
+                        except OSError:
+                            pass
+                        if server.poll() is not None or time.monotonic() > deadline:
+                            log.seek(0)
+                            raise RuntimeError(f"Native host did not become ready (exit={server.poll()}):\n" + log.read()[-4000:])
+                        time.sleep(0.25)
+                    yield origin, datasource
+                except BaseException:
+                    log.seek(0)
+                    print(log.read()[-4000:], file=sys.stderr)
+                    raise
+                finally:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            subprocess.run(["sqllocaldb", "delete", instance], check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
+    with disposable_host(parser.parse_args().dll.absolute()) as host:
+        contract(*host)

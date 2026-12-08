@@ -27,11 +27,11 @@ internal sealed record RemoteAccess(long? Guild, long? Channel, ulong Required, 
     {
         if (Channel is long channel && (Kind is AudienceKind.ChannelViewers))
         {
-            if (Guild is long g && await db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c",channel),("g",g)) == null) return false;
-            if (Guild == null && await db.Scalar("""
-                SELECT 1 FROM dbo.channels c WHERE c.id=@c AND c.guild_id IS NULL AND NOT EXISTS
-                (SELECT 1 FROM dbo.recipients r WHERE r.channel_id=c.id AND r.user_id=@u AND r.closed=0)
-                """, ("c",channel),("u",user)) != null) return false;
+            // Both probes are plain single-table predicates; they share the caller's connection
+            // because ChannelAccess.BitsAsync below reads through the same store.
+            await using var ef = EfGatewayReads.Bound(db.Connection, db.Transaction);
+            if (Guild is long g && !await EfGatewayReads.ChannelBelongsToGuild(ef, db.Token, channel, g)) return false;
+            if (Guild == null && await EfGatewayReads.DmClosedToUser(ef, db.Token, channel, user)) return false;
             ulong needed = GuildPerm.View | Required;
             return (await ChannelAccess.BitsAsync(db,user,channel) & needed) == needed;
         }
@@ -84,6 +84,14 @@ internal sealed record RemoteAccess(long? Guild, long? Channel, ulong Required, 
                 // `if (!guild_id || !canSee(this, guild_id, data?.id)) return;`
                 if (guild == null) return null;
                 return new(guild,ReplicationEnvelope.Snow(e.Data,"id") ?? channel,0,AudienceKind.ResourceViewers);
+            case "GUILD_ROOM_UPDATE": case "GUILD_ROOM_DISCONNECT":
+                // listener.ts e9d908f3:664-667. A room event with no guild or channel is not deliverable,
+                // but it is also not a corrupt resume buffer: Unrestricted keeps the session usable.
+            {
+                var room = ReplicationEnvelope.Snow(e.Data,"channel_id") ?? ReplicationEnvelope.Snow(e.Data,"room_id") ?? channel;
+                if (guild == null || room == null) return RemoteAccess.Unrestricted;
+                return new(guild, room, 0, AudienceKind.ChannelViewers);
+            }
             case "GUILD_CREATE": case "GUILD_UPDATE": case "GUILD_DELETE":
             {
                 var guildId = ReplicationEnvelope.Snow(e.Data,"id");
@@ -147,7 +155,9 @@ internal sealed class ReplicationRouter(SpacebarEvents events, SpacebarDatabase 
         {
             await using var db = await database.OpenAsync(ct);
             var store = new GuildStore(db,null,ct);
-            var owner = await store.Scalar("SELECT user_id FROM dbo.sessions WHERE session_id=@s AND is_admin_session=0", ("s", e.Session));
+            long? owner;
+            await using (var ef = EfGatewayReads.Bound(db))
+                owner = await EfGatewayReads.SessionOwner(ef, ct, e.Session);
             if (owner is long user) await Direct(e,user,message,ct);
             // Upstream SB_SESSION_REMOVE can arrive after DELETE. Match only an already-authenticated socket's exact device ID.
             else if (control) foreach (long candidate in connected) events.Deliver(candidate,e.Session,message);
@@ -180,8 +190,11 @@ internal sealed class ReplicationRouter(SpacebarEvents events, SpacebarDatabase 
         message = message with { Access = access };
         await using var connection = await database.OpenAsync(ct);
         var permissions = new GuildStore(connection,null,ct);
-        if (message.PresenceUser is long from && access.Guild is long guild &&
-            await permissions.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u",("g",guild),("u",from)) == null) return;
+        if (message.PresenceUser is long from && access.Guild is long guild)
+        {
+            await using var ef = EfGatewayReads.Bound(connection);
+            if (!await EfGatewayReads.IsMember(ef, ct, guild, from)) return;
+        }
         foreach (long user in connected)
             if (await access.Allows(permissions,user)) events.Deliver(user,null,message);
     }

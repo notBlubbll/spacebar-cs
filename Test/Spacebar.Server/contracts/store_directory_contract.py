@@ -1,0 +1,362 @@
+"""Store, application directory, GIF autocomplete and profile-badge contract.
+
+Proves the e9d908f3 catalog routes against a disposable sqllocaldb instance named
+ZircordCheck<random> only. The catalog name SpacebarTest is created on that instance
+and dropped with it. It is not the shared Spacebar or SpacebarTest database.
+
+Usage (from repo root, after a build):
+  python Test/Spacebar.Server/store_directory_contract.py
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+
+PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+POWERUPS = "1340102344645283891"
+COLLECTIBLES = "1096190356233670716"
+PACK = "910000000000000001"
+STICKER = "910000000000000002"
+SURFACES = {
+    "widget_top": {"layout": "widget_top_hero", "components": {}},
+    "widget_bottom": {"layout": "widget_bottom_stats", "components": {}},
+    "add_widget_preview": {"layout": "add_widget_preview_hero", "components": {}},
+}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def http(origin, method, path, token=None, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = token
+    request = Request(origin + "/api/v9" + path, data=data, method=method, headers=headers)
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        kind = response.headers.get("Content-Type", "")
+        parsed = json.loads(raw) if raw and "application/json" in kind else None
+        return response.status, dict(response.headers), parsed
+
+
+def sql(datasource, query):
+    # Feed the batch through stdin: Windows command-line quoting mangles JSON double quotes in -Q.
+    result = subprocess.run(
+        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b"],
+        input="SET NOCOUNT ON;\n" + query + "\nGO\n", capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(result.stdout + result.stderr + "\n" + query)
+
+
+def run_contract(origin, datasource):
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, headers, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, status, result)
+        checks += 1
+        return headers, result
+
+    def register(label):
+        name = "Store" + label + uuid4().hex[:8]
+        _, result = call("POST", "/auth/register", body={
+            "username": name, "email": name.lower() + "@example.org", "password": "Test!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True,
+        })
+        return result["token"]
+
+    owner = register("Own")
+    other = register("Oth")
+    _, who = call("GET", "/users/@me", owner)
+    user_id = who["id"]
+
+    denied, body = call("GET", "/shop/search", expected=400)
+    assert body["code"] == 40001, body
+    checks += 1
+    ORBS = "8100000000000000000"
+    BADGE = "1342211853484429445"
+    _, categories = call("GET", "/collectibles-categories/v2", owner)
+    assert categories["collections"] == [] and len(categories["categories"]) == 1, categories
+    orbs = categories["categories"][0]
+    assert orbs["sku_id"] == ORBS and orbs["name"] == "Orbs Exclusives", orbs
+    assert orbs["products"][0]["sku_id"] == BADGE and orbs["products"][0]["type"] == 3000, orbs["products"][0]
+    assert orbs["products"][0]["hide_badge"] is False and orbs["products"][0]["premium_type"] == 2
+    assert orbs["products"][0]["prices"]["0"]["country_prices"]["prices"][0]["currency"] == "discord_orb"
+    checks += 1
+    _, product = call("GET", f"/collectibles-products/{BADGE}", owner)
+    assert product["name"] == "Orbs Apprentice Badge" and product["sku_id"] == BADGE, product
+    checks += 1
+    _, missing = call("GET", "/collectibles-products/123", owner, expected=404)
+    assert missing["code"] == 10027 and missing["message"] == "Unknown SKU", missing
+    checks += 1
+    _, search = call("GET", "/shop/search?limit=0&offset=5&search=" + ("a" * 120), owner)
+    assert search["skus"] == [] and search["pagination"] == {"offset": 5, "limit": 1, "total": 0, "has_more": False}, search
+    checks += 1
+    _, capped = call("GET", "/shop/search?limit=9999&offset=nope&item_types=0,1&item_types=2", owner)
+    assert capped["pagination"] == {"offset": 0, "limit": 200, "total": 0, "has_more": False}, capped
+    checks += 1
+    _, front = call("GET", "/storefront/collections?collection_ids=1,2", owner)
+    assert front == {"collections": []}, front
+    checks += 1
+    _, asked = call("GET", f"/storefront/collections?collection_ids={ORBS}", owner)
+    collection = asked["collections"][0]
+    assert collection["id"] == ORBS and collection["is_orbs_exclusive"] is True and collection["application_id"] == COLLECTIBLES, collection
+    assert collection["created_at"] == "2076-03-12T17:48:10.722Z" and collection["products"][0]["sku_ids"] == [BADGE], collection
+    checks += 1
+    _, foreign = call("GET", "/storefront/collections/applications?application_id=1", owner)
+    assert foreign == {"collections": [], "total": 0}, foreign
+    checks += 1
+    _, home = call("GET", f"/storefront/collections/applications?application_id={COLLECTIBLES}&include_products=false&limit=5", owner)
+    assert home["total"] == 1 and home["collections"][0]["products"] == [] and home["collections"][0]["product_ids"] == [BADGE], home
+    checks += 1
+    _, empty_listings = call("GET", "/store/published-listings/skus", owner)
+    assert empty_listings == []
+    checks += 1
+    _, listings = call("GET", f"/store/published-listings/skus?application_id={POWERUPS}", owner)
+    assert len(listings) == 12, len(listings)
+    level = listings[0]
+    assert level["id"] == "1341586379779604621" and level["summary"] == "Level 1" and level["sku"]["slug"] == "level-1"
+    assert level["sku"]["powerup_metadata"]["guild_features"]["features"] == ["ANIMATED_ICON", "INVITE_SPLASH", "AUDIO_BITRATE_128_KBPS"]
+    assert level["powerup_metadata"]["animated_image_url"] is None and level["sku"]["dependent_sku_id"] is None
+    perk = next(item for item in listings if item["id"] == "1493634428604252161")
+    assert perk["description"].startswith("Give your server") and perk["sku"]["slug"] == "server-theme"
+    assert perk["powerup_metadata"]["static_image_url"] == "/assets/powerups/theme.svg"
+    assert listings[2]["sku"]["dependent_sku_id"] == "1341586379779604622"
+    checks += 1
+
+    _, unknown_pack = call("GET", "/sticker-packs/nope", owner, expected=404)
+    assert unknown_pack["code"] == 0 and unknown_pack["message"] == "Unknown sticker pack", unknown_pack
+    checks += 1
+    sql(datasource, f"""
+        INSERT dbo.sticker_packs(id,name,description,banner_asset_id) VALUES ({PACK}, N'Wave', N'A pack', N'banner');
+        INSERT dbo.stickers(id,name,description,available,tags,pack_id,type,format_type)
+            VALUES ({STICKER}, N'wave', N'hi', 1, N'wave', {PACK}, 1, 1);
+        UPDATE dbo.sticker_packs SET cover_sticker_id=N'{STICKER}', cover_sticker_fk_id={STICKER} WHERE id={PACK};
+    """)
+    _, pack = call("GET", f"/sticker-packs/{PACK}", owner)
+    assert pack["name"] == "Wave" and pack["sku_id"] is None and pack["position"] == 0 and pack["hidden"] is False
+    assert pack["cover_sticker_id"] == STICKER
+    sticker = pack["stickers"][0]
+    assert sticker["id"] == STICKER and sticker["version"] == 0 and sticker["sort_value"] is None and "user" not in sticker
+    checks += 1
+
+    _, app = call("POST", "/applications", owner, {"name": "DirApp" + uuid4().hex[:6]})
+    app_id = app["id"]
+    call("POST", f"/applications/{app_id}/bot", owner)
+    # discoverability 1 (not discoverable) is hidden from the directory; 3 with a bot is listed.
+    sql(datasource, f"UPDATE dbo.applications SET discoverability_state=1, description=N'Long text', summary=N'Short text' WHERE id={app_id};")
+    _, hidden_app = call("GET", f"/application-directory-static/applications/{app_id}", other, expected=404)
+    assert hidden_app["code"] == 10002, hidden_app
+    checks += 1
+    sql(datasource, f"UPDATE dbo.applications SET discoverability_state=3 WHERE id={app_id};")
+    _, listed_app = call("GET", f"/application-directory-static/applications/{app_id}", owner)
+    assert listed_app["id"] == app_id and listed_app["is_discoverable"] is True
+    assert listed_app["directory_entry"]["short_description"] == "Short text"
+    assert listed_app["directory_entry"]["detailed_description"] == "Long text"
+    assert listed_app["directory_entry"]["type"] == 1 and listed_app["categories"] == []
+    assert "bot" in listed_app and listed_app["bot"]["id"] == app_id
+    checks += 1
+    _, command = call("POST", f"/applications/{app_id}/commands", owner, {"name": "ping", "description": "Ping", "type": 1})
+    _, with_command = call("GET", f"/application-directory-static/applications/{app_id}", owner)
+    assert with_command["directory_entry"]["popular_application_command_ids"] == [command["id"]]
+    assert with_command["directory_entry"]["popular_application_commands"][0]["name"] == "ping"
+    checks += 1
+    _, similar = call("GET", f"/application-directory-static/applications/{app_id}/similar", owner)
+    assert similar["applications"] == [] and similar["num_pages"] == 0 and len(similar["load_id"]) == 36
+    checks += 1
+    _, found = call("GET", "/application-directory-static/search?query=" + app["name"].lower() + "&page_size=1", owner)
+    assert found["result_count"] == 1 and found["num_pages"] == 1 and found["type"] == 1
+    assert found["results"][0]["type"] == 1 and found["results"][0]["data"]["id"] == app_id
+    assert found["counts_by_category"] == {}
+    checks += 1
+    too_long, error = call("GET", "/application-directory-static/search?query=" + ("q" * 101), owner, expected=400)
+    assert error["code"] == 50035 and error["errors"]["query"]["_errors"][0]["code"] == "BASE_TYPE_BAD_LENGTH", error
+    checks += 1
+    _, repeated = call("GET", "/application-directory-static/search?query=a&query=b", owner, expected=400)
+    assert repeated["errors"]["query"]["_errors"][0]["message"] == "Must have 1 or fewer values.", repeated
+    checks += 1
+    _, collections = call("GET", "/application-directory-static/collections", owner)
+    assert collections[0]["title"] == "Apps on this instance"
+    assert collections[0]["application_directory_collection_items"][0]["application"]["id"] == app_id
+    checks += 1
+
+    shelf = call("POST", "/applications", owner, {"name": "Shelf" + uuid4().hex[:6]})[1]["id"]
+    sql(datasource, f"INSERT dbo.embedded_activities(application_id,on_shelf,shelf_rank,config) VALUES ({shelf},1,4,N'{{\"supported_platforms\":[\"web\"]}}');")
+    _, activity = call("GET", f"/application-directory-static/applications/{shelf}", owner)
+    assert activity["is_discoverable"] is False
+    assert activity["embedded_activity_config"]["shelf_rank"] == 4
+    assert activity["embedded_activity_config"]["supported_platforms"] == ["web"]
+    checks += 1
+
+    call("PUT", f"/applications/{app_id}/widget-config", owner, {"surfaces": SURFACES, "public": False})
+    _, mine = call("GET", "/widget-configs/developer", owner)
+    assert [item["id"] for item in mine["applications"]] == [app_id]
+    assert mine["configs"][app_id][0]["owned"] is True and mine["configs"][app_id][0]["config_id"]
+    checks += 1
+    _, not_public = call("GET", "/widget-configs/featured", other)
+    assert app_id not in [item["id"] for item in not_public["applications"]]
+    checks += 1
+    call("PUT", f"/applications/{app_id}/widget-config", owner, {"surfaces": SURFACES, "public": True})
+    _, featured = call("GET", "/widget-configs/featured", other)
+    assert app_id in [item["id"] for item in featured["applications"]]
+    assert featured["configs"][app_id][0]["owned"] is False
+    checks += 1
+    _, other_dev = call("GET", "/widget-configs/developer", other)
+    assert app_id not in [item["id"] for item in other_dev["applications"]]
+    checks += 1
+
+    _, providers = call("GET", "/gifs/providers", owner)
+    assert providers["defaultProvider"] == "klipy" and providers["providers"] == {}
+    checks += 1
+    _, suggest = call("GET", "/gifs/suggest?q=cat", owner)
+    assert suggest == []
+    checks += 1
+    _, trending = call("GET", "/gifs/trending-search", owner)
+    assert trending == []
+    checks += 1
+    _, gif_error = call("GET", "/gifs/suggest?q=" + ("x" * 201), owner, expected=400)
+    assert gif_error["errors"]["q"]["_errors"][0]["code"] == "BASE_TYPE_BAD_LENGTH", gif_error
+    checks += 1
+    _, gif_auth = call("GET", "/gifs/providers", expected=400)
+    assert gif_auth["code"] == 40001
+    checks += 1
+
+    _, games = call("GET", "/content-inventory/users/@me/similar-games/900000000000000001", owner)
+    assert games == {"similar_games": []}
+    checks += 1
+    _, games_auth = call("GET", "/content-inventory/users/@me/similar-games/1", expected=400)
+    assert games_auth["code"] == 40001
+    checks += 1
+
+    _, fresh = call("GET", "/users/@me/badges/18", owner)
+    assert fresh["badge_id"] == 18 and fresh["owned"] is False and fresh["current_tier"] is None
+    assert fresh["next_tier"] == "one_year" and fresh["info_label"] == "Less than a month"
+    assert fresh["is_earnable"] is True and fresh["hidden"] is False and len(fresh["tiers"]) == 10
+    assert isinstance(fresh["progress"], list) and fresh["progress"][0]["unit"] == "days"
+    checks += 1
+    _, hidden_age = call("GET", f"/users/{user_id}/badges/18", other, expected=404)
+    assert hidden_age["code"] == 0 and hidden_age["message"] == "Unknown badge", hidden_age
+    checks += 1
+    sql(datasource, f"UPDATE dbo.users SET created_at=DATEADD(year,-2,SYSUTCDATETIME()) WHERE id={user_id};")
+    _, aged = call("GET", f"/users/{user_id}/badges/account_age", other)
+    assert aged["badge_id"] == 18 and aged["owned"] is True and aged["current_tier"] == "two_years"
+    assert aged["next_tier"] == "three_years" and aged["progress"] is None and aged["hidden"] is False
+    checks += 1
+    call("PATCH", "/users/@me/badges/settings", owner, {"hidden_badges": ["18"]})
+    _, still = call("GET", "/users/@me/badges/18", owner)
+    assert still["hidden"] is True and still["owned"] is True
+    checks += 1
+    _, concealed = call("GET", f"/users/{user_id}/badges/18", other, expected=404)
+    assert concealed["message"] == "Unknown badge"
+    checks += 1
+    sql(datasource, f"""
+        INSERT dbo.badges(id,description,icon) VALUES (N'custom-one', N'Custom One', N'iconhash');
+        UPDATE dbo.users SET badge_ids=N'[\"custom-one\"]' WHERE id={user_id};
+    """)
+    _, custom = call("GET", f"/users/{user_id}/badges/custom-one", other)
+    assert custom["badge_id"] == "custom-one" and custom["owned"] is True and custom["is_earnable"] is False
+    assert custom["name"] == "Custom One" and custom["simple_icon_raster_url"].endswith("/badge-icons/iconhash.png")
+    checks += 1
+    _, missing_badge = call("GET", f"/users/{user_id}/badges/missing", owner, expected=404)
+    assert missing_badge["code"] == 0
+    checks += 1
+    _, missing_user = call("GET", "/users/1/badges/18", owner, expected=404)
+    assert missing_user["code"] == 10013 and missing_user["message"] == "Unknown user", missing_user
+    checks += 1
+
+    _, page = call("GET", "/oembed?url=https://example.com/invite/abc", expected=404)
+    assert page["message"] == "Unknown URL" and "code" not in page
+    checks += 1
+    _, guild = call("POST", "/guilds", owner, {"name": "Shop"}, expected=201)
+    channel = next(item["id"] for item in call("GET", f"/guilds/{guild['id']}/channels", owner)[1] if item["type"] == 0)
+    invite = call("POST", f"/channels/{channel}/invites", owner, {}, expected=201)[1]
+    headers, embed = call("GET", "/oembed?url=" + origin + "/invite/" + invite["code"])
+    assert headers.get("Cache-Control") == "public, max-age=300"
+    assert embed["version"] == "1.0" and embed["type"] == "link" and embed["title"].startswith("Join the Shop")
+    assert embed["provider_url"] == origin + "/" and embed["thumbnail_width"] == embed["thumbnail_height"]
+    checks += 1
+
+    print(f"PASS: {checks} store, directory, gif and badge checks")
+
+
+def main(dll):
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix="spacebar-store-") as directory:
+        run("sqllocaldb", "create", instance, "-s")
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
+                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({
+                "Spacebar__PublicOrigin": origin,
+                "Spacebar__General__ServerName": "localhost",
+                "Spacebar__InstanceName": "Contract",
+                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "Spacebar__guild__autoJoin__enabled": "false",
+                "Spacebar__externalRequests__discordGames": "false",
+                "Spacebar__externalRequests__discordStickerPacks": "false",
+            })
+            run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
+            with tempfile.TemporaryFile() as log:
+                process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 180
+                    ready = False
+                    while process.poll() is None and time.monotonic() < deadline:
+                        try:
+                            with urlopen(origin + "/readyz", timeout=2) as response:
+                                if response.status == 200:
+                                    ready = True
+                                    break
+                        except (URLError, TimeoutError, OSError):
+                            pass
+                        time.sleep(0.15)
+                    if not ready:
+                        log.seek(0)
+                        raise RuntimeError("Native host did not become ready:\n" + log.read().decode(errors="replace"))
+                    try:
+                        run_contract(origin, datasource)
+                    except AssertionError:
+                        log.seek(0)
+                        print(log.read().decode(errors="replace")[-4000:])
+                        raise
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            run("sqllocaldb", "delete", instance)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
+    main(parser.parse_args().dll.absolute())

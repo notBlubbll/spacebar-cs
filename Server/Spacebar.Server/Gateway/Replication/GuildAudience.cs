@@ -73,6 +73,13 @@ internal sealed record AudienceRule(AudienceKind Kind, long? Guild, long? Channe
             case "VOICE_CHANNEL_STATUS_UPDATE": case "VOICE_CHANNEL_START_TIME_UPDATE":
                 // `if (!guild_id || !canSee(this, guild_id, data?.id)) return;`
                 return new(AudienceKind.ResourceViewers, guild, ReplicationEnvelope.Snow(data, "id") ?? channel, 0);
+            case "GUILD_ROOM_UPDATE": case "GUILD_ROOM_DISCONNECT":
+            {
+                // e9d908f3 listener.ts:664-667: if (!guild_id || !opts.channel_id || !canSee(this, guild_id, opts.channel_id)) return;
+                var room = ReplicationEnvelope.Snow(data, "channel_id") ?? ReplicationEnvelope.Snow(data, "room_id") ?? channel;
+                if (guild == null || room == null) return Unaddressed;
+                return new(AudienceKind.ChannelViewers, guild, room, 0);
+            }
             case "GUILD_SCHEDULED_EVENT_CREATE": case "GUILD_SCHEDULED_EVENT_UPDATE": case "GUILD_SCHEDULED_EVENT_DELETE":
             case "STAGE_INSTANCE_CREATE": case "STAGE_INSTANCE_UPDATE": case "STAGE_INSTANCE_DELETE":
             case "VOICE_STATE_UPDATE": case "MESSAGE_CREATE": case "MESSAGE_DELETE": case "MESSAGE_DELETE_BULK":
@@ -128,9 +135,11 @@ internal sealed record AudienceRule(AudienceKind Kind, long? Guild, long? Channe
                 // canSee(socket, guild_id, channel_id) (listener.ts:169-175): the channel itself, or a
                 // public thread through its parent.
                 if ((await ChannelAccess.BitsAsync(db, user, target) & GuildPerm.View) != 0) return true;
-                var row = (await db.Rows("SELECT type,parent_id FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", target), ("g", guild))).FirstOrDefault();
-                if (row == null || row["parent_id"] == null || row.Int("type") is not (10 or 11)) return false;
-                return (await ChannelAccess.BitsAsync(db, user, row.Id("parent_id")) & GuildPerm.View) != 0;
+                (int Type, long? ParentId)? row;
+                await using (var ef = EfGatewayReads.Bound(db.Connection, db.Transaction))
+                    row = await EfGatewayReads.ChannelParent(ef, db.Token, target, guild);
+                if (row == null || row.Value.ParentId == null || row.Value.Type is not (10 or 11)) return false;
+                return (await ChannelAccess.BitsAsync(db, user, row.Value.ParentId.Value) & GuildPerm.View) != 0;
             default:
                 return false;
         }

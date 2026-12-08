@@ -52,8 +52,10 @@ internal sealed partial class GatewayState
         }
 
         // The forum channel must belong to the named guild; only then is VIEW_CHANNEL + READ_MESSAGE_HISTORY checked.
-        var forum = (await store.Rows("SELECT type FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", channel), ("g", guild))).SingleOrDefault();
-        ulong bits = forum != null && forum.Int("type") is ForumChannelType or MediaChannelType ? await ChannelAccess.BitsAsync(store, User, channel) : 0;
+        int? forumType;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            forumType = await EfGatewayReads.ForumChannelType(ef, ct, channel, guild);
+        ulong bits = forumType is ForumChannelType or MediaChannelType ? await ChannelAccess.BitsAsync(store, User, channel) : 0;
         const ulong needed = GuildPerm.View | GuildPerm.History;
         if ((bits & needed) != needed) { await Reply([], denied: true); return; }
 
@@ -69,7 +71,9 @@ internal sealed partial class GatewayState
             if (!byId.TryGetValue(threadId, out var thread)) { unreads.Add(new { thread_id = AccountSql.Id(threadId), missing = true }); continue; }
             long after = ack ?? threadId; // No explicit ack: a forum thread's starter message id equals its own id.
             if (thread["last_message_id"] == null || thread.Id("last_message_id") <= after) { unreads.Add(new { thread_id = AccountSql.Id(threadId), count = 0 }); continue; }
-            long count = Convert.ToInt64(await store.Scalar("SELECT COUNT(*) FROM dbo.messages WHERE channel_id=@c AND id>@a", ("c", threadId), ("a", after)));
+            long count;
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+                count = await EfGatewayReads.MessagesAfter(ef, ct, threadId, after);
             unreads.Add(new { thread_id = AccountSql.Id(threadId), count });
         }
         await Reply(unreads);

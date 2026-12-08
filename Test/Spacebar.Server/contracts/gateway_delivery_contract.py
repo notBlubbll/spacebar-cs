@@ -1,0 +1,375 @@
+"""Gateway delivery contract: guild-scoped events, per-receiver audience rules, session-control
+closes and the opcode-8 member-request rate limit, against a disposable SQL Server LocalDB
+instance plus real WebSocket clients and the real unix event transport.
+
+    python Test/Spacebar.Server/gateway_delivery_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
+
+Uses its own disposable "ZircordCheck<random>" LocalDB instance (same shape as
+Test/Spacebar.Server/smoke.py); never touches the user's real database. Requires Windows
+sqlcmd/sqllocaldb, a SQL Server 2022+ MSSQLLocalDB instance, pwsh (the unix-frame publisher on
+Windows Python) and Python's `websockets` and `cryptography` packages.
+"""
+import argparse
+import base64
+import contextlib
+import json
+import os
+import socket as socket_module
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+# Register-time rights that make every registered account a guild moderator (all bits), the same
+# literal value Gateway/tests/gateway_smoke.py uses.
+MODERATOR_RIGHTS = "875069521787905"
+# A fixed non-moderator @everyone grant (VIEW_CHANNEL | EMBED_LINKS) so the gated-event assertions
+# do not depend on the guild-creation default.
+EVERYONE_BITS = "1049600"
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def http(origin, method, path, token=None, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = token
+    request = Request(origin + "/api/v9" + path, data=data, method=method, headers=headers)
+    try:
+        response = urlopen(request, timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        return response.status, (json.loads(raw) if raw else None)
+
+
+def call(origin, method, path, token=None, body=None, expected=200):
+    status, result = http(origin, method, path, token, body)
+    assert status == expected, (method, path, status, result)
+    return result
+
+
+def device_of(token):
+    payload = token.split(".")[1]
+    padded = payload + "=" * (-len(payload) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded))["did"]
+
+
+def free_port():
+    with socket_module.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextlib.contextmanager
+def disposable_database():
+    """A fresh ZircordCheck<random> LocalDB instance with an empty SpacebarTest database (no host)."""
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix="spacebar-delivery-") as directory:
+        run("sqllocaldb", "create", instance, "-s")
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
+                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+            yield instance, datasource, Path(directory)
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            run("sqllocaldb", "delete", instance)
+
+
+def host_env(datasource, directory, socket_dir, origin, node, key_path):
+    env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+    env.update({
+        "ASPNETCORE_URLS": origin,
+        "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
+        "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+        "Spacebar__Auth__PrivateKeyPath": str(key_path),
+        # All rights: every registered account is a guild moderator unless narrowed in SQL.
+        "Spacebar__register__defaultRights": MODERATOR_RIGHTS,
+        "EVENT_TRANSMISSION": "unix",
+        "EVENT_SOCKET_PATH": str(socket_dir),
+        "Spacebar__SnowflakeNode": node,
+        "Spacebar__Limits__Rate__Enabled": "false",
+    })
+    return env
+
+
+@contextlib.contextmanager
+def serve(dll, env, directory, origin):
+    with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
+        try:
+            deadline = time.monotonic() + 90
+            while True:
+                try:
+                    with urlopen(origin + "/readyz", timeout=1) as resp:
+                        if resp.status == 200:
+                            break
+                except OSError:
+                    pass
+                if server.poll() is not None or time.monotonic() > deadline:
+                    log.seek(0)
+                    raise RuntimeError("Native host did not become ready:\n" + log.read())
+                time.sleep(0.15)
+            yield
+        except BaseException:
+            log.seek(0)
+            print(log.read()[-5000:], file=sys.stderr)
+            raise
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def sqlcmd(instance, statement):
+    run("sqlcmd", "-S", instance, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "90", "-Q", statement)
+
+
+def unix_publish(folder, frames):
+    """Send length-prefixed JSON frames to every unix socket in the transport directory."""
+    wire = bytearray()
+    for obj in frames:
+        raw = json.dumps(obj).encode()
+        wire.extend(struct.pack(">I", len(raw)) + raw)
+    script = '''$ErrorActionPreference='Stop'; $bytes=[Convert]::FromBase64String($env:TEST_EVENT_FRAME)
+foreach ($file in [IO.Directory]::EnumerateFileSystemEntries($env:TEST_EVENT_DIR,'*.sock')) {
+  $s=[Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::Unix,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Unspecified)
+  try { $s.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new($file)); $stream=[Net.Sockets.NetworkStream]::new($s); $stream.Write($bytes); $stream.Dispose() } finally { $s.Dispose() }
+}'''
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], check=True,
+                   env=dict(os.environ, TEST_EVENT_FRAME=base64.b64encode(wire).decode("ascii"), TEST_EVENT_DIR=str(folder)))
+
+
+def envelope(name, data, scope, target, guild_id=None, transaction_id=None):
+    """One native envelope exactly as ReplicationEnvelope.Read expects it."""
+    evt = {"event": name, "data": data}
+    if guild_id is not None:
+        evt["guild_id"] = guild_id
+    if transaction_id is not None:
+        evt["transaction_id"] = transaction_id
+    return {"id": target, "@event": evt,
+            "spacebar_native": {"v": 1, "source": uuid4().hex, "scope": scope, "recipient": target}}
+
+
+def guild_frame(name, data, guild_id, transaction_id=None):
+    return envelope(name, data, "guild", guild_id, guild_id=guild_id, transaction_id=transaction_id)
+
+
+def barrier(target_user, tag):
+    return envelope("USER_NOTE_UPDATE", {"test_tag": tag}, "recipient", target_user)
+
+
+class Socket:
+    def __init__(self, ws):
+        self.ws = ws
+
+    def send(self, op, data):
+        self.ws.send(json.dumps({"op": op, "d": data}))
+
+    def recv(self, timeout=25):
+        return json.loads(self.ws.recv(timeout=timeout))
+
+    def identify(self, token):
+        assert self.recv()["op"] == 10
+        self.send(2, {"token": token, "capabilities": 0, "presence": {"status": "online", "activities": []}})
+        ready = self.recv()
+        assert (ready["t"], ready["s"]) == ("READY", 0), ready
+        self.recv()  # READY_SUPPLEMENTAL
+        return ready["d"]["session_id"]
+
+    def collect_until(self, tag, seconds=25):
+        """Every frame up to and including the socket's own barrier frame."""
+        seen = []
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                item = self.recv(timeout=max(0.5, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+            seen.append(item)
+            if isinstance(item.get("d"), dict) and item["d"].get("test_tag") == tag:
+                return seen
+        raise AssertionError(f"barrier {tag!r} not received; saw {seen}")
+
+    def expect_close(self, code, seconds=20):
+        """Read frames until the session-control frame (op 9), then require the close code."""
+        deadline = time.monotonic() + seconds
+        control = False
+        while time.monotonic() < deadline:
+            try:
+                frame = self.recv(timeout=max(0.5, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+            except ConnectionClosed:
+                raise AssertionError("socket closed before any session-control frame") from None
+            if frame.get("op") == 9:
+                control = True
+                break
+        assert control, "no session-control (op 9) frame arrived"
+        try:
+            self.recv(timeout=10)
+            raise AssertionError("expected a close after the session-control frame")
+        except ConnectionClosed as closed:
+            assert closed.rcvd is not None and closed.rcvd.code == code, closed.rcvd
+
+
+def register(origin, label):
+    name = "Delivery" + label + uuid4().hex[:8]
+    token = call(origin, "POST", "/auth/register", body={"username": name, "email": name.lower() + "@example.org",
+                 "password": "Check!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True})["token"]
+    return token, call(origin, "GET", "/auth/whoami", token)["id"]
+
+
+def run_contract(dll):
+    checks = 0
+
+    with disposable_database() as (instance, datasource, directory):
+        socket_dir = directory / "ipc"
+        socket_dir.mkdir()
+        key_path = directory / "instance.pem"
+        key_path.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        origin_a = f"http://127.0.0.1:{free_port()}"
+        env_a = host_env(datasource, directory, socket_dir, origin_a, "1", key_path)
+        run("dotnet", str(dll), "--migrate", env=env_a, cwd=directory)
+        with serve(dll, env_a, directory, origin_a):
+            wsurl = origin_a.replace("http:", "ws:") + "/gateway?v=9&encoding=json"
+
+            # ---- population: one moderator owner, one plain member, one non-member. ----
+            owner, owner_id = register(origin_a, "Owner")
+            member, member_id = register(origin_a, "Member")
+            outsider, outsider_id = register(origin_a, "Outsider")
+            gid = call(origin_a, "POST", "/guilds", owner, {"name": "delivery-" + uuid4().hex[:6]}, expected=201)["id"]
+            # JoinGuild only admits non-owners to a DISCOVERABLE guild (Guilds/GuildMembers.cs:124).
+            call(origin_a, "PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
+            call(origin_a, "PUT", f"/guilds/{gid}/members/@me", member, expected=204)
+            # Narrow the @everyone role to a fixed non-moderator grant (replication_smoke's literal).
+            sqlcmd(instance, f"UPDATE dbo.roles SET permissions='{EVERYONE_BITS}' WHERE id={int(gid)};")
+            checks += 1
+            print("PASS: registered users, one guild, member self-joined, @everyone narrowed to non-moderator bits")
+
+            with connect(wsurl, compression=None) as a, connect(wsurl, compression=None) as m, connect(wsurl, compression=None) as o:
+                sa, ma, oa = Socket(a), Socket(m), Socket(o)
+                sa.identify(owner)
+                ma.identify(member)
+                oa.identify(outsider)
+
+                # ---- (1) a raw guild-scoped envelope over the unix transport: the member receives
+                # it exactly once (same transaction id twice -> deduped), the non-member never. ----
+                tagged = {"guild_id": gid, "user": {"id": member_id}, "test_tag": "guild-scope"}
+                unix_publish(socket_dir, [
+                    guild_frame("GUILD_MEMBER_UPDATE", tagged, gid, transaction_id="tx-guild-once"),
+                    guild_frame("GUILD_MEMBER_UPDATE", tagged, gid, transaction_id="tx-guild-once"),
+                    barrier(member_id, "barrier-member"), barrier(owner_id, "barrier-owner"), barrier(outsider_id, "barrier-outsider"),
+                ])
+                member_frames = ma.collect_until("barrier-member")
+                owner_frames = sa.collect_until("barrier-owner")
+                outsider_frames = oa.collect_until("barrier-outsider")
+                member_updates = [f for f in member_frames if f.get("t") == "GUILD_MEMBER_UPDATE"]
+                owner_updates = [f for f in owner_frames if f.get("t") == "GUILD_MEMBER_UPDATE"]
+                assert len(member_updates) == 1, ("duplicate transaction delivered twice or event lost", member_frames)
+                assert len(owner_updates) == 1, owner_frames
+                assert all(f.get("t") != "GUILD_MEMBER_UPDATE" for f in outsider_frames), ("non-member received a guild event", outsider_frames)
+                checks += 1
+                print("PASS: guild-scoped envelope reached both members exactly once (deduped) and never the non-member")
+
+                # ---- (2) a right-gated guild event: skipped for the member, delivered to the
+                # moderator owner, and the session stays alive. ----
+                unix_publish(socket_dir, [
+                    guild_frame("GUILD_INTEGRATIONS_UPDATE", {"guild_id": gid, "test_tag": "mod-only"}, gid),
+                    barrier(member_id, "barrier-gated"), barrier(owner_id, "barrier-gated"),
+                ])
+                member_gated = ma.collect_until("barrier-gated")
+                owner_gated = sa.collect_until("barrier-gated")
+                assert [f for f in member_gated if f.get("t") == "GUILD_INTEGRATIONS_UPDATE"] == [], ("right-gated event leaked to a plain member", member_gated)
+                assert any(f.get("t") == "GUILD_INTEGRATIONS_UPDATE" for f in owner_gated), owner_gated
+                ma.send(1, None)
+                assert ma.recv() == {"op": 11, "d": {}}
+                checks += 1
+                print("PASS: MANAGE_GUILD-gated event withheld from the plain member, sent to the owner; session still alive")
+
+            # ---- (3) RATE_LIMITED: two full-list op-8 requests on one socket inside 30s. ----
+            with connect(wsurl, compression=None) as mod, connect(wsurl, compression=None) as plain:
+                sm, sp = Socket(mod), Socket(plain)
+                sm.identify(owner)
+                sp.identify(member)
+                sm.send(8, {"guild_id": gid, "query": ""})
+                first = sm.recv()
+                assert first["t"] == "GUILD_MEMBERS_CHUNK", first
+                assert first["d"]["chunk_count"] == 1 and {m["user"]["id"] for m in first["d"]["members"]} == {owner_id, member_id}, first["d"]
+                sm.send(8, {"guild_id": gid, "query": ""})
+                limited = sm.recv()
+                assert limited["t"] == "RATE_LIMITED", limited
+                assert limited["d"]["opcode"] == 8 and 0 < limited["d"]["retry_after"] <= 30, limited["d"]
+                assert limited["d"]["meta"]["guild_id"] == gid and "nonce" not in limited["d"]["meta"], limited["d"]["meta"]
+                sm.send(8, {"guild_id": gid, "query": "", "nonce": "nonce-1"})
+                limited_nonce = sm.recv()
+                assert limited_nonce["t"] == "RATE_LIMITED" and limited_nonce["d"]["meta"].get("nonce") == "nonce-1", limited_nonce
+                # A non-moderator full-list request with no limit gets NO chunk and no error frame,
+                # and the session survives it.
+                sp.send(8, {"guild_id": gid, "query": ""})
+                sp.send(1, None)
+                assert sp.recv(timeout=10) == {"op": 11, "d": {}}
+                try:
+                    stray = sp.recv(timeout=2)
+                    assert stray.get("t") not in ("GUILD_MEMBERS_CHUNK", "RATE_LIMITED"), stray
+                except TimeoutError:
+                    pass
+                sp.send(1, None)
+                assert sp.recv(timeout=10) == {"op": 11, "d": {}}
+                checks += 1
+                print("PASS: moderator full-list op 8 twice inside 30s -> chunk then RATE_LIMITED (retry_after/meta/nonce); the non-moderator full-list op 8 returned nothing and kept its session")
+
+            # ---- (4) SB_SESSION_REMOVE from an HTTP session deletion closes the socket on THIS
+            # process (the local enqueue path). ----
+            victim, victim_id = register(origin_a, "Victim")
+            with connect(wsurl, compression=None) as v:
+                sv = Socket(v)
+                sv.identify(victim)
+                call(origin_a, "POST", "/auth/sessions/logout", victim, {"session_ids": [device_of(victim)]}, expected=204)
+                sv.expect_close(4006)
+            checks += 1
+            print("PASS: HTTP session deletion sent SB_SESSION_REMOVE locally and closed the socket with 4006")
+
+        # ---- (5) SB_SESSION_REMOVE via HTTP on process 1 closes the socket of process 2 on the
+        # same database, over the shared unix transport. ----
+        origin_b = f"http://127.0.0.1:{free_port()}"
+        env_b = host_env(datasource, directory, socket_dir, origin_b, "2", key_path)
+        with serve(dll, env_a, directory, origin_a), serve(dll, env_b, directory, origin_b):
+            remote, remote_id = register(origin_a, "Remote")
+            with connect(origin_b.replace("http:", "ws:") + "/gateway?v=9&encoding=json", compression=None) as r:
+                sr = Socket(r)
+                sr.identify(remote)
+                call(origin_a, "POST", "/auth/sessions/logout", remote, {"session_ids": [device_of(remote)]}, expected=204)
+                sr.expect_close(4006)
+            checks += 1
+            print("PASS: SB_SESSION_REMOVE deleted on process 1 closed the identified socket on process 2 (shared EVENT_SOCKET_PATH)")
+
+    print(f"PASS: gateway_delivery_contract completed {checks} checks")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll")
+    args = parser.parse_args()
+    run_contract(args.dll.resolve(strict=True))

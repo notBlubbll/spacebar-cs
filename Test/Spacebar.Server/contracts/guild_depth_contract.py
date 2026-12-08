@@ -1,0 +1,444 @@
+"""Guild depth contract: widget PNG/JSON/shield, integrations, 13 analytics reports and the remaining
+discord-oss guild routes, run end-to-end against a new, disposable SQL Server LocalDB instance and a
+freshly-started native host (same lifecycle as smoke.py / join_requests_contract.py).
+
+Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
+ZircordCheck<random> is created, migrated and torn down by this script alone. No sa password or
+connection string is ever written to a source file; the one used here lives only in this process's env.
+
+Usage (from repo root, after a normal build):
+  python Test/Spacebar.Server/guild_depth_contract.py
+"""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+import zlib
+
+
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+# A well-known minimal valid 1x1 transparent PNG (same fixture as accounts_apps_extra_contract.py).
+PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def http(origin, method, path, token=None, body=None, raw=False):
+    data = None if body is None else json.dumps(body).encode()
+    request = Request(origin + "/api/v9" + path, data=data, method=method,
+                       headers={"Content-Type": "application/json", **({"Authorization": token} if token else {})})
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        payload = response.read()
+        if raw:
+            return response.status, payload, response.headers
+        return response.status, (json.loads(payload) if payload and "application/json" in response.headers.get("Content-Type", "") else None)
+
+
+@contextmanager
+def server(dll, env, directory, origin):
+    with tempfile.TemporaryFile() as log:
+        process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory,
+                                     stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 120
+            ready = False
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urlopen(origin + "/readyz", timeout=2) as response:
+                        if response.status == 200:
+                            ready = True
+                            break
+                except (URLError, TimeoutError, OSError):
+                    pass
+                time.sleep(0.15)
+            if not ready:
+                log.seek(0)
+                raise RuntimeError("Native host did not become ready:\n" + log.read().decode(errors="replace"))
+            try:
+                yield
+            except Exception:
+                # Dump the host log for the failing run: assertion messages carry no server-side detail.
+                log.seek(0)
+                tail = "\n".join(log.read().decode(errors="replace").splitlines()[-80:])
+                print("---- native host log tail ----\n" + tail + "\n---- end host log ----")
+                raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def sql(datasource, query):
+    # Feed the batch through stdin: Windows command-line quoting mangles JSON double quotes in -Q.
+    result = subprocess.run(
+        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b"],
+        input="SET NOCOUNT ON;\n" + query + "\nGO\n", capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stdout + result.stderr + "\n" + query)
+
+
+def valid_png(payload):
+    """True for a decodable PNG: signature, IHDR first, every chunk CRC-correct, IDAT inflates to the raster."""
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset, chunks, header = 8, [], None
+    idat = b""
+    while offset + 12 <= len(payload):
+        length = struct.unpack(">I", payload[offset:offset + 4])[0]
+        kind = payload[offset + 4:offset + 8]
+        data = payload[offset + 8:offset + 8 + length]
+        crc = struct.unpack(">I", payload[offset + 8 + length:offset + 12 + length])[0]
+        if zlib.crc32(kind + data) & 0xFFFFFFFF != crc:
+            return False
+        if header is None and kind != b"IHDR":
+            return False
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", data)
+        elif kind == b"IDAT":
+            idat += data
+        chunks.append(kind)
+        offset += 12 + length
+        if kind == b"IEND":
+            break
+    if not header or b"IDAT" not in chunks or chunks[-1] != b"IEND":
+        return False
+    width, height, depth, color, _, _, _ = header
+    try:
+        raster = zlib.decompress(idat)
+    except zlib.error:
+        return False
+    stride = width * 4 + 1  # RGBA8 with a per-row filter byte
+    return depth == 8 and color == 6 and len(raster) == stride * height
+
+
+def run_contract(origin, datasource):
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, status, result if isinstance(result, dict) else result)
+        checks += 1
+        return result
+
+    def register(label):
+        name = "Gd" + label + uuid4().hex[:8]
+        result = call("POST", "/auth/register", body={"username": name, "email": name.lower() + "@example.org",
+                      "password": "Test!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True})
+        token = result["token"]
+        return token, call("GET", "/auth/whoami", token)["id"]
+
+    owner, owner_id = register("Owner")
+    member, member_id = register("Member")
+    outsider, outsider_id = register("Outsider")
+
+    guild = call("POST", "/guilds", owner, {"name": "DepthGuild-" + uuid4().hex[:6]}, expected=201)
+    gid = guild["id"]
+    channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "general", "type": 0}, expected=201)
+    cid = channel["id"]
+    try:
+        # ---- part 5: guild PATCH ownership transfer + home_header -----------------------------------
+        patched = call("PATCH", f"/guilds/{gid}", owner, {"home_header": "data:image/png;base64," + PNG_1X1_B64})
+        assert patched["home_header"] and len(patched["home_header"]) == 32, patched["home_header"]
+        call("PATCH", f"/guilds/{gid}", owner, {"home_header": None})
+        # Transfer is owner-only and the target must be a non-bot member. Upstream's PUT with a
+        # concrete member_id is the bot access-token path (MISSING_REQUIRED_OAUTH2_SCOPE for a
+        # user token), so the owner seats the target through a guild invite instead.
+        invite = call("POST", f"/channels/{cid}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
+        call("POST", "/invites/" + invite["code"], member, expected=200)
+        call("PATCH", f"/guilds/{gid}", member, {"owner_id": owner_id}, expected=403)
+        call("PATCH", f"/guilds/{gid}", owner, {"owner_id": outsider_id}, expected=404)
+        transferred = call("PATCH", f"/guilds/{gid}", owner, {"owner_id": member_id})
+        assert transferred["owner_id"] == member_id, transferred["owner_id"]
+        # The previous owner still holds MANAGE_GUILD via the @everyone role; hand ownership back.
+        call("PATCH", f"/guilds/{gid}", member, {"owner_id": owner_id})
+        assert call("GET", f"/guilds/{gid}", owner)["owner_id"] == owner_id
+        checks += 1
+
+        # ---- part 5: member PATCH mute/deaf/channel move ---------------------------------------------
+        call("PATCH", f"/guilds/{gid}/members/{member_id}", owner, {"mute": True}, expected=400)  # not connected to voice
+        sql(datasource, "INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress) "
+                        f"VALUES (9001,{member_id},{cid},{gid},N's1',0,0,0,0,0,0,0);")
+        voice = call("POST", f"/guilds/{gid}/channels", owner, {"name": "talk", "type": 2}, expected=201)
+        muted = call("PATCH", f"/guilds/{gid}/members/{member_id}", owner, {"mute": True, "deaf": True})
+        assert muted["mute"] is True and muted["deaf"] is True, (muted["mute"], muted["deaf"])
+        moved = call("PATCH", f"/guilds/{gid}/members/{member_id}", owner, {"channel_id": voice["id"]})
+        assert moved["mute"] is True
+        sql(datasource, f"DELETE dbo.voice_states WHERE id=9001;")
+
+        # ---- part 5: role PATCH icon replace ---------------------------------------------------------
+        # Upstream roles POST answers res.json(role) (200), unlike guild/channel/emoji creation (201).
+        role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Iconic"}, expected=200)
+        icon = call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": "data:image/png;base64," + PNG_1X1_B64})
+        assert icon["icon"] and len(icon["icon"]) == 32, icon["icon"]
+        assert call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": None})["icon"] is None
+        call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": "not-a-data-uri"}, expected=400)
+
+        # ---- part 5: channel PATCH default_reaction_emoji + forum tag reconciliation --------------
+        forum = call("POST", f"/guilds/{gid}/channels", owner, {"name": "forum", "type": 15}, expected=201)
+        with_reaction = call("PATCH", f"/channels/{forum['id']}", owner, {"default_reaction_emoji": {"emoji_name": "🔥"}})
+        assert with_reaction["default_reaction_emoji"] == {"emoji_id": None, "emoji_name": "🔥"}, with_reaction["default_reaction_emoji"]
+        with_tags = call("PATCH", f"/channels/{forum['id']}", owner, {"available_tags": [{"name": "news"}, {"name": "help", "moderated": True}]})
+        assert [t["name"] for t in with_tags["available_tags"]] == ["news", "help"], with_tags["available_tags"]
+        tag_id = with_tags["available_tags"][0]["id"]
+        kept = call("PATCH", f"/channels/{forum['id']}", owner, {"available_tags": [{"id": tag_id, "name": "announce"}, {"name": "misc"}]})
+        names = {t["name"]: t["id"] for t in kept["available_tags"]}
+        assert names["announce"] == tag_id and set(names) == {"announce", "misc"}, kept["available_tags"]
+        call("PATCH", f"/channels/{forum['id']}", owner, {"available_tags": [{"name": f"t{i}"} for i in range(21)]}, expected=400)
+        call("PATCH", f"/channels/{cid}", owner, {"available_tags": [{"name": "x"}]}, expected=400)
+
+        # ---- part 5: theme upstream fields ----------------------------------------------------------
+        theme = call("PATCH", f"/guilds/{gid}/theme", owner, {"preset_id": 7, "enabled": True,
+                      "custom_user_theme_settings": {"colors": ["#aabbcc"], "gradient_color_stops": [0, 100], "gradient_angle": 45, "base_mix": 20}})
+        assert theme["preset_id"] == 7 and theme["enabled"] is True and theme["theme"]["preset_id"] == 7, theme
+        assert theme["custom_user_theme_settings"]["colors"] == ["#aabbcc"] and theme["custom_user_theme_settings"]["gradient_angle"] == 45, theme
+        assert call("GET", f"/guilds/{gid}/theme", member)["preset_id"] == 7
+        aliased = call("PATCH", f"/guilds/{gid}/theme", owner, {"theme_colors": ["#112233"], "theme_gradient_angle": 90})
+        assert aliased["custom_user_theme_settings"]["colors"] == ["#112233"] and aliased["theme_colors"] == ["#112233"], aliased
+        call("PATCH", f"/guilds/{gid}/theme", member, {"enabled": False}, expected=403)
+
+        # ---- part 5: member-verification join-request transitions ----------------------------------
+        call("PATCH", f"/guilds/{gid}/member-verification", owner, {"enabled": True, "description": "Read the rules",
+                       "form_fields": [{"field_type": "TERMS", "label": "I agree", "required": True}, {"field_type": "PARAGRAPH", "label": "Why?", "required": False}]})
+        sql(datasource, "UPDATE dbo.guilds SET features = N'[' + CHAR(34) + N'MEMBER_VERIFICATION_GATE_ENABLED' + CHAR(34) "
+                        f"+ N',' + CHAR(34) + N'MEMBER_VERIFICATION_MANUAL_APPROVAL' + CHAR(34) + N']' WHERE id={gid};")
+        invite = call("POST", f"/channels/{cid}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
+        # Loading the form with an invite code as a non-member starts a join request (draft) for an apply guild.
+        with_guild = call("GET", f"/guilds/{gid}/member-verification?invite_code={invite['code']}&with_guild=true", outsider)
+        assert with_guild["guild"]["id"] == gid and with_guild["guild"]["approximate_member_count"] >= 1, with_guild
+        started = call("GET", f"/guilds/{gid}/requests/@me", outsider)
+        assert started["application_status"] == "STARTED"
+        call("PUT", f"/guilds/{gid}/requests/@me", outsider, {"form_fields": [{"response": True}, {"response": "Because"}]})
+        # Replacing the form with TERMS-only fields drops the guild out of apply mode and bulk-approves pending requests.
+        settled = call("PATCH", f"/guilds/{gid}/member-verification", owner,
+                       {"form_fields": [{"field_type": "TERMS", "label": "I agree", "required": True}]})
+        assert "MEMBER_VERIFICATION_MANUAL_APPROVAL" not in call("GET", f"/guilds/{gid}", owner)["features"]
+        assert call("GET", f"/join-requests/{started['id']}", owner)["application_status"] == "APPROVED"
+        call("GET", f"/guilds/{gid}/members/{outsider_id}", owner)
+
+        # ---- part 4: join-request guilds / own member / integration ids ----------------------------
+        applicant, applicant_id = register("Applicant")
+        sql(datasource, "UPDATE dbo.guilds SET features = N'[' + CHAR(34) + N'MEMBER_VERIFICATION_GATE_ENABLED' + CHAR(34) "
+                        f"+ N',' + CHAR(34) + N'MEMBER_VERIFICATION_MANUAL_APPROVAL' + CHAR(34) + N']' WHERE id={gid};")
+        call("POST", "/invites/" + invite["code"], applicant)
+        pending = call("GET", "/users/@me/join-request-guilds", applicant)
+        assert any(g["id"] == gid for g in pending), pending
+        mine = call("GET", f"/users/@me/guilds/{gid}/member", owner)
+        assert mine["user"]["id"] == owner_id and gid not in mine["roles"], mine
+        # users/@me/guilds/#guild_id/member.ts throws UNKNOWN_GUILD (404) when the caller is not a member.
+        call("GET", f"/users/@me/guilds/{gid}/member", applicant, expected=404)
+
+        # ---- part 2: integrations list + delete emits GUILD_INTEGRATIONS_UPDATE --------------------
+        assert call("GET", f"/guilds/{gid}/integrations", owner) == []
+        call("GET", f"/guilds/{gid}/integrations", applicant, expected=403)
+        sql(datasource, f"""
+            INSERT dbo.users(id,username,discriminator,desktop,mobile,premium,premium_type,bot,bio,[system],nsfw_allowed,mfa_enabled,created_at,verified,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,rights,data,fingerprints)
+                VALUES (7001,N'Robo',N'0001',0,0,0,0,1,N'',0,1,0,SYSUTCDATETIME(),1,0,0,0,0,0,0,1,N'{{}}',N'[]');
+            INSERT dbo.applications(id,name,hook,bot_public,bot_require_code_grant,verify_key,flags,owner_id,bot_user_id) VALUES (7001,N'Robo App',1,1,0,N'k',0,{owner_id},7001);
+            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings) VALUES (7001,{gid},SYSUTCDATETIME(),0,0,0,N'',0,N'{{"message_notifications":1}}');
+            INSERT dbo.member_roles([index],role_id) SELECT [index],{gid} FROM dbo.members WHERE guild_id={gid} AND id=7001;
+            UPDATE dbo.guilds SET member_count=member_count+1 WHERE id={gid};
+        """)
+        integrations = call("GET", f"/guilds/{gid}/integrations", owner)
+        assert len(integrations) == 1 and integrations[0]["id"] == "7001" and integrations[0]["type"] == "discord", integrations
+        assert integrations[0]["application"]["bot"]["id"] == "7001" and integrations[0]["user"]["id"] == owner_id, integrations[0]
+        assert call("GET", f"/users/@me/guilds/integration-application-ids", owner) == {gid: ["7001"]}
+        call("DELETE", f"/guilds/{gid}/integrations/7001", owner, expected=204)
+        assert call("GET", f"/guilds/{gid}/integrations", owner) == []
+        call("DELETE", f"/guilds/{gid}/integrations/7001", owner, expected=404)
+        # GUILD_INTEGRATIONS_UPDATE rides the native event bus (SpacebarEvents.PublishToUser); the
+        # accompanying audit trail is what an HTTP client can observe, so assert it here.
+        audit = call("GET", f"/guilds/{gid}/audit-logs?action_type=1", owner)
+        assert audit["audit_log_entries"], audit
+
+        # ---- part 1: widget settings / PNG / JSON / shield ------------------------------------------
+        call("GET", f"/guilds/{gid}/widget.json", expected=400)  # disabled: EMBED_DISABLED
+        settings = call("PATCH", f"/guilds/{gid}/widget", owner, {"enabled": True, "channel_id": cid})
+        assert settings == {"enabled": True, "channel_id": cid}, settings
+        assert call("GET", f"/guilds/{gid}/widget", owner) == {"enabled": True, "channel_id": cid}
+        status, png, headers = http(origin, "GET", f"/guilds/{gid}/widget.png", raw=True)
+        assert status == 200 and headers.get_content_type() == "image/png" and valid_png(png), (status, headers.get("Content-Type"), png[:16])
+        checks += 1
+        width, height = struct.unpack(">II", png[16:24])
+        # Width depends on the host font (Verdana vs platform fallback); height is fixed.
+        assert width >= 80 and height == 20, (width, height)  # "Discord" + "N Online" shield
+        for style, size in (("banner1", (320, 82)), ("banner2", (320, 76)), ("banner3", (320, 68)), ("banner4", (320, 194))):
+            status, png, _ = http(origin, "GET", f"/guilds/{gid}/widget.png?style={style}", raw=True)
+            assert status == 200 and valid_png(png) and struct.unpack(">II", png[16:24]) == size, (style, status)
+            checks += 1
+        call("GET", f"/guilds/{gid}/widget.png?style=nope", expected=400)
+        # widget.json: only members with a real online-like presence are listed, with that status.
+        sql(datasource, f"INSERT dbo.sessions(user_id,session_id,activities,client_info,status,client_status) VALUES "
+                        f"({owner_id},N'gd-online',N'[]',N'{{}}',N'idle',N'{{}}'),({member_id},N'gd-off',N'[]',N'{{}}',N'invisible',N'{{}}');")
+        widget = call("GET", f"/guilds/{gid}/widget.json")
+        assert [m["id"] for m in widget["members"]] == [owner_id] and widget["members"][0]["status"] == "idle", widget["members"]
+        assert widget["members"][0]["avatar"] is None and "/embed/avatars/" in widget["members"][0]["avatar_url"], widget["members"][0]
+        assert widget["instant_invite"] and widget["name"] == call("GET", f"/guilds/{gid}", owner)["name"]
+        status, svg, headers = http(origin, "GET", f"/guilds/{gid}/shield.svg", raw=True)
+        assert status == 200 and b"image/svg+xml" in headers.get_content_type().encode() and b"1 online" in svg, (status, svg[:80])
+        checks += 1
+        sql(datasource, "DELETE dbo.sessions WHERE session_id IN (N'gd-online',N'gd-off');")
+        call("PATCH", f"/guilds/{gid}/widget", owner, {"enabled": False, "channel_id": None})
+
+        # ---- part 3: analytics (VIEW_GUILD_INSIGHTS) -------------------------------------------------
+        reports = ["overview", "engagement/overview", "engagement/base", "engagement/text-channels", "engagement/voice-channels",
+                   "growth-activation/overview", "growth-activation/joins", "growth-activation/leavers", "growth-activation/joins-by-source",
+                   "growth-activation/joins-by-invite-link", "growth-activation/activation", "growth-activation/retention", "growth-activation/membership"]
+        sql(datasource, f"UPDATE dbo.roles SET permissions=N'16777216' WHERE guild_id={gid} AND id={gid};")
+        joined_today = call("GET", f"/guilds/{gid}/analytics/growth-activation/joins", owner)
+        assert joined_today and joined_today[0]["joins"] >= 1, joined_today
+        for report in reports:
+            result = call("GET", f"/guilds/{gid}/analytics/{report}", owner)
+            assert isinstance(result, list), (report, result)
+            call("GET", f"/guilds/{gid}/analytics/{report}", applicant, expected=403)
+        call("GET", f"/guilds/{gid}/analytics/overview", applicant, expected=403)
+        sql(datasource, f"UPDATE dbo.roles SET permissions=N'0' WHERE guild_id={gid} AND id={gid};")
+        call("GET", f"/guilds/{gid}/analytics/overview", member, expected=403)
+
+        # ---- part 4: discovery search / emoji guild / top-* -----------------------------------------
+        call("PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
+        found = call("GET", "/discoverable-guilds/search?query=depthguild", outsider)
+        assert found["total_count"] >= 1 and any(g["id"] == gid for g in found["guilds"]) and found["limit"] == 24, found
+        listing = call("GET", "/discoverable-guilds?limit=1", outsider)
+        assert listing["total"] >= 1 and len(listing["guilds"]) == 1, listing
+        emoji = call("POST", f"/guilds/{gid}/emojis", owner, {"name": "gdsmile", "image": "data:image/png;base64," + PNG_1X1_B64}, expected=201)
+        emoji_guild = call("GET", f"/emojis/{emoji['id']}/guild", outsider)
+        assert emoji_guild["id"] == gid and emoji_guild["name"].startswith("DepthGuild"), emoji_guild
+        call("GET", f"/emojis/1/guild", expected=404)
+        top = call("GET", f"/guilds/{gid}/top-emojis", owner)
+        assert top == {"items": []}, top
+        call("POST", f"/channels/{cid}/messages", owner, {"content": f"<:gdsmile:{emoji['id']}> <a:x:{emoji['id']}>"})
+        ranked = call("GET", f"/guilds/{gid}/top-emojis", owner)
+        assert ranked["items"] and ranked["items"][0]["emoji_id"] == emoji["id"] and ranked["items"][0]["emoji_rank"] == 1, ranked
+        assert call("GET", f"/guilds/{gid}/top-read-channels", owner)[0] == cid
+        assert call("GET", f"/guilds/{gid}/top-soundboard-sounds", owner) == {"items": []}
+        call("GET", f"/guilds/{gid}/top-emojis", outsider, expected=403)
+
+        # ---- part 4: members-search / mfa / ack / migrate / role connections -----------------------
+        call("POST", f"/guilds/{gid}/members-search", member, {"limit": 5}, expected=403)
+        search = call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 5, "and_query": {"usernames": {"or_query": ["GDMEMBER"]}}})
+        assert search["total_result_count"] == 1 and search["members"][0]["member"]["user"]["id"] == member_id, search
+        assert search["members"][0]["member"]["roles"] == [] and search["members"][0]["join_source_type"] == 0, search["members"][0]
+        role_query = call("POST", f"/guilds/{gid}/members-search", owner, {"or_query": {"role_ids": {"or_query": [role["id"]]}}})
+        assert role_query["total_result_count"] == 0, role_query
+        assert call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 1001})["total_result_count"] == 1  # clamped to 1000
+        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 1}) == {"level": 1}
+        assert call("GET", f"/guilds/{gid}", owner)["mfa_level"] == 1
+        assert call("POST", f"/guilds/{gid}/mfa", owner, {"level": 0}) == {"level": 0}
+        call("POST", f"/guilds/{gid}/mfa", owner, {"level": 2}, expected=400)
+        call("POST", f"/guilds/{gid}/mfa", member, {"level": 1}, expected=403)
+        call("POST", f"/guilds/{gid}/ack/21/{cid}", member, expected=204)
+        call("POST", f"/guilds/{gid}/ack/21/{cid}", outsider, expected=403)
+        assert call("POST", f"/guilds/{gid}/migrate-command-scope", owner) == {"integration_ids_with_app_commands": []}
+        call("POST", f"/guilds/{gid}/migrate-command-scope", applicant, expected=403)
+        assert call("GET", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", member) == []
+        stored = call("PUT", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", owner, [{"type": "youtube", "id": "yt"}])
+        assert stored == [{"type": "youtube", "id": "yt"}], stored
+        assert call("GET", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", member) == [{"type": "youtube", "id": "yt"}]
+        call("PUT", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", member, [], expected=403)
+
+        # ---- part 4: bulk guild settings + clan ------------------------------------------------------
+        call("PATCH", f"/users/@me/guilds/{gid}/settings", member, {"muted": True})
+        bulk = call("PATCH", "/users/@me/guilds/settings", member, {"guilds": {gid: {"message_notifications": 2}}})
+        assert len(bulk) == 1 and bulk[0]["guild_id"] == gid and bulk[0]["message_notifications"] == 2 and bulk[0]["muted"] is True, bulk
+        assert bulk[0]["channel_overrides"] == [] and bulk[0]["version"] >= 1, bulk[0]
+        assert call("GET", f"/users/@me/guilds/{gid}/settings", member)["message_notifications"] == 2
+        call("PATCH", "/users/@me/guilds/settings", member, {"guilds": {"1": {"message_notifications": 2}}}, expected=404)
+        call("PUT", "/users/@me/clan", member, {"identity_guild_id": gid, "identity_enabled": True}, expected=400)  # no server tag yet
+        call("PATCH", f"/guilds/{gid}/profile", owner, {"tag": "DEPT"})
+        clan = call("PUT", "/users/@me/clan", member, {"identity_guild_id": gid, "identity_enabled": True})
+        assert clan["primary_guild"]["tag"] == "DEPT" and clan["primary_guild"]["identity_guild_id"] == gid, clan["primary_guild"]
+        cleared = call("PUT", "/users/@me/clan", member, {"identity_guild_id": None, "identity_enabled": False})
+        assert cleared["primary_guild"]["identity_enabled"] is False, cleared["primary_guild"]
+
+        # ---- part 5: invites (group DM, defaults) -----------------------------------------------------
+        plain = call("POST", f"/channels/{cid}/invites", owner, {}, expected=201)
+        assert plain["max_age"] == 86400 and plain["temporary"] is False, plain
+        forever = call("POST", f"/channels/{cid}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
+        assert forever["max_age"] == 0 and forever["expires_at"] is None, forever
+        group = call("POST", "/users/@me/channels", owner, {"recipients": [member_id]})
+        group_invite = call("POST", f"/channels/{group['id']}/invites", owner, {}, expected=201)
+        assert len(group_invite["code"]) == 8 and group_invite["channel"]["id"] == group["id"] and group_invite["inviter"]["id"] == owner_id, group_invite
+        call("POST", f"/channels/{group['id']}/invites", outsider, expected=404)
+        joined_group = call("POST", "/invites/" + group_invite["code"], outsider)
+        assert joined_group["channel_id"] == group["id"], joined_group
+        sql(datasource, f"DELETE dbo.recipients WHERE channel_id={group['id']} AND user_id={outsider_id};")
+
+        # ---- part 5: templates (hydrated guild + template settings) ---------------------------------
+        call("PATCH", f"/guilds/{gid}", owner, {"description": "Templated", "verification_level": 3, "afk_timeout": 900})
+        template = call("POST", f"/guilds/{gid}/templates", owner, {"name": "DepthTemplate", "description": "x"}, expected=201)
+        created = call("POST", "/guilds/templates/" + template["code"], member, {"name": "FromTemplate-" + uuid4().hex[:6]}, expected=201)
+        assert created["description"] == "Templated" and created["verification_level"] == 3 and created["afk_timeout"] == 900, (created["description"], created["verification_level"], created["afk_timeout"])
+        assert created["roles"] and created["channels"] and created["members"][0]["user"]["id"] == member_id, created.keys()
+        assert call("GET", "/guilds/templates/" + template["code"], member)["usage_count"] == 1
+        call("DELETE", f"/guilds/{created['id']}", member, expected=204)
+
+        # ---- part 5: sticker packs are ensured ------------------------------------------------------
+        packs = call("GET", "/sticker-packs")
+        assert isinstance(packs["sticker_packs"], list), packs
+        print(f"PASS: {checks} guild depth HTTP checks (widget PNG/JSON/shield, integrations, 13 analytics "
+              "reports, guild/member/role/channel/theme/verification/invite/template/discovery round-trips)")
+    finally:
+        sql(datasource, "DELETE dbo.sessions WHERE session_id IN (N'gd-online',N'gd-off');")
+        call("DELETE", f"/guilds/{gid}", owner, expected=204)
+
+
+def main(dll):
+    instance = "ZircordCheck" + uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix="spacebar-guilddepth-") as directory:
+        run("sqllocaldb", "create", instance, "-s")
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
+                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
+                         "Spacebar__General__InstanceName": "Discord",
+                         # This script registers several fixture accounts; registration is limited to
+                         # 2 per 12h per address upstream and throttling is not what it tests.
+                         "Spacebar__Limits__Rate__Enabled": "false",
+                         # No outbound fetches: the sticker-pack import must be a no-op, never a test dependency.
+                         "Spacebar__externalRequests__discordStickerPacks": "false",
+                        "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                        # Otherwise the first guild auto-registers as the instance auto-join target, making
+                        # every later registration an instant member (unrelated to this contract).
+                        "Spacebar__guild__autoJoin__enabled": "false"})
+            run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
+            with server(dll, env, directory, origin):
+                run_contract(origin, datasource)
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            run("sqllocaldb", "delete", instance)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll")
+    args = parser.parse_args()
+    main(args.dll.resolve(strict=True))

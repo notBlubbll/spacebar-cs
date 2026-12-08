@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--mounted", nargs="?", const=Path(__file__).with_name("fixtures") / "upstream-routes.json", type=Path,
                         help="Compare to mounted TS routes; default to the checked-in live capture, or pass a new --routes-only inventory")
     args = parser.parse_args()
-    spec = json.loads((PROJECT / "Protocol/Assets/openapi.json").read_bytes())
+    spec = json.loads((PROJECT / "API/Resources/Assets/openapi.json").read_bytes())
     expected = {(method.upper(), canonical(path)): path for path, item in spec["paths"].items()
                 for method in item if method.upper() in HTTP_METHODS}
     source = "documented upstream"

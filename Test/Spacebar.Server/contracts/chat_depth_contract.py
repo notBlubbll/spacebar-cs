@@ -1,0 +1,278 @@
+"""Chat depth + thread auto-archive contract on a disposable ZircordCheck LocalDB host.
+
+Covers the discord-oss thread archiver (src/api/util/handlers/Thread.ts) and the chat
+limits this slice closes: bulk-ack size and MESSAGE_ACK, pinned-list paging and the pin
+cap, reaction clearing, hard delete, and bulk-delete length. The archiver's first pass
+is 10s after the host is ready and then every 60s, so the archive checks poll for up
+to 90s. Run from R:\\ after building:
+
+  python Test/Spacebar.Server/chat_depth_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+"""
+import argparse
+import json
+import os
+import socket as socket_module
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from calls_search_contract import PROJECT, http, identify, sql, sql_scalar, wait_for
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from websockets.sync.client import connect
+
+
+@contextmanager
+def disposable_host(dll):
+    """Same disposable LocalDB host as calls_search_contract, with a 90s ready wait.
+
+    The shared helper's 60s budget is tight while stdout is block-buffered, so this
+    copy forces unbuffered logs and waits long enough for the first migration.
+    """
+    instance = "ZircordCheck" + __import__("uuid").uuid4().hex[:12]
+    datasource = "(localdb)\\" + instance
+    with tempfile.TemporaryDirectory(prefix="spacebar-depth-") as directory:
+        subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        try:
+            path = str(Path(directory)).replace("'", "''")
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
+                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');"], check=True)
+            with socket_module.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            key_path = Path(directory) / "instance.pem"
+            key_path.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            env.update({
+                "ASPNETCORE_URLS": origin,
+                "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
+                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "Spacebar__Auth__PrivateKeyPath": str(key_path),
+                "Spacebar__register__defaultRights": "875069521787905",
+                "PYTHONUNBUFFERED": "1",
+            })
+            subprocess.run(["dotnet", str(dll), "--migrate"], env=env, cwd=directory, check=True)
+            log_path = Path(directory) / "host.log"
+            with log_path.open("w") as log, subprocess.Popen(
+                    ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as server:
+                try:
+                    deadline = time.monotonic() + 180
+                    while True:
+                        try:
+                            from urllib.request import urlopen
+                            with urlopen(origin + "/readyz", timeout=2) as resp:
+                                if resp.status == 200:
+                                    break
+                        except OSError:
+                            pass
+                        if server.poll() is not None or time.monotonic() > deadline:
+                            log.flush()
+                            raise RuntimeError("Native host did not become ready:\n" + log_path.read_text(errors="replace")[-4000:])
+                        time.sleep(0.3)
+                    yield origin, datasource
+                except BaseException:
+                    log.flush()
+                    print(log_path.read_text(errors="replace")[-4000:], file=sys.stderr)
+                    raise
+                finally:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+        finally:
+            subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
+            subprocess.run(["sqllocaldb", "delete", instance], check=True)
+
+
+def contract(origin, datasource):
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, expected, status, result)
+        checks += 1
+        return result
+
+    def register(label):
+        name = "Depth" + label + __import__("uuid").uuid4().hex[:8]
+        token = call("POST", "/auth/register", body={
+            "username": name, "email": name.lower() + "@example.org",
+            "password": "SeCuRe99!" + name, "date_of_birth": "1990-01-01", "consent": True,
+        }, expected=200)["token"]
+        who = call("GET", "/auth/whoami", token)
+        return token, who["id"]
+
+    owner, oid = register("Owner")
+    peer, pid = register("Peer")
+    guild = call("POST", "/guilds", owner, {"name": "Depth"}, expected=201)["id"]
+    channel = call("POST", f"/guilds/{guild}/channels", owner, {"name": "room", "type": 0}, expected=201)["id"]
+    news = call("POST", f"/guilds/{guild}/channels", owner, {"name": "news", "type": 5}, expected=201)["id"]
+    # Instance bit 0 bypasses the bulk-delete cap. Drop it but keep SELF_DELETE_MESSAGES (1<<22).
+    # Drop instance bit 0 (it bypasses the bulk cap) but keep send/edit/react/delete.
+    sql(datasource, f"UPDATE dbo.users SET rights=CAST(48234496 AS bigint) WHERE id={oid}")
+
+    sent = call("POST", f"/channels/{channel}/messages", owner, {"content": "depth", "nonce": "n-1"})
+    mid = sent["id"]
+    assert "nonce" in sent
+    edited = call("PATCH", f"/channels/{channel}/messages/{mid}", owner, {"content": "depth-edited"})
+    assert edited["content"] == "depth-edited" and edited["id"] == mid
+    checks += 1
+
+    wsurl = origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json"
+    with connect(wsurl, compression=None) as ws:
+        identify(ws, owner)
+        call("PUT", f"/channels/{channel}/messages/{mid}/reactions/%F0%9F%91%8D/@me", owner, expected=204)
+        added = wait_for(ws, "MESSAGE_REACTION_ADD")
+        assert added["message_id"] == mid and added["emoji"]["name"] == "\U0001f44d"
+        checks += 1
+        call("DELETE", f"/channels/{channel}/messages/{mid}/reactions", owner, expected=204)
+        cleared = wait_for(ws, "MESSAGE_REACTION_REMOVE_ALL")
+        assert cleared["message_id"] == mid and cleared["channel_id"] == channel
+        checks += 1
+        again = call("GET", f"/channels/{channel}/messages/{mid}", owner)
+        assert again.get("reactions") in ([], None)
+        checks += 1
+
+        # Two real pins, then a config cap of 1 must reject the next one (code 30003).
+        first = call("POST", f"/channels/{channel}/messages", owner, {"content": "pin-a"})["id"]
+        second = call("POST", f"/channels/{channel}/messages", owner, {"content": "pin-b"})["id"]
+        call("PUT", f"/channels/{channel}/messages/pins/{first}", owner, expected=204)
+        call("PUT", f"/channels/{channel}/messages/pins/{second}", owner, expected=204)
+        sql(datasource, "INSERT dbo.config([key],[value]) VALUES(N'limits_channel_maxPins', N'1')")
+        blocked = call("PUT", f"/channels/{channel}/messages/pins/{mid}", owner, expected=400)
+        assert blocked["code"] == 30003
+        checks += 1
+        page = call("GET", f"/channels/{channel}/messages/pins?limit=1", owner)
+        assert page["has_more"] is True and len(page["items"]) == 1
+        checks += 1
+        from urllib.parse import quote
+        older = quote(page["items"][0]["pinned_at"], safe="")
+        rest = call("GET", f"/channels/{channel}/messages/pins?limit=50&before={older}", owner)
+        assert rest["has_more"] is False and len(rest["items"]) == 1 and rest["items"][0]["message"]["id"] != page["items"][0]["message"]["id"]
+        checks += 1
+
+        states = [{"channel_id": channel, "message_id": mid, "read_state_type": 0}]
+        states += [{"channel_id": str(i), "message_id": mid, "read_state_type": 0} for i in range(1, 101)]
+        assert call("POST", "/read-states/ack-bulk", owner, {"read_states": states}, expected=400)["code"] == 50035
+        checks += 1
+        call("POST", "/read-states/ack-bulk", owner, {"read_states": [
+            {"channel_id": channel, "message_id": mid, "read_state_type": 0}]}, expected=204)
+        acked = wait_for(ws, "MESSAGE_ACK")
+        assert acked["channel_id"] == channel and acked["message_id"] == mid and isinstance(acked["version"], int)
+        checks += 1
+
+        doomed = call("POST", f"/channels/{channel}/messages", owner, {"content": "gone"})["id"]
+        call("DELETE", f"/channels/{channel}/messages/{doomed}", owner, expected=204)
+        assert call("GET", f"/channels/{channel}/messages/{doomed}", owner, expected=404)["code"] == 10008
+        checks += 1
+        kept = call("POST", f"/channels/{channel}/messages", owner, {"content": "kept"})["id"]
+        bulk = [str(i) for i in range(1, 1002)]
+        assert call("POST", f"/channels/{channel}/messages/bulk-delete", owner, {"messages": bulk}, expected=400)["code"] == 50035
+        checks += 1
+        also = call("POST", f"/channels/{channel}/messages", owner, {"content": "also"})["id"]
+        call("POST", f"/channels/{channel}/messages/bulk-delete", owner, {"messages": [kept, also]}, expected=204)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.messages WHERE id IN ({kept},{also})") == "0"
+        checks += 1
+        dm = call("POST", "/users/@me/channels", owner, {"recipients": [pid]})["id"]
+        dm_msg = call("POST", f"/channels/{dm}/messages", owner, {"content": "dm"})["id"]
+        assert call("POST", f"/channels/{dm}/messages/bulk-delete", owner, {"messages": [dm_msg, dm_msg]}, expected=400)["code"] == 50035
+        checks += 1
+        call("PUT", f"/channels/{dm}/recipients/@me", peer, {"consent_status": 1}, expected=204)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT CASE WHEN message_request_timestamp IS NULL THEN 0 ELSE 1 END FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
+        checks += 1
+        call("PUT", f"/channels/{dm}/recipients/@me", peer, {"consent_status": 2}, expected=204)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT CASE WHEN message_request_timestamp IS NULL THEN 1 ELSE 0 END FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
+        checks += 1
+        call("DELETE", f"/channels/{dm}/recipients/@me", peer, expected=204)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT closed FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
+        checks += 1
+
+        # Crosspost delete blanks the copy and sets SOURCE_MESSAGE_DELETED (bit 3).
+        followed = call("POST", f"/guilds/{guild}/channels", owner, {"name": "follow", "type": 0}, expected=201)["id"]
+        call("POST", f"/channels/{news}/followers", owner, {"webhook_channel_id": followed}, expected=200)
+        source = call("POST", f"/channels/{news}/messages", owner, {"content": "announce"})["id"]
+        call("POST", f"/channels/{news}/messages/{source}/crosspost", owner, expected=200)
+        call("DELETE", f"/channels/{news}/messages/{source}", owner, expected=204)
+        copies = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.messages WHERE channel_id={followed} AND (flags & 2)<>0")
+        content = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT TOP(1) content FROM dbo.messages WHERE channel_id={followed} AND (flags & 2)<>0")
+        flags = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT TOP(1) flags FROM dbo.messages WHERE channel_id={followed} AND (flags & 2)<>0")
+        # sql_scalar treats a blank cell as None; a cleared body is blank, the original text would not be.
+        assert copies == "1" and content is None and flags is not None and (int(flags) & 8) == 8, (copies, content, flags)
+        checks += 1
+        stats = call("GET", f"/channels/{news}/follower-stats", owner)
+        assert stats["channels_following"] >= 1 and stats["guilds_following"] >= 1 and stats["subscribers_gained_since_last_post"] == 0
+        checks += 1
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
+        job = call("POST", "/users/@me/scheduled-messages", owner, {"channel_id": channel, "content": "later", "send_at": when}, expected=201)
+        patched = call("PATCH", f"/users/@me/scheduled-messages/{job['id']}", owner, {"content": "sooner", "scheduled_timestamp": later})
+        assert patched["content"] == "sooner" and patched["channel_id"] == channel
+        checks += 1
+        call("POST", f"/users/@me/scheduled-messages/{job['id']}/send", owner, expected=204)
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.scheduled_messages WHERE id={job['id']}") == "0"
+        checks += 1
+
+        # Inactive public thread archives; a fresh last_message_id does not; PINNED (flags bit 1) does not.
+        stale = call("POST", f"/channels/{channel}/threads", owner, {"name": "stale", "type": 11, "auto_archive_duration": 60})["id"]
+        fresh = call("POST", f"/channels/{channel}/threads", owner, {"name": "fresh", "type": 11, "auto_archive_duration": 60})["id"]
+        pinned = call("POST", f"/channels/{channel}/threads", owner, {"name": "pinned", "type": 11, "auto_archive_duration": 60})["id"]
+        old = "2000-01-01T00:00:00.000Z"
+        old_snowflake = 1 << 22  # timestamp 0, far older than any auto_archive_duration
+        def backdate(tid, extra=""):
+            sql(datasource, f"""UPDATE dbo.channels SET last_message_id={old_snowflake},
+                thread_metadata=JSON_MODIFY(JSON_MODIFY(thread_metadata,'$.archive_timestamp','{old}'),
+                '$.create_timestamp','{old}') {extra} WHERE id={tid}""")
+        backdate(stale)
+        backdate(fresh)
+        recent = call("POST", f"/channels/{fresh}/messages", owner, {"content": "still talking"})["id"]
+        sql(datasource, f"UPDATE dbo.channels SET last_message_id={recent} WHERE id={fresh}")
+        backdate(pinned, extra=", flags=(flags | 2)")
+        deadline = time.monotonic() + 100
+        archived_ids = set()
+        event = None
+        while time.monotonic() < deadline and (stale not in archived_ids or event is None or event.get("id") != stale):
+            ws.send(json.dumps({"op": 1, "d": None}))
+            status, listing = http(origin, "GET", f"/channels/{channel}/threads/archived/public", owner)
+            assert status == 200, (status, listing)
+            archived_ids = {t["id"] for t in listing["threads"]}
+            try:
+                seen = wait_for(ws, "THREAD_UPDATE", timeout=2)
+                if seen.get("id") == stale and (seen.get("thread_metadata") or {}).get("archived") is True:
+                    event = seen
+            except Exception:
+                pass
+            if stale in archived_ids and event is not None:
+                break
+            time.sleep(1)
+        listing = call("GET", f"/channels/{channel}/threads/archived/public", owner)
+        archived_ids = {t["id"] for t in listing["threads"]}
+        assert stale in archived_ids, archived_ids
+        assert fresh not in archived_ids and pinned not in archived_ids
+        checks += 1
+        meta = json.loads(sql_scalar(datasource,
+            f"SET NOCOUNT ON; SELECT thread_metadata FROM dbo.channels WHERE id={stale}"))
+        assert meta["archived"] is True and meta["auto_archive_duration"] == 60
+        checks += 1
+        if event is None or event.get("id") != stale:
+            event = wait_for(ws, "THREAD_UPDATE", timeout=5)
+        assert event["id"] == stale and event["thread_metadata"]["archived"] is True
+        checks += 1
+
+    print(f"PASS: {checks} chat-depth checks")
+    return checks
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll")
+    with disposable_host(parser.parse_args().dll.absolute()) as args:
+        contract(*args)

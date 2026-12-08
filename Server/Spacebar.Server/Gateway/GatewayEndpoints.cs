@@ -19,6 +19,47 @@ public static class GatewayEndpoints
             else await next(context);
         });
         app.MapMethods("/gateway", ["GET", "CONNECT"], Accept);
+        // discord-oss gateway/routes/_spacebar/gateway/admin/introspect.ts. OPERATOR only.
+        // Node event-loop samples and the full websocket object are not available here.
+        app.MapGet("/_spacebar/gateway/admin/introspect", Introspect).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+    }
+
+    private static IResult Introspect(HttpContext http)
+    {
+        var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+        var process = Process.GetCurrentProcess();
+        process.Refresh();
+        var sessions = events.GatewaySessions();
+        // accessToken, encoding and compress stay null: this snapshot never copies credentials
+        // or per-socket compression state. wsReadystate uses the ws numbers 1 (open) and 3 (closed).
+        return Results.Json(new
+        {
+            uptime = (DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds,
+            resourceUsage = new
+            {
+                userCPUTime = (long)process.UserProcessorTime.TotalMicroseconds,
+                systemCPUTime = (long)process.PrivilegedProcessorTime.TotalMicroseconds,
+                maxRSS = process.PeakWorkingSet64,
+                rss = process.WorkingSet64
+            },
+            eventLoop = Array.Empty<object>(),
+            cpu = new[] { new { user = process.UserProcessorTime.TotalMilliseconds, system = process.PrivilegedProcessorTime.TotalMilliseconds } },
+            socketStates = new
+            {
+                open = sessions.Count(s => !s.Detached && s.ReadyState == 1),
+                sessions = sessions.Select(s => new
+                {
+                    user_id = s.UserId.ToString(CultureInfo.InvariantCulture),
+                    session_id = s.SessionId,
+                    wsReadystate = s.ReadyState,
+                    detached = s.Detached,
+                    queued = s.Queued,
+                    accessToken = (string?)null,
+                    encoding = (string?)null,
+                    compress = (string?)null
+                })
+            }
+        });
     }
 
     private static async Task Accept(HttpContext http)

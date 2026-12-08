@@ -32,7 +32,8 @@ internal sealed partial class GatewayState
         var state = new GatewayState(db, transaction, http, identity, ct);
         if (await state.store.Scalar("SELECT 1 FROM dbo.sessions WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND session_id=@s AND last_seen>@closed",
             ("u",User), ("s",identity.DeviceId), ("closed",closed)) != null) return;
-        await state.store.Write("UPDATE dbo.sessions SET status='offline',activities='[]',client_status='{}' WHERE user_id=@u AND session_id=@s", ("u",User), ("s",identity.DeviceId));
+        await using (var ef = EfGatewayReads.Bound(db, transaction))
+            await EfGatewayReads.MarkSessionOffline(ef, ct, User, identity.DeviceId);
         var changes = new List<VoiceNotification>();
         // A logout may already have deleted the auth session. Its voice ticket must still be revoked.
         await state.UpdateVoice(JsonSerializer.SerializeToElement(new { channel_id = (string?)null }), changes);
@@ -62,10 +63,11 @@ internal sealed partial class GatewayState
     {
         var entries = new SortedDictionary<int, Dictionary<string,string>>();
         string defaultId = "spacebar";
-        foreach (var row in await store.Rows("SELECT [key],[value] FROM dbo.config WHERE [key] LIKE 'regions[_]%'"))
+        await using var ef = EfGatewayReads.Bound(db, tx);
+        foreach (var row in await EfGatewayReads.RegionConfig(ef, ct))
         {
-            string key = (string)row["key"]!;
-            if (row["value"] is not string raw) continue;
+            string key = row.Key;
+            if (row.Value is not string raw) continue;
             var value = JsonSerializer.Deserialize<JsonElement>(raw);
             if (key == "regions_default") defaultId = value.ToString();
             var keys = key.Split('_');
@@ -73,7 +75,7 @@ internal sealed partial class GatewayState
             if (!entries.TryGetValue(index, out var entry)) entries[index] = entry = [];
             entry[keys[3]] = value.ToString();
         }
-        string? preferred = guild.HasValue ? await store.Scalar("SELECT region FROM dbo.guilds WHERE id=@id", ("id", guild)) as string : null;
+        string? preferred = guild.HasValue ? await EfGatewayReads.GuildRegion(ef, ct, guild.Value) : null;
         var configured = match != null ? entries.Values.FirstOrDefault(r => r.GetValueOrDefault("endpoint") == match) :
             entries.Values.FirstOrDefault(r => r.GetValueOrDefault("id") == preferred) ?? entries.Values.FirstOrDefault(r => r.GetValueOrDefault("id") == defaultId);
         if (configured?.GetValueOrDefault("endpoint") is { Length: > 0 } endpoint)
@@ -86,38 +88,51 @@ internal sealed partial class GatewayState
 
     private async Task RequireVoice(long channel, long? guild, ulong extra = 0)
     {
-        var row = (await store.Rows("SELECT guild_id,type FROM dbo.channels WHERE id=@c", ("c", channel))).SingleOrDefault();
-        if (row == null || (row["guild_id"] == null ? (long?)null : row.Id("guild_id")) != guild ||
-            (guild == null ? row.Int("type") is not (1 or 3) : row.Int("type") is not (2 or 13))) throw new GatewayError(4000, "Voice channel unavailable");
+        await using var ef = EfGatewayReads.Bound(db, tx);
+        var row = await EfGatewayReads.ChannelGuildAndType(ef, ct, channel);
+        if (row == null || row.Value.GuildId != guild ||
+            (guild == null ? row.Value.Type is not (1 or 3) : row.Value.Type is not (2 or 13))) throw new GatewayError(4000, "Voice channel unavailable");
         ulong required = GuildPerm.View | Connect | extra;
         if ((await ChannelAccess.BitsAsync(store, User, channel) & required) != required) throw new GatewayError(4000, "Voice channel unavailable");
     }
 
+    // UpdateStream admission (was SELECT 1 FROM dbo.voice_states WHERE user_id=@u AND
+    // channel_id=@c AND session_id=@s), on this opcode's own transaction.
+    private async Task<bool> VoiceStateInChannel(long channel)
+    {
+        await using var ef = EfGatewayReads.Bound(db, tx);
+        return await EfGatewayReads.VoiceStateInChannel(ef, ct, User, channel, identity.DeviceId);
+    }
+
     // Explicit-store form so a server-initiated move (MoveToAfk, which has no gateway connection)
     // reaches exactly the audience an opcode-4 move reaches.
-    private static async Task<List<long>> VoiceAudience(GuildStore store, long channel, long? guild)
+    private static async Task<List<long>> VoiceAudience(GuildStore store, SqlConnection db, SqlTransaction? tx, CancellationToken ct, long channel, long? guild)
     {
-        var candidates = guild == null
-            ? await store.Rows("SELECT user_id id FROM dbo.recipients WHERE channel_id=@c", ("c", channel))
-            : await store.Rows("SELECT id FROM dbo.members WHERE guild_id=@g", ("g", guild));
+        // ChannelAccess.BitsAsync reads the channel row through this same store, so the candidate
+        // list is bound to that connection too: a second one would not see this transaction.
+        List<long> candidates;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            candidates = guild == null
+                ? await EfGatewayReads.RecipientIds(ef, ct, channel)
+                : await EfGatewayReads.MemberIds(ef, ct, guild.Value);
         var allowed = new List<long>(candidates.Count);
         // One channel swept for the whole audience: the identical dbo.channels row repeats per member.
         var memo = new ChannelAccess.LoopCache();
         foreach (var candidate in candidates)
-            if ((await ChannelAccess.BitsAsync(store, candidate.Id(), channel, memo) & GuildPerm.View) != 0) allowed.Add(candidate.Id());
+            if ((await ChannelAccess.BitsAsync(store, candidate, channel, memo) & GuildPerm.View) != 0) allowed.Add(candidate);
         return allowed;
     }
 
     private async Task VoiceEvent(long channel, long? guild, JsonObject state, List<VoiceNotification> changes)
     {
         if (guild is long g) state["member"] = (await Members(g, [User], null, 0, 1)).FirstOrDefault()?.Member;
-        await VoiceEvent(store, channel, guild, state, changes);
+        await VoiceEvent(store, db, tx, ct, channel, guild, state, changes);
     }
 
     // Audience fan-out only; the member projection is attached by the caller.
-    private static async Task VoiceEvent(GuildStore store, long channel, long? guild, JsonObject state, List<VoiceNotification> changes)
+    private static async Task VoiceEvent(GuildStore store, SqlConnection db, SqlTransaction? tx, CancellationToken ct, long channel, long? guild, JsonObject state, List<VoiceNotification> changes)
     {
-        foreach (long user in await VoiceAudience(store, channel, guild)) changes.Add(new(user, "VOICE_STATE_UPDATE", state));
+        foreach (long user in await VoiceAudience(store, db, tx, ct, channel, guild)) changes.Add(new(user, "VOICE_STATE_UPDATE", state));
     }
 
     private async Task UpdateVoice(JsonElement data, List<VoiceNotification> changes)
@@ -137,11 +152,16 @@ internal sealed partial class GatewayState
             var left = previous!.DeepClone().AsObject();
             left["channel_id"] = null; left["self_video"] = false; left["self_stream"] = false;
             await VoiceEvent(previousChannel.Value, previousGuild, left, changes);
-            await store.Write("DELETE FROM dbo.streams WHERE owner_id=@u AND channel_id=@c; DELETE FROM dbo.stream_sessions WHERE user_id=@u AND session_id=@s", ("u", User), ("c", previousChannel), ("s", identity.DeviceId));
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+            {
+                await EfGatewayReads.DeleteOwnedStreams(ef, ct, User, previousChannel.Value);
+                await EfGatewayReads.DeleteStreamSessions(ef, ct, User, identity.DeviceId);
+            }
         }
         if (channel == null)
         {
-            await store.Write("UPDATE dbo.voice_states SET channel_id=NULL,guild_id=NULL,token=NULL,self_stream=0,self_video=0 WHERE user_id=@u AND session_id=@s", ("u", User), ("s", identity.DeviceId));
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+                await EfGatewayReads.ClearVoiceState(ef, ct, User, identity.DeviceId);
             return;
         }
 
@@ -159,7 +179,9 @@ internal sealed partial class GatewayState
                 VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,0,0,0,0)
             """, ("c", channel), ("g", guild), ("s", identity.DeviceId), ("u", User), ("id", NextId()), ("token", ticket),
             ("mute", Flag("self_mute")), ("deaf", Flag("self_deaf")), ("video", video), ("moved", moved));
-        var current = (await Rows($"SELECT {VoiceFields} FROM dbo.voice_states WHERE user_id=@u", [], ("u", User))).Single();
+        JsonObject current;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            current = (await EfGatewayReads.VoiceRows(ef, ct, User)).Single();
         await VoiceEvent(channel.Value, guild, current, changes);
         if (ticket != null)
         {
@@ -183,35 +205,42 @@ internal sealed partial class GatewayState
         var current = (await store.Rows("SELECT channel_id FROM dbo.voice_states WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND guild_id=@g", ("u", userId), ("g", guildId))).SingleOrDefault();
         if (current is null || current["channel_id"] is null || GatewayInput.Id(current["channel_id"]!.ToString()!) == channelId) { await transaction.CommitAsync(ct); return false; }
         // VoiceChannels.move: the target must be a guild voice/stage channel of this guild.
-        var target = (await store.Rows("SELECT type FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", channelId), ("g", guildId))).SingleOrDefault();
-        if (target is null || Convert.ToInt32(target["type"]!, System.Globalization.CultureInfo.InvariantCulture) is not (2 or 13)) { await transaction.CommitAsync(ct); return false; }
-        bool stage = Convert.ToInt32(target["type"]!, System.Globalization.CultureInfo.InvariantCulture) == 13;
-        string token = Ticket();
-        await store.Write("UPDATE dbo.voice_states SET channel_id=@c,token=@token,self_stream=0,suppress=@suppress WHERE user_id=@u AND guild_id=@g",
-            ("c", channelId), ("token", token), ("u", userId), ("g", guildId), ("suppress", stage));
-        var voice = (await store.Rows($"SELECT {VoiceFields} FROM dbo.voice_states WHERE user_id=@u AND guild_id=@g", ("u", userId), ("g", guildId))).Single();
+        int? targetType;
+        string token;
+        await using (var ef = EfGatewayReads.Bound(db, transaction))
+        {
+            targetType = await EfGatewayReads.ChannelTypeInGuild(ef, ct, channelId, guildId);
+            if (targetType is not (2 or 13)) { await transaction.CommitAsync(ct); return false; }
+            token = Ticket();
+            await EfGatewayReads.MoveVoiceState(ef, ct, userId, guildId, channelId, token, targetType == 13);
+        }
+        JsonObject voice;
+        await using (var voiceEf = EfGatewayReads.Bound(db, transaction))
+            voice = (await EfGatewayReads.VoiceRows(voiceEf, ct, userId, guildId: guildId)).Single();
 
         // Same packets an opcode-4 move produces: the public voice state to everyone who can see the
         // channel, and VOICE_SERVER_UPDATE with the fresh token to the member's own gateway session.
         var state = new JsonObject
         {
             ["guild_id"] = AccountSql.Id(guildId), ["channel_id"] = AccountSql.Id(channelId), ["user_id"] = AccountSql.Id(userId),
-            ["session_id"] = voice["session_id"]!.ToString(), ["deaf"] = Convert.ToBoolean(voice["deaf"]!), ["mute"] = Convert.ToBoolean(voice["mute"]!),
-            ["self_deaf"] = Convert.ToBoolean(voice["self_deaf"]!), ["self_mute"] = Convert.ToBoolean(voice["self_mute"]!),
-            ["self_video"] = Convert.ToBoolean(voice["self_video"]!), ["self_stream"] = false, ["suppress"] = Convert.ToBoolean(voice["suppress"]!),
+            ["session_id"] = voice["session_id"]!.ToString(), ["deaf"] = voice["deaf"]!.GetValue<bool>(), ["mute"] = voice["mute"]!.GetValue<bool>(),
+            ["self_deaf"] = voice["self_deaf"]!.GetValue<bool>(), ["self_mute"] = voice["self_mute"]!.GetValue<bool>(),
+            ["self_video"] = voice["self_video"]!.GetValue<bool>(), ["self_stream"] = false, ["suppress"] = voice["suppress"]!.GetValue<bool>(),
             ["request_to_speak_timestamp"] = null,
         };
         var changes = new List<VoiceNotification>();
-        await VoiceEvent(store, channelId, guildId, state, changes);
+        await VoiceEvent(store, db, transaction, ct, channelId, guildId, state, changes);
         // VoiceChannels.publish attaches the member projection exactly as an opcode-4 move does.
         // Members() needs only the connection/transaction and the caller's id, never the HttpContext.
         string sessionId = voice["session_id"]!.ToString();
         var memberState = new GatewayState(db, transaction, null!, new SpacebarSessions.Identity(userId, sessionId, DateTimeOffset.UtcNow, 0, 0), ct);
         state["member"] = (await memberState.Members(guildId, [userId], null, 0, 1)).FirstOrDefault()?.Member;
         // VoiceChannels.move emits the default region's endpoint for the new channel.
-        string endpoint = (await store.Scalar("SELECT [value] FROM dbo.config WHERE [key]=N'regions_default'"))?.ToString() is { Length: > 0 } defaultRegion
-            && (await store.Rows("SELECT [value] FROM dbo.config WHERE [key]=N'regions_available_0_endpoint'")).SingleOrDefault()?["value"] is string configured
-            ? JsonSerializer.Deserialize<string>(configured) ?? "" : "";
+        string endpoint;
+        await using (var ef = EfGatewayReads.Bound(db, transaction))
+            endpoint = await EfGatewayReads.ConfigValue(ef, ct, "regions_default") is { Length: > 0 }
+                && await EfGatewayReads.ConfigValue(ef, ct, "regions_available_0_endpoint") is { } configured
+                ? JsonSerializer.Deserialize<string>(configured) ?? "" : "";
         var config = services.GetRequiredService<IConfiguration>();
         if (endpoint.Length == 0)
         {
@@ -220,7 +249,11 @@ internal sealed partial class GatewayState
         }
         changes.Add(new(userId, "VOICE_SERVER_UPDATE", new Dictionary<string, object?> { ["guild_id"] = AccountSql.Id(guildId), ["token"] = token, ["endpoint"] = endpoint }, sessionId));
         await transaction.CommitAsync(ct);
-        PublishVoiceEvents(services.GetRequiredService<SpacebarEvents>(), changes);
+        var gateway = services.GetRequiredService<SpacebarEvents>();
+        // VoiceChannels.move leaves the previous channel before joining the AFK channel, which is the
+        // only upstream producer of GUILD_ROOM_DISCONNECT. This move does not emit a null voice state.
+        GuildEndpoints.ObserveRoomTransition(gateway, "VOICE_STATE_UPDATE", new { guild_id = AccountSql.Id(guildId), channel_id = (string?)null, user_id = AccountSql.Id(userId) });
+        PublishVoiceEvents(gateway, changes);
         return true;
     }
 
@@ -248,18 +281,24 @@ internal sealed partial class GatewayState
         await RequireVoice(channel, guild, op == 18 ? Video : 0);
         var stream = (await store.Rows("SELECT id,endpoint FROM dbo.streams WITH (UPDLOCK,HOLDLOCK) WHERE owner_id=@u AND channel_id=@c", ("u", owner), ("c", channel))).SingleOrDefault();
         if (op == 19 && stream == null) return;
-        if (op != 19 && await store.Scalar("SELECT 1 FROM dbo.voice_states WHERE user_id=@u AND channel_id=@c AND session_id=@s", ("u", User), ("c", channel), ("s", identity.DeviceId)) == null)
+        if (op != 19 && !await VoiceStateInChannel(channel))
             throw new GatewayError(4000, "Join the voice channel first");
         if (op == 19 && owner != User)
         {
-            int deleted = await store.Write("DELETE dbo.stream_sessions WHERE stream_id=@stream AND user_id=@u AND session_id=@s", ("stream", stream!.Id()), ("u", User), ("s", identity.DeviceId));
+            int deleted;
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+                deleted = await EfGatewayReads.DeleteStreamSession(ef, ct, stream!.Id(), User, identity.DeviceId);
             if (deleted > 0) changes.Add(new(User, "STREAM_DELETE", new { stream_key = key }, identity.DeviceId));
             return;
         }
         if (op == 19)
         {
-            await store.Write("DELETE dbo.streams WHERE id=@id; UPDATE dbo.voice_states SET self_stream=0 WHERE user_id=@u AND channel_id=@c", ("id", stream!.Id()), ("u", User), ("c", channel));
-            foreach (long recipient in await VoiceAudience(store, channel, guild)) changes.Add(new(recipient, "STREAM_DELETE", new { stream_key = key }));
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+            {
+                await EfGatewayReads.DeleteStream(ef, ct, stream!.Id());
+                await EfGatewayReads.ClearSelfStream(ef, ct, User, channel);
+            }
+            foreach (long recipient in await VoiceAudience(store, db, tx, ct, channel, guild)) changes.Add(new(recipient, "STREAM_DELETE", new { stream_key = key }));
         }
         else
         {
@@ -273,16 +312,22 @@ internal sealed partial class GatewayState
                 DELETE dbo.stream_sessions WHERE stream_id=@stream AND user_id=@u AND session_id=@s;
                 INSERT dbo.stream_sessions(id,stream_id,user_id,session_id,token,used) VALUES(@id,@stream,@u,@s,@token,0)
                 """, ("stream", streamId), ("u", User), ("s", identity.DeviceId), ("token", token), ("id", NextId()));
-            if (op == 18) await store.Write("UPDATE dbo.voice_states SET self_stream=1 WHERE user_id=@u AND channel_id=@c", ("u", User), ("c", channel));
-            var viewers = await store.Rows("SELECT DISTINCT user_id id FROM dbo.stream_sessions WHERE stream_id=@id AND used=1 AND user_id<>@owner", ("id", streamId), ("owner", owner));
-            var created = new { stream_key = key, rtc_server_id = AccountSql.Id(streamId), viewer_ids = viewers.Select(v => v["id"]), region = region.Name, paused = false };
-            var audience = op == 20 ? await VoiceAudience(store, channel, guild) : [User];
+            List<long> viewers;
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+            {
+                if (op == 18) await EfGatewayReads.SetSelfStream(ef, ct, User, channel);
+                viewers = await EfGatewayReads.StreamViewerIds(ef, ct, streamId, owner);
+            }
+            var created = new { stream_key = key, rtc_server_id = AccountSql.Id(streamId), viewer_ids = viewers.Select(AccountSql.Id), region = region.Name, paused = false };
+            var audience = op == 20 ? await VoiceAudience(store, db, tx, ct, channel, guild) : [User];
             foreach (long recipient in audience) changes.Add(new(recipient, "STREAM_CREATE", created));
             changes.Add(new(User, "STREAM_SERVER_UPDATE", new { token, stream_key = key, guild_id = (string?)null, endpoint = region.Endpoint }, identity.DeviceId));
         }
         if (op != 20)
         {
-            var voice = (await Rows($"SELECT {VoiceFields} FROM dbo.voice_states WHERE user_id=@u AND channel_id=@c", [], ("u", User), ("c", channel))).SingleOrDefault();
+            JsonObject? voice;
+            await using (var ef = EfGatewayReads.Bound(db, tx))
+                voice = (await EfGatewayReads.VoiceRows(ef, ct, User, channel)).SingleOrDefault();
             if (voice != null) await VoiceEvent(channel, guild, voice, changes);
         }
     }

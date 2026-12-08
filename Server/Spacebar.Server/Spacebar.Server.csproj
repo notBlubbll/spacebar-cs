@@ -15,13 +15,13 @@
     <PackageReference Include="BCrypt.Net-Next" Version="4.2.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="9.0.4" />
     <EmbeddedResource Include="Database/*.sql" />
-    <EmbeddedResource Include="Protocol/Assets/**/*" />
-    <Content Remove="Protocol/Assets/**/*" />
+    <EmbeddedResource Include="API/Resources/Assets/**/*" />
+    <Content Remove="API/Resources/Assets/**/*" />
   </ItemGroup>
   <Import Project="Gateway/Gateway.props" />
-  <Import Project="Media/Media.props" />
-  <Import Project="Validation/Validation.props" />
-  <Import Project="SettingsProto/SettingsProto.props" />
+  <Import Project="API/Controllers/API/Media/Media.props" />
+  <Import Project="Util/Validation/Validation.props" />
+  <Import Project="Util/SettingsProto/SettingsProto.props" />
   <Import Project="../Spacebar.Admin/Admin.props" />
-  <Import Project="Previews/Previews.props" />
+  <Import Project="API/Controllers/API/Previews/Previews.props" />
 </Project>

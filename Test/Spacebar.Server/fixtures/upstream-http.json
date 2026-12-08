@@ -405,6 +405,18 @@
               "count": 5,
               "window": 600
             }
+          },
+          "ageAppealStatus": {
+            "count": 12,
+            "window": 60
+          },
+          "ageWallet": {
+            "count": 12,
+            "window": 300
+          },
+          "gamesDetectable": {
+            "count": 10,
+            "window": 60
           }
         }
       },

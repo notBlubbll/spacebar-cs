@@ -52,7 +52,8 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             if (host == null)
             {
                 await using var db = await database.OpenAsync(ct);
-                if (await new GuildStore(db,null,ct).Scalar("SELECT [value] FROM dbo.config WHERE [key]=N'rabbitmq_host'") is string raw) host = JsonSerializer.Deserialize<string>(raw);
+                await using var ef = EfGatewayReads.Bound(db);
+                if (await EfGatewayReads.RabbitHost(ef, ct) is string raw) host = JsonSerializer.Deserialize<string>(raw);
             }
             if (!Uri.TryCreate(host,UriKind.Absolute,out broker) || broker.Scheme is not ("amqp" or "amqps"))
                 throw new InvalidOperationException("RabbitMQ replication requires an amqp/amqps RabbitMQ host URI.");

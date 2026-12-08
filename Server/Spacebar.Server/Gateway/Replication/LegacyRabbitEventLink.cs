@@ -69,8 +69,8 @@ internal sealed class LegacyRabbitEventLink(Uri broker, SpacebarDatabase databas
             // Device session ids (upstream: dbo.sessions WHERE is_admin_session=0). Not scoped to
             // the connected users so a session row deleted between the DELETE and its
             // SB_SESSION_REMOVE keeps its binding until the next refresh.
-            foreach (var row in await store.Rows("SELECT session_id FROM dbo.sessions WHERE is_admin_session=0"))
-                if (row["session_id"] is string session) set.Add(session);
+            await using (var ef = EfGatewayReads.Bound(db))
+                foreach (var session in await EfGatewayReads.DeviceSessionIds(ef, ct)) set.Add(session);
             if (users.Length > 0)
             {
                 string userList = JsonSerializer.Serialize(users);

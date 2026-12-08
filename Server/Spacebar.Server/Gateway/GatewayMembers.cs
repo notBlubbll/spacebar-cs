@@ -146,10 +146,9 @@ internal sealed partial class GatewayState
 
         var info = new { platform = GatewayInput.Text(properties, "$device") ?? GatewayInput.Text(properties, "device"),
             os = GatewayInput.Text(properties, "os") ?? GatewayInput.Text(properties, "$os") };
-        int updated = await store.Write("""
-            UPDATE dbo.sessions SET status=COALESCE(@status,status),activities=@activities,last_seen=SYSUTCDATETIME(),
-            client_info=CASE WHEN @ident=1 THEN @info ELSE client_info END WHERE session_id=@s AND user_id=@u AND is_admin_session=0
-            """, ("status", status), ("activities", JsonSerializer.Serialize(activities)), ("ident", identify), ("info", JsonSerializer.Serialize(info)), ("s", identity.DeviceId), ("u", User));
+        int updated;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            updated = await EfGatewayReads.UpdatePresence(ef, ct, User, identity.DeviceId, status, JsonSerializer.Serialize(activities), identify, JsonSerializer.Serialize(info));
         if (updated != 1) throw new GatewayError(4004, "Authentication failed");
     }
 

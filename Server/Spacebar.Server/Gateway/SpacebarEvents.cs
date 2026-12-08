@@ -98,7 +98,14 @@ public sealed class SpacebarEvents
     }
 
     /// <summary>The publisher selects the recipient after its resource authorization checks.</summary>
-    public void PublishToUser(long userId, string name, object data) => PublishExcept(userId, name, data, null);
+    public void PublishToUser(long userId, string name, object data)
+    {
+        PublishExcept(userId, name, data, null);
+        // Living-room disconnect is not a route: upstream emits it from voice occupancy changes.
+        // Channel hide/delete and guild removal publish the events below without a voice opcode.
+        if (name is "VOICE_STATE_UPDATE" or "GUILD_MEMBER_REMOVE" or "CHANNEL_UPDATE" or "CHANNEL_DELETE")
+            GuildEndpoints.ObserveRoomTransition(this, name, data);
+    }
 
     /// <summary>Publish to every connected user who is a member of the guild, on every process that
     /// shares this database. The event is addressed to the guild and replicated as such; each process
@@ -172,6 +179,28 @@ public sealed class SpacebarEvents
             bool control = name is "SB_SESSION_CLOSE" or "SB_SESSION_REMOVE";
             if (byUser.TryGetValue(user, out var subscribers)) foreach (var socket in subscribers)
                 if (socket.Session == session) socket.Enqueue(new(name, value, SessionControl: control));
+        }
+    }
+
+    internal readonly record struct GatewaySessionView(long UserId, string SessionId, int ReadyState, bool Detached, int Queued);
+
+    // OPERATOR introspect. byUser is the live registry, including resume-window sockets that are
+    // detached. A subscription still attached to Run is ws readyState 1; a detached resume window
+    // has no socket, so it is 3. Queued is the detached pending list, or the live channel depth.
+    internal GatewaySessionView[] GatewaySessions()
+    {
+        lock (gate)
+        {
+            var list = new List<GatewaySessionView>();
+            foreach (var group in byUser.Values)
+                foreach (var socket in group)
+                {
+                    int queued = socket.Detached && socket.ResumeState is { } waiting
+                        ? waiting.Pending.Count
+                        : socket.Queue.Reader.CanCount ? socket.Queue.Reader.Count : 0;
+                    list.Add(new(socket.User, socket.ResumeState?.Session ?? socket.Session, socket.Detached ? 3 : 1, socket.Detached, queued));
+                }
+            return list.ToArray();
         }
     }
 
