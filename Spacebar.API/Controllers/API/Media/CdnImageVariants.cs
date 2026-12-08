@@ -101,6 +101,16 @@ internal static class CdnImageVariants
     private static readonly object gate = new();
     private static long cachedBytes;
     private static int rendering, waiting;
+
+    // Test hook for contract verification of the byte-level LRU cache.
+    internal static long CacheBytesUsed { get { lock (gate) return cachedBytes; } }
+    internal static int CacheEntryCount { get { lock (gate) return cache.Count; } }
+    internal static void ClearCache() { lock (gate) { cache.Clear(); order.Clear(); cachedBytes = 0; } }
+    internal static void SeedCache(int count, int size)
+    {
+        if (count < 0 || size <= 0 || size > CacheEntryBytes) return;
+        for (int i = 0; i < count; i++) Remember($"test-seed:{Guid.NewGuid()}", new Rendered(new byte[size], "image/png"));
+    }
     private static readonly List<TaskCompletionSource> waiters = new();
 
     internal static async Task<Rendered> Render(string key, byte[] source, ImageVariant variant, CancellationToken ct)

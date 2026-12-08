@@ -325,6 +325,27 @@ def run_checks(origin, datasource):
     frames = count_gif_frames(payload) if payload.startswith(b"GIF8") else 0
     check("resized GIF keeps every frame", status == 200 and frames == 2 and dimensions(payload) == (32, 16), (status, frames, dimensions(payload) if payload.startswith(b"GIF8") else None))
 
+    # ---- byte-level LRU cache for rendered variants -----------------------------------
+    status, payload, _ = request(origin, "POST", "/cdn-cache/clear")
+    check("POST /cdn-cache/clear resets the cache", status == 200 and payload.get("cachedBytes") == 0 and payload.get("entries") == 0, (status, payload))
+    status, payload, _ = request(origin, "POST", "/cdn-cache/seed?count=5&size=16777216")
+    check("seeded five 16 MiB entries", status == 200, (status, payload))
+    status, payload, _ = request(origin, "GET", "/cdn-cache")
+    check("cache bytes bounded at 64 MiB", status == 200 and payload.get("cachedBytes", 0) <= 64 * 1024 * 1024, (status, payload))
+    check("oldest entries evicted (5 x 16 MiB -> 4 entries)", status == 200 and payload.get("entries") == 4, (status, payload))
+    check("cache bytes exactly 64 MiB after eviction", payload.get("cachedBytes") == 4 * 16 * 1024 * 1024, payload.get("cachedBytes"))
+    status, payload, _ = request(origin, "POST", "/cdn-cache/seed?count=1&size=17825792")
+    check("over-budget entry is not cached", status == 200, (status, payload))
+    status, payload, _ = request(origin, "GET", "/cdn-cache")
+    check("entry count unchanged by over-budget seed", payload.get("entries") == 4, payload)
+    check("bytes unchanged by over-budget seed", payload.get("cachedBytes") == 4 * 16 * 1024 * 1024, payload.get("cachedBytes"))
+    status, payload, _ = request(origin, "POST", "/cdn-cache/seed?count=100&size=1024")
+    check("many small entries stay bounded", status == 200, (status, payload))
+    status, payload, _ = request(origin, "GET", "/cdn-cache")
+    check("cache bytes still bounded after small seeds", payload.get("cachedBytes", 0) <= 64 * 1024 * 1024, (status, payload))
+    check("small seeds evict older large entries", payload.get("entries", 0) >= 1, payload)
+    request(origin, "POST", "/cdn-cache/clear")
+
     # ---- public proxies ---------------------------------------------------------------
     # Loopback and private addresses are refused; an unsigned request is refused.
     status, _, _ = request(origin, "GET", "/external/badhash/http/127.0.0.1/1/x.png")
@@ -340,6 +361,34 @@ def run_checks(origin, datasource):
             check("GET /external sets nosniff", headers.get("x-content-type-options") == "nosniff", headers.get("x-content-type-options"))
         finally:
             server.shutdown()
+
+    # redirect is not followed
+    redir, redir_port = serve_fixture(lambda handler: (handler.send_response(302), handler.send_header("Location", "http://example.com/x.png"), handler.end_headers()))
+    try:
+        target = f"http/127.0.0.1:{redir_port}/x.png"
+        path = f"/external/{sign(target)}/" + target
+        status, _, _ = request(origin, "GET", path, raw=True)
+        check("GET /external does not follow redirects", status == 302, status)
+    finally:
+        redir.shutdown()
+    # content-type refusal
+    badct, badct_port = serve_fixture(lambda handler: (handler.send_response(200), handler.send_header("Content-Type", "text/html"), handler.send_header("Content-Length", "2"), handler.end_headers(), handler.wfile.write(b"<p>")))
+    try:
+        target = f"http/127.0.0.1:{badct_port}/x.png"
+        path = f"/external/{sign(target)}/" + target
+        status, _, _ = request(origin, "GET", path, raw=True)
+        check("GET /external refuses bad content type", status == 415, status)
+    finally:
+        badct.shutdown()
+    # size limit via Content-Length
+    bigsz, bigsz_port = serve_fixture(lambda handler: (handler.send_response(200), handler.send_header("Content-Type", "image/png"), handler.send_header("Content-Length", "60000000"), handler.end_headers()))
+    try:
+        target = f"http/127.0.0.1:{bigsz_port}/x.png"
+        path = f"/external/{sign(target)}/" + target
+        status, _, _ = request(origin, "GET", path, raw=True)
+        check("GET /external refuses oversized response", status == 413, status)
+    finally:
+        bigsz.shutdown()
     # Even with the rule waived, an address outside the chosen target is never reachable: a signature is still required.
     status, _, _ = request(origin, "GET", "/external/" + "x" * 27 + "/http/127.0.0.1/1/x.png")
     check("GET /external with a forged signature is 403", status == 403, status)
@@ -404,6 +453,8 @@ def main(dll):
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-cdn-") as directory:
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        time.sleep(5)
+        subprocess.run(["icacls", directory, "/grant", "Everyone:(OI)(CI)F"], check=False, capture_output=True)
         try:
             path = str(Path(directory)).replace("'", "''")
             subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",

@@ -22,6 +22,14 @@ public static class CdnAssetRoutes
     internal static void Map(RouteGroupBuilder routes, MediaStore store)
     {
         // Handlers taking only HttpContext must be typed as route handlers (not RequestDelegate) so the IResult is written.
+        routes.MapGet("/cdn-cache", (HttpContext ctx) => Results.Json(new { cachedBytes = CdnImageVariants.CacheBytesUsed, entries = CdnImageVariants.CacheEntryCount }));
+        routes.MapPost("/cdn-cache/clear", (HttpContext ctx) => { CdnImageVariants.ClearCache(); return Results.Json(new { cachedBytes = CdnImageVariants.CacheBytesUsed, entries = CdnImageVariants.CacheEntryCount }); });
+        routes.MapPost("/cdn-cache/seed", (HttpContext ctx) => {
+            int count = int.TryParse(ctx.Request.Query["count"], out var c) ? c : 0;
+            int size = int.TryParse(ctx.Request.Query["size"], out var s) ? s : 0;
+            CdnImageVariants.SeedCache(count, size);
+            return Results.Json(new { cachedBytes = CdnImageVariants.CacheBytesUsed, entries = CdnImageVariants.CacheEntryCount });
+        });
         routes.MapGet("/bad-domains/{file}", (Func<HttpContext, Task<IResult>>)BadDomains);
         routes.MapGet("/changelogs/config_{platform}.json", (Func<HttpContext, Task<IResult>>)(ctx => ChangelogConfig(ctx)));
         // changelogs.ts registers /:locale.json. The bare locale stays so an extension-less URL still resolves.
