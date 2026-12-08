@@ -70,7 +70,8 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
         try
         {
             ct.ThrowIfCancellationRequested();
-            if (windows.Policy.Enabled && method != "OPTIONS" && http.Request.Path.StartsWithSegments("/api"))
+            // /error-reporting-proxy is outside /api. Upstream still gives it an anonymous IP bucket.
+            if (windows.Policy.Enabled && method != "OPTIONS" && (http.Request.Path.StartsWithSegments("/api") || http.Request.Path.StartsWithSegments("/error-reporting-proxy")))
             {
                 var user = await identities.Read(http);
                 ct.ThrowIfCancellationRequested();

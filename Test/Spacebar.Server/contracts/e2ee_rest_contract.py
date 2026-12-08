@@ -5,14 +5,10 @@ GET/PUT /channels/:id/e2ee, GET /users/@me/e2ee, POST /e2ee/password,
 POST /e2ee/reset, POST /e2ee/link, POST/POST .../backup/keys(+/query),
 PATCH /users/@me/e2ee/backup — implemented in Security/E2eeEndpoints.cs.
 
-The already-shipped core device-registration path (POST /users/@me/e2ee/devices)
-requires a real Ed25519 signature, and .NET 11's System.Security.Cryptography has
-no Ed25519 support (ECDsa.Create(curve "Ed25519") throws PlatformNotSupportedException
-on win-x64 — verified separately, see e2ee-rest-implementation.md). None of the 12
-routes under test here perform Ed25519 verification themselves, so prerequisite
-e2ee_devices/e2ee_identities/e2ee_backups rows are seeded directly via sqlcmd
-(the same "state with no HTTP path" technique smoke.py/soundboard_contract.py use
-for mfa_enabled/avatar_decorations/voice_states) while every route actually under
+Device registration (POST /users/@me/e2ee/devices) verifies a raw Ed25519 signature
+with NSec, the same bytes Node's crypto.verify accepts. The envelope section below
+signs a device and a message that way. The other routes still don't verify Ed25519
+themselves, so their prerequisite rows are seeded via sqlcmd while every route under
 test is driven over real HTTP.
 
 Run against an explicitly disposable, already-running host:
@@ -24,6 +20,7 @@ runs migrations, starts/stops a host from an already-built --dll):
 """
 
 import argparse
+import hashlib
 import base64
 import json
 import os
@@ -42,7 +39,7 @@ import websocket
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 
 
 def http(origin, method, path, token=None, body=None):
@@ -176,6 +173,9 @@ def run_contract(origin, datasource):
         # ------------------------------------------------------------------
         dm_ad = call("POST", "/users/@me/channels", alice, {"recipients": [dana_id]})["id"]
         channels["dm_ad"] = (alice, dm_ad)
+        # Captured before the first GET /channels/:id/e2ee, which turns the DM private by default.
+        # A plaintext send after that point is E2EE_REQUIRED (90002).
+        backup_message = call("POST", f"/channels/{dm_ad}/messages", alice, {"content": "e2ee backup key contract"})
         state = call("GET", "/users/@me/e2ee", alice)
         assert state["identity_key"] == alice_identity, state
         assert state["private_by_default"] is True
@@ -207,6 +207,8 @@ def run_contract(origin, datasource):
 
         foreign_channel = call("POST", "/users/@me/channels", bob, {"recipients": [charlie_id]})["id"]
         channels["foreign"] = (bob, foreign_channel)
+        foreign_message = call("POST", f"/channels/{foreign_channel}/messages", bob, {"content": "not alice's channel"})
+        bob_own_message = call("POST", f"/channels/{foreign_channel}/messages", bob, {"content": "bob's own backup key"})
         call("POST", "/e2ee/keys/query", alice, {"channel_id": foreign_channel}, expected=404)
 
         too_many = call("POST", "/e2ee/keys/query", alice, {"user_ids": [str(1000000000000000000 + i) for i in range(101)]}, expected=400)
@@ -303,9 +305,8 @@ def run_contract(origin, datasource):
             seed_backup(alice_id, alice_identity)
             backed = call("GET", "/users/@me/e2ee", alice)
             assert backed["backup_key"]["public_key"] and backed["backup_key"]["signature"], backed["backup_key"]
-            message = call("POST", f"/channels/{dm_ad}/messages", alice, {"content": "e2ee backup key contract"})
+            message = backup_message
             mid = message["id"]
-            foreign_message = call("POST", f"/channels/{foreign_channel}/messages", bob, {"content": "not alice's channel"})
             fmid = foreign_message["id"]
 
             enc, wrapped = b64url(os.urandom(32)), b64url(os.urandom(24))
@@ -333,8 +334,7 @@ def run_contract(origin, datasource):
             # Round trip + isolation: a second user's identical message-key upload
             # (own backup, own message) must not collide with or leak Alice's rows.
             seed_backup(bob_id, b64url(os.urandom(32)))
-            bob_message = call("POST", f"/channels/{foreign_channel}/messages", bob, {"content": "bob's own backup key"})
-            bob_mid = bob_message["id"]
+            bob_mid = bob_own_message["id"]
             bob_enc, bob_wrapped = b64url(os.urandom(32)), b64url(os.urandom(24))
             call("POST", "/users/@me/e2ee/backup/keys", bob, {"keys": [{"message_id": bob_mid, "enc": bob_enc, "wrapped": bob_wrapped}]}, expected=204)
             alice_view_of_bob_message = call("POST", "/users/@me/e2ee/backup/keys/query", alice, {"message_ids": [bob_mid]})["keys"]
@@ -377,6 +377,152 @@ def run_contract(origin, datasource):
         unknown_device = call("POST", "/users/@me/e2ee/link", alice,
                               {"stage": "request", "request_id": "contractlinkunknown001", "device_id": "no-such-device-at-all"}, expected=403)
         assert unknown_device["code"] == 90006, unknown_device
+
+
+        # ------------------------------------------------------------------
+        # Real Ed25519 device registration (the same raw signature Node's
+        # crypto.verify accepts) and an encrypted message envelope.
+        # applyE2eeToMessage: every active member device needs a key slot bound
+        # to its current prekey, and keys[]/backup[] must be HPKE content-key
+        # wraps (32-byte X25519 enc, 48-byte ciphertext).
+        # ------------------------------------------------------------------
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        def x25519_public():
+            return b64url(X25519PrivateKey.generate().public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+        def ed25519_pair():
+            secret = Ed25519PrivateKey.generate()
+            public = secret.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            return secret, b64url(public)
+
+        def ed_sign(secret, message):
+            return b64url(secret.sign(message.encode()))
+
+        def device_id_for(public_key):
+            return b64url(hashlib.sha256(base64.urlsafe_b64decode(public_key + "==")).digest()[:16])
+
+        def signed_document(channel_id, author_id, nonce, env):
+            bind = ("m:" + env["mid"]) if env.get("mid") is not None else "n:" + (nonce or "")
+            keys = sorted(env["keys"], key=lambda k: k["device_id"])
+            signed = ["fosscord-e2ee/v1/sig", str(channel_id), str(author_id), bind, env["v"], env["alg"],
+                      env["sender_device"], env.get("mid"), env["iv"], env["ct"],
+                      [[k["user_id"], k["device_id"], k["prekey_id"], k["enc"], k["wrapped"]] for k in keys]]
+            if "backup" in env:
+                backup = sorted(env["backup"], key=lambda b: b["user_id"])
+                signed.append([[b["user_id"], b["enc"], b["wrapped"]] for b in backup])
+            if "mentions" in env:
+                signed.append({"mentions": sorted(env["mentions"])})
+            return json.dumps(signed, separators=(",", ":"), ensure_ascii=False)
+
+        def seal_slot(user_id, device_id, prekey_id=1):
+            return {"user_id": str(user_id), "device_id": device_id, "prekey_id": prekey_id,
+                    "enc": x25519_public(), "wrapped": b64url(os.urandom(48))}
+
+        def signed_envelope(sender, keys, nonce, secret, channel_id, author_id, backup=None, mentions=None, mid=None):
+            env = {"v": 1, "alg": "x25519-hpke-aes256gcm-ed25519", "sender_device": sender,
+                   "iv": b64url(os.urandom(12)), "ct": b64url(os.urandom(24)), "keys": keys}
+            if mid is not None:
+                env["mid"] = str(mid)
+            if backup is not None:
+                env["backup"] = backup
+            if mentions is not None:
+                env["mentions"] = mentions
+            env["sig"] = ed_sign(secret, signed_document(channel_id, author_id, nonce, env))
+            return env
+
+        def register_signed_device(token, user_id, identity_secret):
+            secret, public = ed25519_pair()
+            device_id = device_id_for(public)
+            prekey = x25519_public()
+            prekey_sig = ed_sign(secret, f"fosscord-e2ee/v1/prekey\n{device_id}\n1\n{prekey}")
+            body = {"device_id": device_id, "signing_key": public, "name": "contract",
+                    "prekey": {"id": 1, "public_key": prekey, "signature": prekey_sig}}
+            rejected = call("POST", "/users/@me/e2ee/devices", token,
+                            {**body, "identity_signature": b64url(os.urandom(64))}, expected=400)
+            assert rejected["code"] == 90009, rejected
+            created = call("POST", "/users/@me/e2ee/devices", token, {
+                **body, "identity_signature": ed_sign(identity_secret, f"fosscord-e2ee/v1/device\n{user_id}\n{device_id}\n{public}"),
+            })
+            assert created["status"] == "active" and created["device_id"] == device_id, created
+            assert created["prekey"]["public_key"] == prekey
+            return secret, device_id
+
+        frank, frank_id, _ = register("Frank")
+        grace, grace_id, _ = register("Grace")
+        frank_identity, frank_identity_pub = ed25519_pair()
+        grace_identity, grace_identity_pub = ed25519_pair()
+        call("PUT", "/users/@me/e2ee/identity", frank, {"public_key": frank_identity_pub})
+        call("PUT", "/users/@me/e2ee/identity", grace, {"public_key": grace_identity_pub})
+        frank_device_key, frank_device = register_signed_device(frank, frank_id, frank_identity)
+        _, grace_device = register_signed_device(grace, grace_id, grace_identity)
+        frank_grace = call("POST", "/users/@me/channels", frank, {"recipients": [grace_id]})["id"]
+        channels["frank_grace"] = (frank, frank_grace)
+        assert call("GET", f"/channels/{frank_grace}/e2ee", frank)["enabled"] is True
+
+        nonce = "envelope" + uuid4().hex[:16]
+        missing_slot = call("POST", f"/channels/{frank_grace}/messages", frank, {
+            "nonce": nonce, "encrypted": signed_envelope(frank_device, [seal_slot(frank_id, frank_device)], nonce, frank_device_key, frank_grace, frank_id),
+        }, expected=409)
+        assert missing_slot["code"] == 90001, missing_slot
+
+        stale_prekey = call("POST", f"/channels/{frank_grace}/messages", frank, {
+            "nonce": nonce, "encrypted": signed_envelope(
+                frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device, prekey_id=9)],
+                nonce, frank_device_key, frank_grace, frank_id),
+        }, expected=409)
+        assert stale_prekey["code"] == 90001, stale_prekey
+
+        short_wrap = signed_envelope(
+            frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+            nonce, frank_device_key, frank_grace, frank_id)
+        short_wrap["keys"][0]["wrapped"] = b64url(os.urandom(24))
+        short_wrap["sig"] = ed_sign(frank_device_key, signed_document(frank_grace, frank_id, nonce, short_wrap))
+        short = call("POST", f"/channels/{frank_grace}/messages", frank, {"nonce": nonce, "encrypted": short_wrap}, expected=400)
+        assert short["code"] == 90003, short
+
+        outsider = call("POST", f"/channels/{frank_grace}/messages", frank, {
+            "nonce": nonce, "encrypted": signed_envelope(
+                frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+                nonce, frank_device_key, frank_grace, frank_id,
+                backup=[{"user_id": "1", "enc": x25519_public(), "wrapped": b64url(os.urandom(48))}]),
+        }, expected=409)
+        assert outsider["code"] == 90001, outsider
+
+        self_mention = call("POST", f"/channels/{frank_grace}/messages", frank, {
+            "nonce": nonce, "encrypted": signed_envelope(
+                frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+                nonce, frank_device_key, frank_grace, frank_id, mentions=[frank_id]),
+        }, expected=400)
+        assert self_mention["code"] == 90003, self_mention
+
+        plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"}, expected=400)
+        assert plaintext["code"] == 90002, plaintext
+
+        slots = [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)]
+        backup = [{"user_id": grace_id, "enc": x25519_public(), "wrapped": b64url(os.urandom(48))}]
+        sealed = signed_envelope(frank_device, slots, nonce, frank_device_key, frank_grace, frank_id,
+                                 backup=backup, mentions=[grace_id])
+        stored = call("POST", f"/channels/{frank_grace}/messages", frank, {"nonce": nonce, "content": "", "encrypted": sealed})
+        assert stored["content"] == "\U0001f512 Encrypted message", stored["content"]
+        assert stored["flags"] & 4, stored["flags"]
+        assert {k["device_id"] for k in stored["encrypted"]["keys"]} == {frank_device, grace_device}
+        assert stored["encrypted"]["backup"][0]["user_id"] == grace_id
+        assert stored["encrypted"]["mentions"] == [grace_id]
+        fetched = call("GET", f"/channels/{frank_grace}/messages/{stored['id']}", grace)
+        assert fetched["encrypted"]["ct"] == sealed["ct"] and fetched["encrypted"]["sig"] == sealed["sig"]
+        assert fetched["content"] == stored["content"]
+
+        dropped = call("PATCH", f"/channels/{frank_grace}/messages/{stored['id']}", frank, {"encrypted": signed_envelope(
+            frank_device, [seal_slot(frank_id, frank_device)], nonce, frank_device_key, frank_grace, frank_id, mid=stored["id"])}, expected=409)
+        assert dropped["code"] == 90001, dropped
+        revised = signed_envelope(frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+                                  nonce, frank_device_key, frank_grace, frank_id, mid=stored["id"])
+        edited = call("PATCH", f"/channels/{frank_grace}/messages/{stored['id']}", frank, {"encrypted": revised})
+        assert edited["encrypted"]["mid"] == stored["id"] and edited["encrypted"]["ct"] == revised["ct"]
 
         # ------------------------------------------------------------------
         # POST /e2ee/password, POST /e2ee/reset — already-shipped routes,

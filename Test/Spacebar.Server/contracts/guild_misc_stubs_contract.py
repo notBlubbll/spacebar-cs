@@ -101,6 +101,12 @@ def contract(origin, datasource):
 
     voice = call('POST', base+'/channels', {'name': 'voice', 'type': 2}, status=201)['id']
     text = call('POST', base+'/channels', {'name': 'text'}, status=201)['id']
+    saved_message = call('POST', f'/channels/{text}/messages', {'content': 'bookmark'})
+    saved = call('PUT', f'/users/@me/saved-messages/{text}/{saved_message["id"]}', {})
+    assert saved['save_data']['message_id'] == saved_message['id'] and saved['save_data']['channel_id'] == text, saved
+    call('DELETE', f'/users/@me/saved-messages/{text}/{saved_message["id"]}', status=204)
+    arbitrated = call('POST', '/dismissible-content/arbitrate', {'candidates': [{'content': 'a'}, {'content': 'a'}, {'content': 'x'*129}, {'content': 3}, {'content': None}, 'nope']})
+    assert arbitrated == {'candidates': [{'content': 'a'}, {'content': 3}]}, arbitrated
     rule = {'name': 'fixture', 'event_type': 1, 'trigger_type': 1, 'trigger_metadata': {'keyword_filter': ['example']}, 'actions': [{'type': 1}]}
     assert call('POST', base+'/auto-moderation/rules/validate', rule)['name'] == 'fixture'
     assert call('GET', base+'/auto-moderation/rules') == []

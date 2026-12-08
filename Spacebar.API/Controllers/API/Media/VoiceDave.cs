@@ -455,22 +455,35 @@ internal sealed partial class VoiceEndpoint
     private readonly MlsExternalSender externalSender = new();
     internal event Action<string>? OnTransitionExecuted;
 
-    /// <summary>The endpoint's DAVE facade (DaveSession.get/find + per-session entry points).</summary>
+    /// <summary>How many DAVE groups are live (upstream DaveSession.count, reported as dave_sessions).</summary>
+    internal int DaveSessionCount => daveSessions.Count;
+
+    /// <summary>The endpoint's DAVE facade (DaveSession.get/find + per-session entry points).
+    /// The SFU path keys the group by the Pion room id. The two-peer fallback has no SFU client,
+    /// so the same group is keyed by the channel (or the Go Live stream id), which is what
+    /// upstream uses as voiceRoomId when a media server is present.</summary>
     private sealed class DaveFacade(VoiceEndpoint endpoint)
     {
-        private VoiceEndpoint.DaveSession? Find(VoiceSession s) => s.DaveVersion > 0 && s.PionClient is not null ? endpoint.FindDave(s.PionClient.RoomId) : null;
+        private static string Room(VoiceSession s) => s.PionClient?.RoomId ?? (s.Type == VoiceSessionType.Stream ? s.ServerId : s.ChannelId).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        private VoiceEndpoint.DaveSession? Find(VoiceSession s) => s.DaveVersion > 0 ? endpoint.FindDave(Room(s)) : null;
 
         /// <summary>SelectProtocol.ts announce: `if (daveVersion > 0) DaveSession.get(voiceRoomId, channelId).join(socket)`.</summary>
         internal Task Join(VoiceSession s)
         {
-            if (s.DaveVersion <= 0 || s.PionClient is null) return Task.CompletedTask;
-            var room = s.PionClient.RoomId;
-            if (!endpoint.daveSessions.TryGetValue(room, out var session)) endpoint.daveSessions[room] = session = new(endpoint, room, s.ChannelId.ToString(System.Globalization.CultureInfo.InvariantCulture), endpoint.externalSender);
+            if (s.DaveVersion <= 0) return Task.CompletedTask;
+            var room = Room(s);
+            if (!endpoint.daveSessions.TryGetValue(room, out var session))
+            {
+                // Group id is the channel id (upstream tls.u64(channel_id)). A Go Live stream's
+                // upstream channel_id is streamId-1; natively the row stores the real channel.
+                var channel = s.ChannelId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                endpoint.daveSessions[room] = session = new(endpoint, room, channel, endpoint.externalSender);
+            }
             return session.Join(s);
         }
         internal void Rebind(VoiceSession from, VoiceSession to)
         {
-            if (to.PionClient is null || !endpoint.daveSessions.TryGetValue(to.PionClient.RoomId, out var session)) return;
+            if (!endpoint.daveSessions.TryGetValue(Room(to), out var session)) return;
             session.Rebind(from.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), from, to);
         }
         internal Task Leave(VoiceSession s) => Find(s) is { } session ? session.Leave(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), s) : Task.CompletedTask;

@@ -84,7 +84,7 @@ internal sealed class RateWindows : IDisposable
             // Upstream's registration limiter and the suspended age-verification buckets are onlyIp
             // (anonymousRouteLimits); the detectable-executables download is one too. Every other
             // route limiter follows the user.
-            var actor = scope is RateScope.Register or RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.GamesDetectable ? ip : user;
+            var actor = scope is RateScope.Register or RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.GamesDetectable or RateScope.ErrorProxy ? ip : user;
             if (Policy.Persisted(scope)) await VisitStoredAsync(result, scope, actor, method, label, bot, ct);
             else Visit(result, scope, actor, method, label, bot, major);
         }

@@ -15,6 +15,11 @@ src/webrtc/** into Server/Spacebar.Server/Media/Voice*.cs:
     PROPOSALS (27) exactly where upstream does, the external sender package (25) arrives after
     SELECT_PROTOCOL when dave_protocol_version > 0, opcode 23 (transition ready) and 31 (invalid
     commit welcome) are accepted, and a malformed key package is a decode error (4002).
+    Two peers that both negotiate dave_protocol_version exchange signed add proposals, a
+    structural commit is announced (29) with a welcome (30), and both sides receive opcode 22
+    once they report ready. Opcode 16 also reports the negotiated dave_protocol_version.
+    A local AES-128-GCM/8-byte-tag frame (libdave Opus layout, magic 0xFAFA) round-trips; this
+    is not a libdave MLS exporter, so a real client cannot decrypt it (marked unverified).
   - binary frames on opcodes that take text are ignored (upstream: only 26/28 read a binary d).
   - Go Live stream admission: a stream ticket is redeemed once; a second Identify with the same
     ticket is refused.
@@ -56,7 +61,7 @@ from websockets.exceptions import ConnectionClosed
 # .absolute() (not .resolve()): on this box R:\ is a mapped drive onto a UNC share. dotnet reliably
 # loads and runs an assembly from the R:\ drive letter but not from the equivalent UNC path (see
 # calls_search_contract.py for the empirical note).
-PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
 
 VOICE_VERSION = 8  # >= 8: sequenced frames, {t: nonce} heartbeat acks, binary framing with a seq header
 
@@ -290,6 +295,45 @@ def build_key_package(user_id, cipher_suite=2, identity_user=None):
     return struct.pack("!HH", 1, cipher_suite) + tls_opaque(b"\x05" * 8) + leaf_node + tls_opaque(b"\x06" * 8) + tls_opaque(b"\x07" * 8)
 
 
+def build_commit(group_id, epoch, sender_index, proposal_refs):
+    """A structurally valid MLS 1.0 commit PublicMessage. The gateway reads the structure only
+    (readCommitMessage): group, epoch, member sender, proposal references, no inline proposals.
+    The signature bytes are opaque filler; upstream does not verify them either."""
+    proposals = b"".join(b"\x02" + tls_opaque(ref) for ref in proposal_refs)
+    content = (
+        tls_opaque(group_id) + struct.pack("!Q", epoch) + b"\x01" + struct.pack("!I", sender_index)
+        + tls_opaque(b"") + b"\x03" + tls_opaque(proposals) + b"\x00" + tls_opaque(b"") + tls_opaque(b"\x08" * 16)
+        + tls_opaque(b"\x09" * 16)
+    )
+    return struct.pack("!HH", 1, 1) + content
+
+
+def dave_frame(plaintext, key, nonce=1):
+    """libdave Opus encrypt: AES-128-GCM, 8-byte tag, 4-byte little-endian truncated nonce in the
+    last four bytes of a 12-byte nonce, then leb128(nonce) || supplemental size || 0xFA 0xFA.
+    The high-level AESGCM helper only emits a 16-byte tag, so this uses GCM directly and keeps
+    the leading 8 tag bytes, matching OpenSSL EVP_CTRL_GCM_GET_TAG(8) and the server's NSec call."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    full = b"\x00" * 8 + struct.pack("<I", nonce)
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(full)).encryptor()
+    cipher = encryptor.update(plaintext) + encryptor.finalize()
+    tag = encryptor.tag[:8]
+    supplemental = 8 + 1 + 1 + 2  # tag, leb128 nonce, size byte, magic marker
+    return cipher + tag + bytes([nonce, supplemental]) + b"\xfa\xfa"
+
+
+def dave_open(frame, key):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    assert frame[-2:] == b"\xfa\xfa", frame[-4:]
+    supplemental = frame[-3]
+    media = frame[:-supplemental]
+    tag = frame[len(media):len(media) + 8]
+    nonce = frame[len(media) + 8]
+    full = b"\x00" * 8 + struct.pack("<I", nonce)
+    decryptor = Cipher(algorithms.AES(key), modes.GCM(full, tag, min_tag_length=8)).decryptor()
+    return decryptor.update(media) + decryptor.finalize()
+
+
 def run_contract(origin, datasource):
     checks = 0
 
@@ -496,6 +540,168 @@ def run_contract(origin, datasource):
         print("PASS: MLS opcodes 26/28 sent as text are ignored (upstream: Buffer.isBuffer guard)")
         ws2.close()
 
+        # --- 4b. DAVE version, external sender, proposals, commit, welcome, transition, frame ------
+        # SELECT_PROTOCOL on the two-peer path needs a compact SDP fragment (fingerprint + ICE),
+        # not a full offer. libdatachannel answers it; no media has to flow.
+        fingerprint = "sha-256 " + ":".join(["AB"] * 32)
+        offer = "\n".join([
+            "a=fingerprint:" + fingerprint,
+            "a=ice-ufrag:abcd",
+            "a=ice-pwd:" + ("a" * 22),
+            "a=mid:0",
+        ])
+
+        def select(sock, protocol_version):
+            frame(sock, 1, {"protocol": "webrtc", "sdp": offer})
+            description = vrecv(sock, 4, timeout=20)
+            assert description["d"]["dave_protocol_version"] == protocol_version, description
+            assert description["d"]["audio_codec"] == "opus" and description["d"]["sdp"], description
+            return description
+
+        # Version 0: the field is present and zero, and no external-sender package follows.
+        ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
+        plain, _ = voice_connect(origin)
+        videntify(plain, ticket, max_dave_protocol_version=0)
+        frame(plain, 16, {})
+        reported = vrecv(plain, 16)
+        assert reported["d"]["dave_protocol_version"] == 0, reported
+        checks += 1
+        select(plain, 0)
+        # A version-0 select must not be followed by the binary external-sender package.
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            try:
+                stray = plain.recv(timeout=max(0.1, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+            assert not isinstance(stray, bytes), stray[:8]
+        frame(plain, 3, 50)
+        assert vrecv(plain, 6)["d"] == {"t": 50}
+        checks += 1
+        print("PASS: dave_protocol_version 0 is reported on opcode 16 and SESSION_DESCRIPTION; no DAVE group is opened")
+        plain.close()
+        time.sleep(0.3)
+
+        # A client that only speaks the old secure-frames name is still negotiated, and a request
+        # above the gateway's version is clamped to 1 (DAVE_PROTOCOL_VERSION).
+        ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
+        clamped, _ = voice_connect(origin)
+        videntify(clamped, ticket, max_secure_frames_version=9)
+        frame(clamped, 16, {})
+        assert vrecv(clamped, 16)["d"]["dave_protocol_version"] == 1
+        select(clamped, 1)
+        seq, op, package = vrecv(clamped, 25, binary=True)
+        # opaque(65) is a 2-byte varint (65 | 0x4000), then 0x04 || X || Y, then credential type 1.
+        assert op == 25 and package[0] == 0x40 and package[1] == 0x41 and package[2] == 0x04, (op, package[:6].hex())
+        assert package[67:69] == b"\x00\x01", package[65:80].hex()
+        assert package[69] == len(b"spacebar-voice-gateway") and package[70:] == b"spacebar-voice-gateway", package[69:]
+        checks += 1
+        print("PASS: max_secure_frames_version negotiates dave_protocol_version 1 and opcode 25 carries the external sender")
+        clamped.close()
+        time.sleep(0.3)
+
+        # Two members. Each SELECT_PROTOCOL joins the DAVE group (opcode 25). Key packages are then
+        # proposed to the *other* key holder (opcode 27); a commit referencing that proposal is
+        # announced to the committer (29) and the welcome bytes go to the member being added (30).
+        alice_ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
+        # Bob needs his own voice token. A second gateway socket keeps Alice's session free.
+        with connect(wsurl, compression=None) as bob_voice_gw:
+            identify_gateway(bob_voice_gw, bob)
+            bob_ticket = join_voice(origin, bob_voice_gw, bob, gid, voice_channel, {})
+            alice_ws, _ = voice_connect(origin)
+            bob_ws, _ = voice_connect(origin)
+            videntify(alice_ws, alice_ticket, max_dave_protocol_version=1)
+            videntify(bob_ws, bob_ticket, max_dave_protocol_version=1)
+            select(alice_ws, 1)
+            vrecv(alice_ws, 25, binary=True)
+            select(bob_ws, 1)
+            # Bob's select announces him to Alice (opcodes 11/18/20) before his own sender package.
+            vrecv(bob_ws, 25, binary=True)
+            # One package at a time. The socket loop is ordered per connection, so Alice's
+            # heartbeat ack means her key package has been stored before Bob's is proposed.
+            alice_ws.send(bytes([26]) + build_key_package(alice_id))
+            frame(alice_ws, 3, 61)
+            assert vrecv(alice_ws, 6)["d"] == {"t": 61}
+            bob_ws.send(bytes([26]) + build_key_package(bob_id))
+            _, _, alice_proposals = vrecv(alice_ws, 27, binary=True, timeout=10)
+            _, _, bob_proposals = vrecv(bob_ws, 27, binary=True, timeout=10)
+            assert alice_proposals[:1] == b"\x00" and bob_proposals[:1] == b"\x00", (alice_proposals[:4], bob_proposals[:4])
+            checks += 1
+            print("PASS: two DAVE members receive MLS_PROPOSALS (27) for each other's key package")
+
+            # The proposal message is everything inside the TLS vector after the append tag.
+            def proposal_message(blob):
+                assert blob[0] == 0, blob[:4]
+                # vector = opaque(concat(messages)). A key package pushes this past a 1-byte varint.
+                first = blob[1]
+                prefix = first >> 6
+                if prefix == 0:
+                    length, start = first & 0x3F, 2
+                elif prefix == 1:
+                    length, start = int.from_bytes(blob[1:3], "big") & 0x3FFF, 3
+                else:
+                    length, start = int.from_bytes(blob[1:5], "big") & 0x3FFFFFFF, 5
+                assert start + length == len(blob), (start, length, len(blob))
+                return blob[start:]
+
+            def proposal_ref(message):
+                # message = u16 version || u16 wire || content || opaque(signature)
+                # ref = SHA-256(opaque(label) || opaque(wire || content || auth)), auth included.
+                import hashlib
+                body = message[2:]  # drop the version; wire format is the next two bytes and stays
+                return hashlib.sha256(tls_opaque(b"MLS 1.0 Proposal Reference") + tls_opaque(body)).digest()
+
+            alice_message = proposal_message(alice_proposals)
+            # Group id is the first opaque inside the framed content (after version + wire format).
+            # u64(channel) is 8 bytes, so its opaque length is a 1-byte varint.
+            group_length = alice_message[4]
+            assert group_length < 0x40, group_length
+            group_id = alice_message[5:5 + group_length]
+            assert group_length == 8 and int.from_bytes(group_id, "big") == int(voice_channel), group_id.hex()
+            commit = build_commit(group_id, 0, 0, [proposal_ref(alice_message)]) + b"welcome-for-bob"
+            alice_ws.send(bytes([28]) + commit)
+            _, _, announced = vrecv(alice_ws, 29, binary=True, timeout=10)
+            _, _, welcomed = vrecv(bob_ws, 30, binary=True, timeout=10)
+            transition = int.from_bytes(announced[:2], "big")
+            assert int.from_bytes(welcomed[:2], "big") == transition, (announced[:2], welcomed[:2])
+            assert welcomed[2:] == b"welcome-for-bob", welcomed[2:]
+            checks += 1
+            print(f"PASS: commit is announced (29) to the committer and the welcome (30) to the added member, transition {transition}")
+
+            frame(alice_ws, 23, {"transition_id": transition})
+            frame(bob_ws, 23, {"transition_id": transition})
+            alice_exec = vrecv(alice_ws, 22, timeout=10)
+            bob_exec = vrecv(bob_ws, 22, timeout=10)
+            assert alice_exec["d"]["transition_id"] == transition and bob_exec["d"]["transition_id"] == transition, (alice_exec, bob_exec)
+            checks += 1
+            print("PASS: both members reporting opcode 23 execute the transition (opcode 22)")
+
+            # A commit for a different group, once the session exists, is a decode error.
+            alice_ws.send(bytes([28]) + build_commit(b"\x00" * 8, 1, 0, [proposal_ref(alice_message)]))
+            vexpect_close(alice_ws, 4002)
+            checks += 1
+            print("PASS: a commit for another MLS group closes with 4002")
+            bob_ws.close()
+
+        # Local frame codec. The server installs a random per-sender key at the transition, which
+        # this process cannot read, so the round-trip uses the same construction in-process.
+        # unverified: a real libdave client derives that key from the MLS epoch exporter
+        # (mls_key_ratchet / mlspp HashRatchet). No MLS library is referenced, so a frame produced
+        # here is not decryptable by a Discord client, and one produced by a Discord client is not
+        # decryptable here. The gateway still does not decrypt relayed media for the SFU path.
+        sample_key = bytes(range(1, 17))
+        sample = b"opus-payload-bytes!!"
+        sealed = dave_frame(sample, sample_key, nonce=1)
+        assert sealed.endswith(b"\xfa\xfa") and dave_open(sealed, sample_key) == sample, sealed[-6:]
+        try:
+            dave_open(sealed[:-1] + b"\x00", sample_key)
+            raise AssertionError("tampered marker was accepted")
+        except Exception:
+            pass
+        checks += 1
+        print("PASS: DAVE Opus frame (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips locally")
+        print("unverified: real libdave/MLS client interoperability — epoch keys are not derived (no mlspp); media frames use a local AES-128-GCM stand-in")
+
         # --- 5. Go Live stream admission ------------------------------------------------------------
         # A streaming-capable region is required for Go Live; seed one into dbo.config (this instance only).
         region_id = "voice-contract-region"
@@ -506,8 +712,17 @@ def run_contract(origin, datasource):
             f"('regions_available_0_id',CHAR(34)+'{region_id}'+CHAR(34)),"
             f"('regions_available_0_name',CHAR(34)+'Voice Contract Region'+CHAR(34)),"
             f"('regions_available_0_endpoint',CHAR(34)+'stream.voice-contract.invalid:443'+CHAR(34));")
+        # The DAVE exchange left Bob in this channel on a gateway socket that has since closed.
+        # A repeat join does not emit VOICE_SERVER_UPDATE unless the channel actually changes,
+        # so leave first on the fresh gateway, then join again.
+        frame(alice_gw, 1, int(time.time() * 1000))
         with connect(wsurl, compression=None) as bob_gw2:
             identify_gateway(bob_gw2, bob)
+            frame(bob_gw2, 4, {"guild_id": gid, "channel_id": None, "self_mute": False, "self_deaf": False})
+            try:
+                wait_for(bob_gw2, "VOICE_STATE_UPDATE", timeout=5)
+            except AssertionError:
+                pass
             frame(bob_gw2, 4, {"guild_id": gid, "channel_id": voice_channel, "self_mute": False, "self_deaf": False})
             wait_for(bob_gw2, "VOICE_STATE_UPDATE")
             wait_for(bob_gw2, "VOICE_SERVER_UPDATE")

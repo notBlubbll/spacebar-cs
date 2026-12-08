@@ -282,7 +282,11 @@ internal sealed partial class VoiceEndpoint
                         break;
 
                     case 16: // VERSION
-                        await Send(client!, 16, new { voice = "Spacebar.Server", rtc_worker = client!.IsPion ? "pion-sfu" : "libdatachannel/0.24.6" }, ct);
+                        // Upstream answers voice + rtc_worker only. dave_protocol_version is added so a
+                        // client can read the version this gateway will negotiate (capped at 1) without
+                        // waiting for SELECT_PROTOCOL. 0 means the client did not ask for DAVE.
+                        await Send(client!, 16, new { voice = "Spacebar.Server", rtc_worker = client!.IsPion ? "pion-sfu" : "libdatachannel/0.24.6",
+                            dave_protocol_version = Math.Min(client!.MaxDaveVersion, DaveProtocolVersion) }, ct);
                         break;
 
                     // Upstream deliberately ignores these three (opcodes/index.ts `ignore`).
@@ -340,7 +344,13 @@ internal sealed partial class VoiceEndpoint
         }
     }
 
-    private VoiceEndpoint() { voiceDave = new DaveFacade(this); }
+    private VoiceEndpoint()
+    {
+        voiceDave = new DaveFacade(this);
+        // Proves the libdave Opus frame codec (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips
+        // before any client connects. The key is local: it is not an MLS epoch exporter output.
+        DaveMediaCryptor.SelfCheck();
+    }
 
     private static async Task SendHello(WebSocket ws, int version, CancellationToken ct)
     {
@@ -492,7 +502,10 @@ internal sealed partial class VoiceEndpoint
             else
             {
                 string answer = await client.TwoPeer!.Answer(offerSdp, opus?.PayloadType, transport.PublicIp, transport.Port, ct);
-                await Send(client, 4, new { sdp = answer, media_session_id = credentials.Session, audio_codec = "opus" }, ct);
+                // The two-peer answer has no video codec, but the negotiated DAVE version is still
+                // reported (0 when the client did not ask). Upstream only emits this on the SFU path
+                // because that path is the only one with a media client to join a DaveSession.
+                await Send(client, 4, new { sdp = answer, media_session_id = credentials.Session, audio_codec = "opus", dave_protocol_version = client.DaveVersion }, ct);
             }
             client.VoiceProtocol = "webrtc";
         }

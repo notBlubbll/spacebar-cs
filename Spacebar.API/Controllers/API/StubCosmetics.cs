@@ -53,6 +53,8 @@ internal static class StubCosmetics
         // report-false-positive.ts and sender-report-false-positive.ts are both res.sendStatus(204).
         api.MapPost("/attachments/report-false-positive", () => Results.NoContent());
         api.MapPost("/attachments/sender-report-false-positive", () => Results.NoContent());
+        // dismissible-content/arbitrate.ts: the first 100 candidates, deduped, string<=128 or a finite number.
+        api.MapPost("/dismissible-content/arbitrate", ArbitrateDismissible);
         Fixture("/users/@me/settings-proto/3", """{"settings":""}""");
         api.MapPatch("/users/@me/settings-proto/3", (JsonElement body) =>
             body.ValueKind == JsonValueKind.Object && body.TryGetProperty("settings", out var s) && s.ValueKind == JsonValueKind.String &&
@@ -67,6 +69,37 @@ internal static class StubCosmetics
         app.MapMethods("/api/connections/{name}/callback/session-handoff", ["GET", "POST"], () => (IResult)new GuildError(404, 10020, "Unknown session"));
         app.MapGet("/api/incidents/unresolved.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, false, ct));
         app.MapGet("/api/scheduled-maintenances/active.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, true, ct));
+        // routes_toplevel/error-reporting-proxy/web.ts: authentication never, empty 200. The IP bucket is ErrorProxy.
+        app.MapPost("/error-reporting-proxy/web", () => Results.StatusCode(200));
+    }
+
+    private static IResult ArbitrateDismissible(JsonElement body)
+    {
+        var chosen = new List<object>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("candidates", out var candidates) && candidates.ValueKind == JsonValueKind.Array)
+        {
+            var taken = 0;
+            foreach (var candidate in candidates.EnumerateArray())
+            {
+                if (taken++ == 100) break;
+                if (candidate.ValueKind != JsonValueKind.Object || !candidate.TryGetProperty("content", out var content)) continue;
+                string? key = null;
+                object? value = null;
+                if (content.ValueKind == JsonValueKind.String && content.GetString() is { Length: <= 128 } text)
+                {
+                    key = "s:" + text;
+                    value = text;
+                }
+                else if (content.ValueKind == JsonValueKind.Number && content.TryGetDouble(out var number) && double.IsFinite(number))
+                {
+                    key = "n:" + number.ToString("R", CultureInfo.InvariantCulture);
+                    value = content.TryGetInt64(out var whole) && whole == number ? whole : number;
+                }
+                if (key != null && seen.Add(key)) chosen.Add(new { content = value });
+            }
+        }
+        return Results.Json(new { candidates = chosen });
     }
 
     private static async ValueTask<object?> SubscriptionAccess(EndpointFilterInvocationContext invocation, EndpointFilterDelegate next)

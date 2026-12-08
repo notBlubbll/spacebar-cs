@@ -24,6 +24,8 @@ public static class CdnAssetRoutes
         // Handlers taking only HttpContext must be typed as route handlers (not RequestDelegate) so the IResult is written.
         routes.MapGet("/bad-domains/{file}", (Func<HttpContext, Task<IResult>>)BadDomains);
         routes.MapGet("/changelogs/config_{platform}.json", (Func<HttpContext, Task<IResult>>)(ctx => ChangelogConfig(ctx)));
+        // changelogs.ts registers /:locale.json. The bare locale stays so an extension-less URL still resolves.
+        routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}.json", ChangelogDocument);
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}", ChangelogDocument);
         routes.MapGet("/content-assets/{file}", async (HttpContext ctx, string file) => {
             if (!Regex.IsMatch(file, "^[0-9a-f]{32,64}(\\.[a-z0-9]{2,6})?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);

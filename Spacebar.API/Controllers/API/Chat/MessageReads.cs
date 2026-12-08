@@ -107,7 +107,9 @@ public static partial class ChatEndpoints
                 if (m[key] is JsonObject data) ProjectInteraction(data,interactionUser);
             if (Integer(m,"type") == 21 && Convert.ToInt32(row.GetValue(35)) is 10 or 11 or 12 && Long(row,34) is long parentChannel)
                 m["_thread_parent"] = Id(parentChannel);
-            // Message.toJSON emits encrypted only when the row has an envelope.
+            // Message.toJSON emits encrypted only when the row has an envelope. The active-device
+            // key-slot check runs at write (MessageEnvelope.RequireKeySlots); a later device change
+            // does not rewrite a stored envelope, matching discord-oss Message.toJSON.
             if (Node(row,36) is {} encrypted) m["encrypted"] = encrypted;
             return m;
         }, ("@ids",Ids(ids)),("@channels",Ids(channels)));

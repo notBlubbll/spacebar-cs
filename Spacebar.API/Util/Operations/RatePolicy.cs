@@ -52,7 +52,8 @@ internal sealed class RatePolicy
         RateScope.DomainConnection => "domainConnection", RateScope.Attachment => "attachment",
         RateScope.InstanceInvite => "instanceInvite", RateScope.Login => "login", RateScope.Register => "register",
         RateScope.Phone => "phone", RateScope.AgeAppealStatus => "age-appeal-status", RateScope.AgeWallet => "age-wallet",
-        RateScope.GamesDetectable => "games/detectable/executables", RateScope.Capacity => "capacity", _ => scope.ToString()
+        RateScope.GamesDetectable => "games/detectable/executables", RateScope.ErrorProxy => "error-reporting-proxy",
+        RateScope.Capacity => "capacity", _ => scope.ToString()
     };
 
     internal RatePolicy(IConfiguration config)
@@ -90,6 +91,8 @@ internal sealed class RatePolicy
         Add(RateScope.AgeAppealStatus, "Routes:AgeAppealStatus", 12, 60);
         Add(RateScope.AgeWallet, "Routes:AgeWallet", 12, 300);
         Add(RateScope.GamesDetectable, "Routes:GamesDetectable", 10, 60);
+        // discord-oss anonymousRouteLimits: /error-reporting-proxy, onlyIp, 15 requests / 30s. Under a minute, so in memory.
+        Add(RateScope.ErrorProxy, "Routes:ErrorProxy", 15, 30);
 
         void Add(RateScope scope, string name, int count, int seconds, int? bot = null, int? get = null, int? modify = null)
         {

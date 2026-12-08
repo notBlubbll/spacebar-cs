@@ -30,7 +30,7 @@ import urllib.request
 from uuid import uuid4
 import zlib
 
-PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 SIGNATURE = "cdn-contract-" + uuid4().hex
 PASSED = []
 FAILED = []
@@ -196,10 +196,23 @@ def run_checks(origin, datasource):
     check("GET /bad-domains/current_revision.txt", status == 200 and headers.get("content-type", "").startswith("text/plain"), (status, headers, payload))
     status, payload, headers = request(origin, "GET", "/bad-domains/unknown.txt")
     check("GET /bad-domains/{unknown} is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers))
+    for n in range(15):
+        status, _, _ = request(origin, "POST", "/error-reporting-proxy/web", {})
+        check(f"POST /error-reporting-proxy/web {n+1}", status == 200, status)
+    status, payload, headers = request(origin, "POST", "/error-reporting-proxy/web", {})
+    check("POST /error-reporting-proxy/web 16th is 429", status == 429 and isinstance(payload, dict) and payload.get("message") == "You are being rate limited.", (status, payload, headers.get("x-ratelimit-bucket")))
+
     status, payload, headers = request(origin, "GET", "/changelogs/config_win32.json")
     check("GET /changelogs/config_{platform}.json", status == 200 and payload == {}, (status, payload, headers))
     status, _, _ = request(origin, "GET", "/changelogs/win32/1/en-US")
     check("GET /changelogs/{platform}/{id}/{locale} unpublished is 404", status == 404, status)
+    status, _, _ = request(origin, "GET", "/changelogs/win32/1/en-US.json")
+    check("GET /changelogs/{platform}/{id}/{locale}.json unpublished is 404", status == 404, status)
+    sql(datasource, "INSERT dbo.changelogs (id,title,[date],body,published,show_on_startup) VALUES (900000000000000001,N'Note',CONVERT(char(10),SYSUTCDATETIME(),23),N'Hello {instance}',1,1);")
+    status, payload, headers = request(origin, "GET", "/changelogs/win32/900000000000000001/en-US.json")
+    check("GET /changelogs/.../{locale}.json published", status == 200 and isinstance(payload, dict) and payload.get("locale") == "en-US" and str(payload.get("content", "")).startswith("Hello") and headers.get("cache-control") == "public, max-age=60", (status, payload, headers.get("cache-control")))
+    status, bare, _ = request(origin, "GET", "/changelogs/win32/900000000000000001/en-US")
+    check("GET /changelogs/.../{locale} still resolves without .json", status == 200 and bare == payload, (status, bare))
     for path in ["/content-assets/" + "a" * 32, "/krisp_browser_models/v1.2.3/model.kw", "/media_channel/clip.webm"]:
         status, _, headers = request(origin, "GET", path)
         check(f"GET {path} (not cached, upstream off) is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers))
@@ -368,7 +381,7 @@ def sign(path):
 # ---------------------------------------------------------------- disposable host
 
 def sql(datasource, query):
-    subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-I", "-b", "-Q", query], check=True)
+    subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query], check=True)
 
 
 def wait_ready(origin, process, log_path):

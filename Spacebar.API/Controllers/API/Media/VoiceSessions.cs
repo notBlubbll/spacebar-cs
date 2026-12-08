@@ -196,7 +196,7 @@ internal sealed partial class VoiceEndpoint
             }
         }
         else peer?.Dispose();
-        voiceDave.Leave(socket);
+        await voiceDave.Leave(socket);
         if (notify && partner is { } mateSession) await Notify(mateSession, 13, new { user_id = socket.UserId.ToString() }, CancellationToken.None);
         foreach (var cleanup in cleanups)
             try { await cleanup(); }
@@ -243,6 +243,7 @@ internal sealed partial class VoiceEndpoint
         socket.LastActivity = previous.LastActivity; socket.Speaking = previous.Speaking;
         socket.Moderation = previous.Moderation; socket.Version = previous.Version;
         socket.VoiceProtocol = previous.VoiceProtocol; socket.VideoStream = previous.VideoStream;
+        socket.IncomingSsrc = previous.IncomingSsrc; socket.Selected = previous.Selected;
         resumeIndex[SessionKey(socket.ServerId, socket.SessionId)] = socket;
         lock (roomLock) usersByUser[socket.UserId] = socket;
         // Upstream closes `previous` when its socket is still open (readyState === 1). Do not use

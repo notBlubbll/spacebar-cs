@@ -22,6 +22,10 @@ public static partial class ChatEndpoints
         Map("PUT", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Upsave);
         Map("POST", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Upsave);
         Map("DELETE", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Unsave);
+        // discord-oss saved-messages/#channel_id/#message_id.ts is two segments, not /channels/.../messages/...
+        Map("PUT", SavedRoute + "/{channelId:long}/{messageId:long}", Upsave);
+        Map("POST", SavedRoute + "/{channelId:long}/{messageId:long}", Upsave);
+        Map("DELETE", SavedRoute + "/{channelId:long}/{messageId:long}", Unsave);
         Map("DELETE", SavedRoute + "/{messageId:long}", Unsave);
     }
 

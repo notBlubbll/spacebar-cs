@@ -33,14 +33,26 @@ internal static class MessageEnvelope
     /// upstream E2EE codes when the envelope is present but this server will not store it.
     /// </summary>
     /// <remarks>
-    /// unverified: HPKE recipient-key wrapping (envelope.keys[].enc/wrapped and backup[]) is
-    /// opaque to the server upstream too; only shape, the sender device and the signature are
-    /// checked. Device-set completeness (every active member device must have a key slot) is
-    /// not reproduced: the native send path does not load the recipient device list.
+    /// discord-oss applyE2eeToMessage (src/api/util/utility/e2ee.ts): every active device of a
+    /// current member must have a key slot whose user and prekey id match the directory, and every
+    /// backup or mention user must be a current member. Each slot's enc/wrapped must be the HPKE
+    /// content-key shape (32-byte X25519 enc, 48-byte AES-256-GCM ciphertext of a 32-byte key).
+    /// unverified: the AEAD tag on keys[] and backup[]. Opening it is HPKE base-mode open, which
+    /// needs the recipient private key. The server stores public keys only, and upstream's server
+    /// does not open the wraps either (the client seals them in client/e2ee/src/crypto.ts).
+    /// HpkeBase.Open implements that open and is checked against a Node @hpke/core vector.
     /// </remarks>
     internal static async Task<string?> ForWriteAsync(JsonObject body, bool editing, long? messageId, long authorId, long channelId, bool channelEncrypted, string? nonce, SqlConnection db, CancellationToken ct)
     {
-        if (!body.ContainsKey("encrypted")) return null;
+        // A create that simply omits encrypted is plaintext. Upstream applyE2eeToMessage treats
+        // that the same as encrypted: null and refuses it once the channel is encrypted. An edit
+        // that omits the field keeps the stored envelope (MessageWrites only writes the column
+        // when the body includes it).
+        if (!body.ContainsKey("encrypted"))
+        {
+            if (channelEncrypted && !editing) throw new ChatEndpoints.ChatError(400, 90002, "E2EE_REQUIRED");
+            return null;
+        }
         var node = body["encrypted"];
         if (node is null || node.GetValueKind() == JsonValueKind.Null)
         {
@@ -62,6 +74,12 @@ internal static class MessageEnvelope
         if (mid is not null && (!editing || messageId is not long id || mid != id.ToString(CultureInfo.InvariantCulture)))
             throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
 
+        // An edit that keeps the stored binding (no mid) is a re-wrap of an already accepted
+        // envelope; upstream skips the device-set check on that path. Everything else must cover
+        // the members' current active devices.
+        if (!editing || mid is not null)
+            await RequireKeySlots(db, envelope, authorId, channelId, ct);
+
         string sender = envelope["sender_device"]!.ToString();
         var device = await SenderDevice(db, authorId, sender, ct);
         if (device is null || device.Value.Status != "active")
@@ -77,6 +95,67 @@ internal static class MessageEnvelope
         if (body.ContainsKey("embeds")) body["embeds"] = new JsonArray();
         return json;
     }
+
+    /// <summary>
+    /// applyE2eeToMessage's device-set check (discord-oss e2ee.ts). 90003 when a mention names the
+    /// author or a backup user id is empty. 90001 when a mention or backup user is not a current
+    /// member, an active member device has no key slot, or a slot names a device, user or prekey
+    /// that is not current. 90003 again when a slot's enc/wrapped is not the HPKE content-key shape
+    /// for the public key stored for it (32-byte X25519 enc, 48-byte AES-256-GCM ciphertext).
+    /// </summary>
+    private static async Task RequireKeySlots(SqlConnection db, JsonObject envelope, long authorId, long channelId, CancellationToken ct)
+    {
+        var members = await ChannelMembers(db, channelId, ct);
+        string author = authorId.ToString(CultureInfo.InvariantCulture);
+        if (envelope["mentions"] is JsonArray mentions)
+            foreach (var item in mentions)
+            {
+                string id = item?.ToString() ?? "";
+                if (id.Length == 0 || id == author)
+                    throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
+                if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var mentioned) || !members.Contains(mentioned))
+                    throw new ChatEndpoints.ChatError(409, 90001, "E2EE_DEVICE_MISMATCH");
+            }
+        if (envelope["backup"] is JsonArray backups)
+            foreach (var entry in backups.OfType<JsonObject>())
+            {
+                string id = entry["user_id"]?.ToString() ?? "";
+                if (id.Length == 0)
+                    throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
+                if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var backupUser) || !members.Contains(backupUser))
+                    throw new ChatEndpoints.ChatError(409, 90001, "E2EE_DEVICE_MISMATCH");
+            }
+
+        var devices = await ActiveDevices(db, members, ct);
+        var required = devices.ToDictionary(d => d.Id, StringComparer.Ordinal);
+        var given = new HashSet<string>(StringComparer.Ordinal);
+        var backupKeys = await BackupKeys(db, members, ct);
+        foreach (var key in (envelope["keys"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            string deviceId = key["device_id"]!.ToString();
+            given.Add(deviceId);
+            if (!required.TryGetValue(deviceId, out var device)
+                || device.UserId.ToString(CultureInfo.InvariantCulture) != key["user_id"]!.ToString()
+                || !key["prekey_id"]!.AsValue().TryGetValue<int>(out var prekey) || prekey != device.PrekeyId)
+                throw new ChatEndpoints.ChatError(409, 90001, "E2EE_DEVICE_MISMATCH");
+            if (!HpkeBase.IsContentKeyWrap(device.PrekeyPublic, key["enc"]!.ToString(), key["wrapped"]!.ToString()))
+                throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
+        }
+        if (devices.Any(d => !given.Contains(d.Id)))
+            throw new ChatEndpoints.ChatError(409, 90001, "E2EE_DEVICE_MISMATCH");
+        if (envelope["backup"] is JsonArray backupEntries)
+            foreach (var entry in backupEntries.OfType<JsonObject>())
+            {
+                string user = entry["user_id"]!.ToString();
+                // No published backup key: upstream still stores the entry. The 48-byte shape was
+                // already required by IsEnvelope. A published key lets us reject a wrap that is not
+                // even the right size for that key.
+                if (backupKeys.TryGetValue(user, out var backupKey)
+                    && !HpkeBase.IsContentKeyWrap(backupKey, entry["enc"]!.ToString(), entry["wrapped"]!.ToString()))
+                    throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
+            }
+    }
+
 
     /// <summary>True when the object matches e2ee.ts isEnvelope (v1, algorithm, key lengths, unique devices).</summary>
     internal static bool IsEnvelope(JsonObject env)
@@ -94,7 +173,7 @@ internal static class MessageEnvelope
             foreach (var entry in backup)
             {
                 if (entry is not JsonObject b || b["user_id"] is not JsonValue || b["user_id"]!.GetValueKind() != JsonValueKind.String) return false;
-                if (!users.Add(b["user_id"]!.ToString()) || !KeyOf(b["enc"]?.ToString(), 32) || !Base64Url.IsMatch(b["wrapped"]?.ToString() ?? "")) return false;
+                if (!users.Add(b["user_id"]!.ToString()) || !KeyOf(b["enc"]?.ToString(), 32) || !KeyOf(b["wrapped"]?.ToString(), HpkeBase.WrappedBytes)) return false;
             }
         }
         if (env.ContainsKey("mentions"))
@@ -112,7 +191,7 @@ internal static class MessageEnvelope
             if (item is not JsonObject key) return false;
             if (key["user_id"] is not JsonValue || key["device_id"] is not JsonValue device || device.GetValueKind() != JsonValueKind.String) return false;
             if (key["prekey_id"] is not JsonValue prekey || !prekey.TryGetValue<int>(out _)) return false;
-            if (!devices.Add(device.ToString()) || !KeyOf(key["enc"]?.ToString(), 32) || !Base64Url.IsMatch(key["wrapped"]?.ToString() ?? "")) return false;
+            if (!devices.Add(device.ToString()) || !KeyOf(key["enc"]?.ToString(), 32) || !KeyOf(key["wrapped"]?.ToString(), HpkeBase.WrappedBytes)) return false;
         }
         return true;
     }
@@ -218,6 +297,7 @@ internal static class MessageEnvelope
         VerifyEd25519(signingKey, SignedDocument(envelope, channelId, authorId, nonce), envelope["sig"]?.ToString());
 
     private readonly record struct DeviceRow(string SigningKey, string Status, DateTime? RevokedAt);
+    private readonly record struct ActiveDevice(string Id, long UserId, int PrekeyId, string PrekeyPublic);
 
     private static async Task<DeviceRow?> SenderDevice(SqlConnection db, long authorId, string deviceId, CancellationToken ct)
     {
@@ -229,10 +309,46 @@ internal static class MessageEnvelope
         return new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetDateTime(2));
     }
 
+    // applyE2eeToMessage reads channel.recipients. Closed DM rows stay members until the user is
+    // removed; a closed flag only hides the channel from the owner's list.
+    private static async Task<HashSet<long>> ChannelMembers(SqlConnection db, long channelId, CancellationToken ct)
+    {
+        var members = new HashSet<long>();
+        await using var cmd = AccountSql.Command(db, "SELECT user_id FROM dbo.recipients WHERE channel_id=@c;", null, ("c", channelId));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) members.Add(reader.GetInt64(0));
+        return members;
+    }
+
+    private static async Task<List<ActiveDevice>> ActiveDevices(SqlConnection db, HashSet<long> members, CancellationToken ct)
+    {
+        var devices = new List<ActiveDevice>();
+        if (members.Count == 0) return devices;
+        var ids = string.Join(",", members.Select(id => id.ToString(CultureInfo.InvariantCulture)));
+        await using var cmd = AccountSql.Command(db,
+            "SELECT id, user_id, prekey_id, prekey_public FROM dbo.e2ee_devices WHERE status=N'active' AND user_id IN (" + ids + ");");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) devices.Add(new(reader.GetString(0), reader.GetInt64(1), reader.GetInt32(2), reader.GetString(3)));
+        return devices;
+    }
+
+    // e2ee.ts e2eeUserKeys publishes a backup key only while it is sealed to the user's current identity.
+    private static async Task<Dictionary<string, string>> BackupKeys(SqlConnection db, HashSet<long> members, CancellationToken ct)
+    {
+        var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (members.Count == 0) return keys;
+        var ids = string.Join(",", members.Select(id => id.ToString(CultureInfo.InvariantCulture)));
+        await using var cmd = AccountSql.Command(db,
+            "SELECT b.user_id, b.backup_public_key FROM dbo.e2ee_backups b "
+            + "JOIN dbo.e2ee_identities i ON i.user_id=b.user_id AND i.public_key=b.identity_key "
+            + "WHERE b.user_id IN (" + ids + ");");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) keys[reader.GetInt64(0).ToString(CultureInfo.InvariantCulture)] = reader.GetString(1);
+        return keys;
+    }
+
     // Node's crypto.verify(null, message, ed25519Key, sig) is raw Ed25519 over the UTF-8 document.
-    // ECDsa.Create rejects a 32-byte OKP key on this runtime (Q.Y is required), so verification uses
-    // libsodium, the same primitive. unverified: E2eeEndpoints.VerifyEd25519 still uses ECDsa and is
-    // not this path; device registration signatures are unchanged.
+    // Same primitive as E2eeEndpoints.VerifyEd25519 (NSec Ed25519, checked against a Node signature).
     private static bool VerifyEd25519(string? publicKey, string message, string? signature)
     {
         var pub = KeyOf(publicKey, 32) ? FromBase64Url(publicKey!) : null;

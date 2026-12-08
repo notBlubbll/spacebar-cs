@@ -9,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using NSec.Cryptography;
 
 namespace Spacebar.Server;
 
@@ -180,6 +181,10 @@ public static class E2eeEndpoints
     private static string BackupKeyMessage(long userId, string publicKey) =>
         $"fosscord-e2ee/v1/backup-key\n{Id(userId)}\n{publicKey}";
 
+    // Node crypto.verify(null, utf8, createPublicKey({kty:OKP,crv:Ed25519}), base64url sig): raw
+    // Ed25519 (RFC 8032), not Ed25519ph. ECDsa.Create rejects a 32-byte OKP key on this runtime
+    // (it requires Q.Y), so verification uses libsodium. Checked against a signature Node's
+    // crypto.verify accepts for the same public key and message.
     private static bool VerifyEd25519(string publicKey, string message, string signature)
     {
         var pubBytes = DecodeKey(publicKey, 32);
@@ -187,18 +192,12 @@ public static class E2eeEndpoints
         if (pubBytes == null || sigBytes == null) return false;
         try
         {
-            using var ed = ECDsa.Create(new ECParameters
-            {
-                Curve = ECCurve.CreateFromFriendlyName("Ed25519"),
-                Q = new ECPoint { X = pubBytes }
-            });
-            return ed.VerifyData(Encoding.UTF8.GetBytes(message), sigBytes, HashAlgorithmName.SHA512);
+            var key = PublicKey.Import(SignatureAlgorithm.Ed25519, pubBytes, KeyBlobFormat.RawPublicKey);
+            return SignatureAlgorithm.Ed25519.Verify(key, Encoding.UTF8.GetBytes(message), sigBytes);
         }
-        catch
-        {
-            // Ed25519 may not be fully supported on all platforms; fallback
-            return false;
-        }
+        catch (CryptographicException) { return false; }
+        catch (ArgumentException) { return false; }
+        catch (FormatException) { return false; }
     }
 
     private static async Task<SqlConnection> OpenDb(HttpContext http)
