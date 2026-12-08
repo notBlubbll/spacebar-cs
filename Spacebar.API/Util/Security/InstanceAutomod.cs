@@ -82,6 +82,12 @@ public sealed class InstanceAutomod
     {
         await EnsureConfigAsync(db, ct);
         if (!_config.Enabled) return null;
+        // Same early return as guild checkAutomod. ActOnVerifiedReportAsync does not use this method.
+        if (guildId is long gid)
+        {
+            var authority = await ChannelAccess.GuildAsync(new GuildStore(db, null, ct), userId, gid);
+            if (authority != null && (authority.Bits & (GuildPerm.Admin | GuildPerm.Guild)) != 0) return null;
+        }
 
         var now = DateTime.UtcNow;
         var accountAge = now - accountCreatedAt;

@@ -492,7 +492,7 @@ public static partial class ChatEndpoints
     /// Evaluates a message against automod rules for the channel's guild.
     /// Returns null if no rules apply or automod is disabled.
     /// </summary>
-    private static async Task<AutomodResult?> EvaluateAutomod(Request r, Channel ch, string content, int attachmentCount, bool applicationOnly = false)
+    private static async Task<AutomodResult?> EvaluateAutomod(Request r, Channel ch, string content, int attachmentCount, bool applicationOnly = false, bool title = false)
     {
         if (ch.Guild == null) return null;
         // An application rule (trigger 8) judges messages that carry no content at all -- the
@@ -515,7 +515,7 @@ public static partial class ChatEndpoints
         int mentionCount = userMentions + roleMentions;
         if (plain.Contains("@everyone") || plain.Contains("@here")) mentionCount += 1;
 
-        return await AutomodEnforcer.EvaluateAsync(r.Db, ch.Guild.Value, ch.Id, r.User, content, roleSet, mentionCount, attachmentCount, r.Services, r.Ct, applicationOnly);
+        return await AutomodEnforcer.EvaluateAsync(r.Db, ch.Guild.Value, ch.Id, r.User, content, roleSet, mentionCount, attachmentCount, r.Services, r.Ct, applicationOnly, title);
     }
 }
 

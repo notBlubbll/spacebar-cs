@@ -79,6 +79,9 @@ public static partial class ChatEndpoints
         var starter = data["message"] as JsonObject;
         if (data["message"] != null && starter == null || !fromMessage && forum && starter == null || r.Uploads.Count != 0 && starter == null) throw Invalid("A forum post requires a starter message");
         long id = fromMessage ? r.MessageId : r.Next();
+        // discord-oss threads.ts: the title is a title check (code 200001) and the starter
+        // message is a normal message check, both before the thread row is inserted.
+        await EnforceThreadAutomod(r, parent, name, starter);
         if (fromMessage)
         {
             await r.Require(parent, History);
@@ -123,6 +126,30 @@ public static partial class ChatEndpoints
             r.Notify(parent, "MESSAGE_UPDATE", original, true);
         }
         return Results.Json(result);
+    }
+
+    private static async Task EnforceThreadAutomod(Request r, Channel parent, string name, JsonObject? starter)
+    {
+        async Task Act(AutomodResult? result, bool title)
+        {
+            if (result?.Triggered != null)
+            {
+                var events = r.Services.GetRequiredService<SpacebarEvents>();
+                var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
+                await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, result.Triggered, r.Ct);
+            }
+            if (result?.Blocked != true) return;
+            throw new ChatError(400, title ? 200001 : 200000, result.CustomMessage ?? (title
+                ? "Your post could not be created because its title contains content blocked by this server."
+                : "Your message could not be delivered because it contains content blocked by this server."));
+        }
+
+        await Act(await EvaluateAutomod(r, parent, name, 0, title: true), true);
+        if (starter == null) return;
+        var content = (Text(starter, "content") ?? "").Trim();
+        if (content.Length == 0) return;
+        var attachments = ArrayField(starter, "attachments").Count + r.Uploads.Count;
+        await Act(await EvaluateAutomod(r, parent, content, attachments), false);
     }
 
     private static async Task<string[]> AppliedTags(Request r, Channel parent, JsonObject body, int flags)

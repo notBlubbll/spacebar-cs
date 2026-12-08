@@ -33,7 +33,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 COMPONENTS_V2 = 1 << 15
 
 
@@ -180,9 +180,15 @@ def run_contract(origin):
         checks += 1
 
     owner = register("Owner")
+    member = register("Member")
     guild = call("POST", "/guilds", owner, {"name": "Automod-" + uuid4().hex[:8]}, expected=201)
     gid = guild["id"]
     channel = next(c["id"] for c in call("GET", f"/guilds/{gid}/channels", owner) if c["type"] == 0)
+    # @everyone does not include CREATE_PUBLIC_THREADS. The member needs it, plus send/view/history.
+    everyone = next(role for role in call("GET", f"/guilds/{gid}/roles", owner) if role["id"] == gid)
+    call("PATCH", f"/guilds/{gid}/roles/{gid}", owner, {"permissions": str(int(everyone["permissions"]) | (1 << 35) | (1 << 11) | (1 << 10) | (1 << 16))})
+    invite = call("POST", f"/channels/{channel}/invites", owner, {}, expected=201)
+    call("POST", "/invites/" + invite["code"], member)
     app = call("POST", "/applications", owner, {"name": "Mod" + uuid4().hex[:6]})
     app_id = str(app["id"])
     bot = call("POST", f"/applications/{app_id}/bot", owner, {})["token"]
@@ -211,28 +217,32 @@ def run_contract(origin):
 
     ModerationStub.mode = "allow"
     ModerationStub.seen.clear()
-    allowed = call("POST", f"/channels/{channel}/messages", owner, {"content": "hello allow"})
+    allowed = call("POST", f"/channels/{channel}/messages", member, {"content": "hello allow"})
     assert allowed["content"] == "hello allow", allowed
     seen = ModerationStub.seen[-1]
     assert seen["type"] == 8 and seen.get("version") == 1 and seen["data"]["content"] == "hello allow" and seen["data"]["attachment_count"] == 0, seen
     assert seen["application_id"] == app_id and seen["data"]["rule_id"] == str(rule["id"]), seen
     checks += 1
     ModerationStub.seen.clear()
-    edited = call("PATCH", f"/channels/{channel}/messages/{allowed['id']}", owner, {"content": "hello allow"})
+    edited = call("PATCH", f"/channels/{channel}/messages/{allowed['id']}", member, {"content": "hello allow"})
     assert edited["content"] == "hello allow"
     assert ModerationStub.seen and ModerationStub.seen[-1]["data"]["content"] == "hello allow", ModerationStub.seen
     assert ModerationStub.seen[-1]["data"]["attachment_count"] == 0
     checks += 1
 
     ModerationStub.mode = "block"
-    status, blocked = http(origin, "POST", f"/channels/{channel}/messages", owner, {"content": "hello block"})
+    status, blocked = http(origin, "POST", f"/channels/{channel}/messages", member, {"content": "hello block"})
     assert status == 400 and blocked["code"] == 200000 and blocked["message"] == "stopped by the app", (status, blocked)
+    checks += 1
+    # checkAutomod returns before any rule for ADMINISTRATOR / MANAGE_GUILD, including the guild owner.
+    status, skipped = http(origin, "POST", f"/channels/{channel}/messages", owner, {"content": "hello block"})
+    assert status == 200 and skipped["content"] == "hello block", (status, skipped)
     checks += 1
 
     ModerationStub.mode = "hang"
     ModerationStub.seen.clear()
     started = time.monotonic()
-    status, timed = http(origin, "POST", f"/channels/{channel}/messages", owner, {"content": "hello wait"}, timeout=20)
+    status, timed = http(origin, "POST", f"/channels/{channel}/messages", member, {"content": "hello wait"}, timeout=20)
     elapsed = time.monotonic() - started
     assert status == 200 and timed["content"] == "hello wait", (status, timed, elapsed)
     assert ModerationStub.seen and ModerationStub.seen[-1]["data"]["content"] == "hello wait", ModerationStub.seen
@@ -244,7 +254,7 @@ def run_contract(origin):
 
     link = {"type": 26, "style": 3, "label": "Docs", "url": "https://example.com/docs"}
     run_action = {"type": 26, "style": 1, "label": "Run", "custom_id": "run"}
-    accepted = call("POST", f"/channels/{channel}/messages", owner, menu_message([
+    accepted = call("POST", f"/channels/{channel}/messages", member, menu_message([
         {"label": "More", "components": [run_action, link]}],), content_type="text/plain")
     accessory = accepted["components"][0]["accessory"]
     assert accessory["type"] == 25 and accessory["groups"][0]["components"][1]["url"] == "https://example.com/docs", accepted
@@ -287,6 +297,23 @@ def run_contract(origin):
     interact("off", 400)
     interact("hidden", 400)
     interact("run", 204)
+
+    call("POST", f"/guilds/{gid}/auto-moderation/rules", owner, {
+        "name": "words", "enabled": True, "event_type": 1, "trigger_type": 1,
+        "trigger_metadata": {"keyword_filter": ["blockedword"]},
+        "actions": [{"type": 1, "metadata": {}}],
+    }, content_type="text/plain")
+    status, titled = http(origin, "POST", f"/channels/{channel}/threads", member, {"name": "a blockedword title", "type": 11})
+    assert status == 400 and titled["code"] == 200001, (status, titled)
+    checks += 1
+    status, started = http(origin, "POST", f"/channels/{channel}/threads", member, {
+        "name": "fine title", "type": 11, "message": {"content": "starts with blockedword"},
+    })
+    assert status == 400 and started["code"] == 200000, (status, started)
+    checks += 1
+    owned = call("POST", f"/channels/{channel}/threads", owner, {"name": "owner blockedword", "type": 11}, expected=200)
+    assert owned["name"] == "owner blockedword", owned
+    checks += 1
     print(f"PASS: {checks} automod-application and overflow-menu checks "
           "(trigger 8, block, allow, timeout, valid menu, invalid group/action/url/custom_id, disabled lookup)")
     return checks

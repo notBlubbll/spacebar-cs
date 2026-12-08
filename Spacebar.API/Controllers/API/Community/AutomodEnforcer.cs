@@ -55,6 +55,13 @@ internal static class AutomodEnforcer
         HashSet<long> userRoles, int mentionCount, int attachmentCount = 0, IServiceProvider? services = null,
         CancellationToken ct = default, bool applicationOnly = false, bool title = false)
     {
+        // discord-oss checkAutomod returns before any rule when the member has ADMINISTRATOR or
+        // MANAGE_GUILD (guild owners are included: their computed bits are every permission).
+        // Verified-report slur handling does not come through here.
+        var authority = await ChannelAccess.GuildAsync(new GuildStore(db, null, ct), userId, guildId);
+        if (authority != null && (authority.Bits & (GuildPerm.Admin | GuildPerm.Guild)) != 0)
+            return new AutomodResult(false, null, null);
+
         // Load enabled rules for MESSAGE_SEND event (event_type=1) ordered by position
         var rules = await LoadRulesAsync(db, guildId, ct);
         if (rules.Count == 0) return new AutomodResult(false, null, null);
