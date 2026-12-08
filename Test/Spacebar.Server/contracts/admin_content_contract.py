@@ -50,7 +50,7 @@ from uuid import uuid4
 import zlib
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 # Rights bitfield, matching discord-oss src/util/util/Rights.ts: OPERATOR is bit 0 and is the only
 # right these three admin families consult.

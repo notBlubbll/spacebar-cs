@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[2] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[2] / "Spacebar.API"
 
 
 def run(*args, **kwargs):
@@ -181,7 +181,7 @@ def smoke(dll, reference, workflows=False):
                 assert http(origin, "/healthz") == (200, b"OK")
                 assert http(origin, "/api/-/readyz") == (200, b"OK")
                 assert b"Spacebar" in http(origin, "/")[1]
-                assert http(origin, "/_spacebar/api/openapi.json")[1] == json.loads((PROJECT / "API/Resources/Assets/openapi.json").read_bytes())
+                assert http(origin, "/_spacebar/api/openapi.json")[1] == json.loads((PROJECT / "Resources/Assets/openapi.json").read_bytes())
                 assert http(origin, "/api/science", "POST")[0] == 204
                 status, error = http(origin, "/api/v9/policies/stats")
                 assert status == 400 and error["code"] == 40001, (status, error)

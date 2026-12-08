@@ -56,7 +56,7 @@ from websockets.exceptions import ConnectionClosed
 # .absolute() (not .resolve()): on this box R:\ is a mapped drive onto a UNC share. dotnet reliably
 # loads and runs an assembly from the R:\ drive letter but not from the equivalent UNC path (see
 # calls_search_contract.py for the empirical note).
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 
 VOICE_VERSION = 8  # >= 8: sequenced frames, {t: nonce} heartbeat acks, binary framing with a seq header
 

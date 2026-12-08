@@ -7,9 +7,16 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
+// SpacebarDatabase stays in Spacebar.Util.Db, which references this project, so the migration
+// entry point cannot take that concrete type. Callers pass the same OpenAsync implementation.
+public interface ISpacebarDatabase
+{
+    Task<SqlConnection> OpenAsync(CancellationToken cancellationToken);
+}
+
 public static partial class DatabaseMigrations
 {
-    public static async Task ApplyAsync(SpacebarDatabase database, CancellationToken cancellationToken)
+    public static async Task ApplyAsync(ISpacebarDatabase database, CancellationToken cancellationToken)
     {
         var assembly = typeof(DatabaseMigrations).Assembly;
         var prefix = typeof(DatabaseMigrations).Namespace + ".Database.";

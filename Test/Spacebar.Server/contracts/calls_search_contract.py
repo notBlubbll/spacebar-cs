@@ -44,7 +44,7 @@ from websockets.sync.client import connect
 # an assembly from the R:\ drive letter but not from the equivalent UNC path (see the project's own
 # "run from R:\, not the UNC root" rule) - observed empirically as an immediate, silent
 # FileNotFoundException from the native host when --dll pointed at a resolved UNC path.
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 
 
 def run(*args, **kwargs):

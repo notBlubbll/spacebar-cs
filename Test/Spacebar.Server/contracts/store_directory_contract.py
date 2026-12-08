@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 POWERUPS = "1340102344645283891"
 COLLECTIBLES = "1096190356233670716"
 PACK = "910000000000000001"

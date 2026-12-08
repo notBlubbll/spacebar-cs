@@ -41,7 +41,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 
 def run(*args, **kwargs):

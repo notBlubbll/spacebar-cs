@@ -31,7 +31,7 @@ from uuid import uuid4
 from accounts_apps_extra_contract import FakeSmtp
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 
 def run(*args, **kwargs):

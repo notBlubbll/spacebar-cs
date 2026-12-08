@@ -33,7 +33,7 @@ from cryptography.x509.oid import NameOID
 from websockets.sync.client import connect
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 WALLET_ORIGIN = "https://wallet.test"
 UNDERAGE = 5411
 

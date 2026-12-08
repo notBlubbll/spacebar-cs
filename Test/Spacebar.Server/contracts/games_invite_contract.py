@@ -25,7 +25,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 EPOCH = 1420070400000
 DESKTOP = "900000000000000001"
 MOBILE = "900000000000000002"

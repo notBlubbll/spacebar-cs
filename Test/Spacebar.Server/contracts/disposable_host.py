@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 # .absolute() (not .resolve()): a mapped drive must stay a drive letter. dotnet loads an assembly
 # from the drive letter but not from the equivalent UNC path.
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 
 
 def sql(datasource, query):

@@ -30,7 +30,7 @@ import urllib.request
 from uuid import uuid4
 import zlib
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 SIGNATURE = "cdn-contract-" + uuid4().hex
 PASSED = []
 FAILED = []

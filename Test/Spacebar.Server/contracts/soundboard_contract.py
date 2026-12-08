@@ -4,7 +4,7 @@ By default this creates a disposable ZircordCheck<random> LocalDB, migrates it a
 already-built server DLL on a free loopback port. Pass --origin and --datasource only to reuse a
 loopback host you already started and own.
 
-    python Test/Spacebar.Server/contracts/soundboard_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+    python Test/Spacebar.Server/contracts/soundboard_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 
 The host must permit registration and guild creation. There is no REST path to join a voice
 channel (only the gateway's opcode 4 VOICE_STATE_UPDATE creates a dbo.voice_states row), so this

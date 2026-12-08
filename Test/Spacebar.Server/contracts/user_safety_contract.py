@@ -29,7 +29,7 @@ from uuid import uuid4
 from websockets.sync.client import connect
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 # Rights bitfield used by Community/AdminAutomod.cs: OPERATOR unlocks the reports queue.
 OPERATOR = 1 << 0

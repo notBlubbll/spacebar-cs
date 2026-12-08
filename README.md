@@ -25,7 +25,7 @@ Work in progress. This is a snapshot of the port work — not production-ready.
 Requires .NET 11.0 SDK and SQL Server (dev/prod) or LocalDB (tests).
 
 ```powershell
-dotnet build Server/Spacebar.Server/Spacebar.Server.csproj
+dotnet build Spacebar.API/Spacebar.API.csproj
 ```
 
 ## License

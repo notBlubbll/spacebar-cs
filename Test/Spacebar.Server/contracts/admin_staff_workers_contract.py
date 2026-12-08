@@ -34,7 +34,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 OPERATOR = 1 << 0
 VIEW_USERS = 1 << 51
 KEY = "fixture-klipy-token"

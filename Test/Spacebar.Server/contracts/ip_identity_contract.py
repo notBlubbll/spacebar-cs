@@ -30,8 +30,8 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
-MIGRATION = PROJECT / "Database" / "0032_ip_identity.sql"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+MIGRATION = PROJECT.parent / "Spacebar.DbModel" / "Sql" / "0032_ip_identity.sql"
 SURFACES = json.dumps({
     "widget_top": {"layout": "widget_top_hero", "components": {}},
     "widget_bottom": {"layout": "widget_bottom_stats", "components": {}},

@@ -23,7 +23,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 OPENER = build_opener(ProxyHandler({}))
 
 

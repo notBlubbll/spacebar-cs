@@ -7,7 +7,7 @@ Covers the workers ported from workers/api/src/jobs.ts at e9d908f3:
 Uses a disposable ZircordCheck<random> LocalDB instance only. Rows and MediaStore files are seeded
 after --migrate and before the host starts, so the workers' first tick sees them without racing the
 five-to-fifteen-second initial delay. Run after a successful build:
-    python Test/Spacebar.Server/background_sweeps_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+    python Test/Spacebar.Server/background_sweeps_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
 import os
@@ -22,7 +22,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 from uuid import uuid4
 
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 
 USER_ID = 900000000000000001
 CHANNEL_ID = 900000000000000002

@@ -200,7 +200,7 @@ def http_timeout(seconds):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll")
-    parser.add_argument("--artifacts", type=Path, default=PROJECT.parents[1] / ".opencode-findings" /
+    parser.add_argument("--artifacts", type=Path, default=PROJECT.parent / ".opencode-findings" /
                         ("ef-runtime-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]))
     parser.add_argument("--request-timeout", type=float, default=8)
     parser.add_argument("--stack-tool", type=Path)

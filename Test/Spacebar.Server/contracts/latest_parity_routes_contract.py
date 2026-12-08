@@ -3,7 +3,7 @@
 - the six /api/guilds/{guild_id}/rooms/{room_id} living-room endpoints
 
 Uses a disposable ZircordCheck<random> LocalDB instance only. Run after a successful build:
-    python Test/Spacebar.Server/latest_parity_routes_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+    python Test/Spacebar.Server/latest_parity_routes_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
 import json
@@ -22,7 +22,7 @@ from uuid import uuid4
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 
 
 def run(*args, **kwargs):

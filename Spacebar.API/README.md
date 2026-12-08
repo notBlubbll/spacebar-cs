@@ -7,27 +7,27 @@
 From the Zircord repository root:
 
 ```powershell
-.\Server\Spacebar.Server\Start-Dev.ps1
+.\Spacebar.API\Start-Dev.ps1
 ```
 
 The dev profile uses SQL Server **`dev`**, database **`Spacebar`**, SQL login **`sa`**, and loads the password from a Windows-user-protected credential outside the repository. The default listener is `http://localhost:3001`. `GET /readyz` checks SQL connectivity; `GET /api/v9/ping` returns the instance name and persistent ID. If another program occupies that port, set `ASPNETCORE_URLS` and `Spacebar__PublicOrigin` to the desired local origin. `Start-Dev.ps1 -MigrateOnly` verifies/applies schema versions without starting a listener. It does not create a second login.
 
-For another installation, create a dedicated database on SQL Server **2022 or later**, set `ConnectionStrings__Spacebar`, and run `dotnet run --project Server/Spacebar.Server`. `Spacebar__PublicOrigin`, `Spacebar__ApiUrl`, `Spacebar__CdnUrl`, and `Spacebar__GatewayUrl` control advertised URLs. Browser clients on different origins can be listed with `Spacebar__AllowedOrigins__0`, etc. Distinct concurrently running writers must have distinct `Spacebar__SnowflakeNode` values (0–1023). Keep the server's private signing key and CDN storage across restarts; see the media and account module notes. For a restart with the same SQL database, reuse the same signing key.
+For another installation, create a dedicated database on SQL Server **2022 or later**, set `ConnectionStrings__Spacebar`, and run `dotnet run --project Spacebar.API`. `Spacebar__PublicOrigin`, `Spacebar__ApiUrl`, `Spacebar__CdnUrl`, and `Spacebar__GatewayUrl` control advertised URLs. Browser clients on different origins can be listed with `Spacebar__AllowedOrigins__0`, etc. Distinct concurrently running writers must have distinct `Spacebar__SnowflakeNode` values (0–1023). Keep the server's private signing key and CDN storage across restarts; see the media and account module notes. For a restart with the same SQL database, reuse the same signing key.
 
 The dev launcher stores uploaded media under `%LOCALAPPDATA%\Zircord\Spacebar\files` unless `STORAGE_LOCATION` is set. `Spacebar__ConfigFile` (or an explicitly supplied `CONFIG_PATH`) can point at a Spacebar-format JSON configuration. Native configuration and environment overrides take precedence. No file from the old deployment is selected automatically. Public discovery, policy limits and the instance ID also recognize the upstream configuration rows in an imported `dbo.config`.
 
 ## Database and local changes
 
-- [SQL schema and engine differences](Database/README.md): 54 upstream tables plus a native checksum ledger. SQL Server representations, constraints, cascade triggers, transaction locking, and verification are documented there.
-- [Offline PostgreSQL data import](../Spacebar.Import/README.md): imports a trusted, consistent dump into disposable engines and produces a **new** native SQL Server backup. The existing installations and their data are not automatically imported.
+- [SQL schema and engine differences](../Spacebar.DbModel/Sql/README.md): 54 upstream tables plus a native checksum ledger. SQL Server representations, constraints, cascade triggers, transaction locking, and verification are documented there.
+- [Offline PostgreSQL data import](../DevUtils/Spacebar.Import/README.md): imports a trusted, consistent dump into disposable engines and produces a **new** native SQL Server backup. The existing installations and their data are not automatically imported.
 - [Local changes, including disabled Zircord settings](LOCAL-CHANGES.md): explains the March and April snapshots, the admin-test UI replacement, package/version drift, private keys, and mandatory guild settings. The native host does not adopt them by default.
 - [Gateway protocol](Gateway/Parity.md) and [CDN and voice](Media/Parity.md): identify supported operations and the remaining differences from upstream, including external transports.
-- [Sources and notices](NOTICE.md) and [license](COPYING).
+- [Sources and notices](NOTICE.md) and [license](../COPYING).
 
 ## Check what is implemented
 
 ```powershell
-dotnet build Server/Spacebar.Server/Spacebar.Server.csproj
+dotnet build Spacebar.API/Spacebar.API.csproj
 python -B Test/Spacebar.Server/smoke.py --workflows
 python -B Test/Spacebar.Server/route_coverage.py
 python -B Test/Spacebar.Server/route_coverage.py --mounted

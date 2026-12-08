@@ -44,5 +44,5 @@ const fixtures = {
     skuPlans: extract('skus/#sku_id/subscription-plans.ts', true),
     applicationPlans: extract('applications/#application_id/subscription-plans.ts')
 };
-const destination = path.resolve(__dirname, '../../../Server/Spacebar.Server/API/Resources/Assets/store.json');
+const destination = path.resolve(__dirname, '../../../Spacebar.API/Resources/Assets/store.json');
 fs.writeFileSync(destination, JSON.stringify(fixtures, null, 2) + '\n');

@@ -346,6 +346,6 @@ if __name__ == "__main__":
     import argparse
     from pathlib import Path
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dll", type=Path, default=Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server" / "bin/Debug/net11.0/Spacebar.Server.dll")
+    parser.add_argument("--dll", type=Path, default=Path(__file__).resolve().parents[3] / "Spacebar.API" / "bin/Debug/net11.0/Spacebar.Server.dll")
     args = parser.parse_args()
     main(args.dll.resolve(strict=True))

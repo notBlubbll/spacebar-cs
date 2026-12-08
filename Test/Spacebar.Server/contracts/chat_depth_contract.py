@@ -6,7 +6,7 @@ cap, reaction clearing, hard delete, and bulk-delete length. The archiver's firs
 is 10s after the host is ready and then every 60s, so the archive checks poll for up
 to 90s. Run from R:\\ after building:
 
-  python Test/Spacebar.Server/chat_depth_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+  python Test/Spacebar.Server/chat_depth_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
 import json

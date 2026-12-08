@@ -30,7 +30,7 @@ $previousStorage = $env:STORAGE_LOCATION
 try {
     $env:ConnectionStrings__Spacebar = $connection.ConnectionString
     if (-not $previousStorage) { $env:STORAGE_LOCATION = Join-Path $env:LOCALAPPDATA 'Zircord\Spacebar\files' }
-    $project = Join-Path $PSScriptRoot 'Spacebar.Server.csproj'
+    $project = Join-Path $PSScriptRoot 'Spacebar.API.csproj'
     if ($MigrateOnly) { & dotnet run --project $project --no-launch-profile -- --migrate }
     else { & dotnet run --project $project --no-launch-profile }
     if ($LASTEXITCODE -ne 0) { throw "Spacebar.Server exited with code $LASTEXITCODE." }

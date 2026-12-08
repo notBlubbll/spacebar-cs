@@ -4,7 +4,7 @@ By default this creates a disposable ZircordCheck<random> LocalDB, migrates it a
 already-built server DLL on a free loopback port. Pass --origin only to reuse a loopback host
 you already started and own.
 
-    python Test/Spacebar.Server/contracts/scheduled_events_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+    python Test/Spacebar.Server/contracts/scheduled_events_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 
 The host must permit registration, guild creation and public-guild joins. Rows are unique to
 this test. An optional --capacity pass also checks the 100-open-event cap.

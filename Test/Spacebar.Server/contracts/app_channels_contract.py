@@ -12,7 +12,7 @@ GET /guilds/:id/embedded-applications:
 Spins up its own ZircordCheck<random> instance and never touches a shared database.
 Run from the repo root after building:
 
-  python Test/Spacebar.Server/app_channels_contract.py --dll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+  python Test/Spacebar.Server/app_channels_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
 import os
@@ -207,6 +207,6 @@ def disposable_host(dll):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dll", type=Path, default=Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
+    parser.add_argument("--dll", type=Path, default=Path(__file__).absolute().parents[3] / "Spacebar.API" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
     with disposable_host(parser.parse_args().dll.absolute()) as host:
         contract(*host)

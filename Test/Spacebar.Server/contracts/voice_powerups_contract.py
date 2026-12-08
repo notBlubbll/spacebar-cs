@@ -31,7 +31,7 @@ try:
 except ImportError:  # pragma: no cover - the suite already depends on one of these
     websocket = None
 
-PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
 PERK_APPLICATION = "1340102344645283891"
 LEVEL_SKUS = {"1341586379779604621", "1341586379779604622", "1341586379779604623"}
 PERKS = [

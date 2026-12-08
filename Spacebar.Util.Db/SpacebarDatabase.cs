@@ -2,7 +2,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public sealed class SpacebarDatabase(IConfiguration configuration)
+public sealed class SpacebarDatabase(IConfiguration configuration) : ISpacebarDatabase
 {
     public async Task<SqlConnection> OpenAsync(CancellationToken cancellationToken)
     {

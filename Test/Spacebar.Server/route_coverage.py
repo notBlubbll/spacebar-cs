@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 
-PROJECT = Path(__file__).resolve().parents[2] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[2] / "Spacebar.API"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}
 
 
@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--mounted", nargs="?", const=Path(__file__).with_name("fixtures") / "upstream-routes.json", type=Path,
                         help="Compare to mounted TS routes; default to the checked-in live capture, or pass a new --routes-only inventory")
     args = parser.parse_args()
-    spec = json.loads((PROJECT / "API/Resources/Assets/openapi.json").read_bytes())
+    spec = json.loads((PROJECT / "Resources/Assets/openapi.json").read_bytes())
     expected = {(method.upper(), canonical(path)): path for path, item in spec["paths"].items()
                 for method in item if method.upper() in HTTP_METHODS}
     source = "documented upstream"

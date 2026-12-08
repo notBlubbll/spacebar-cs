@@ -3,6 +3,8 @@
     <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Spacebar.Server</AssemblyName>
+    <RootNamespace>Spacebar.Server</RootNamespace>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
     <!-- User-uploaded files and nested verification projects are never server source or publish content. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);files/**;**/.check-*/**;**/.checks/**;**/.verify/**;**/tests/**;**/Tests/**</DefaultItemExcludes>
@@ -11,18 +13,22 @@
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Spacebar.DbModel\Spacebar.DbModel.csproj" />
+    <ProjectReference Include="..\Spacebar.Util.Db\Spacebar.Util.Db.csproj" />
+    <ProjectReference Include="..\Spacebar.Static\Spacebar.Static.csproj" />
+    <ProjectReference Include="..\Spacebar.Util\Spacebar.Util.csproj" />
+    <ProjectReference Include="..\Spacebar.ConfigModel\Spacebar.ConfigModel.csproj" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageReference Include="BCrypt.Net-Next" Version="4.2.1" />
     <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="9.0.4" />
-    <EmbeddedResource Include="Database/*.sql" />
-    <EmbeddedResource Include="API/Resources/Assets/**/*" />
-    <Content Remove="API/Resources/Assets/**/*" />
+    <EmbeddedResource Include="Resources/Assets/**/*" Link="API/Resources/Assets/%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Remove="Resources/Assets/**/*" />
+    <EmbeddedResource Update="Controllers/API/Guilds/GuildAssets.resx" Link="API/Controllers/API/Guilds/GuildAssets.resx" />
   </ItemGroup>
   <Import Project="Gateway/Gateway.props" />
-  <Import Project="API/Controllers/API/Media/Media.props" />
+  <Import Project="Controllers/API/Media/Media.props" />
   <Import Project="Util/Validation/Validation.props" />
   <Import Project="Util/SettingsProto/SettingsProto.props" />
-  <Import Project="../Spacebar.Admin/Admin.props" />
-  <Import Project="API/Controllers/API/Previews/Previews.props" />
+  <Import Project="Controllers/API/Previews/Previews.props" />
 </Project>

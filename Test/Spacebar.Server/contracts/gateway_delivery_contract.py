@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 # Register-time rights that make every registered account a guild moderator (all bits), the same
 # literal value Gateway/tests/gateway_smoke.py uses.
 MODERATOR_RIGHTS = "875069521787905"

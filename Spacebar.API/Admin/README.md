@@ -51,13 +51,13 @@ The native gateway handles these operations on the authenticated WebSocket. It d
 
 ## Host integration and verification
 
-Import `../Spacebar.Admin/Admin.props` in `Spacebar.Server.csproj`, register `builder.Services.AddSpacebarAdmin(builder.Configuration)` before `Build()`, and call `app.MapUApiDisclosures()` with the normal public route registrations. No additional project, migrations or NuGet dependencies are needed.
+The Admin sources live in `Spacebar.API/Admin` and compile with the host. Do not also import `Admin.props`; that linked the same files when they lived outside the project. Register `builder.Services.AddSpacebarAdmin(builder.Configuration)` before `Build()`, and call `app.MapUApiDisclosures()` with the normal public route registrations. No additional project, migrations or NuGet dependencies are needed.
 
 On Windows with PowerShell 7.4+, .NET 11, SQL Server 2022+ `MSSQLLocalDB` and `sqlcmd`, from the repository root:
 
 ```powershell
-dotnet build Server/Spacebar.Server
-pwsh -NoProfile -File Server/Spacebar.Admin/tests/Verify.ps1 -ServerDll Server/Spacebar.Server/bin/Debug/net11.0/Spacebar.Server.dll
+dotnet build Spacebar.API/Spacebar.API.csproj
+pwsh -NoProfile -File Spacebar.API/Admin/tests/Verify.ps1 -ServerDll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 ```
 
 The fixture creates a uniquely named LocalDB database, temporary non-exportable test certificates in `CurrentUser/My`, and a disposable signing identity. It tests the normal public API and the dedicated HTTPS socket: disabled mode, invalid configuration, rejected/unlisted client credentials, a valid ordinary user token, origin/write-header checks, disclosures, paging, projections, SQL config visibility and atomic writes, live registration policy, discovery exclusion, force join, constraint rollback, channel and user deletion, DM attachment cleanup, session bans and counters. The fixture removes only its own database, certificates/keys and temporary files on exit. No production connection string, private file, real account or external service is used.

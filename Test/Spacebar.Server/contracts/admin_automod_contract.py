@@ -42,7 +42,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 # Rights bitfield, matching discord-oss src/util/util/Rights.ts bit numbers used by
 # Community/AdminAutomod.cs (OPERATOR=0, MANAGE_USERS=7) and its own VIEW_USERS/

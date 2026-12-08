@@ -40,7 +40,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 # A well-known minimal valid 1x1 transparent PNG, used only to exercise the widget-config asset
 # upload's image-decoding path (MediaContent.Detect) with a real, tiny image.

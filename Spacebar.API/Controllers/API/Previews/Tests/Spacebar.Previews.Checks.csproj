@@ -5,6 +5,6 @@
   <PropertyGroup><TargetFramework>net11.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <ProjectReference Include="../../Spacebar.Server.csproj" />
+    <ProjectReference Include="../../../../Spacebar.API.csproj" />
   </ItemGroup>
 </Project>
