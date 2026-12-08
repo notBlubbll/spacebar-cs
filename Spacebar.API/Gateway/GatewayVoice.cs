@@ -5,12 +5,17 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
 internal sealed partial class GatewayState
 {
-    private sealed record VoiceNotification(long Recipient, string Event, object Body, string? Session = null);
+    private sealed record VoiceNotification(long Recipient, string Event, object Body, string? Session = null)
+    {
+        // A guild-addressed event (start time, cleared status). Recipient 0 is not a user.
+        internal long? Guild { get; init; }
+    }
     private sealed record Region(string Name, string Endpoint, bool Internal);
     private const string VoiceFields = "guild_id,channel_id,user_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress,request_to_speak_timestamp";
     private const ulong Connect = 1UL << 20, Video = 1UL << 9;
@@ -47,7 +52,8 @@ internal sealed partial class GatewayState
     {
         foreach (var item in changes)
         {
-            if (item.Session != null) events.PublishToSession(item.Recipient, item.Session, item.Event, item.Body);
+            if (item.Guild is long guild) events.PublishToGuild(guild, item.Event, item.Body);
+            else if (item.Session != null) events.PublishToSession(item.Recipient, item.Session, item.Event, item.Body);
             else events.PublishToUser(item.Recipient, item.Event, item.Body);
         }
     }
@@ -140,9 +146,10 @@ internal sealed partial class GatewayState
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("channel_id", out _)) throw GatewayInput.Invalid();
         var channel = NullableId(data, "channel_id");
         var guild = NullableId(data, "guild_id");
-        var previous = (await Rows($"SELECT {VoiceFields} FROM dbo.voice_states WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u", [], ("u", User))).SingleOrDefault();
+        var previous = (await Rows($"SELECT {VoiceFields},connected_at FROM dbo.voice_states WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u", [], ("u", User))).SingleOrDefault();
         long? previousChannel = previous?["channel_id"] is { } c ? GatewayInput.Id(c.ToString()) : null;
         long? previousGuild = previous?["guild_id"] is { } g ? GatewayInput.Id(g.ToString()) : null;
+        long? previousConnected = previous?["connected_at"] is JsonValue stamp && stamp.TryGetValue<long>(out var seconds) ? seconds : null;
         if (channel == null && (previousChannel == null || previous?["session_id"]?.ToString() != identity.DeviceId)) return;
         bool moved = channel != previousChannel || previous?["session_id"]?.ToString() != identity.DeviceId;
         if (channel != null) await RequireVoice(channel.Value, guild);
@@ -151,6 +158,7 @@ internal sealed partial class GatewayState
         {
             var left = previous!.DeepClone().AsObject();
             left["channel_id"] = null; left["self_video"] = false; left["self_stream"] = false;
+            left.Remove("connected_at"); // PublicVoiceState has no connected_at.
             await VoiceEvent(previousChannel.Value, previousGuild, left, changes);
             await using (var ef = EfGatewayReads.Bound(db, tx))
             {
@@ -162,6 +170,8 @@ internal sealed partial class GatewayState
         {
             await using (var ef = EfGatewayReads.Bound(db, tx))
                 await EfGatewayReads.ClearVoiceState(ef, ct, User, identity.DeviceId);
+            if (moved && previousChannel != null)
+                await OccupancyChanged(previousGuild, previousChannel.Value, changes);
             return;
         }
 
@@ -172,23 +182,60 @@ internal sealed partial class GatewayState
         if (video && region.Internal) throw new GatewayError(4000, "Video transport unavailable");
         if (video) await RequireVoice(channel.Value, guild, Video);
         string? ticket = moved ? Ticket() : null;
+        long connectedAt = moved ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : previousConnected ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         await store.Write("""
             UPDATE dbo.voice_states SET channel_id=@c,guild_id=@g,session_id=@s,token=COALESCE(@token,token),self_mute=@mute,self_deaf=@deaf,self_video=@video,
-                self_stream=CASE WHEN @moved=1 THEN 0 ELSE self_stream END WHERE user_id=@u;
-            IF @@ROWCOUNT=0 INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,token,self_mute,self_deaf,self_video,deaf,mute,self_stream,suppress)
-                VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,0,0,0,0)
+                self_stream=CASE WHEN @moved=1 THEN 0 ELSE self_stream END,
+                connected_at=CASE WHEN @moved=1 THEN @connected ELSE connected_at END WHERE user_id=@u;
+            IF @@ROWCOUNT=0 INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,token,self_mute,self_deaf,self_video,deaf,mute,self_stream,suppress,connected_at)
+                VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,0,0,0,0,@connected)
             """, ("c", channel), ("g", guild), ("s", identity.DeviceId), ("u", User), ("id", NextId()), ("token", ticket),
-            ("mute", Flag("self_mute")), ("deaf", Flag("self_deaf")), ("video", video), ("moved", moved));
+            ("mute", Flag("self_mute")), ("deaf", Flag("self_deaf")), ("video", video), ("moved", moved), ("connected", connectedAt));
         JsonObject current;
         await using (var ef = EfGatewayReads.Bound(db, tx))
             current = (await EfGatewayReads.VoiceRows(ef, ct, User)).Single();
+        current.Remove("connected_at"); // PublicVoiceState has no connected_at.
         await VoiceEvent(channel.Value, guild, current, changes);
+        if (moved)
+        {
+            if (previousChannel != null) await OccupancyChanged(previousGuild, previousChannel.Value, changes);
+            await OccupancyChanged(guild, channel.Value, changes);
+        }
         if (ticket != null)
         {
             var server = new Dictionary<string,object?> { ["guild_id"] = guild == null ? null : AccountSql.Id(guild.Value), ["token"] = ticket, ["endpoint"] = region.Endpoint };
             if (guild == null) server["channel_id"] = AccountSql.Id(channel.Value);
             changes.Add(new(User, "VOICE_SERVER_UPDATE", server, identity.DeviceId));
         }
+    }
+
+    // VoiceChannels.occupancyChanged: a guild channel's start time is MIN(connected_at). An empty
+    // channel also drops a leftover voice status. Private calls have no guild audience for this event.
+    private static async Task PublishOccupancy(SqlConnection db, SqlTransaction? tx, CancellationToken ct, long guild, long channel, List<VoiceNotification> changes)
+    {
+        var state = new GatewayState(db, tx, null!, new SpacebarSessions.Identity(0, "", DateTimeOffset.UtcNow, 0, 0), ct);
+        await state.OccupancyChanged(guild, channel, changes);
+    }
+
+    private async Task OccupancyChanged(long? guild, long channel, List<VoiceNotification> changes)
+    {
+        if (guild is not long guildId) return;
+        long? start;
+        string? status = null;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+        {
+            var occupancy = await EfGatewayReads.VoiceStart(ef, ct, channel);
+            start = occupancy.Count == 0 ? null : occupancy.Start;
+            if (occupancy.Count == 0)
+            {
+                status = await ef.Channels.Where(c => c.Id == channel).Select(c => c.Status).FirstOrDefaultAsync(ct);
+                if (status != null)
+                    await ef.Channels.Where(c => c.Id == channel).ExecuteUpdateAsync(s => s.SetProperty(c => c.Status, (string?)null), ct);
+            }
+        }
+        changes.Add(new(0, "VOICE_CHANNEL_START_TIME_UPDATE", new { id = AccountSql.Id(channel), guild_id = AccountSql.Id(guildId), voice_start_time = start }) { Guild = guildId });
+        if (status != null)
+            changes.Add(new(0, "VOICE_CHANNEL_STATUS_UPDATE", new { id = AccountSql.Id(channel), guild_id = AccountSql.Id(guildId), status = (string?)null }) { Guild = guildId });
     }
 
     // =============================================================================================
@@ -204,15 +251,17 @@ internal sealed partial class GatewayState
         var store = new GuildStore(db, transaction, ct);
         var current = (await store.Rows("SELECT channel_id FROM dbo.voice_states WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND guild_id=@g", ("u", userId), ("g", guildId))).SingleOrDefault();
         if (current is null || current["channel_id"] is null || GatewayInput.Id(current["channel_id"]!.ToString()!) == channelId) { await transaction.CommitAsync(ct); return false; }
+        long previousChannel = GatewayInput.Id(current["channel_id"]!.ToString()!);
         // VoiceChannels.move: the target must be a guild voice/stage channel of this guild.
         int? targetType;
         string token;
+        long connectedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         await using (var ef = EfGatewayReads.Bound(db, transaction))
         {
             targetType = await EfGatewayReads.ChannelTypeInGuild(ef, ct, channelId, guildId);
             if (targetType is not (2 or 13)) { await transaction.CommitAsync(ct); return false; }
             token = Ticket();
-            await EfGatewayReads.MoveVoiceState(ef, ct, userId, guildId, channelId, token, targetType == 13);
+            await EfGatewayReads.MoveVoiceState(ef, ct, userId, guildId, channelId, token, targetType == 13, connectedAt);
         }
         JsonObject voice;
         await using (var voiceEf = EfGatewayReads.Bound(db, transaction))
@@ -248,6 +297,9 @@ internal sealed partial class GatewayState
             endpoint = origin.Authority + origin.AbsolutePath.TrimEnd('/') + "/voice";
         }
         changes.Add(new(userId, "VOICE_SERVER_UPDATE", new Dictionary<string, object?> { ["guild_id"] = AccountSql.Id(guildId), ["token"] = token, ["endpoint"] = endpoint }, sessionId));
+        // VoiceChannels.move publishes the start time of the channel left and of the channel joined.
+        await PublishOccupancy(db, transaction, ct, guildId, previousChannel, changes);
+        await PublishOccupancy(db, transaction, ct, guildId, channelId, changes);
         await transaction.CommitAsync(ct);
         var gateway = services.GetRequiredService<SpacebarEvents>();
         // VoiceChannels.move leaves the previous channel before joining the AFK channel, which is the
@@ -328,7 +380,11 @@ internal sealed partial class GatewayState
             JsonObject? voice;
             await using (var ef = EfGatewayReads.Bound(db, tx))
                 voice = (await EfGatewayReads.VoiceRows(ef, ct, User, channel)).SingleOrDefault();
-            if (voice != null) await VoiceEvent(channel, guild, voice, changes);
+            if (voice != null)
+            {
+                voice.Remove("connected_at"); // PublicVoiceState has no connected_at.
+                await VoiceEvent(channel, guild, voice, changes);
+            }
         }
     }
 }

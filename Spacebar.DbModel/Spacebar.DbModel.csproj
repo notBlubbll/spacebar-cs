@@ -4,6 +4,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Spacebar.Server</RootNamespace>
+    <!-- The LocalDB harness is its own exe; it must not compile into the model assembly. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);Sql/tests/**</DefaultItemExcludes>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
   </PropertyGroup>
   <ItemGroup>

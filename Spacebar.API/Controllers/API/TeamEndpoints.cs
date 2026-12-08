@@ -18,6 +18,20 @@ internal static class TeamEndpoints
     private const string RoleDeveloper = "developer";
     private const string RoleReadOnly = "read_only";
 
+    private readonly record struct LockedOwner(bool Found, long? UserId);
+
+    // SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK). The hint is on the base scan and is held
+    // until the caller's transaction ends, same as the previous scalar command.
+    private static async Task<LockedOwner> LockTeamOwner(SqlConnection db, SqlTransaction tx, long teamId, CancellationToken ct)
+    {
+        await using var locked = EfProtocolReads.Bound(db, tx);
+        var row = await locked.Teams.WithHints("UPDLOCK").AsNoTracking()
+            .Where(t => t.Id == teamId)
+            .Select(t => new { t.OwnerUserId })
+            .FirstOrDefaultAsync(ct);
+        return row is null ? default : new LockedOwner(true, row.OwnerUserId);
+    }
+
     public static void MapTeams(this WebApplication app)
     {
         var teams = app.MapGroup("/api/teams").AddEndpointFilter(InstanceEndpoints.RequireSession);
@@ -129,13 +143,12 @@ internal static class TeamEndpoints
         cmd.Transaction = tx;
 
         // Only owner can update team
-        cmd.CommandText = "SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK) WHERE id = @teamId";
-        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
-        var ownerObj = await cmd.ExecuteScalarAsync(ct);
-        if (ownerObj == null)
+        var owner = await LockTeamOwner(db, tx, teamId, ct);
+        if (!owner.Found)
             return Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404);
-        if ((long)ownerObj != user)
+        if (owner.UserId != user)
             return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
+        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
 
         // EF twin of UPDATE dbo.teams SET name/icon/owner_user_id WHERE id=@teamId. Only supplied fields change.
         string? nextName = null;
@@ -193,16 +206,12 @@ internal static class TeamEndpoints
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using var cmd = db.CreateCommand();
-        cmd.Transaction = tx;
 
         // Only owner can delete team
-        cmd.CommandText = "SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK) WHERE id = @teamId";
-        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
-        var ownerObj = await cmd.ExecuteScalarAsync(ct);
-        if (ownerObj == null)
+        var owner = await LockTeamOwner(db, tx, teamId, ct);
+        if (!owner.Found)
             return Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404);
-        if ((long)ownerObj != user)
+        if (owner.UserId != user)
             return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
 
         // Check no applications are owned by this team
@@ -348,12 +357,12 @@ internal static class TeamEndpoints
         cmd.Transaction = tx;
 
         // Check requesting user is admin of team (or owner for certain changes)
-        cmd.CommandText = "SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK) WHERE id = @teamId";
-        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
-        var ownerObj = await cmd.ExecuteScalarAsync(ct);
-        if (ownerObj == null)
+        var owner = await LockTeamOwner(db, tx, teamId, ct);
+        if (!owner.Found)
             return Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404);
-        var ownerId = (long)ownerObj;
+        if (owner.UserId is not long ownerId)
+            return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
+        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
 
         string? callerRole;
         await using (var callers = EfProtocolReads.Bound(db, tx))
@@ -447,16 +456,13 @@ internal static class TeamEndpoints
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using var cmd = db.CreateCommand();
-        cmd.Transaction = tx;
 
         // Get team owner
-        cmd.CommandText = "SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK) WHERE id = @teamId";
-        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
-        var ownerObj = await cmd.ExecuteScalarAsync(ct);
-        if (ownerObj == null)
+        var owner = await LockTeamOwner(db, tx, teamId, ct);
+        if (!owner.Found)
             return Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404);
-        var ownerId = (long)ownerObj;
+        if (owner.UserId is not long ownerId)
+            return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
 
         // Can't remove the owner
         if (userId == ownerId)
@@ -504,12 +510,11 @@ internal static class TeamEndpoints
             return Results.Json(new { code = 50001, message = "Missing Access: You must own the application" }, statusCode: 403);
 
         // Check user is admin member of the team
-        cmd.CommandText = "SELECT owner_user_id FROM dbo.teams WITH (UPDLOCK) WHERE id = @teamId";
-        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
-        var teamOwnerObj = await cmd.ExecuteScalarAsync(ct);
-        if (teamOwnerObj == null)
+        var teamOwner = await LockTeamOwner(db, tx, teamId, ct);
+        if (!teamOwner.Found)
             return Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404);
-        var teamOwnerId = (long)teamOwnerObj;
+        if (teamOwner.UserId is not long teamOwnerId)
+            return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
 
         string? memberRole;
         await using (var callers = EfProtocolReads.Bound(db, tx))

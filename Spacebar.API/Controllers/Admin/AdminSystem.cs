@@ -310,16 +310,13 @@ public static class AdminSystem
         });
 
     private const long SnowflakeEpoch = 1420070400000L;
-    private static string SnowflakeAt(long time) => ((Math.Max(time, SnowflakeEpoch) - SnowflakeEpoch) << 22).ToString(CultureInfo.InvariantCulture);
+    private static long SnowflakeAt(long time) => (Math.Max(time, SnowflakeEpoch) - SnowflakeEpoch) << 22;
 
-    // SNOWFLAKE_SOURCES: metric -> table, id column, aggregate and filter. `automod_actions`
+    // SNOWFLAKE_SOURCES: metric -> mapped set, aggregate and filter. `automod_actions`
     // and `attachments` have no such table in this port; see the notes in LoadTimeseries.
-    private static readonly Dictionary<string, (string Table, string Value, string? Filter)> Sources = new(StringComparer.Ordinal)
-    {
-        ["accounts"] = ("users", "COUNT(*)", "bot = 0"), ["messages"] = ("messages", "COUNT(*)", null),
-        ["active_users"] = ("messages", "COUNT(DISTINCT author_id)", null), ["servers"] = ("guilds", "COUNT(*)", null),
-        ["reports_opened"] = ("reports", "COUNT(*)", null),
-    };
+    // The aggregate is integer division of the snowflake (id / 4194304), which LINQ's shift
+    // does not reproduce, so the grouped query stays a parameterized top-level batch.
+    private enum SeriesSource { Users, Messages, ActiveUsers, Guilds, Reports }
 
     private static int[] FillBuckets(int buckets, long start, long bucketMs, IEnumerable<(long? Bucket, long Value)> rows)
     {
@@ -334,6 +331,40 @@ public static class AdminSystem
 
     private static string Iso(long unixMs) => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
 
+    private sealed class SeriesPoint
+    {
+        public long? Bucket { get; set; }
+        public long Value { get; set; }
+    }
+
+    private static string SeriesSql(SeriesSource source, bool grouped)
+    {
+        var (table, value, filter) = source switch
+        {
+            SeriesSource.Users => ("dbo.users", "COUNT(*)", " AND bot = 0"),
+            SeriesSource.ActiveUsers => ("dbo.messages", "COUNT(DISTINCT author_id)", ""),
+            SeriesSource.Messages => ("dbo.messages", "COUNT(*)", ""),
+            SeriesSource.Guilds => ("dbo.guilds", "COUNT(*)", ""),
+            _ => ("dbo.reports", "COUNT(*)", ""),
+        };
+        var bucket = $"({table}.id / 4194304 - @origin) / @bucketMs";
+        return grouped
+            ? $"SELECT {bucket} AS bucket, {value} AS value FROM {table} WHERE {table}.id >= @lower AND {table}.id < @upper{filter} GROUP BY {bucket};"
+            : $"SELECT CAST(NULL AS bigint) AS bucket, {value} AS value FROM {table} WHERE {table}.id >= @lower AND {table}.id < @upper{filter};";
+    }
+
+    private static SqlParameter[] SeriesParameters(long lower, long upper, long origin, long bucketMs) =>
+    [
+        new("@lower", SqlDbType.BigInt) { Value = lower }, new("@upper", SqlDbType.BigInt) { Value = upper },
+        new("@origin", SqlDbType.BigInt) { Value = origin }, new("@bucketMs", SqlDbType.BigInt) { Value = bucketMs },
+    ];
+
+    private static SqlParameter[] ReportParameters(long bucketMs, DateTime start, DateTime from, DateTime to) =>
+    [
+        new("@bucketMs", SqlDbType.BigInt) { Value = bucketMs }, new("@start", SqlDbType.DateTime2) { Value = start },
+        new("@from", SqlDbType.DateTime2) { Value = from }, new("@to", SqlDbType.DateTime2) { Value = to },
+    ];
+
     private static async Task<object> LoadTimeseries(SqlConnection db, string metric, string range, int utcOffset, long now, CancellationToken ct)
     {
         var (buckets, bucketMs, bucket) = Ranges[range];
@@ -345,49 +376,46 @@ public static class AdminSystem
         var previousStart = start - span;
         var previousEnd = now - span;
 
-        async Task<List<(long? Bucket, long Value)>> Rows(string sql, params (string, object?)[] parameters)
+        SeriesSource? source = metric switch
         {
-            var rows = new List<(long?, long)>();
-            await using var cmd = AccountSql.Command(db, sql, null, parameters);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                rows.Add((reader.IsDBNull(0) ? null : Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
-                    Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
-            return rows;
-        }
-
+            "accounts" => SeriesSource.Users, "messages" => SeriesSource.Messages, "active_users" => SeriesSource.ActiveUsers,
+            "servers" => SeriesSource.Guilds, "reports_opened" => SeriesSource.Reports, _ => null,
+        };
         int[] points;
         long total, previousTotal;
         var seriesKey = metric;
-        if (Sources.TryGetValue(metric, out var source))
+        await using var ctx = EfAdminReads.Bound(db);
+        if (source is SeriesSource kind)
         {
-            // snowflakeRange(): ids are timestamps shifted 22 bits, so a bucket is (id >> 22 - ms) / bucketMs.
+            // snowflakeRange(): ids are timestamps shifted 22 bits, so a bucket is (id / 4194304 - ms) / bucketMs.
             // bigint division is integer division, exactly like Postgres here.
-            var rangeClause = $"{source.Table}.id >= {SnowflakeAt(start)} AND {source.Table}.id < {SnowflakeAt(now + 1)}";
-            var filter = source.Filter is string f ? " AND " + f : "";
-            var bucketExpression = $"({source.Table}.id / 4194304 - CAST({start - SnowflakeEpoch} AS bigint)) / CAST({bucketMs} AS bigint)";
-            var rows = await Rows($"SELECT {bucketExpression} AS bucket, {source.Value} AS value FROM {source.Table} WHERE {rangeClause}{filter} GROUP BY {bucketExpression};");
-            points = FillBuckets(buckets, start, bucketMs, rows);
-            if (source.Value.Contains("DISTINCT", StringComparison.Ordinal))
+            var lower = SnowflakeAt(start); var upper = SnowflakeAt(now + 1);
+            var origin = start - SnowflakeEpoch;
+            var rows = await ctx.Database.QueryAsync<SeriesPoint>(SeriesSql(kind, grouped: true), ct, SeriesParameters(lower, upper, origin, bucketMs));
+            points = FillBuckets(buckets, start, bucketMs, rows.Select(row => ((long?)row.Bucket, row.Value)));
+            if (kind == SeriesSource.ActiveUsers)
             {
-                var totals = await Rows($"SELECT NULL, {source.Value} FROM {source.Table} WHERE {rangeClause}{filter};");
+                var totals = await ctx.Database.QueryAsync<SeriesPoint>(SeriesSql(kind, grouped: false), ct, SeriesParameters(lower, upper, origin, bucketMs));
                 total = totals.Count > 0 ? totals[0].Value : 0;
             }
             else total = points.Select(p => (long)p).Sum();
-            var previous = await Rows($"SELECT NULL, {source.Value} FROM {source.Table} WHERE {source.Table}.id >= {SnowflakeAt(previousStart)} AND {source.Table}.id < {SnowflakeAt(previousEnd + 1)}{filter};");
+            var previous = await ctx.Database.QueryAsync<SeriesPoint>(SeriesSql(kind, grouped: false), ct, SeriesParameters(SnowflakeAt(previousStart), SnowflakeAt(previousEnd + 1), origin, bucketMs));
             previousTotal = previous.Count > 0 ? previous[0].Value : 0;
         }
         else if (metric == "reports_closed")
         {
-            // reportsClosed(): by resolved_at, status not open.
+            // reportsClosed(): by resolved_at, status not open. DATEDIFF_BIG has no EF translation.
             var from = DateTimeOffset.FromUnixTimeMilliseconds(start).UtcDateTime;
             var to = DateTimeOffset.FromUnixTimeMilliseconds(now + 1).UtcDateTime;
-            var rows = await Rows("SELECT (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs AS bucket, COUNT(*) AS value FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open' GROUP BY (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs;",
-                ("bucketMs", bucketMs), ("start", DateTimeOffset.FromUnixTimeMilliseconds(start).UtcDateTime), ("from", from), ("to", to));
-            points = FillBuckets(buckets, start, bucketMs, rows);
+            var rows = await ctx.Database.QueryAsync<SeriesPoint>("""
+                SELECT (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs AS bucket, COUNT(*) AS value
+                FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open'
+                GROUP BY (DATEDIFF_BIG(second, @start, resolved_at) * 1000) / @bucketMs;
+                """, ct, ReportParameters(bucketMs, from, from, to));
+            points = FillBuckets(buckets, start, bucketMs, rows.Select(row => ((long?)row.Bucket, row.Value)));
             total = points.Select(p => (long)p).Sum();
-            var previous = await Rows("SELECT NULL, COUNT(*) FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open';",
-                ("from", DateTimeOffset.FromUnixTimeMilliseconds(previousStart).UtcDateTime), ("to", DateTimeOffset.FromUnixTimeMilliseconds(previousEnd + 1).UtcDateTime));
+            var previous = await ctx.Database.QueryAsync<SeriesPoint>("SELECT NULL AS bucket, COUNT(*) AS value FROM dbo.reports WHERE resolved_at >= @from AND resolved_at < @to AND status <> 'open';", ct,
+                ReportParameters(bucketMs, from, DateTimeOffset.FromUnixTimeMilliseconds(previousStart).UtcDateTime, DateTimeOffset.FromUnixTimeMilliseconds(previousEnd + 1).UtcDateTime));
             previousTotal = previous.Count > 0 ? previous[0].Value : 0;
         }
         else
@@ -508,8 +536,8 @@ public static class AdminSystem
         try
         {
             await using var db = await database.OpenAsync(ct);
-            await using var cmd = AccountSql.Command(db, "SELECT 1;", null);
-            await cmd.ExecuteScalarAsync(ct);
+            await using var ctx = EfAdminReads.Bound(db);
+            await ctx.Database.QueryScalarsAsync<int>("SELECT 1;", ct);
             connected = true;
         }
         catch (SqlException) { connected = false; }

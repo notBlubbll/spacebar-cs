@@ -48,10 +48,11 @@ public static class GatewayEventProducers
         events.PublishToGuild(guildId, "GUILD_APPLICATION_COMMAND_INDEX_UPDATE", data);
 
     /// <summary>VoiceChannels.ts:38. The payload's id is the channel, which is what the audience
-    /// rule (GuildAudience.ResourceViewers) re-checks with canSee per receiver.</summary>
-    public static void VoiceChannelStartTimeUpdate(SpacebarEvents events, long guildId, long channelId, DateTimeOffset startTime) =>
+    /// rule (GuildAudience.ResourceViewers) re-checks with canSee per receiver. voice_start_time is
+    /// unix seconds, or null once the channel is empty (VoiceChannels.startTime).</summary>
+    public static void VoiceChannelStartTimeUpdate(SpacebarEvents events, long guildId, long channelId, long? voiceStartTime) =>
         events.PublishToGuild(guildId, "VOICE_CHANNEL_START_TIME_UPDATE", new {
-            id = AccountSql.Id(channelId), guild_id = AccountSql.Id(guildId), channel_id = AccountSql.Id(channelId), start_time = startTime });
+            id = AccountSql.Id(channelId), guild_id = AccountSql.Id(guildId), voice_start_time = voiceStartTime });
 
     /// <summary>guilds/#guild_id/integrations.ts:79. Guild-addressed so every process fans out to
     /// its own members and the MANAGE_GUILD audience rule applies per receiver.</summary>

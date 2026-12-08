@@ -50,9 +50,19 @@ internal static class AutomodEnforcer
     /// Request services, which the application trigger needs for its configuration seam. A null
     /// scope (no HTTP request) leaves trigger 8 unevaluated rather than inventing a request.
     /// </param>
-    public static async Task<AutomodResult> EvaluateAsync(
+    public static Task<AutomodResult> EvaluateAsync(
         SqlConnection db, long guildId, long channelId, long userId, string content,
         HashSet<long> userRoles, int mentionCount, int attachmentCount = 0, IServiceProvider? services = null,
+        CancellationToken ct = default, bool applicationOnly = false, bool title = false) =>
+        EvaluateAsync(db, guildId, channelId, userId, content, userRoles, mentionCount, null, attachmentCount, services, ct, applicationOnly, title);
+
+    /// <param name="messageId">
+    /// The message being edited, when there is one. Trigger 3 (spam) counts the author's other
+    /// copies and must not count this row against itself (automod.ts recentSameContent except).
+    /// </param>
+    public static async Task<AutomodResult> EvaluateAsync(
+        SqlConnection db, long guildId, long channelId, long userId, string content,
+        HashSet<long> userRoles, int mentionCount, long? messageId, int attachmentCount = 0, IServiceProvider? services = null,
         CancellationToken ct = default, bool applicationOnly = false, bool title = false)
     {
         // discord-oss checkAutomod returns before any rule when the member has ADMINISTRATOR or
@@ -99,8 +109,13 @@ internal static class AutomodEnforcer
                 // Edits that do not change content, and empty bodies, are application-only:
                 // keyword, preset and mention rules do not see them.
                 if (applicationOnly || string.IsNullOrWhiteSpace(content)) continue;
-                // Evaluate trigger
-                (triggered, matchedKeyword, matchedContent) = EvaluateTrigger(rule, content, mentionCount);
+                // Trigger 3 needs the author's recent messages. Titles are never spam (opts.title).
+                if (rule.TriggerType == TriggerSpam)
+                {
+                    if (title) continue;
+                    (triggered, matchedKeyword, matchedContent) = await EvaluateSpam(db, guildId, userId, content, messageId, ct);
+                }
+                else (triggered, matchedKeyword, matchedContent) = EvaluateTrigger(rule, content, mentionCount);
                 if (!triggered) continue;
             }
 
@@ -217,6 +232,63 @@ internal static class AutomodEnforcer
         catch { return []; }
     }
 
+    // automod.ts looksLikeSpam + SpamDetector.recentSameContent. A scam phrase matches immediately.
+    // Otherwise the trimmed body must be 10+ characters or contain a host, and this author must already
+    // have two copies of the same fingerprint in this guild within 60 seconds. The message under edit
+    // is excluded so it is not counted against itself. Titles never reach this method.
+    private static readonly Regex ScamPhrase = new(
+        @"free\s+(discord\s+)?nitro|nitro\s+(for\s+)?free|steam\s+(gift|giveaway).*https?://|airdrop.*https?://",
+        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+    private static readonly Regex LinkHost = new(
+        @"https?://(?:[^\s/@<>]+@)?([^\s/:?#<>]+)",
+        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+    private static readonly Regex FingerprintNoise = new(
+        @"<a?:(\w+):\d+>|<(?:@[!&]?|#)\d+>|@(?:everyone|here)|\p{Cf}+",
+        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+
+    private static async Task<(bool, string?, string?)> EvaluateSpam(SqlConnection db, long guildId, long userId, string content, long? except, CancellationToken ct)
+    {
+        if (ScamPhrase.IsMatch(content)) return (true, null, null);
+        var normalized = content.Trim();
+        if (normalized.Length < 10 && !LinkHost.IsMatch(normalized)) return (false, null, null);
+        var exact = SpamExact(normalized);
+        if (exact.Length == 0) return (false, null, null);
+        var since = DateTime.UtcNow.AddSeconds(-60);
+        await using var ctx = EfChatReads.Bound(db);
+        var query = ctx.Messages.AsNoTracking().Where(m => m.AuthorId == userId && m.GuildId == guildId && m.Timestamp >= since);
+        if (except is long skip) query = query.Where(m => m.Id != skip);
+        var recent = await query.OrderByDescending(m => m.Id).Select(m => m.Content).Take(100).ToListAsync(ct);
+        var copies = recent.Count(row => SpamExact(row) == exact);
+        return copies >= 2 ? (true, null, null) : (false, null, null);
+    }
+
+    // spamFingerprint().exact: NFKC, lower case, mentions and links collapsed, digits dropped,
+    // runs of the same character shortened to two. Empty means "not substantial enough to match".
+    private static string SpamExact(string? content)
+    {
+        if (string.IsNullOrEmpty(content)) return "";
+        var source = content.Normalize(System.Text.NormalizationForm.FormKC).ToLowerInvariant();
+        source = FingerprintNoise.Replace(source, " ");
+        source = LinkHost.Replace(source, " ");
+        var builder = new System.Text.StringBuilder(source.Length);
+        char previous = (char)0;
+        int run = 0;
+        bool space = false;
+        foreach (var ch in source)
+        {
+            if (char.IsDigit(ch)) { space = true; continue; }
+            if (!char.IsLetter(ch) && ch != '.') { space = true; continue; }
+            if (ch == '.' ) { space = true; continue; }
+            if (space && builder.Length > 0) { builder.Append(' '); previous = ' '; run = 0; }
+            space = false;
+            if (ch == previous) { if (++run >= 3) continue; }
+            else run = 1;
+            previous = ch;
+            builder.Append(ch);
+        }
+        return builder.ToString().Trim();
+    }
+
     private static (bool Triggered, string? MatchedKeyword, string? MatchedContent) EvaluateTrigger(
         AutomodRule rule, string content, int mentionCount)
     {
@@ -225,7 +297,6 @@ internal static class AutomodEnforcer
             TriggerKeyword => EvaluateKeyword(rule.TriggerMetadata, content),
             TriggerKeywordPreset => EvaluateKeywordPreset(rule.TriggerMetadata, content),
             TriggerMentionSpam => EvaluateMentionSpam(rule.TriggerMetadata, mentionCount),
-            TriggerSpam => (false, null, null), // Spam detection requires message history tracking - not implemented
             _ => (false, null, null)
         };
     }

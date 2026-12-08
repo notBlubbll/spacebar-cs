@@ -155,4 +155,14 @@ public class User
     // NULL until one is set; deleted store items are removed from the array.
     [Column("profile_collectibles")]
     public string? ProfileCollectibles { get; set; }
+
+    // Database/0017_admin_users_config.sql. Nullable, no default: an explicit NULL on insert
+    // is the same row the previous INSERT (which omitted the column) stored.
+    [Column("account_standing")]
+    public int? AccountStanding { get; set; }
+
+    // Database/0032_ip_identity.sql. Same nullability. The column collation is BIN2, so an
+    // equality comparison uses that collation without a COLLATE clause.
+    [Column("registration_ip")]
+    public string? RegistrationIp { get; set; }
 }

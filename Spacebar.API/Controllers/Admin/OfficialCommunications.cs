@@ -18,6 +18,7 @@
 //
 // Auth convention mirrors Community/AdminAutomod.cs: InstanceEndpoints.RequireSession plus an OPERATOR
 // rights filter returning {code:50013,message:"Missing Permissions"}.
+using System.ComponentModel.DataAnnotations.Schema;
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -80,46 +81,52 @@ public static partial class OfficialCommunications
         var existing = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking()
             .Where(u => u.Username == OfficialUsername && !u.Bot && (u.Flags & SystemMarker) != 0)
             .OrderBy(u => u.CreatedAt).ThenBy(u => u.Id)
-            .Select(u => new { u.Id, u.Username, u.Discriminator, u.Data, u.Avatar })
+            .Select(u => new { u.Id, u.Username, u.Discriminator, GlobalName = EF.Functions.JsonValue(u.Data, "$.global_name"), u.Avatar })
             .FirstOrDefaultAsync(ct));
-        if (existing != null) return new OfficialAccount(existing.Id, existing.Username, existing.Discriminator, UserDataText(existing.Data, "global_name"), existing.Avatar);
+        if (existing != null) return new OfficialAccount(existing.Id, existing.Username, existing.Discriminator, existing.GlobalName, existing.Avatar);
 
         var id = snowflakes.Next();
-        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        // Same participant-set lock idea as Chat/DirectMessages.cs OpenDm: hold it until the row is committed.
-        await using (var gate = AccountSql.Command(db, """
-            DECLARE @result int;
-            EXEC @result=sys.sp_getapplock @Resource=N'spacebar:system-account:official',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000;
-            SELECT @result;
-            """, tx))
+        var created = false;
+        await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct))
         {
-            if (Convert.ToInt32(await gate.ExecuteScalarAsync(ct)) < 0)
+            await using (var ctx = EfAdminReads.Bound(db, tx))
             {
-                await tx.RollbackAsync(ct);
-                throw new AdminPublishing.SiteError(503, "Could not acquire the system-account lock; retry");
+                // Same participant-set lock idea as Chat/DirectMessages.cs OpenDm: hold it until the row is committed.
+                if (await ctx.Database.AcquireAppLockAsync("spacebar:system-account:official", AppLockMode.Exclusive, AppLockOwner.Transaction, 10_000, ct) < 0)
+                {
+                    await tx.RollbackAsync(ct);
+                    throw new AdminPublishing.SiteError(503, "Could not acquire the system-account lock; retry");
+                }
+                // TOP (1) without an ORDER BY: any locked row is enough; the read below orders the account.
+                var already = await ctx.Users.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking()
+                    .Where(u => u.Username == OfficialUsername && !u.Bot && (u.Flags & SystemMarker) != 0)
+                    .Select(u => (long?)u.Id)
+                    .FirstOrDefaultAsync(ct);
+                if (already is null)
+                {
+                    // A settings row is created first (user_settings.index is NEXT VALUE FOR, read back by EF).
+                    var setting = new Data.Entities.UserSetting { Locale = "en-US", Theme = "dark", Status = "online" };
+                    ctx.UserSettings.Add(setting);
+                    await ctx.SaveChangesAsync(ct);
+                    // data = {hash: null, valid_tokens_since}: no hash means no password, exactly like upstream's system accounts.
+                    // PrideBadges/Fingerprints/ProfileWidgets must be JSON arrays; the column CHECKs reject "".
+                    var data = JsonSerializer.Serialize(new { hash = (string?)null, global_name = instanceName, valid_tokens_since = "2026-01-01T00:00:00.000Z" });
+                    ctx.Users.Add(new Data.Entities.User
+                    {
+                        Id = id, Username = OfficialUsername, Discriminator = "0", Data = data, Fingerprints = "[]",
+                        SettingsIndex = setting.Index, CreatedAt = DateTime.UtcNow, Rights = SystemRights,
+                        Premium = false, PremiumType = 0, Verified = true, Desktop = false, Mobile = false, Bot = false,
+                        Bio = "", System = true, NsfwAllowed = false, MfaEnabled = false, WebauthnEnabled = false,
+                        Disabled = false, Deleted = false, Flags = SystemMarker, PublicFlags = 0, PurchasedFlags = 0,
+                        PremiumUsageFlags = 0, PrideBadges = "[]", ProfileWidgets = "[]",
+                    });
+                    await ctx.SaveChangesAsync(ct);
+                    created = true;
+                }
             }
+            await tx.CommitAsync(ct);
         }
-        await using (var again = AccountSql.Command(db, "SELECT TOP (1) id FROM dbo.users WITH (UPDLOCK, HOLDLOCK) WHERE username=@name AND bot=0 AND (flags & @marker)<>0;", tx,
-            ("name", OfficialUsername), ("marker", SystemMarker)))
-        {
-            if (await again.ExecuteScalarAsync(ct) is long already)
-            {
-                await tx.CommitAsync(ct);
-                return await GetOfficialAccount(db, instanceName, snowflakes, ct);
-            }
-        }
-        // A settings row is created first (user_settings.index), the same way Registration and bot creation do.
-        var settings = Convert.ToInt32(await AccountSql.Command(db, "INSERT INTO dbo.user_settings (locale,theme,status) OUTPUT inserted.[index] VALUES (N'en-US',N'dark',N'online');", tx).ExecuteScalarAsync(ct));
-        // Column list mirrors Accounts/Authentication.cs's registration INSERT. data = {hash: null,
-        // valid_tokens_since}: no hash means no password, exactly like upstream's system accounts.
-        var data = JsonSerializer.Serialize(new { hash = (string?)null, global_name = instanceName, valid_tokens_since = "2026-01-01T00:00:00.000Z" });
-        await using (var insert = AccountSql.Command(db, """
-            INSERT INTO dbo.users (id,username,discriminator,data,fingerprints,settings_index,created_at,rights,premium,premium_type,verified,
-              desktop,mobile,bot,bio,system,nsfw_allowed,mfa_enabled,webauthn_enabled,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags)
-            VALUES (@id,@name,N'0',@data,N'[]',@settings,SYSUTCDATETIME(),@rights,0,0,1,0,0,0,N'',1,0,0,0,0,0,@flags,0,0,0);
-            """, tx, ("id", id), ("name", OfficialUsername), ("data", data), ("settings", settings), ("rights", SystemRights), ("flags", SystemMarker)))
-            await insert.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+        if (!created) return await GetOfficialAccount(db, instanceName, snowflakes, ct);
         return new OfficialAccount(id, OfficialUsername, "0", instanceName, null);
     }
 
@@ -154,7 +161,11 @@ public static partial class OfficialCommunications
     }
 
 
-    /// <summary>JSON_VALUE(data, '$.key') for a string property. EF Core 9 has no JsonValue translation.</summary>
+    /// <summary>
+    /// A string property of an already-loaded users.data document. SQL filters use
+    /// EF.Functions.JsonValue; this stays in process because the row is already materialized
+    /// (and AdminGuilds/AdminSystem/E2eeEndpoints share it).
+    /// </summary>
     internal static string? UserDataText(string? data, string key)
     {
         if (string.IsNullOrEmpty(data)) return null;
@@ -167,9 +178,6 @@ public static partial class OfficialCommunications
         catch (JsonException) { return null; }
     }
 
-    /// <summary>A real recipient: not deleted, not a bot, not a system account.</summary>
-    private const string RealUser = "u.deleted=0 AND u.bot=0 AND u.system=0";
-
     // ========================================================================
     // GET /api/admin/announcements
     // ========================================================================
@@ -178,15 +186,11 @@ public static partial class OfficialCommunications
         var settings = http.RequestServices.GetRequiredService<InstanceSettings>();
         await using var db = await database.OpenAsync(ct);
         var official = await GetOfficialAccount(db, settings.Name, snowflakes, ct);
-        var announcements = new List<(long Id, string? Title, string Body, string Audience, long? SentBy, int Recipients, int Attachments, bool Durable, DateTime CreatedAt)>();
-        await using (var cmd = AccountSql.Command(db, """
-            SELECT TOP (50) id,title,body,audience,sent_by,recipient_count,attachment_count,durable,created_at
-            FROM dbo.announcements ORDER BY created_at DESC;
-            """, null))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                announcements.Add((reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetInt32(5), reader.GetInt32(6), reader.GetBoolean(7), reader.GetDateTime(8)));
+        var announcements = await EfAdminReads.Read(db, null, ctx => ctx.Announcements.AsNoTracking()
+            .OrderByDescending(a => a.CreatedAt)
+            .Take(50)
+            .Select(a => new { a.Id, a.Title, a.Body, a.Audience, a.SentBy, a.RecipientCount, a.AttachmentCount, a.Durable, a.CreatedAt })
+            .ToListAsync(ct));
         var counts = await DeliveryCounts(db, announcements.Select(a => a.Id).ToArray(), ct);
         return Results.Json(new
         {
@@ -194,7 +198,7 @@ public static partial class OfficialCommunications
             announcements = announcements.Select(a => (object)new Dictionary<string, object?>
             {
                 ["id"] = AccountSql.Id(a.Id), ["title"] = a.Title, ["body"] = a.Body, ["audience"] = a.Audience,
-                ["sent_by"] = a.SentBy is { } by ? AccountSql.Id(by) : null, ["recipient_count"] = a.Recipients, ["attachment_count"] = a.Attachments,
+                ["sent_by"] = a.SentBy is { } by ? AccountSql.Id(by) : null, ["recipient_count"] = a.RecipientCount, ["attachment_count"] = a.AttachmentCount,
                 ["durable"] = a.Durable, ["created_at"] = AdminPublishing.UtcIso(a.CreatedAt),
                 // Upstream: delivery counts exist only for durable (queued) announcements.
                 ["delivery"] = a.Durable ? counts.GetValueOrDefault(a.Id) : null,
@@ -209,12 +213,13 @@ public static partial class OfficialCommunications
         var counts = new Dictionary<long, object>();
         if (ids.Count == 0) return counts;
         var tally = ids.ToDictionary(id => id, _ => new Dictionary<string, int> { ["queued"] = 0, ["delivering"] = 0, ["delivered"] = 0, ["failed"] = 0 });
-        // AccountSql.Command prefixes every name with @, so these are "id0", not "@id0".
-        var args = ids.Select((id, index) => (Name: $"id{index}", Value: (object?)id)).ToArray();
-        var placeholders = string.Join(",", ids.Select((_, index) => $"@id{index}"));
-        await using var cmd = AccountSql.Command(db, $"SELECT announcement_id,status,COUNT(*) FROM dbo.announcement_deliveries WHERE announcement_id IN ({placeholders}) GROUP BY announcement_id,status;", null, args);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) tally[reader.GetInt64(0)][reader.GetString(1)] = Convert.ToInt32(reader.GetValue(2));
+        var idList = ids as IReadOnlyList<long> ?? ids.ToArray();
+        var grouped = await EfAdminReads.Read(db, null, ctx => ctx.AnnouncementDeliveries.AsNoTracking()
+            .Where(d => idList.Contains(d.AnnouncementId))
+            .GroupBy(d => new { d.AnnouncementId, d.Status })
+            .Select(g => new { g.Key.AnnouncementId, g.Key.Status, Count = g.Count() })
+            .ToListAsync(ct));
+        foreach (var row in grouped) tally[row.AnnouncementId][row.Status] = row.Count;
         foreach (var pair in tally) counts[pair.Key] = pair.Value;
         return counts;
     }
@@ -265,8 +270,12 @@ public static partial class OfficialCommunications
         // Every selected id must name a real account before anything is queued.
         if (audience == "selected")
         {
-            var real = Convert.ToInt32(await AccountSql.Command(db, $"SELECT COUNT(*) FROM dbo.users u WHERE {RealUser} AND u.id IN (SELECT CONVERT(bigint,[value]) FROM OPENJSON(@ids));",
-                null, ("ids", JsonSerializer.Serialize(selected))).ExecuteScalarAsync(ct));
+            var selectedJson = JsonSerializer.Serialize(selected);
+            var real = await EfAdminReads.Read(db, null, ctx =>
+            {
+                var open = ctx.Database.OpenJsonBigInts(selectedJson);
+                return ctx.Users.CountAsync(u => !u.Deleted && !u.Bot && !u.System && open.Contains(u.Id), ct);
+            });
             if (real != selected.Length) throw AdminPublishing.Bad("One or more selected recipients are unavailable");
         }
         var official = await GetOfficialAccount(db, settings.Name, snowflakes, ct);
@@ -274,36 +283,41 @@ public static partial class OfficialCommunications
         var recipientCount = 0;
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
         {
+            await using var ctx = EfAdminReads.Bound(db, tx);
+            // created_at is store-generated (SYSUTCDATETIME()) so it is not assigned here.
+            ctx.Announcements.Add(new Data.Entities.Announcement
+            {
+                Id = id, Title = null, Body = content, Audience = audience, SentBy = actor,
+                RecipientCount = 0, AttachmentCount = 0, Durable = true,
+            });
+            await ctx.SaveChangesAsync(ct);
             // Same INSERT...SELECT as upstream (OUTPUT stands in for RETURNING). "everyone" is every real
             // account except the official account itself; "staff" is any account holding one of the three
-            // staff rights or a staff-role membership.
+            // staff rights or a staff-role membership. OPENJSON stays in this batch: InsertOutputAsync
+            // writes one VALUES row, and a composable OpenJsonBigInts query cannot drive INSERT...OUTPUT.
             var filter = audience switch
             {
                 "staff" => $"AND ((u.rights & {StaffRightsMask}) <> 0 OR u.id IN (SELECT m.user_id FROM dbo.staff_role_members m))",
                 "selected" => "AND u.id IN (SELECT CONVERT(bigint,[value]) FROM OPENJSON(@selected))",
                 _ => "",
             };
-            await using (var insert = AccountSql.Command(db, "INSERT dbo.announcements (id,title,body,audience,sent_by,recipient_count,attachment_count,durable,created_at) VALUES (@id,NULL,@body,@audience,@sent,0,0,1,SYSUTCDATETIME());",
-                tx, ("id", id), ("body", content), ("audience", audience), ("sent", actor)))
-                await insert.ExecuteNonQueryAsync(ct);
-            var args = new List<(string, object?)> { ("id", id), ("official", official.Id), ("selected", JsonSerializer.Serialize(selected)) };
-            await using (var spool = AccountSql.Command(db, $"""
+            var inserted = await ctx.Database.QueryScalarsAsync<long>($"""
                 INSERT dbo.announcement_deliveries (announcement_id,user_id,status,attempts,next_retry_at)
-                OUTPUT inserted.user_id
+                OUTPUT INSERTED.user_id
                 SELECT @id,u.id,'queued',0,SYSUTCDATETIME() FROM dbo.users u
-                WHERE {RealUser} AND u.id<>@official {filter};
-                """, tx, [.. args]))
-            {
-                await using var reader = await spool.ExecuteReaderAsync(ct);
-                while (await reader.ReadAsync(ct)) recipientCount++;
-            }
+                WHERE u.deleted=0 AND u.bot=0 AND u.system=0 AND u.id<>@official {filter};
+                """, ct,
+                new SqlParameter("@id", SqlDbType.BigInt) { Value = id },
+                new SqlParameter("@official", SqlDbType.BigInt) { Value = official.Id },
+                new SqlParameter("@selected", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(selected) });
+            recipientCount = inserted.Count;
             if (audience == "selected" && recipientCount != selected.Length)
             {
                 await tx.RollbackAsync(ct);
                 throw AdminPublishing.Bad("One or more selected recipients are unavailable");
             }
-            await using var update = AccountSql.Command(db, "UPDATE dbo.announcements SET recipient_count=@count WHERE id=@id;", tx, ("count", recipientCount), ("id", id));
-            await update.ExecuteNonQueryAsync(ct);
+            await ctx.Announcements.Where(a => a.Id == id)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.RecipientCount, recipientCount), ct);
             await tx.CommitAsync(ct);
         }
         // Do not wait for the worker's next tick: ask it to drain now, as upstream's runAnnouncementDeliveries does.
@@ -328,17 +342,18 @@ public static partial class OfficialCommunications
         var messages = new List<(long Id, long Channel, long Recipient)>();
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
         {
+            await using var ctx = EfAdminReads.Bound(db, tx);
             // Lock the announcement row so the worker cannot be mid-delivery on it (upstream: pessimistic_write).
-            var found = await AccountSql.Command(db, "SELECT 1 FROM dbo.announcements WITH (UPDLOCK, HOLDLOCK) WHERE id=@id;", tx, ("id", announcementId)).ExecuteScalarAsync(ct);
-            if (found is null) { await tx.RollbackAsync(ct); throw AdminPublishing.Missing("Unknown announcement"); }
-            await using (var select = AccountSql.Command(db, "SELECT message_id,channel_id,user_id FROM dbo.announcement_messages WHERE announcement_id=@id;", tx, ("id", announcementId)))
-            await using (var reader = await select.ExecuteReaderAsync(ct))
-                while (await reader.ReadAsync(ct)) messages.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)));
-            await AccountSql.Command(db, """
-                DELETE dbo.announcement_messages WHERE announcement_id=@id;
-                DELETE dbo.announcement_deliveries WHERE announcement_id=@id;
-                DELETE dbo.announcements WHERE id=@id;
-                """, tx, ("id", announcementId)).ExecuteNonQueryAsync(ct);
+            var found = await ctx.Announcements.WithHints("UPDLOCK", "HOLDLOCK").AnyAsync(a => a.Id == announcementId, ct);
+            if (!found) { await tx.RollbackAsync(ct); throw AdminPublishing.Missing("Unknown announcement"); }
+            var tracked = await ctx.AnnouncementMessages.AsNoTracking()
+                .Where(m => m.AnnouncementId == announcementId)
+                .Select(m => new { m.MessageId, m.ChannelId, m.UserId })
+                .ToListAsync(ct);
+            messages.AddRange(tracked.Select(m => (m.MessageId, m.ChannelId, m.UserId)));
+            await ctx.AnnouncementMessages.Where(m => m.AnnouncementId == announcementId).ExecuteDeleteAsync(ct);
+            await ctx.AnnouncementDeliveries.Where(d => d.AnnouncementId == announcementId).ExecuteDeleteAsync(ct);
+            await ctx.Announcements.Where(a => a.Id == announcementId).ExecuteDeleteAsync(ct);
             await tx.CommitAsync(ct);
         }
         await TakeBackMessages(db, events, messages, ct);
@@ -396,13 +411,11 @@ public static partial class OfficialCommunications
                 await store.Write($"avatars/{AccountSql.Id(official.Id)}/{avatar}", info.StripMetadata(bytes), ct);
             }
             // null puts the default picture back.
-            // dbo.users.avatar is NOT NULL; an empty string is "no picture", the same value registration writes.
-            // An empty SqlParameter is easy to bind as NULL; write the empty literal directly when clearing.
-            var sql = avatar is null
-                ? "UPDATE dbo.users SET avatar=N'' WHERE id=@id;"
-                : "UPDATE dbo.users SET avatar=@avatar WHERE id=@id;";
-            var rows = await AccountSql.Command(db, sql, null, ("id", official.Id), ("avatar", avatar ?? "")).ExecuteNonQueryAsync(ct);
-if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not stored");
+            // dbo.users.avatar stores an empty string for "no picture", the same value registration writes.
+            var stored = avatar ?? "";
+            var rows = await EfAdminReads.Write(db, null, ctx => ctx.Users.Where(u => u.Id == official.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.Avatar, stored), ct));
+            if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not stored");
             official = official with { Avatar = avatar };
         }
         // Upstream emits USER_UPDATE with the account's private projection; this port's convention for that
@@ -427,8 +440,10 @@ if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not
         var search = q.Trim();
         // sqlLike: % _ and \ are escaped so user text is matched literally.
         var pattern = "%" + search.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
-        var rows = new List<Dictionary<string, object?>>();
-        await using (var cmd = AccountSql.Command(db, """
+        // CTE plus LIKE ... ESCAPE. EF.Functions.Like has no escape clause, so this stays a top-level batch.
+        // JSON_VALUE stays inside it for the same reason: the predicate cannot move to EF.Functions.JsonValue
+        // without losing the escape. Column aliases are only so QueryAsync can bind them.
+        var listed = await EfAdminReads.Read(db, null, ctx => ctx.Database.QueryAsync<ConversationRow>("""
             WITH conversations AS (
                 SELECT channel.id AS channel_id, peer.user_id
                 FROM dbo.channels channel
@@ -444,8 +459,10 @@ if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not
                 FROM conversations LEFT JOIN dbo.messages message ON message.channel_id = conversations.channel_id
                 GROUP BY conversations.user_id
             )
-            SELECT person.id, person.username, JSON_VALUE(person.data,'$.global_name'), person.discriminator, person.avatar,
-                activity.channel_id, activity.last_message_at, activity.last_incoming_at
+            SELECT person.id AS id, person.username AS username, JSON_VALUE(person.data,'$.global_name') AS global_name,
+                person.discriminator AS discriminator, person.avatar AS avatar,
+                activity.channel_id AS channel_id, activity.last_message_at AS last_message_at,
+                activity.last_incoming_at AS last_incoming_at
             FROM dbo.users person LEFT JOIN activity ON activity.user_id = person.id
             WHERE person.deleted = 0 AND person.bot = 0 AND person.system = 0 AND person.id <> @official
               AND (@search = '' OR CONVERT(varchar(20), person.id) = @search OR person.username LIKE @pattern ESCAPE '\'
@@ -453,17 +470,21 @@ if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not
             ORDER BY CASE WHEN activity.last_incoming_at IS NOT NULL THEN 0 ELSE 1 END, activity.last_incoming_at DESC,
                 activity.last_message_at DESC, LOWER(person.username), person.id
             OFFSET @offset ROWS FETCH NEXT 51 ROWS ONLY;
-            """, null, ("official", official.Id), ("search", search), ("pattern", pattern), ("offset", offset)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                rows.Add(new Dictionary<string, object?>
-                {
-                    ["id"] = AccountSql.Id(reader.GetInt64(0)), ["username"] = reader.GetString(1), ["global_name"] = reader.IsDBNull(2) ? null : reader.GetString(2),
-                    ["discriminator"] = reader.GetString(3), ["avatar"] = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    ["channel_id"] = reader.IsDBNull(5) ? null : AccountSql.Id(reader.GetInt64(5)),
-                    ["last_message_at"] = reader.IsDBNull(6) ? null : AdminPublishing.UtcIso(reader.GetDateTime(6)),
-                    ["last_incoming_at"] = reader.IsDBNull(7) ? null : AdminPublishing.UtcIso(reader.GetDateTime(7)),
-                });
+            """, ct,
+            new SqlParameter("@official", SqlDbType.BigInt) { Value = official.Id },
+            new SqlParameter("@search", SqlDbType.NVarChar, -1) { Value = search },
+            new SqlParameter("@pattern", SqlDbType.NVarChar, -1) { Value = pattern },
+            new SqlParameter("@offset", SqlDbType.Int) { Value = offset }));
+        var rows = new List<Dictionary<string, object?>>();
+        foreach (var reader in listed)
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["id"] = AccountSql.Id(reader.Id), ["username"] = reader.Username, ["global_name"] = reader.GlobalName,
+                ["discriminator"] = reader.Discriminator, ["avatar"] = reader.Avatar,
+                ["channel_id"] = reader.ChannelId is { } channel ? AccountSql.Id(channel) : null,
+                ["last_message_at"] = reader.LastMessageAt is { } at ? AdminPublishing.UtcIso(at) : null,
+                ["last_incoming_at"] = reader.LastIncomingAt is { } incoming ? AdminPublishing.UtcIso(incoming) : null,
+            });
         foreach (var row in rows) row["has_replied"] = row["last_incoming_at"] is not null;
         var page = rows.Take(50).ToList();
         return Results.Json(new { users = page, has_more = rows.Count > 50, offset = offset + page.Count });
@@ -480,27 +501,27 @@ if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not
     internal static Task<long?> FindConversation(SqlConnection db, long officialId, long userId, CancellationToken ct) =>
         FindConversation(db, officialId, userId, null, ct);
 
-    internal static async Task<long?> FindConversation(SqlConnection db, long officialId, long userId, SqlTransaction? tx, CancellationToken ct)
-    {
-        await using var cmd = AccountSql.Command(db, """
-            SELECT TOP (1) c.id FROM dbo.channels c
-            WHERE c.type=1 AND c.guild_id IS NULL
-              AND EXISTS (SELECT 1 FROM dbo.recipients o WHERE o.channel_id=c.id AND o.user_id=@official)
-              AND EXISTS (SELECT 1 FROM dbo.recipients p WHERE p.channel_id=c.id AND p.user_id=@user)
-              AND NOT EXISTS (SELECT 1 FROM dbo.recipients x WHERE x.channel_id=c.id AND x.user_id NOT IN (@official,@user))
-            ORDER BY c.id;
-            """, tx, ("official", officialId), ("user", userId));
-        return await cmd.ExecuteScalarAsync(ct) is long id ? id : null;
-    }
+    internal static Task<long?> FindConversation(SqlConnection db, long officialId, long userId, SqlTransaction? tx, CancellationToken ct) =>
+        EfAdminReads.Read(db, tx, ctx => FindConversation(ctx, officialId, userId, ct));
+
+    internal static Task<long?> FindConversation(Data.SpacebarDbContext ctx, long officialId, long userId, CancellationToken ct) =>
+        ctx.Channels.AsNoTracking()
+            .Where(c => c.Type == 1 && c.GuildId == null
+                && ctx.Recipients.Any(o => o.ChannelId == c.Id && o.UserId == officialId)
+                && ctx.Recipients.Any(p => p.ChannelId == c.Id && p.UserId == userId)
+                && !ctx.Recipients.Any(x => x.ChannelId == c.Id && x.UserId != officialId && x.UserId != userId))
+            .OrderBy(c => c.Id)
+            .Select(c => (long?)c.Id)
+            .FirstOrDefaultAsync(ct);
 
     /// <summary>target(): a real, non-system user, else 404 "User not found".</summary>
     private static async Task<(long Id, string Username, string? GlobalName, string Discriminator, string? Avatar)> Target(SqlConnection db, long userId, CancellationToken ct)
     {
         var row = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking()
             .Where(u => u.Id == userId && !u.Deleted && !u.Bot && !u.System)
-            .Select(u => new { u.Id, u.Username, u.Data, u.Discriminator, u.Avatar })
+            .Select(u => new { u.Id, u.Username, GlobalName = EF.Functions.JsonValue(u.Data, "$.global_name"), u.Discriminator, u.Avatar })
             .FirstOrDefaultAsync(ct)) ?? throw new AdminPublishing.SiteError(404, "User not found");
-        return (row.Id, row.Username, UserDataText(row.Data, "global_name"), row.Discriminator, row.Avatar);
+        return (row.Id, row.Username, row.GlobalName, row.Discriminator, row.Avatar);
     }
 
     private static async Task<IResult> GetConversation(long userId, HttpRequest request, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct) => await AdminPublishing.Site(async () =>
@@ -590,6 +611,19 @@ if (rows != 1) throw new AdminPublishing.SiteError(500, "official avatar was not
         }
         return Results.Json(new { id = AccountSql.Id(messageId), channel_id = AccountSql.Id(channel), timestamp = AdminPublishing.UtcIso(DateTime.UtcNow) }, statusCode: 201);
     });
+
+    /// <summary>One page row of the conversations CTE. Names match the SELECT aliases.</summary>
+    private sealed class ConversationRow
+    {
+        [Column("id")] public long Id { get; set; }
+        [Column("username")] public string Username { get; set; } = "";
+        [Column("global_name")] public string? GlobalName { get; set; }
+        [Column("discriminator")] public string Discriminator { get; set; } = "";
+        [Column("avatar")] public string? Avatar { get; set; }
+        [Column("channel_id")] public long? ChannelId { get; set; }
+        [Column("last_message_at")] public DateTime? LastMessageAt { get; set; }
+        [Column("last_incoming_at")] public DateTime? LastIncomingAt { get; set; }
+    }
 }
 
 /// <summary>
@@ -604,18 +638,17 @@ internal static class OfficialDelivery
     internal static async Task<long> SendSystemDm(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, OfficialCommunications.OfficialAccount sender,
         long recipientId, long messageId, string content, CancellationToken ct)
     {
-await using var tx = (SqlTransaction)await db.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await using var ctx = EfAdminReads.Bound(db, tx);
         // Idempotent like upstream's sendEncryptedSystemDM: if this message id was already delivered (the DM
         // committed but the bookkeeping after it did not), return its channel instead of failing on the key.
-                long? existingChannel;
-        await using (var existing = AccountSql.Command(db, "SELECT channel_id FROM dbo.messages WHERE id=@m;", tx, ("m", messageId)))
-            existingChannel = await existing.ExecuteScalarAsync(ct) as long?;
+        var existingChannel = await ctx.Messages.AsNoTracking().Where(m => m.Id == messageId).Select(m => m.ChannelId).FirstOrDefaultAsync(ct);
         if (existingChannel is long already)
         {
             await tx.CommitAsync(ct);
             return already;
         }
-var channelId = await OfficialCommunications.FindConversation(db, sender.Id, recipientId, tx, ct);
+        var channelId = await OfficialCommunications.FindConversation(ctx, sender.Id, recipientId, ct);
         var created = channelId is null;
         if (created)
         {
@@ -623,35 +656,38 @@ var channelId = await OfficialCommunications.FindConversation(db, sender.Id, rec
             // user concurrently cannot create two channels.
             var participants = string.Join(',', new[] { sender.Id, recipientId }.Order().Select(x => x.ToString(CultureInfo.InvariantCulture)));
             var lockKey = "spacebar:dm:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(participants)));
-            await using (var gate = AccountSql.Command(db, """
-                DECLARE @result int;
-                EXEC @result=sys.sp_getapplock @Resource=@key,@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000;
-                SELECT @result;
-                """, tx, ("key", lockKey)))
-                                if (Convert.ToInt32(await gate.ExecuteScalarAsync(ct)) < 0) throw new AdminPublishing.SiteError(503, "Could not acquire the DM creation lock; retry");
-            channelId = await OfficialCommunications.FindConversation(db, sender.Id, recipientId, tx, ct);
+            if (await ctx.Database.AcquireAppLockAsync(lockKey, AppLockMode.Exclusive, AppLockOwner.Transaction, 10_000, ct) < 0)
+                throw new AdminPublishing.SiteError(503, "Could not acquire the DM creation lock; retry");
+            channelId = await OfficialCommunications.FindConversation(ctx, sender.Id, recipientId, ct);
             created = channelId is null;
         }
         if (created)
         {
             channelId = snowflakes.Next();
-            await using var channel = AccountSql.Command(db, "INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES (@c,SYSUTCDATETIME(),1,NULL,NULL,0,0);", tx, ("c", channelId));
-            await channel.ExecuteNonQueryAsync(ct);
+            ctx.Channels.Add(new Data.Entities.Channel
+            {
+                Id = channelId.Value, CreatedAt = DateTime.UtcNow, Type = 1, Name = null, OwnerId = null, Flags = 0, Nsfw = false,
+            });
             // Both parties are open: this DM exists because a message is being delivered into it, so the
             // recipient must see it in their list straight away (upstream reopenDirectMessage).
-            await using var recipients = AccountSql.Command(db, "INSERT dbo.recipients (id,channel_id,user_id,closed) VALUES (@a,@c,@sender,0),(@b,@c,@recipient,0);", tx,
-                ("a", snowflakes.Next()), ("c", channelId), ("sender", sender.Id), ("b", snowflakes.Next()), ("recipient", recipientId));
-            await recipients.ExecuteNonQueryAsync(ct);
+            ctx.Recipients.Add(new Data.Entities.Recipient { Id = snowflakes.Next(), ChannelId = channelId.Value, UserId = sender.Id, Closed = false });
+            ctx.Recipients.Add(new Data.Entities.Recipient { Id = snowflakes.Next(), ChannelId = channelId.Value, UserId = recipientId, Closed = false });
+            await ctx.SaveChangesAsync(ct);
         }
         // Reopen the DM for the recipient if they had closed it (ReopenDms): a new message makes it visible again.
-        await AccountSql.Command(db, "UPDATE dbo.recipients SET closed=0 WHERE channel_id=@c AND user_id=@recipient AND closed=1;", tx, ("c", channelId), ("recipient", recipientId)).ExecuteNonQueryAsync(ct);
+        await ctx.Recipients.Where(r => r.ChannelId == channelId && r.UserId == recipientId && r.Closed)
+            .ExecuteUpdateAsync(s => s.SetProperty(r => r.Closed, false), ct);
         var timestamp = DateTime.UtcNow;
-        await using (var message = AccountSql.Command(db, """
-            INSERT dbo.messages (id,channel_id,guild_id,author_id,member_id,content,[timestamp],tts,mention_everyone,embeds,reactions,nonce,type,flags,message_reference,message_reference_id,message_snapshots,poll,components)
-            VALUES (@m,@c,NULL,@author,NULL,@content,@date,0,0,N'[]',N'[]',NULL,0,0,NULL,NULL,N'[]',NULL,NULL);
-            UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@m THEN last_message_id ELSE @m END WHERE id=@c;
-            """, tx, ("m", messageId), ("c", channelId), ("author", sender.Id), ("content", content), ("date", timestamp)))
-                        await message.ExecuteNonQueryAsync(ct);
+        ctx.Messages.Add(new Data.Entities.Message
+        {
+            Id = messageId, ChannelId = channelId, GuildId = null, AuthorId = sender.Id, MemberId = null, Content = content,
+            Timestamp = timestamp, Tts = false, MentionEveryone = false, Embeds = "[]", Reactions = "[]", Nonce = null,
+            Type = 0, Flags = 0, MessageReference = null, MessageReferenceId = null, MessageSnapshots = "[]", Poll = null, Components = null,
+        });
+        await ctx.SaveChangesAsync(ct);
+        // NULL last_message_id compares unknown, so the ELSE branch stores this id, matching the CASE.
+        await ctx.Channels.Where(c => c.Id == channelId)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastMessageId, c => c.LastMessageId > messageId ? c.LastMessageId : messageId), ct);
         await tx.CommitAsync(ct);
         // Gateway delivery mirrors what the chat path emits after commit: CHANNEL_CREATE when the channel is
         // new (both participants), then MESSAGE_CREATE to the recipient.

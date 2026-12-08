@@ -26,7 +26,7 @@ internal static class EfChatReads
     // connection is owned by the caller; contextOwnsConnection:false keeps context disposal from closing it.
     internal static SpacebarDbContext Bound(DbConnection connection) =>
         new(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(connection, contextOwnsConnection: false).UseSqlJson().Options);
 
     // Twin of ChatEndpoints.VisibleMessage.
     private static IQueryable<Message> History(SpacebarDbContext ctx, long channelId) =>

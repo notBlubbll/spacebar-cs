@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // E2EE (DAVE Protocol) endpoints for end-to-end encrypted DMs.
 // Ported from discord-oss/src/api/routes/users/@me/e2ee and /e2ee.
+using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -1196,16 +1197,15 @@ public static class E2eeEndpoints
     {
         if (current != null || !IsE2eeChannelType(type)) return current;
 
-        await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
+        // OUTPUT keeps the server clock and the SqlClient DateTime kind the response formats with.
+        // ExecuteUpdate can return a count, not INSERTED.e2ee_enabled_at.
+        var stamped = await EfAdminReads.Read(db, null, ctx => ctx.Database.QueryScalarsAsync<DateTime>("""
             UPDATE dbo.channels
             SET e2ee_enabled_at = SYSUTCDATETIME()
             OUTPUT INSERTED.e2ee_enabled_at
             WHERE id = @channelId AND e2ee_enabled_at IS NULL
-        """;
-        cmd.Parameters.AddWithValue("@channelId", channelId);
-        var result = await cmd.ExecuteScalarAsync(ct);
-        if (result is DateTime dt)
+            """, ct, new SqlParameter("@channelId", SqlDbType.BigInt) { Value = channelId }));
+        if (stamped.Count == 1 && stamped[0] is DateTime dt)
         {
             var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
             var data = new { channel_id = Id(channelId), enabled = true, enabled_at = dt.ToString("O"), user_id = Id(actorUserId) };
@@ -1287,15 +1287,13 @@ public static class E2eeEndpoints
                 user_ids = missing.Select(Id)
             }, statusCode: 400);
 
-        await using var updateCmd = db.CreateCommand();
-        updateCmd.CommandText = """
+        var stamped = await EfAdminReads.Read(db, null, ctx => ctx.Database.QueryScalarsAsync<DateTime>("""
             UPDATE dbo.channels
             SET e2ee_enabled_at = SYSUTCDATETIME()
             OUTPUT INSERTED.e2ee_enabled_at
             WHERE id = @channelId
-        """;
-        updateCmd.Parameters.AddWithValue("@channelId", cid);
-        var newEnabledAt = (DateTime)(await updateCmd.ExecuteScalarAsync(http.RequestAborted))!;
+            """, http.RequestAborted, new SqlParameter("@channelId", SqlDbType.BigInt) { Value = cid }));
+        var newEnabledAt = stamped.Single();
 
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         var data = new { channel_id = Id(cid), enabled = true, enabled_at = newEnabledAt.ToString("O"), user_id = Id(userId) };
@@ -1359,30 +1357,36 @@ public static class E2eeEndpoints
             foreach (var id in found) known.Add(Id(id));
         }
 
-        foreach (var row in entries.Where(e => known.Contains(e.MessageId)))
+        // UpsertAsync adds UPDLOCK/HOLDLOCK and its own transaction, and a lost insert then overwrites.
+        // The original batch autocommits the update and swallows only a duplicate-key insert, so the
+        // first writer wins. That catch is not expressible by the helper.
+        await EfAdminReads.Read(db, null, async ctx =>
         {
-            await using var mergeCmd = db.CreateCommand();
-            mergeCmd.CommandText = """
-                UPDATE dbo.e2ee_message_backup_keys
-                SET enc = @enc, wrapped = @wrapped, created_at = SYSUTCDATETIME()
-                WHERE user_id = @userId AND message_id = @messageId;
-                IF @@ROWCOUNT = 0
-                BEGIN
-                    BEGIN TRY
-                        INSERT INTO dbo.e2ee_message_backup_keys (user_id, message_id, enc, wrapped, created_at)
-                        VALUES (@userId, @messageId, @enc, @wrapped, SYSUTCDATETIME());
-                    END TRY
-                    BEGIN CATCH
-                        IF ERROR_NUMBER() NOT IN (2601, 2627) THROW;
-                    END CATCH
-                END
-            """;
-            mergeCmd.Parameters.AddWithValue("@userId", userId);
-            mergeCmd.Parameters.AddWithValue("@messageId", long.Parse(row.MessageId));
-            mergeCmd.Parameters.AddWithValue("@enc", row.Enc);
-            mergeCmd.Parameters.AddWithValue("@wrapped", row.Wrapped);
-            await mergeCmd.ExecuteNonQueryAsync(http.RequestAborted);
-        }
+            foreach (var row in entries.Where(e => known.Contains(e.MessageId)))
+            {
+                await ctx.Database.QueryScalarsAsync<int>("""
+                    UPDATE dbo.e2ee_message_backup_keys
+                    SET enc = @enc, wrapped = @wrapped, created_at = SYSUTCDATETIME()
+                    WHERE user_id = @userId AND message_id = @messageId;
+                    IF @@ROWCOUNT = 0
+                    BEGIN
+                        BEGIN TRY
+                            INSERT INTO dbo.e2ee_message_backup_keys (user_id, message_id, enc, wrapped, created_at)
+                            VALUES (@userId, @messageId, @enc, @wrapped, SYSUTCDATETIME());
+                        END TRY
+                        BEGIN CATCH
+                            IF ERROR_NUMBER() NOT IN (2601, 2627) THROW;
+                        END CATCH
+                    END
+                    SELECT 1;
+                    """, http.RequestAborted,
+                    new SqlParameter("@userId", SqlDbType.BigInt) { Value = userId },
+                    new SqlParameter("@messageId", SqlDbType.BigInt) { Value = long.Parse(row.MessageId, CultureInfo.InvariantCulture) },
+                    new SqlParameter("@enc", SqlDbType.NVarChar, 64) { Value = row.Enc },
+                    new SqlParameter("@wrapped", SqlDbType.NVarChar, 256) { Value = row.Wrapped });
+            }
+            return 0;
+        });
 
         return Results.StatusCode(204);
     }

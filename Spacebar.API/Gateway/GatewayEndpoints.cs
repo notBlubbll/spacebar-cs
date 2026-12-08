@@ -13,6 +13,9 @@ public static class GatewayEndpoints
 {
     public static void MapGateway(this WebApplication app)
     {
+        // 15s presence expiry (gateway/util/Utils.ts startPresenceSweep). ApplicationStarted, so
+        // --list-routes never opens a database.
+        PresenceSweepRegistration.Register(app);
         // Root remains the host's normal HTTP endpoint. CONNECT also permits HTTP/2 WebSockets.
         app.Use(async (context, next) => {
             if (context.Request.Path == "/" && context.WebSockets.IsWebSocketRequest) await Accept(context);
@@ -127,6 +130,25 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     private int threshold = 250;
     private long sequence;
     private TimeSpan lastHeartbeat;
+    // gateway/events/Message.ts: 240 frames and 120 non-heartbeat commands per 60s, then close 4008.
+    private const int FrameLimit = 240;
+    private const int CommandLimit = 120;
+    private const long CommandWindowMs = 60_000;
+    private long frameWindowStart;
+    private int frameCount;
+    private long commandWindowStart;
+    private int commandCount;
+
+    private void ChargeInbound(int op)
+    {
+        long now = Environment.TickCount64;
+        if (frameWindowStart == 0 || now - frameWindowStart >= CommandWindowMs) { frameWindowStart = now; frameCount = 0; }
+        if (++frameCount > FrameLimit) throw new GatewayError(4008, "Rate limited.");
+        // Heartbeat (1) and SetQoS (40) are frames but not commands.
+        if (op is 1 or 40) return;
+        if (commandWindowStart == 0 || now - commandWindowStart >= CommandWindowMs) { commandWindowStart = now; commandCount = 0; }
+        if (++commandCount > CommandLimit) throw new GatewayError(4008, "Rate limited.");
+    }
 
     private async Task Send(object frame)
     {
@@ -296,6 +318,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     {
         int op = GatewayInput.Int(message, "op", -1, 0, int.MaxValue);
         if (op < 0) throw GatewayInput.Invalid();
+        ChargeInbound(op);
         var data = GatewayInput.Property(message, "d");
         if (op is 1 or 40)
         {

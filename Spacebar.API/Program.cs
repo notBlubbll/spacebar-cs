@@ -163,4 +163,8 @@ if (listRoutes)
 using (var warmup = app.Services.CreateScope())
     _ = warmup.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>().Model;
 
+// discord-oss gateway/Server.ts cleanupOnStartup, before listen. Not ApplicationStarted: that
+// races the first IDENTIFY. --list-routes returned above and never reaches this.
+await StartupCallState.Wipe(app);
+
 await app.RunAsync();

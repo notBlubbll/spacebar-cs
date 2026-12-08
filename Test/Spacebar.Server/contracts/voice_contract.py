@@ -75,7 +75,10 @@ def disposable_host(dll):
     """A fresh ZircordCheck<random> LocalDB instance + a freshly built host (same shape as smoke.py)."""
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    with tempfile.TemporaryDirectory(prefix="spacebar-voice-") as directory:
+    # LocalDB returns os error 5 for a Python TemporaryDirectory. A plain directory works.
+    directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("voice-" + uuid4().hex[:8])
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -131,6 +134,9 @@ def disposable_host(dll):
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
+    finally:
+        import shutil
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def sql(datasource, query):

@@ -17,10 +17,12 @@
 // and instance-ban lift. The staff hierarchy (canActOn / assertCanViewUser) applies on
 // every {userId} route. Differences from upstream are listed in
 // .opencode-findings/admin-surface-implementation.md.
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data;
 
 namespace Spacebar.Server;
 
@@ -45,11 +47,30 @@ public static class AdminUserDirectory
         user.MapDelete("/instance-bans/{banId:long}", LiftInstanceBan).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ModerateUsers));
     }
 
-    // ADMIN_USER_COLUMNS + the derived `tag` (userTag()).
-    private const string UserColumns = """
-        u.id,u.username,u.discriminator,JSON_VALUE(u.data,'$.global_name') AS global_name,u.avatar,u.email,u.created_at,u.disabled,u.deleted,
-        u.verified,u.premium_type,u.rights,u.bot,u.flags,u.public_flags,u.badge_ids,u.account_standing,s.suspended_until,s.join_status,s.join_reason
-        """;
+    // ADMIN_USER_COLUMNS + the derived `tag` (userTag()). global_name is JSON_VALUE(data, '$.global_name').
+    private sealed class DirectoryUser
+    {
+        public long Id { get; set; }
+        public string Username { get; set; } = "";
+        public string Discriminator { get; set; } = "";
+        public string? GlobalName { get; set; }
+        public string? Avatar { get; set; }
+        public string? Email { get; set; }
+        public DateTime CreatedAt { get; set; }
+        public bool Disabled { get; set; }
+        public bool Deleted { get; set; }
+        public bool Verified { get; set; }
+        public int PremiumType { get; set; }
+        public long Rights { get; set; }
+        public bool Bot { get; set; }
+        public long Flags { get; set; }
+        public long PublicFlags { get; set; }
+        public string? BadgeIds { get; set; }
+        public int? AccountStanding { get; set; }
+        public DateTime? SuspendedUntil { get; set; }
+        public string? JoinStatus { get; set; }
+        public string? JoinReason { get; set; }
+    }
 
     private static readonly long TagVerified = 1L << 16, TagAi = 1L << 26, TagOfficial = 1L << 22, TagSystem = 1L << 13;
     private static readonly long TagMask = TagVerified | TagAi | TagOfficial | TagSystem;
@@ -64,23 +85,19 @@ public static class AdminUserDirectory
     }
 
     // pickAdminUser(): only the selected columns, string ids, nulls for missing values.
-    private static object Project(SqlDataReader reader)
+    private static object Project(DirectoryUser row)
     {
-        string? String(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
-        long? Long(int i) => reader.IsDBNull(i) ? null : reader.GetInt64(i);
-        int? Int(int i) => reader.IsDBNull(i) ? null : reader.GetInt32(i);
-        bool? Bool(int i) => reader.IsDBNull(i) ? null : reader.GetBoolean(i);
-        DateTime? Time(int i) => reader.IsDBNull(i) ? null : DateTime.SpecifyKind(reader.GetDateTime(i), DateTimeKind.Utc);
-        var flags = Long(14) ?? 0;
+        var created = DateTime.SpecifyKind(row.CreatedAt, DateTimeKind.Utc);
+        DateTime? suspended = row.SuspendedUntil is { } until ? DateTime.SpecifyKind(until, DateTimeKind.Utc) : null;
         return new Dictionary<string, object?>
         {
-            ["id"] = AdminAccess.Id(reader.GetInt64(0)), ["username"] = String(1), ["discriminator"] = String(2), ["global_name"] = String(3),
-            ["avatar"] = String(4), ["email"] = String(5), ["created_at"] = Time(6), ["disabled"] = Bool(7), ["deleted"] = Bool(8),
-            ["verified"] = Bool(9), ["premium_type"] = Int(10), ["rights"] = Long(11)?.ToString(CultureInfo.InvariantCulture), ["bot"] = Bool(12),
-            ["flags"] = Long(13)?.ToString(CultureInfo.InvariantCulture), ["public_flags"] = flags.ToString(CultureInfo.InvariantCulture),
-            ["badge_ids"] = reader.IsDBNull(15) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(15)),
-            ["hide_premium_badge"] = null, ["account_standing"] = Int(16), ["suspended_until"] = Time(17), ["join_status"] = String(18),
-            ["join_reason"] = String(19), ["tag"] = Tag(flags)
+            ["id"] = AdminAccess.Id(row.Id), ["username"] = row.Username, ["discriminator"] = row.Discriminator, ["global_name"] = row.GlobalName,
+            ["avatar"] = row.Avatar, ["email"] = row.Email, ["created_at"] = created, ["disabled"] = row.Disabled, ["deleted"] = row.Deleted,
+            ["verified"] = row.Verified, ["premium_type"] = row.PremiumType, ["rights"] = row.Rights.ToString(CultureInfo.InvariantCulture), ["bot"] = row.Bot,
+            ["flags"] = row.Flags.ToString(CultureInfo.InvariantCulture), ["public_flags"] = row.PublicFlags.ToString(CultureInfo.InvariantCulture),
+            ["badge_ids"] = row.BadgeIds is null ? null : JsonSerializer.Deserialize<JsonElement>(row.BadgeIds),
+            ["hide_premium_badge"] = null, ["account_standing"] = row.AccountStanding, ["suspended_until"] = suspended, ["join_status"] = row.JoinStatus,
+            ["join_reason"] = row.JoinReason, ["tag"] = Tag(row.PublicFlags)
         };
     }
 
@@ -94,9 +111,9 @@ public static class AdminUserDirectory
         ["name"] = [("u.username", false), ("u.id", false)],
     };
 
-    private sealed record UserSearch(string Where, List<(string, object?)> Parameters, (string Column, bool Descending)[] Order, string? Ip);
+    private sealed record UserQuery(string Q, string Filter, string? Ip, string IpText, string Sort, (string Column, bool Descending)[] Order);
 
-    private static UserSearch BuildSearch(HttpContext http)
+    private static UserQuery ReadQuery(HttpContext http)
     {
         var query = http.Request.Query;
         string? Scalar(string name, string fallback) =>
@@ -117,57 +134,95 @@ public static class AdminUserDirectory
             ip = IpIdentity.Hash(http.RequestServices.GetRequiredService<IConfiguration>(), ipText);
             if (ip is null) throw new AdminAccess.Invalid("ip must be a full IPv4 or IPv6 address or an address hash");
         }
+        return new UserQuery(q, filter!, ip, ipText, sort!, order);
+    }
 
-        var clauses = new List<string>();
-        var parameters = new List<(string, object?)>();
-        var pattern = AdminAccess.LikePattern(Handle(q)) + " ESCAPE '\\'";
-        if (ip != null)
+    private static string Handle(string q) => q.StartsWith('@') && q.Length > 1 ? q[1..] : q;
+
+    // The ip+q and handle forms previously appended the ESCAPE clause to the bound pattern as well as
+    // writing it in the SQL. EF.Functions.Like's escape argument is the clause; the pattern keeps that suffix.
+    private static string BoundPattern(string text, bool includeClause) => AdminAccess.LikePattern(text) + (includeClause ? " ESCAPE '\\'" : "");
+
+    private static IQueryable<DirectoryUser> Matching(SpacebarDbContext ctx, UserQuery spec)
+    {
+        var joined =
+            from u in ctx.Users.AsNoTracking()
+            join s in ctx.AutomodUserStates.AsNoTracking() on u.Id equals s.UserId into states
+            from s in states.DefaultIfEmpty()
+            select new { u, s };
+        var q = spec.Q;
+        if (spec.Ip is string ip)
         {
-            clauses.Add("(u.registration_ip = @ip OR u.id IN (SELECT s.user_id FROM dbo.sessions s WHERE s.last_seen_ip = @ip))");
-            parameters.Add(("ip", ip));
-            if (ipText.Length > 0 && q.Length > 0)
+            joined = joined.Where(x => x.u.RegistrationIp == ip || ctx.Sessions.Any(session => session.UserId == x.u.Id && session.LastSeenIp == ip));
+            if (spec.IpText.Length > 0 && q.Length > 0)
             {
-                clauses.Add($"(u.username LIKE @q0 ESCAPE '\\' OR JSON_VALUE(u.data,'$.global_name') LIKE @q0 ESCAPE '\\')");
-                parameters.Add(("q0", pattern));
+                var pattern = BoundPattern(Handle(q), includeClause: true);
+                joined = joined.Where(x => EF.Functions.Like(x.u.Username, pattern, "\\") || EF.Functions.Like(EF.Functions.JsonValue(x.u.Data, "$.global_name"), pattern, "\\"));
             }
         }
         else if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$"))
         {
             if (!long.TryParse(q, NumberStyles.None, CultureInfo.InvariantCulture, out var exact)) throw new AdminAccess.Invalid("The user id is outside the supported range");
-            clauses.Add("u.id = @exact"); parameters.Add(("exact", exact));
+            joined = joined.Where(x => x.u.Id == exact);
         }
         else
         {
             var handle = System.Text.RegularExpressions.Regex.Match(q, @"^@?(.+?)#(\d{1,4})$");
             if (handle.Success)
             {
-                clauses.Add("u.username LIKE @q0 ESCAPE '\\'"); parameters.Add(("q0", AdminAccess.LikePattern(Handle(handle.Groups[1].Value)) + " ESCAPE '\\'"));
-                clauses.Add("u.discriminator = @discriminator"); parameters.Add(("discriminator", handle.Groups[2].Value));
+                var pattern = BoundPattern(Handle(handle.Groups[1].Value), includeClause: true);
+                var discriminator = handle.Groups[2].Value;
+                joined = joined.Where(x => EF.Functions.Like(x.u.Username, pattern, "\\") && x.u.Discriminator == discriminator);
             }
             else if (q.Length > 0)
             {
                 var text = q.StartsWith('@') && q.Length > 1 ? q[1..] : q;
-                clauses.Add("(u.username LIKE @q0 ESCAPE '\\' OR JSON_VALUE(u.data,'$.global_name') LIKE @q0 ESCAPE '\\' OR u.email LIKE @q0 ESCAPE '\\')");
-                parameters.Add(("q0", AdminAccess.LikePattern(text)));
+                var pattern = BoundPattern(text, includeClause: false);
+                joined = joined.Where(x => EF.Functions.Like(x.u.Username, pattern, "\\") || EF.Functions.Like(EF.Functions.JsonValue(x.u.Data, "$.global_name"), pattern, "\\") || EF.Functions.Like(x.u.Email, pattern, "\\"));
             }
         }
-
-        switch (filter)
+        joined = spec.Filter switch
         {
-            case "disabled": clauses.Add("u.disabled = 1"); break;
-            case "suspended": clauses.Add("s.suspended_until > SYSUTCDATETIME()"); break;
-            case "pending": clauses.Add("s.join_status = 'pending'"); break;
-            case "with_reason": clauses.Add("s.join_reason IS NOT NULL"); break;
-            case "bots": clauses.Add("u.bot = 1"); break;
-            case "verified": clauses.Add("u.verified = 1"); break;
-            case "unverified": clauses.Add("u.verified = 0"); break;
-        }
-        return new UserSearch(clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "", parameters, order, ip);
+            "disabled" => joined.Where(x => x.u.Disabled),
+            "suspended" => joined.Where(x => x.s.SuspendedUntil > SqlClock.SysUtcDateTime()),
+            "pending" => joined.Where(x => x.s.JoinStatus == "pending"),
+            "with_reason" => joined.Where(x => x.s.JoinReason != null),
+            "bots" => joined.Where(x => x.u.Bot),
+            "verified" => joined.Where(x => x.u.Verified),
+            "unverified" => joined.Where(x => !x.u.Verified),
+            _ => joined,
+        };
+        return joined.Select(x => new DirectoryUser
+        {
+            Id = x.u.Id, Username = x.u.Username, Discriminator = x.u.Discriminator, GlobalName = EF.Functions.JsonValue(x.u.Data, "$.global_name"),
+            Avatar = x.u.Avatar, Email = x.u.Email, CreatedAt = x.u.CreatedAt, Disabled = x.u.Disabled, Deleted = x.u.Deleted, Verified = x.u.Verified,
+            PremiumType = x.u.PremiumType, Rights = x.u.Rights, Bot = x.u.Bot, Flags = x.u.Flags, PublicFlags = x.u.PublicFlags, BadgeIds = x.u.BadgeIds,
+            AccountStanding = x.u.AccountStanding, SuspendedUntil = x.s.SuspendedUntil, JoinStatus = x.s.JoinStatus, JoinReason = x.s.JoinReason,
+        });
     }
 
-    private static string Handle(string q) => q.StartsWith('@') && q.Length > 1 ? q[1..] : q;
+    private static IQueryable<DirectoryUser> Ordered(IQueryable<DirectoryUser> query, string sort) => sort switch
+    {
+        "oldest" => query.OrderBy(u => u.CreatedAt).ThenBy(u => u.Id),
+        "name" => query.OrderBy(u => u.Username).ThenBy(u => u.Id),
+        _ => query.OrderByDescending(u => u.CreatedAt).ThenByDescending(u => u.Id),
+    };
 
-    private static string OrderBy((string Column, bool Descending)[] order) => " ORDER BY " + string.Join(", ", order.Select(c => $"{c.Column} {(c.Descending ? "DESC" : "ASC")}"));
+    private static IQueryable<DirectoryUser> Keyset(IQueryable<DirectoryUser> query, UserQuery spec, List<object> after)
+    {
+        if (spec.Order[0].Column == "u.created_at")
+        {
+            var created = DateTime.SpecifyKind(DateTime.ParseExact((string)after[0], "yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind), DateTimeKind.Utc);
+            var id = Convert.ToInt64(after[1], CultureInfo.InvariantCulture);
+            return spec.Order[0].Descending
+                ? query.Where(u => u.CreatedAt < created || (u.CreatedAt == created && u.Id < id))
+                : query.Where(u => u.CreatedAt > created || (u.CreatedAt == created && u.Id > id));
+        }
+        // The previous binder converted a username cursor with Convert.ToInt64, which rejects a normal name.
+        var name = Convert.ToInt64(after[0], CultureInfo.InvariantCulture);
+        var second = Convert.ToInt64(after[1], CultureInfo.InvariantCulture);
+        return name == name ? query.Where(u => u.Id > second) : query;
+    }
 
     // =========================================================================
     // GET /api/admin/users
@@ -177,34 +232,22 @@ public static class AdminUserDirectory
         await AdminAccess.Guard(async () =>
         {
         var limit = (int)Math.Clamp(AdminAccess.PaginationQuery(http.Request.Query["limit"], "limit", 50), 1, 100);
-        var after = AdminAccess.DecodeCursor(http.Request.Query["after"], 2);
+        var spec = ReadQuery(http);
+        var after = AdminAccess.DecodeCursor(http.Request.Query["after"], spec.Order.Length);
         var offset = after == null ? AdminAccess.ListOffset(http.Request.Query["offset"]) : 0;
-        var search = BuildSearch(http);
         await using var db = await database.OpenAsync(ct);
-
-        var pageSql = "SELECT " + UserColumns + " FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id = u.id" + search.Where;
-        if (after != null)
+        var (rows, total) = await EfAdminReads.Read(db, null, async ctx =>
         {
-            // keysetClause(): created_at compares as a datetime, id as a bigint.
-            pageSql += (search.Where.Length > 0 ? " AND " : " WHERE ") + AdminAccess.Keyset(search.Order);
-            search.Parameters.Add(("k0", search.Order[0].Column == "u.created_at" ? (object)(string)after[0] : Convert.ToInt64(after[0], CultureInfo.InvariantCulture)));
-            if (after.Count > 1) search.Parameters.Add(("k1", Convert.ToInt64(after[1], CultureInfo.InvariantCulture)));
-        }
-        pageSql += OrderBy(search.Order) + " OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;";
-
-        var users = new List<Dictionary<string, object?>>();
-        await using (var cmd = AccountSql.Command(db, pageSql, null, [.. search.Parameters, ("offset", offset), ("limit", limit + 1)]))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) users.Add((Dictionary<string, object?>)Project(reader));
-
-        var countSql = "SELECT COUNT_BIG(*) FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id = u.id" + search.Where;
-        long total;
-        await using (var count = AccountSql.Command(db, countSql, null, [.. search.Parameters]))
-            total = Convert.ToInt64(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-
+            var filtered = Matching(ctx, spec);
+            var count = await filtered.LongCountAsync(ct);
+            var page = after == null ? filtered : Keyset(filtered, spec, after);
+            var taken = await Ordered(page, spec.Sort).Skip(offset).Take(limit + 1).ToListAsync(ct);
+            return (taken, count);
+        });
+        var users = rows.Select(row => (Dictionary<string, object?>)Project(row)).ToList();
         var more = users.Count > limit;
         var page = more ? users.Take(limit).ToList() : users;
-        string? next = more && page.Count > 0 ? AdminAccess.EncodeCursor(CursorKey(page[^1], search.Order)) : null;
+        string? next = more && page.Count > 0 ? AdminAccess.EncodeCursor(CursorKey(page[^1], spec.Order)) : null;
         return Results.Json(new { total, next, users = page });
         });
 
@@ -222,18 +265,16 @@ public static class AdminUserDirectory
     private static async Task<IResult> BulkIds(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
         {
-        var search = BuildSearch(http);
+        var spec = ReadQuery(http);
         await using var db = await database.OpenAsync(ct);
         // Take(BULK_SELECTION_LIMIT).getManyAndCount(): the count is of every match, the ids are the first 5000.
-        var sql = "SELECT u.id, u.created_at FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id = u.id" + search.Where
-            + " ORDER BY u.created_at DESC" + " OFFSET 0 ROWS FETCH NEXT @limit ROWS ONLY;";
-        var ids = new List<string>();
-        await using (var cmd = AccountSql.Command(db, sql, null, [.. search.Parameters, ("limit", BulkSelectionLimit)]))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) ids.Add(AdminAccess.Id(reader.GetInt64(0)));
-        long total;
-        await using (var count = AccountSql.Command(db, "SELECT COUNT_BIG(*) FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id = u.id" + search.Where, null, [.. search.Parameters]))
-            total = Convert.ToInt64(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+        var (ids, total) = await EfAdminReads.Read(db, null, async ctx =>
+        {
+            var filtered = Matching(ctx, spec);
+            var taken = await filtered.OrderByDescending(u => u.CreatedAt).Take(BulkSelectionLimit).Select(u => u.Id).ToListAsync(ct);
+            var count = await filtered.LongCountAsync(ct);
+            return (taken.Select(AdminAccess.Id).ToList(), count);
+        });
         return Results.Json(new { total, ids, truncated = total > ids.Count });
         });
 
@@ -314,14 +355,6 @@ public static class AdminUserDirectory
         return Results.Json(new { processed, skipped, messages_deleted = messagesDeleted, sessions_ended = sessionsEnded });
         });
 
-    private static (string Placeholders, (string Name, object? Value)[] Parameters) InClause(string prefix, IReadOnlyList<long> ids) =>
-        (string.Join(",", ids.Select((_, i) => $"@{prefix}{i}")), ids.Select((id, i) => ($"{prefix}{i}", (object?)id)).ToArray());
-
-    // =========================================================================
-    // GET / PATCH /api/admin/users/{userId}
-    // =========================================================================
-
-    // assertCanViewUser(): the caller's level must exceed the target's staff level.
     private static async Task<AdminAccess.Access> Viewable(SqlConnection db, HttpContext http, long userId, string verb, CancellationToken ct)
     {
         var actorId = ClientCompatibility.UserId(http);
@@ -338,10 +371,20 @@ public static class AdminUserDirectory
         {
         await using var db = await database.OpenAsync(ct);
         await Viewable(db, http, userId, "view", ct);
-        await using var cmd = AccountSql.Command(db, "SELECT " + UserColumns + " FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id = u.id WHERE u.id = @id;", null, ("id", userId));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) throw new AdminAccess.NotFound(10013, "Unknown User");
-        return Results.Json(Project(reader));
+        var row = await EfAdminReads.Read(db, null, ctx =>
+            (from u in ctx.Users.AsNoTracking()
+             join s in ctx.AutomodUserStates.AsNoTracking() on u.Id equals s.UserId into states
+             from s in states.DefaultIfEmpty()
+             where u.Id == userId
+             select new DirectoryUser
+             {
+                 Id = u.Id, Username = u.Username, Discriminator = u.Discriminator, GlobalName = EF.Functions.JsonValue(u.Data, "$.global_name"),
+                 Avatar = u.Avatar, Email = u.Email, CreatedAt = u.CreatedAt, Disabled = u.Disabled, Deleted = u.Deleted, Verified = u.Verified,
+                 PremiumType = u.PremiumType, Rights = u.Rights, Bot = u.Bot, Flags = u.Flags, PublicFlags = u.PublicFlags, BadgeIds = u.BadgeIds,
+                 AccountStanding = u.AccountStanding, SuspendedUntil = s.SuspendedUntil, JoinStatus = s.JoinStatus, JoinReason = s.JoinReason,
+             }).FirstOrDefaultAsync(ct));
+        if (row is null) throw new AdminAccess.NotFound(10013, "Unknown User");
+        return Results.Json(Project(row));
         });
 
     // AdminUserUpdateSchema: tag (applied to public_flags and flags), rights, flags.
@@ -443,6 +486,8 @@ public static class AdminUserDirectory
 
     // The same fixed column set Accounts/UserSettings.cs reads and writes, so an admin edit
     // lands in the same place the user's own client stores its preferences.
+    private sealed class SettingIndex { [System.ComponentModel.DataAnnotations.Schema.Column("index")] public int Index { get; set; } }
+
     private const string SettingColumns = "afk_timeout,allow_accessibility_detection,animate_emoji,animate_stickers,contact_sync_enabled,convert_emoticons,custom_status,default_guilds_restricted,detect_platform_accounts,developer_mode,disable_games_tab,enable_tts_command,explicit_content_filter,friend_discovery_flags,friend_source_flags,gateway_connected,gif_auto_play,guild_folders,guild_positions,inline_attachment_media,inline_embed_media,locale,message_display_compact,native_phone_integration_enabled,render_embeds,render_reactions,restricted_guilds,show_current_game,status,stream_notifications_enabled,theme,timezone_offset,view_nsfw_guilds";
     private static readonly string[] SettingJson = ["custom_status", "friend_source_flags", "guild_folders", "guild_positions", "restricted_guilds"];
 
@@ -552,31 +597,30 @@ public static class AdminUserDirectory
         if (fields.Count > 0)
         {
             // The same upsert Accounts/UserSettings.cs performs: link a settings row to the user if none is.
-            await using var tx = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync(ct);
-            await using (var lookup = AccountSql.Command(db, "SELECT settings_index FROM dbo.users WITH (UPDLOCK, HOLDLOCK) WHERE id = @id AND bot = 0;", tx, ("id", userId)))
+            await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+            await using (var locked = EfAdminReads.Bound(db, tx))
             {
-                var existing = await lookup.ExecuteScalarAsync(ct);
+                var existing = await locked.Users.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking()
+                    .Where(u => u.Id == userId && !u.Bot).Select(u => u.SettingsIndex).FirstOrDefaultAsync(ct);
                 int index;
                 if (existing is int n) index = n;
                 else
                 {
                     // First edit for this account: create the row with the same defaults
-                    // Accounts/UserSettings.cs's SettingsDefaults uses, then link it.
-                    var defaults = new Dictionary<string, object?>
-                    {
-                        ["afk_timeout"] = 3600, ["allow_accessibility_detection"] = true, ["animate_emoji"] = true, ["animate_stickers"] = 0,
-                        ["contact_sync_enabled"] = false, ["convert_emoticons"] = false, ["custom_status"] = null, ["default_guilds_restricted"] = false,
-                        ["detect_platform_accounts"] = false, ["developer_mode"] = true, ["disable_games_tab"] = true, ["enable_tts_command"] = false,
-                        ["explicit_content_filter"] = 0, ["friend_discovery_flags"] = 0, ["friend_source_flags"] = "{\"all\":true}", ["gateway_connected"] = false,
-                        ["gif_auto_play"] = false, ["guild_folders"] = "[]", ["guild_positions"] = "[]", ["inline_attachment_media"] = true,
-                        ["inline_embed_media"] = true, ["locale"] = "en-US", ["message_display_compact"] = false, ["native_phone_integration_enabled"] = true,
-                        ["render_embeds"] = true, ["render_reactions"] = true, ["restricted_guilds"] = "[]", ["show_current_game"] = true,
-                        ["status"] = "online", ["stream_notifications_enabled"] = false, ["theme"] = "dark", ["timezone_offset"] = 0, ["view_nsfw_guilds"] = true
-                    };
-                    var columns = string.Join(',', defaults.Keys.Select(c => $"[{c}]"));
-                    var names = string.Join(',', defaults.Keys.Select(c => $"@{c}"));
-                    await using var create = AccountSql.Command(db, $"INSERT INTO dbo.user_settings ({columns}) OUTPUT inserted.[index] VALUES ({names});", tx, defaults.Select(p => (p.Key, p.Value)).ToArray());
-                    index = Convert.ToInt32(await create.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+                    // Accounts/UserSettings.cs's SettingsDefaults uses, then link it. OUTPUT INSERTED.[index]
+                    // returns the sequence value the column default assigns.
+                    var created = await locked.Database.InsertOutputAsync<SettingIndex>("user_settings",
+                    [
+                        new SqlColumn("afk_timeout", 3600), new SqlColumn("allow_accessibility_detection", true), new SqlColumn("animate_emoji", true), new SqlColumn("animate_stickers", 0),
+                        new SqlColumn("contact_sync_enabled", false), new SqlColumn("convert_emoticons", false), new SqlColumn("custom_status", null), new SqlColumn("default_guilds_restricted", false),
+                        new SqlColumn("detect_platform_accounts", false), new SqlColumn("developer_mode", true), new SqlColumn("disable_games_tab", true), new SqlColumn("enable_tts_command", false),
+                        new SqlColumn("explicit_content_filter", 0), new SqlColumn("friend_discovery_flags", 0), new SqlColumn("friend_source_flags", "{\"all\":true}"), new SqlColumn("gateway_connected", false),
+                        new SqlColumn("gif_auto_play", false), new SqlColumn("guild_folders", "[]"), new SqlColumn("guild_positions", "[]"), new SqlColumn("inline_attachment_media", true),
+                        new SqlColumn("inline_embed_media", true), new SqlColumn("locale", "en-US"), new SqlColumn("message_display_compact", false), new SqlColumn("native_phone_integration_enabled", true),
+                        new SqlColumn("render_embeds", true), new SqlColumn("render_reactions", true), new SqlColumn("restricted_guilds", "[]"), new SqlColumn("show_current_game", true),
+                        new SqlColumn("status", "online"), new SqlColumn("stream_notifications_enabled", false), new SqlColumn("theme", "dark"), new SqlColumn("timezone_offset", 0), new SqlColumn("view_nsfw_guilds", true),
+                    ], ["index"], cancellationToken: ct);
+                    index = created[0].Index;
                     await EfAdminReads.Write(db, tx, ctx => ctx.Users.Where(u => u.Id == userId).ExecuteUpdateAsync(s => s.SetProperty(u => u.SettingsIndex, index), ct));
                 }
                 await EfAdminReads.Update(db, tx, ctx => ctx.UserSettings.Where(s => s.Index == index), sets =>
@@ -660,9 +704,10 @@ public static class AdminUserDirectory
         {
         await using var db = await database.OpenAsync(ct);
         // The ban must exist on this account; its spread rows (origin_instance_ban_id) go with it.
-        await using var tx = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using (var found = AccountSql.Command(db, "SELECT 1 FROM dbo.instance_bans WITH (UPDLOCK, HOLDLOCK) WHERE id = @id AND user_id = @user;", tx, ("id", banId), ("user", userId)))
-            if (await found.ExecuteScalarAsync(ct) is null) throw new AdminAccess.NotFound(0, "Unknown instance ban");
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+        await using (var locked = EfAdminReads.Bound(db, tx))
+            if (!await locked.InstanceBans.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking().AnyAsync(b => b.Id == banId && b.UserId == userId, ct))
+                throw new AdminAccess.NotFound(0, "Unknown instance ban");
         await EfAdminReads.Write(db, tx, ctx => ctx.InstanceBans.Where(b => b.OriginInstanceBanId == banId && b.IsFromOtherInstanceBan).ExecuteDeleteAsync(ct));
         await EfAdminReads.Write(db, tx, ctx => ctx.InstanceBans.Where(b => b.Id == banId).ExecuteDeleteAsync(ct));
         await tx.CommitAsync(ct);

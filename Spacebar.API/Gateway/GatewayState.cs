@@ -94,6 +94,8 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var botGuilds = new List<object>();
         bool bot = user["bot"] is true;
         var request = new GuildRequest(http, store, User, http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+        // getGuildExperiments grants, loaded once. An empty config still yields the five defaults.
+        var guildGrants = await AdminUsersAndConfig.GuildExperimentGrants(db, tx, ct);
         foreach (var membership in memberships)
         {
             string id = membership["guild_id"]!.ToString();
@@ -118,6 +120,12 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             preferences["channel_overrides"] = overrides;
             guildSettings.Add(preferences);
 
+            // Identify.ts guild loop: experiments are attached before the client-state-v2 property copy,
+            // so both the flat guild and properties carry them. A guild with nothing assigned omits the key.
+            if (AdminUsersAndConfig.GuildExperiments(guildGrants, gid) is { } guildExperiments)
+            {
+                guild["experiments"] = guildExperiments;
+            }
             var properties = new GuildRow();
             foreach (var (key,value) in guild) if (key is not ("roles" or "emojis" or "stickers")) properties[key] = value;
             if (guild["emojis"] is List<GuildRow> emojis)
@@ -150,7 +158,11 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ["private_channels"] = privateChannels, ["presences"] = Empty, ["session_id"] = identity.DeviceId,
             ["country_code"] = settings["locale"], ["users"] = relatedUsers.Values, ["merged_members"] = mergedMembers,
             ["sessions"] = sessions, ["resume_gateway_url"] = url, ["consents"] = new { personalization = new { consented = false } },
-            ["experiments"] = Empty, ["guild_join_requests"] = Empty, ["connected_accounts"] = Empty, ["guild_experiments"] = Empty,
+            // Identify.ts: experiments is getUserExperiments, apex_experiments is getApexExperiments.
+            // Top-level guild_experiments stays empty on both sides; per-guild experiments ride the guild.
+            ["experiments"] = AdminUsersAndConfig.UserExperiments(User),
+            ["apex_experiments"] = await AdminUsersAndConfig.ApexExperiments(db, tx, User, ct),
+            ["guild_join_requests"] = Empty, ["connected_accounts"] = Empty, ["guild_experiments"] = Empty,
             ["geo_ordered_rtc_regions"] = Empty, ["api_code_version"] = 1, ["friend_suggestion_count"] = 0, ["analytics_token"] = "",
             ["tutorial"] = null, ["session_type"] = "normal", ["notification_settings"] = new { flags = 0 }, ["game_relationships"] = Empty,
             ["auth_session_id_hash"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity.DeviceId)))

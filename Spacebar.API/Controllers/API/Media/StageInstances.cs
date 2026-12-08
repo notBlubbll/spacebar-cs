@@ -53,7 +53,7 @@ internal static class StageInstanceEndpoints
     private static SpacebarDbContext Bound(SqlConnection connection, SqlTransaction? transaction = null)
     {
         var db = new SpacebarDbContext(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(connection, contextOwnsConnection: false).UseSqlJson().Options);
         if (transaction != null) db.Database.UseTransaction(transaction);
         return db;
     }

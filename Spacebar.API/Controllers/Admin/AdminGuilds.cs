@@ -28,6 +28,7 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
@@ -84,13 +85,21 @@ public static class AdminGuilds
     /// <summary>INSERT into dbo.audit_logs with the same shape Community/Request.Audit writes.</summary>
     private static async Task Audit(SqlConnection db, HttpContext http, long guildId, long? target, int action, string? reason, object? changes = null, SqlTransaction? tx = null, CancellationToken ct = default)
     {
-        var id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
-        await using var cmd = AccountSql.Command(db, """
+        // Retained raw: options is JSON_MODIFY('{}', '$._target', @t), which has no helper.
+        // The batch is top-level so the transaction sees the insert before the caller commits.
+        await using var ctx = EfAdminReads.Bound(db, tx);
+        await ctx.Database.QueryScalarsAsync<int>("""
             INSERT dbo.audit_logs (id, guild_id, target_id, user_id, action_type, changes, options, reason)
             VALUES (@id, @g, NULL, @u, @action, @changes, CASE WHEN @t IS NULL THEN NULL ELSE JSON_MODIFY('{}', '$._target', @t) END, @reason);
-            """, tx, ("id", id), ("g", Snow(guildId)), ("t", target?.ToString(CultureInfo.InvariantCulture)), ("u", ClientCompatibility.UserId(http)),
-            ("action", action), ("changes", JsonSerializer.Serialize(changes ?? Array.Empty<object>())), ("reason", reason));
-        await cmd.ExecuteNonQueryAsync(ct);
+            SELECT @@ROWCOUNT;
+            """, ct,
+            new SqlParameter("@id", SqlDbType.BigInt) { Value = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next() },
+            new SqlParameter("@g", SqlDbType.NVarChar, 20) { Value = Snow(guildId) },
+            new SqlParameter("@t", SqlDbType.NVarChar, 20) { Value = (object?)target?.ToString(CultureInfo.InvariantCulture) ?? DBNull.Value },
+            new SqlParameter("@u", SqlDbType.BigInt) { Value = ClientCompatibility.UserId(http) },
+            new SqlParameter("@action", SqlDbType.Int) { Value = action },
+            new SqlParameter("@changes", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(changes ?? Array.Empty<object>()) },
+            new SqlParameter("@reason", SqlDbType.NVarChar, -1) { Value = (object?)reason ?? DBNull.Value });
     }
 
     private static string? Q(HttpContext http, string name) => http.Request.Query.TryGetValue(name, out var v) ? v.ToString() : null;
@@ -106,6 +115,17 @@ public static class AdminGuilds
         ["members"] = [("COALESCE(g.member_count, 0)", true), ("g.id", true)],
     };
 
+    private sealed class GuildPage
+    {
+        public long Id { get; set; }
+        public string Name { get; set; } = "";
+        public string? Icon { get; set; }
+        [System.ComponentModel.DataAnnotations.Schema.Column("owner_id")] public long? Owner { get; set; }
+        public string Features { get; set; } = "";
+        public string? Description { get; set; }
+        [System.ComponentModel.DataAnnotations.Schema.Column("member_count")] public long Members { get; set; }
+    }
+
     private static async Task<IResult> Search(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
         {
@@ -117,43 +137,35 @@ public static class AdminGuilds
         if (Q(http, "after") is { Length: > 0 } && after == null) throw new AdminAccess.Invalid("after must be the next value of a previous page");
         var offset = after == null ? AdminAccess.ListOffset(Q(http, "offset")) : 0;
 
-        var where = ""; var parameters = new List<(string, object?)>();
+        var where = ""; var parameters = new List<SqlParameter>();
         if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$"))
         {
             if (!long.TryParse(q, NumberStyles.None, CultureInfo.InvariantCulture, out var exact)) throw new AdminAccess.Invalid("The server id is outside the supported range");
-            where = " WHERE g.id = @exact"; parameters.Add(("exact", exact));
+            where = " WHERE g.id = @exact"; parameters.Add(new SqlParameter("@exact", SqlDbType.BigInt) { Value = exact });
         }
-        else if (q.Length > 0) { where = " WHERE g.name LIKE @q ESCAPE '\\'"; parameters.Add(("q", AdminAccess.LikePattern(q))); }
+        // Retained raw: LIKE ... ESCAPE '\\' has no helper. OFFSET/FETCH plus a dynamic keyset is a top-level batch.
+        else if (q.Length > 0) { where = " WHERE g.name LIKE @q ESCAPE '\\'"; parameters.Add(new SqlParameter("@q", SqlDbType.NVarChar, -1) { Value = AdminAccess.LikePattern(q) }); }
 
         var orderBy = " ORDER BY " + string.Join(", ", order.Select(c => $"{c.Column} {(c.Descending ? "DESC" : "ASC")}"));
         var pageSql = "SELECT g.id, g.name, g.icon, g.owner_id, g.features, g.description, CONVERT(bigint, COALESCE(g.member_count, 0)) AS member_count FROM dbo.guilds g" + where;
         if (after != null)
         {
             pageSql += (where.Length > 0 ? " AND " : " WHERE ") + "(" + AdminAccess.Keyset(order) + ")";
-            for (int i = 0; i < after.Count; i++) parameters.Add(($"k{i}", Convert.ToInt64(after[i], CultureInfo.InvariantCulture)));
+            for (int i = 0; i < after.Count; i++) parameters.Add(new SqlParameter("@k" + i, SqlDbType.BigInt) { Value = Convert.ToInt64(after[i], CultureInfo.InvariantCulture) });
         }
         pageSql += orderBy + " OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;";
+        SqlParameter Copy(SqlParameter p) => new(p.ParameterName, p.SqlDbType) { Value = p.Value, Size = p.Size };
+        var pageParameters = parameters.Append(new SqlParameter("@offset", SqlDbType.Int) { Value = offset }).Append(new SqlParameter("@limit", SqlDbType.Int) { Value = limit + 1 }).Select(Copy).ToArray();
 
         await using var db = await database.OpenAsync(ct);
-        var rows = new List<(long Id, string Name, string? Icon, long? Owner, string Features, string? Description, long Members)>();
-        await using (var cmd = AccountSql.Command(db, pageSql, null, [.. parameters, ("offset", offset), ("limit", limit + 1)]))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-            {
-                long id = reader.GetInt64(0);
-                string name = reader.GetString(1);
-                string? icon = reader.IsDBNull(2) ? null : reader.GetString(2);
-                long? ownerId = reader.IsDBNull(3) ? null : reader.GetInt64(3);
-                string features = reader.GetString(4);
-                string? description = reader.IsDBNull(5) ? null : reader.GetString(5);
-                long memberCount = reader.GetInt64(6);
-                rows.Add((id, name, icon, ownerId, features, description, memberCount));
-            }
-        long total;
-        // The count ignores the keyset parameters (@k0, @k1...): only the base filter applies.
-        var baseParameters = parameters.Where(p => !(p.Item1.Length >= 2 && p.Item1[0] == 'k' && char.IsDigit(p.Item1[1]))).ToArray();
-        await using (var count = AccountSql.Command(db, "SELECT COUNT_BIG(*) FROM dbo.guilds g" + where, null, baseParameters))
-            total = Convert.ToInt64(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+        List<GuildPage> rows; long total;
+        await using (var ctx = EfAdminReads.Bound(db))
+        {
+            rows = await ctx.Database.QueryAsync<GuildPage>(pageSql, ct, pageParameters);
+            // The count ignores the keyset parameters (@k0, @k1...): only the base filter applies.
+            var baseParameters = parameters.Where(p => !(p.ParameterName.Length >= 3 && p.ParameterName[1] == 'k' && char.IsDigit(p.ParameterName[2]))).Select(Copy).ToArray();
+            total = (await ctx.Database.QueryScalarsAsync<long>("SELECT COUNT_BIG(*) FROM dbo.guilds g" + where, ct, baseParameters)).Single();
+        }
 
         var more = rows.Count > limit;
         var page = more ? rows.Take(limit).ToList() : rows;
@@ -167,7 +179,7 @@ public static class AdminGuilds
         var memberCounts = new Dictionary<long, long>();
         if (guildIds.Length > 0)
         {
-            var counted = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking()
+            var counted = await EfAdminReads.Read(db, null, read => read.Members.AsNoTracking()
                 .Where(m => guildIds.Contains(m.GuildId))
                 .GroupBy(m => m.GuildId)
                 .Select(g => new { g.Key, Count = g.LongCount() })
@@ -271,9 +283,10 @@ public static class AdminGuilds
                 case "owner_id":
                     if (v.ValueKind == JsonValueKind.Null) throw new AdminAccess.Invalid("owner_id must be a user id");
                     var owner = Id(v, "owner_id");
-                    // The new owner must be a member of the server.
-                    await using (var member = AccountSql.Command(db, "SELECT 1 FROM dbo.members WITH (UPDLOCK, HOLDLOCK) WHERE guild_id = @g AND id = @u;", tx, ("g", guildId), ("u", owner)))
-                        if (await member.ExecuteScalarAsync(ct) is null) throw new AdminAccess.Invalid("The new owner must be a member of the server");
+                    // The new owner must be a member of the server. The hints are held until this transaction ends.
+                    await using (var locked = EfAdminReads.Bound(db, tx))
+                        if (!await locked.Members.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking().AnyAsync(m => m.GuildId == guildId && m.Id == owner, ct))
+                            throw new AdminAccess.Invalid("The new owner must be a member of the server");
                     fields["owner_id"] = owner; break;
                 case "name":
                     if (v.ValueKind != JsonValueKind.String || v.GetString()!.Trim().Length < 2) throw new AdminAccess.Invalid("Server name must contain at least two characters");
@@ -366,30 +379,27 @@ public static class AdminGuilds
         await RequireGuild(db, guildId, ct);
 
         // "user_id IS DISTINCT FROM executor_id": a ban row whose executor is the banned user is not listed.
-        // Retained raw: the filter is JSON_VALUE(...) LIKE, which EF Core 9 cannot translate.
-        var where = "b.guild_id = @g AND (b.executor_id IS NULL OR b.executor_id <> b.user_id)";
-        var parameters = new List<(string, object?)> { ("g", guildId), ("limit", limit + 1) };
-        if (after.HasValue) { where += " AND b.user_id > @after"; parameters.Add(("after", after.Value)); }
-        var countable = where;
-        if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$")) { where += " AND b.user_id = @exact"; parameters.Add(("exact", long.Parse(q, CultureInfo.InvariantCulture))); }
-        else if (q.Length > 0) { where += " AND (u.username LIKE @q ESCAPE '\\' OR JSON_VALUE(u.data, '$.global_name') LIKE @q ESCAPE '\\')"; parameters.Add(("q", AdminAccess.LikePattern(q))); }
+        long? exact = null; string? pattern = null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$")) exact = long.Parse(q, CultureInfo.InvariantCulture);
+        // Retained raw: LIKE ... ESCAPE '\' has no helper. JSON_VALUE itself is EF.Functions.JsonValue.
+        else if (q.Length > 0) pattern = AdminAccess.LikePattern(q);
 
-        var bans = new List<(long User, string? Reason, long? Executor, string? Username, string? Discriminator, string? GlobalName, string? Avatar)>();
-        await using (var cmd = AccountSql.Command(db, """
-            SELECT TOP (@limit) b.user_id, b.reason, b.executor_id, u.username, u.discriminator, JSON_VALUE(u.data, '$.global_name'), u.avatar
-            FROM dbo.bans b LEFT JOIN dbo.users u ON u.id = b.user_id
-            """ + " WHERE " + where + " ORDER BY b.user_id;", null, parameters.ToArray()))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                bans.Add((reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetInt64(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
+        var bans = await EfAdminReads.Read(db, null, ctx =>
+            (from b in ctx.Bans.AsNoTracking()
+             join u in ctx.Users.AsNoTracking() on b.UserId equals u.Id into users
+             from u in users.DefaultIfEmpty()
+             where b.GuildId == guildId && (b.ExecutorId == null || b.ExecutorId != b.UserId)
+                && (!after.HasValue || b.UserId > after.Value)
+                && (!exact.HasValue || b.UserId == exact.Value)
+                && (pattern == null || EF.Functions.Like(u.Username, pattern, "\\") || EF.Functions.Like(EF.Functions.JsonValue(u.Data, "$.global_name"), pattern, "\\"))
+             orderby b.UserId
+             select new BanPage(b.UserId ?? 0, b.Reason, b.ExecutorId, u.Username, u.Discriminator, EF.Functions.JsonValue(u.Data, "$.global_name"), u.Avatar))
+            .Take(limit + 1).ToListAsync(ct));
 
         long? total = null;
         if (q.Length == 0)
-        {
-            await using (var count = AccountSql.Command(db, "SELECT COUNT_BIG(*) FROM dbo.bans b WHERE " + countable + ";", null, ("g", guildId)))
-                total = Convert.ToInt64(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        }
+            total = await EfAdminReads.Read(db, null, ctx => ctx.Bans.AsNoTracking().LongCountAsync(
+                b => b.GuildId == guildId && (b.ExecutorId == null || b.ExecutorId != b.UserId) && (!after.HasValue || b.UserId > after.Value), ct));
         var more = bans.Count > limit;
         var page = more ? bans.Take(limit).ToList() : bans;
         var executors = await Owners(db, page.Where(b => b.Executor.HasValue).Select(b => b.Executor!.Value).Distinct().ToArray(), ct);
@@ -408,6 +418,8 @@ public static class AdminGuilds
             })
         });
         });
+
+    private sealed record BanPage(long User, string? Reason, long? Executor, string? Username, string? Discriminator, string? GlobalName, string? Avatar);
 
     // loadGuild() in bans/#user_id.ts: the server must exist and the caller must be able to act on the target.
     private static async Task<(long OwnerId, AdminAccess.Access Target)> Target(SqlConnection db, HttpContext http, long guildId, long userId, CancellationToken ct)
@@ -435,8 +447,9 @@ public static class AdminGuilds
         var seconds = days == 0 ? (body.TryGetProperty("delete_message_seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetInt32() : 0) : days * 86400;
 
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        await using (var exists = AccountSql.Command(db, "SELECT 1 FROM dbo.bans WITH (UPDLOCK, HOLDLOCK) WHERE guild_id = @g AND user_id = @u;", tx, ("g", guildId), ("u", userId)))
-            if (await exists.ExecuteScalarAsync(ct) is not null) throw new AdminAccess.Invalid("This account is already banned from the server", 409);
+        await using (var locked = EfAdminReads.Bound(db, tx))
+            if (await locked.Bans.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking().AnyAsync(b => b.GuildId == guildId && b.UserId == userId, ct))
+                throw new AdminAccess.Invalid("This account is already banned from the server", 409);
         var banId = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
         await EfAdminReads.Write(db, tx, ctx =>
         {
@@ -465,10 +478,13 @@ public static class AdminGuilds
         await Target(db, http, guildId, userId, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         // The ban must exist, and a row whose executor is the banned user itself is not a ban to lift.
-        long? executor = null; bool exists = false;
-        await using (var found = AccountSql.Command(db, "SELECT executor_id FROM dbo.bans WITH (UPDLOCK, HOLDLOCK) WHERE guild_id = @g AND user_id = @u;", tx, ("g", guildId), ("u", userId)))
-        await using (var reader = await found.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct)) { exists = true; executor = reader.IsDBNull(0) ? null : reader.GetInt64(0); }
+        long? executor; bool exists;
+        await using (var locked = EfAdminReads.Bound(db, tx))
+        {
+            var found = await locked.Bans.WithHints("UPDLOCK", "HOLDLOCK").AsNoTracking()
+                .Where(b => b.GuildId == guildId && b.UserId == userId).Select(b => new { b.ExecutorId }).FirstOrDefaultAsync(ct);
+            exists = found is not null; executor = found?.ExecutorId;
+        }
         if (!exists || executor == userId) throw new AdminAccess.NotFound(10026, "This account isn't banned from the server");
         await EfAdminReads.Write(db, tx, ctx => ctx.Bans.Where(b => b.GuildId == guildId && b.UserId == userId).ExecuteDeleteAsync(ct));
         await Audit(db, http, guildId, userId, MemberBanRemove, Reason(http), tx: tx, ct: ct);
@@ -493,19 +509,21 @@ public static class AdminGuilds
         var owner = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId).Select(g => g.OwnerId).FirstOrDefaultAsync(ct));
 
         // Oldest account first (member id ascending), page of ids, then the member rows for that page.
-        // The page filter is retained raw: it ORs a JSON_VALUE LIKE that EF Core 9 cannot translate.
-        var where = "m.guild_id = @g"; var parameters = new List<(string, object?)> { ("g", guildId), ("limit", limit + 1) };
-        if (after.HasValue) { where += " AND m.id > @after"; parameters.Add(("after", after.Value)); }
-        if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$")) { where += " AND m.id = @exact"; parameters.Add(("exact", long.Parse(q, CultureInfo.InvariantCulture))); }
-        else if (q.Length > 0)
-        {
-            where += " AND (u.username LIKE @q ESCAPE '\\' OR JSON_VALUE(u.data, '$.global_name') LIKE @q ESCAPE '\\' OR m.nick LIKE @q ESCAPE '\\')";
-            parameters.Add(("q", AdminAccess.LikePattern(q)));
-        }
-        var ids = new List<long>();
-        await using (var cmd = AccountSql.Command(db, "SELECT TOP (@limit) m.id FROM dbo.members m JOIN dbo.users u ON u.id = m.id WHERE " + where + " ORDER BY m.id;", null, parameters.ToArray()))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
+        long? exact = null; string? pattern = null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(q, @"^\d{15,20}$")) exact = long.Parse(q, CultureInfo.InvariantCulture);
+        // Retained raw: LIKE ... ESCAPE '\' has no helper. JSON_VALUE itself is EF.Functions.JsonValue.
+        else if (q.Length > 0) pattern = AdminAccess.LikePattern(q);
+        var ids = await EfAdminReads.Read(db, null, ctx =>
+            (from m in ctx.Members.AsNoTracking()
+             join u in ctx.Users.AsNoTracking() on m.Id equals u.Id
+             where m.GuildId == guildId
+                && (!after.HasValue || m.Id > after.Value)
+                && (!exact.HasValue || m.Id == exact.Value)
+                && (pattern == null || EF.Functions.Like(u.Username, pattern, "\\")
+                    || EF.Functions.Like(EF.Functions.JsonValue(u.Data, "$.global_name"), pattern, "\\")
+                    || EF.Functions.Like(m.Nick, pattern, "\\"))
+             orderby m.Id
+             select m.Id).Take(limit + 1).ToListAsync(ct));
         var more = ids.Count > limit;
         var page = more ? ids.Take(limit).ToList() : ids;
         long? total = q.Length == 0

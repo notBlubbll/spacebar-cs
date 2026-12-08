@@ -36,7 +36,7 @@ internal static class EfApplicationReads
     internal static SpacebarDbContext Bound(DbConnection connection, SqlTransaction? transaction = null)
     {
         var ctx = new SpacebarDbContext(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(connection, contextOwnsConnection: false).UseSqlJson().Options);
         if (transaction is not null) ctx.Database.UseTransaction(transaction);
         return ctx;
     }

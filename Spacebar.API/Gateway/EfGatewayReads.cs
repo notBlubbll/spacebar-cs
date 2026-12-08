@@ -30,7 +30,7 @@ internal static class EfGatewayReads
     internal static SpacebarDbContext Bound(DbConnection connection, SqlTransaction? transaction = null)
     {
         var ctx = new SpacebarDbContext(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(connection, contextOwnsConnection: false).UseSqlJson().Options);
         if (transaction is not null) ctx.Database.UseTransaction(transaction);
         return ctx;
     }
@@ -100,15 +100,33 @@ internal static class EfGatewayReads
     internal static Task<int> MemberCount(SpacebarDbContext ctx, CancellationToken ct, long guildId) =>
         ctx.Members.CountAsync(m => m.GuildId == guildId, ct);
 
-    // GatewayMembers.HandleGuildOp opcode 36 probe (was SELECT id,status FROM
-    // dbo.channels c WHERE guild_id=@g AND type=2 AND EXISTS(SELECT 1 FROM
-    // dbo.voice_states v WHERE v.channel_id=c.id)).
-    internal static async Task<List<GuildRow>> VoiceChannels(SpacebarDbContext ctx, CancellationToken ct, long guildId)
+    // Opcode 36 (RequestChannelStatuses.ts): any guild channel whose status is not null.
+    internal static async Task<List<GuildRow>> ChannelsWithStatus(SpacebarDbContext ctx, CancellationToken ct, long guildId)
     {
-        var rows = await ctx.Channels
-            .Where(c => c.GuildId == guildId && c.Type == 2 && ctx.VoiceStates.Any(v => v.ChannelId == c.Id))
+        var rows = await ctx.Channels.AsNoTracking()
+            .Where(c => c.GuildId == guildId && c.Status != null)
             .Select(c => new { c.Id, c.Status }).ToListAsync(ct);
         return rows.Select(c => new GuildRow { ["id"] = AccountSql.Id(c.Id), ["status"] = c.Status }).ToList();
+    }
+
+    // Opcode 43 (RequestChannelInfo.ts): occupied guild voice (2) and stage (13) channels.
+    internal static async Task<List<GuildRow>> VoiceChannels(SpacebarDbContext ctx, CancellationToken ct, long guildId)
+    {
+        var rows = await ctx.Channels.AsNoTracking()
+            .Where(c => c.GuildId == guildId && (c.Type == 2 || c.Type == 13) && ctx.VoiceStates.Any(v => v.ChannelId == c.Id))
+            .Select(c => new { c.Id, c.Status }).ToListAsync(ct);
+        return rows.Select(c => new GuildRow { ["id"] = AccountSql.Id(c.Id), ["status"] = c.Status }).ToList();
+    }
+
+    // VoiceChannels.startTime. Empty is (0, null). Occupied is (count, MIN(connected_at)).
+    // A null stamp on an occupied channel stays null: inventing "now" on every poll would move
+    // the reported start. Joins write connected_at, so a live channel has a real minimum.
+    internal readonly record struct VoiceOccupancy(int Count, long? Start);
+    internal static async Task<VoiceOccupancy> VoiceStart(SpacebarDbContext ctx, CancellationToken ct, long channelId)
+    {
+        var stamps = await ctx.VoiceStates.AsNoTracking().Where(v => v.ChannelId == channelId).Select(v => v.ConnectedAt).ToListAsync(ct);
+        var known = stamps.Where(s => s != null).Select(s => s!.Value).ToArray();
+        return new(stamps.Count, known.Length == 0 ? null : known.Min());
     }
 
     // GatewayMembers.Lazy channel probe (was SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g).
@@ -177,12 +195,13 @@ internal static class EfGatewayReads
         ctx.StreamSessions.Where(s => s.UserId == userId && s.SessionId == sessionId).ExecuteDeleteAsync(ct);
 
     // Clearing voice (was UPDATE dbo.voice_states SET channel_id=NULL,guild_id=NULL,
-    // token=NULL,self_stream=0,self_video=0 WHERE user_id=@u AND session_id=@s).
+    // token=NULL,self_stream=0,self_video=0,connected_at=NULL WHERE user_id=@u AND session_id=@s).
     internal static Task<int> ClearVoiceState(SpacebarDbContext ctx, CancellationToken ct, long userId, string sessionId) =>
         ctx.VoiceStates.Where(v => v.UserId == userId && v.SessionId == sessionId)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(v => v.ChannelId, (long?)null).SetProperty(v => v.GuildId, (long?)null)
-                .SetProperty(v => v.Token, (string?)null).SetProperty(v => v.SelfStream, false).SetProperty(v => v.SelfVideo, false), ct);
+                .SetProperty(v => v.Token, (string?)null).SetProperty(v => v.SelfStream, false).SetProperty(v => v.SelfVideo, false)
+                .SetProperty(v => v.ConnectedAt, (long?)null), ct);
 
     // A viewer stops watching one stream (was DELETE dbo.stream_sessions WHERE stream_id=@stream
     // AND user_id=@u AND session_id=@s). The affected-row count decides STREAM_DELETE.
@@ -209,11 +228,12 @@ internal static class EfGatewayReads
         await ctx.Channels.AsNoTracking().Where(c => c.Id == channelId && c.GuildId == guildId).Select(c => (int?)c.Type).FirstOrDefaultAsync(ct);
 
     // MoveToAfk move (was UPDATE dbo.voice_states SET channel_id=@c,token=@token,self_stream=0,
-    // suppress=@suppress WHERE user_id=@u AND guild_id=@g).
-    internal static Task<int> MoveVoiceState(SpacebarDbContext ctx, CancellationToken ct, long userId, long guildId, long channelId, string token, bool suppress) =>
+    // suppress=@suppress,connected_at=@now WHERE user_id=@u AND guild_id=@g). A channel change
+    // restarts the clock (VoiceStateUpdate.ts channelChanged).
+    internal static Task<int> MoveVoiceState(SpacebarDbContext ctx, CancellationToken ct, long userId, long guildId, long channelId, string token, bool suppress, long connectedAt) =>
         ctx.VoiceStates.Where(v => v.UserId == userId && v.GuildId == guildId)
             .ExecuteUpdateAsync(s => s.SetProperty(v => v.ChannelId, (long?)channelId).SetProperty(v => v.Token, (string?)token)
-                .SetProperty(v => v.SelfStream, false).SetProperty(v => v.Suppress, suppress), ct);
+                .SetProperty(v => v.SelfStream, false).SetProperty(v => v.Suppress, suppress).SetProperty(v => v.ConnectedAt, (long?)connectedAt), ct);
 
     // One config value (was SELECT [value] FROM dbo.config WHERE [key]=...).
     internal static async Task<string?> ConfigValue(SpacebarDbContext ctx, CancellationToken ct, string key) =>
@@ -230,14 +250,14 @@ internal static class EfGatewayReads
         var rows = await query.Select(v => new
         {
             v.GuildId, v.ChannelId, v.UserId, v.SessionId, v.Deaf, v.Mute, v.SelfDeaf,
-            v.SelfMute, v.SelfVideo, v.SelfStream, v.Suppress, v.RequestToSpeakTimestamp
+            v.SelfMute, v.SelfVideo, v.SelfStream, v.Suppress, v.RequestToSpeakTimestamp, v.ConnectedAt
         }).ToListAsync(ct);
         return rows.Select(v => Node([],
             ("guild_id", (object?)v.GuildId), ("channel_id", (object?)v.ChannelId), ("user_id", (object?)v.UserId),
             ("session_id", (object?)v.SessionId), ("deaf", (object?)v.Deaf), ("mute", (object?)v.Mute),
             ("self_deaf", (object?)v.SelfDeaf), ("self_mute", (object?)v.SelfMute), ("self_video", (object?)v.SelfVideo),
             ("self_stream", (object?)v.SelfStream), ("suppress", (object?)v.Suppress),
-            ("request_to_speak_timestamp", (object?)v.RequestToSpeakTimestamp))).ToList();
+            ("request_to_speak_timestamp", (object?)v.RequestToSpeakTimestamp), ("connected_at", (object?)v.ConnectedAt))).ToList();
     }
 
 

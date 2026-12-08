@@ -48,4 +48,9 @@ public class VoiceState
 
     [Column("request_to_speak_timestamp")]
     public DateTime? RequestToSpeakTimestamp { get; set; }
+
+    // Unix seconds. NULL on a row that still occupies a channel means "started now" for
+    // opcode 43; a cleared channel clears this too (VoiceStateUpdate.ts channelChanged).
+    [Column("connected_at")]
+    public long? ConnectedAt { get; set; }
 }

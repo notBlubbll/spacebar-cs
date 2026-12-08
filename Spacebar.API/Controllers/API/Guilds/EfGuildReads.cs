@@ -245,7 +245,7 @@ internal static class GuildEfWrites
     internal static SpacebarDbContext Bound(GuildStore store)
     {
         var context = new SpacebarDbContext(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(store.Connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(store.Connection, contextOwnsConnection: false).UseSqlJson().Options);
         if (store.Transaction is not null) context.Database.UseTransaction(store.Transaction);
         return context;
     }

@@ -190,17 +190,45 @@ internal sealed partial class GatewayState
         if (!await CanViewGuild(guild)) return;
         if (op == 8) { await RequestMembers(guild, data, threshold, send, sub!); return; }
         if (op == 14) { await Lazy(guild, data, send, events, sub); return; }
-        if (op == 36) { await send("CHANNEL_STATUSES", new { guild_id = AccountSql.Id(guild), channels = Empty }); return; }
+        if (op == 36)
+        {
+            // RequestChannelStatuses.ts: every guild channel with a non-null status the caller can view.
+            var listed = await EfGatewayReads.ChannelsWithStatus(EfGatewayReads.Context(http), ct, guild);
+            var visible = new List<object>();
+            foreach (var channel in listed)
+            {
+                // getPermission().catch(() => null): a lookup failure skips that channel instead of failing the opcode.
+                ulong bits;
+                try { bits = await ChannelAccess.BitsAsync(store, User, channel.Id()); }
+                catch (Exception ex) when (ex is not GatewayError) { continue; }
+                if ((bits & GuildPerm.View) == 0) continue;
+                visible.Add(new { id = channel["id"], status = channel["status"] });
+            }
+            await send("CHANNEL_STATUSES", new { guild_id = AccountSql.Id(guild), channels = visible });
+            return;
+        }
         var fields = GatewayInput.Property(data, "fields");
         if (fields.ValueKind != JsonValueKind.Array) throw GatewayInput.Invalid();
+        bool Asked(string name) => fields.EnumerateArray().Any(f => f.ValueKind == JsonValueKind.String && f.GetString() == name);
+        bool wantStatus = Asked("status");
+        bool wantStart = Asked("voice_start_time");
         var channels = await EfGatewayReads.VoiceChannels(EfGatewayReads.Context(http), ct, guild);
         var result = new List<object>();
         foreach (var channel in channels)
         {
             if ((await ChannelAccess.BitsAsync(store, User, channel.Id()) & GuildPerm.View) == 0) continue;
             var item = new Dictionary<string,object?> { ["id"] = channel["id"] };
-            if (fields.EnumerateArray().Any(f => f.ToString() == "status")) item["status"] = channel["status"];
-            result.Add(item); // The database does not record voice_start_time.
+            // RequestChannelInfo.ts: a field the caller did not ask for is omitted, not null.
+            if (wantStatus) item["status"] = channel["status"];
+            if (wantStart)
+            {
+                // VoiceChannels.startTime: MIN(connected_at). Unstamped rows stay null rather than "now".
+                EfGatewayReads.VoiceOccupancy occupancy;
+                await using (var ef = EfGatewayReads.Bound(db, tx))
+                    occupancy = await EfGatewayReads.VoiceStart(ef, ct, channel.Id());
+                item["voice_start_time"] = occupancy.Count == 0 ? null : occupancy.Start;
+            }
+            result.Add(item);
         }
         await send("CHANNEL_INFO", new { guild_id = AccountSql.Id(guild), channels = result });
     }

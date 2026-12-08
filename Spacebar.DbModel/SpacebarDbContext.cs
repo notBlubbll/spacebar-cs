@@ -147,6 +147,7 @@ public partial class SpacebarDbContext(DbContextOptions<SpacebarDbContext> optio
         // ActivityInstance/ActivityInstanceParticipant) shipped (Data/SpacebarDbContext.GuildMiscActivities.cs)
         // with their own DbSets; same two-line wiring requirement called out above.
         OnModelCreatingGuildMiscActivities(modelBuilder);
+        OnModelCreatingSqlClock(modelBuilder);
     }
 
     partial void OnModelCreatingAccountsAppsExtra(ModelBuilder modelBuilder);
@@ -169,4 +170,5 @@ public partial class SpacebarDbContext(DbContextOptions<SpacebarDbContext> optio
     partial void OnModelCreatingAuthRemainder(ModelBuilder modelBuilder);
     partial void OnModelCreatingChatAccountsExtra(ModelBuilder modelBuilder);
     partial void OnModelCreatingGuildMiscActivities(ModelBuilder modelBuilder);
+    partial void OnModelCreatingSqlClock(ModelBuilder modelBuilder);
 }

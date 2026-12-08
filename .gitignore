@@ -5,3 +5,6 @@
 # Python
 __pycache__/
 *.pyc
+
+# Local findings
+.opencode-findings/

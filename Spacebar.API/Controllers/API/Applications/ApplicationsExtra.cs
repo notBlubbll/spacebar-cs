@@ -546,15 +546,15 @@ public static partial class ApplicationEndpoints
         return address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || (bytes[0] & 0xfe) == 0xfc;
     }
 
-    // Self sees stored widget identities. Another viewer's profile-widget expansion is not ported
-    // (listUserIdentities + viewerSeesFullProfile); non-self requests get an empty list.
+    // listUserIdentities. Self and another viewer see the same stored widget identities: profile
+    // visibility is not stored (GifsAndBadges notes the same), so viewerSeesFullProfile is treated
+    // as granted and the expansion is not emptied for a different caller.
     private static async Task<IResult> ApplicationIdentities(Request r)
     {
         var route = (string)r.Http.Request.RouteValues["userId"]!;
         if (route != "@me" && !long.TryParse(route, System.Globalization.NumberStyles.None, CultureInfo.InvariantCulture, out _))
             throw GuildError.Invalid("user_id");
         long userId = route == "@me" ? r.User : long.Parse(route, CultureInfo.InvariantCulture);
-        if (userId != r.User) return Results.Json(new { identities = Array.Empty<object>() });
         await using var identitiesEf = EfApplicationReads.Bound(r.Connection, r.Transaction);
         var rows = (await identitiesEf.ApplicationWidgetDataRows.AsNoTracking().Where(d => d.UserId == userId).OrderBy(d => d.ApplicationId)
             .Select(d => new { d.ApplicationId, d.UserId, d.Username, d.Data }).ToListAsync(r.Ct))

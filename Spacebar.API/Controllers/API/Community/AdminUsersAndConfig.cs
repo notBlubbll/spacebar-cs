@@ -1486,14 +1486,17 @@ public static class AdminUsersAndConfig
         new("2026-09-game-search-row", 1, null),
         new("2026-09-friends-sidebar", 2, null),
     ];
-    private static readonly string[] GuildExperimentNames =
+    // getGuildExperiments defaults. Config strings are JSON.stringify of the upstream objects.
+    private readonly record struct GuildExperimentDefault(string Name, int Variant, string? Config);
+    private static readonly GuildExperimentDefault[] GuildExperimentDefaults =
     [
-        "2026-04_server_theme",
-        "2026-09-guild-spaces",
-        "2026-10-guild-bulk-role-actions",
-        "2026-07-app-channels",
-        "2026-09-automod-application-rules",
+        new("2026-04_server_theme", 1, """{"enabled":true,"inExperiment":true,"gatesApex":false,"rollbackEnabled":false}"""),
+        new("2026-09-guild-spaces", 1, """{"enabled":true}"""),
+        new("2026-10-guild-bulk-role-actions", 1, null),
+        new("2026-07-app-channels", 1, null),
+        new("2026-09-automod-application-rules", 1, null),
     ];
+    private static readonly string[] GuildExperimentNames = [.. GuildExperimentDefaults.Select(d => d.Name)];
 
     private static bool TryInt(JsonElement element, out int value)
     {
@@ -1508,18 +1511,51 @@ public static class AdminUsersAndConfig
     private static object?[] Assign(string name, int variant, int flags, string? config) =>
         [ExperimentHash(name), variant, flags, 1, variant, config];
 
-    private static async Task<IResult> GetApexExperiments(HttpContext http, SpacebarDatabase database, CancellationToken ct)
-    {
-        var user = await http.RequestServices.GetRequiredService<SpacebarSessions>()
-            .FindUserAsync(http.Request.Headers.Authorization.ToString(), ct);
-        if (user is not long userId)
-            return Results.Json(new { assignments = new Dictionary<string, object>() }, ApexJson);
+    // getUserExperiments: one fixed user-reporting assignment. The tuple is eight ints
+    // (hash, 0, bucket, 0, 0, -1, 0, 0), not the six-cell apex assignment.
+    internal static object[] UserExperiments(long userId) =>
+        userId == 0 ? [] : [new object[] { ExperimentHash("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0 }];
 
-        await using var db = await database.OpenAsync(ct);
-        var global = await ReadConfigObject(db, null, "experiments_global", ct);
-        var users = await ReadConfigObject(db, null, "experiments_users", ct);
-        var guilds = await ReadConfigObject(db, null, "experiments_guilds", ct);
-        var rollouts = await ReadConfigObject(db, null, "experiments_rollouts", ct);
+    internal static Task<Dictionary<string, JsonElement>> GuildExperimentGrants(SqlConnection db, SqlTransaction? tx, CancellationToken ct) =>
+        ReadConfigObject(db, tx, "experiments_guilds", ct);
+
+    // getGuildExperiments. A guild with every variant forced to 0 (or no defaults left) returns
+    // null, which READY omits rather than sending an empty assignment list.
+    internal static object? GuildExperiments(IReadOnlyDictionary<string, JsonElement> guilds, long guildId)
+    {
+        var grants = guilds.TryGetValue(AccountSql.Id(guildId), out var stored) && stored.ValueKind == JsonValueKind.Object
+            ? stored : default;
+        var rows = new List<object?[]>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var def in GuildExperimentDefaults)
+        {
+            seen.Add(def.Name);
+            var variant = def.Variant;
+            if (grants.ValueKind == JsonValueKind.Object && grants.TryGetProperty(def.Name, out var granted))
+            {
+                if (!TryInt(granted, out variant)) continue;
+            }
+            if (variant <= 0) continue;
+            rows.Add(Assign(def.Name, variant, 0, def.Config));
+        }
+        if (grants.ValueKind == JsonValueKind.Object)
+            foreach (var grant in grants.EnumerateObject())
+            {
+                if (!seen.Add(grant.Name) || !TryInt(grant.Value, out var variant) || variant <= 0) continue;
+                rows.Add(Assign(grant.Name, variant, 0, null));
+            }
+        return rows.Count == 0 ? null : new { evaluation_id = (string?)null, assignments = rows };
+    }
+
+    // getApexExperiments. READY and GET /api/apex/experiments share this so the two payloads cannot drift.
+    // An anonymous caller (userId 0) gets the empty assignments object upstream returns without a user.
+    internal static async Task<object> ApexExperiments(SqlConnection db, SqlTransaction? tx, long userId, CancellationToken ct)
+    {
+        if (userId == 0) return new { assignments = new Dictionary<string, object>() };
+        var global = await ReadConfigObject(db, tx, "experiments_global", ct);
+        var users = await ReadConfigObject(db, tx, "experiments_users", ct);
+        var guilds = await ReadConfigObject(db, tx, "experiments_guilds", ct);
+        var rollouts = await ReadConfigObject(db, tx, "experiments_rollouts", ct);
 
         // Spread order matches getApexExperiments: rollout, then global, then this user's grants.
         var overrides = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1573,7 +1609,7 @@ public static class AdminUsersAndConfig
             else rows.Add(Assign(name, 1, UseAsEligibility, null));
         }
 
-        return Results.Json(new
+        return new
         {
             assignments = new Dictionary<string, object>
             {
@@ -1582,7 +1618,15 @@ public static class AdminUsersAndConfig
                     [AccountSql.Id(userId)] = new { evaluation_id = (string?)null, assignments = rows }
                 }
             }
-        }, ApexJson);
+        };
+    }
+
+    private static async Task<IResult> GetApexExperiments(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        var user = await http.RequestServices.GetRequiredService<SpacebarSessions>()
+            .FindUserAsync(http.Request.Headers.Authorization.ToString(), ct);
+        await using var db = await database.OpenAsync(ct);
+        return Results.Json(await ApexExperiments(db, null, user ?? 0, ct), ApexJson);
     }
 
     private static async Task<IResult> GetExperimentRolloutUsers(string name, long? after, SpacebarDatabase database, CancellationToken ct)

@@ -12,5 +12,5 @@ internal static class EfSweepReads
 {
     internal static SpacebarDbContext Bound(DbConnection connection) =>
         new(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer(connection, contextOwnsConnection: false).Options);
+            .UseSqlServer(connection, contextOwnsConnection: false).UseSqlJson().Options);
 }

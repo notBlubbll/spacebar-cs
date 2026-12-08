@@ -239,6 +239,20 @@ def run_contract(origin, datasource):
     call("POST", fresh_rules, owner, {"name": "spam", "enabled": True, "event_type": 1, "trigger_type": 3, "actions": [{"type": 1, "metadata": {}}]})
     reject(fresh_rules + "/validate", {"name": "spam2", "event_type": 1, "trigger_type": 3, "actions": [{"type": 1}]}, "Maximum", owner)
 
+    # Trigger 3 (automod.ts looksLikeSpam). The guild owner is exempt (ADMINISTRATOR); a member is not.
+    # Two identical substantial posts are kept. The third within 60s, and a scam phrase, are blocked.
+    poster, _poster_id = register("Poster")
+    invite = call("POST", f"/channels/{text}/invites", owner, {}, expected=201)
+    call("POST", "/invites/" + invite["code"], poster)
+    call("POST", rules, owner, {"name": "copies", "enabled": True, "event_type": 1, "trigger_type": 3, "actions": [{"type": 1, "metadata": {}}]})
+    phrase = "buy these coins now please"
+    assert call("POST", f"/channels/{text}/messages", poster, {"content": phrase})["content"] == phrase
+    assert call("POST", f"/channels/{text}/messages", poster, {"content": phrase})["content"] == phrase
+    blocked = call("POST", f"/channels/{text}/messages", poster, {"content": phrase}, expected=400)
+    assert blocked["code"] == 200000, blocked
+    scam = call("POST", f"/channels/{text}/messages", poster, {"content": "free nitro for you"}, expected=400)
+    assert scam["code"] == 200000, scam
+
     # Admin catalogue. `rules` stays the 8 engine keys; `catalog` is the upstream 20.
     call("GET", "/admin/automod/rules", outsider, expected=403)
     catalog = call("GET", "/admin/automod/rules?days=7", admin)
@@ -402,7 +416,10 @@ def run_contract(origin, datasource):
 def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    with tempfile.TemporaryDirectory(prefix="spacebar-automod-policy-") as directory:
+    # LocalDB returns os error 5 for a Python TemporaryDirectory. A plain directory works.
+    directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("automod-" + uuid4().hex[:8])
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -424,6 +441,9 @@ def main(dll):
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
+    finally:
+        import shutil
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 if __name__ == "__main__":

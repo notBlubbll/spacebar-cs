@@ -97,7 +97,7 @@ public static class SpaceHomeEndpoints
     private static SpacebarDbContext Context(GuildRequest r)
     {
         var ctx = new SpacebarDbContext(new DbContextOptionsBuilder<SpacebarDbContext>()
-            .UseSqlServer((SqlConnection)r.Http.Items[EfBound.ConnectionItem]!, contextOwnsConnection: false).Options);
+            .UseSqlServer((SqlConnection)r.Http.Items[EfBound.ConnectionItem]!, contextOwnsConnection: false).UseSqlJson().Options);
         if (r.Http.Items[EfBound.TransactionItem] is SqlTransaction transaction) ctx.Database.UseTransaction(transaction);
         return ctx;
     }
