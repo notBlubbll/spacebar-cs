@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
@@ -40,6 +41,10 @@ public sealed class InstanceAutomod
     public const string ActionHold = "hold";
     public const string ActionSuspend = "suspend";
     public const string ActionDisable = "disable";
+
+    public const string SourceReport = "report";
+    public const string RuleHardR = "hard_r";
+    public const string RuleSoftA = "soft_a";
 
     private readonly SpacebarDatabase _database;
     private readonly SpacebarSnowflake _snowflakes;
@@ -348,6 +353,207 @@ public sealed class InstanceAutomod
 
         return null;
     }
+    /// <summary>
+    /// discord-oss instanceAutomod.ts automodVerifiedReport: a verified encrypted report snapshot
+    /// is matched as a slur (word lists do not count). A hit deletes the message and records the
+    /// action with source "report". Both the slur section's actOnVerifiedReports switch (default
+    /// true) and the slurs policy switch have to be on. A second report of the same message is a no-op.
+    /// </summary>
+    public async Task<AutomodResult?> ActOnVerifiedReportAsync(
+        SqlConnection db, long reportId, long userId, string content, long? guildId, long? channelId, long? messageId, CancellationToken ct)
+    {
+        // Read past the five-minute engine cache: the switch is patched on the admin route and must apply to the next report.
+        var config = await ReadConfigAsync(db, ct) ?? _config;
+        var slurs = config.Slurs ?? new SlurConfig();
+        if (!slurs.Enabled || !slurs.ActOnVerifiedReports || !SlursPolicyOn(config)) return null;
+        var match = MatchSlur(content, slurs.IncludeSoftA, ReadAllowList(config));
+        if (match is null) return null;
+        var planned = config.Policies?.Slurs?.Action is { Length: > 0 } chosen && SlurActions.Contains(chosen) ? chosen
+            : SlurActions.Contains(slurs.Action) ? slurs.Action : ActionSuspend;
+        var dryRun = config.Policies?.Slurs?.DryRun == true;
+        var action = dryRun || planned == ActionLog ? ActionLog : planned;
+
+        if (messageId is long mid)
+        {
+            await using var prior = db.CreateCommand();
+            prior.CommandText = "SELECT 1 FROM dbo.instance_automod_log WHERE message_id = @mid AND source = @source;";
+            prior.Parameters.AddWithValue("@mid", mid);
+            prior.Parameters.AddWithValue("@source", SourceReport);
+            if (await prior.ExecuteScalarAsync(ct) is not null) return null;
+
+            long? messageGuild = guildId, messageChannel = channelId;
+            await using (var lookup = db.CreateCommand())
+            {
+                lookup.CommandText = "SELECT channel_id, guild_id FROM dbo.messages WHERE id = @mid;";
+                lookup.Parameters.AddWithValue("@mid", mid);
+                await using var reader = await lookup.ExecuteReaderAsync(ct);
+                if (await reader.ReadAsync(ct))
+                {
+                    messageChannel = reader.IsDBNull(0) ? messageChannel : reader.GetInt64(0);
+                    messageGuild = reader.IsDBNull(1) ? messageGuild : reader.GetInt64(1);
+                }
+                else messageChannel = null;
+            }
+            if (messageChannel is long cid)
+            {
+                await using var delete = db.CreateCommand();
+                delete.CommandText = "DELETE FROM dbo.messages WHERE id = @mid;";
+                delete.Parameters.AddWithValue("@mid", mid);
+                if (await delete.ExecuteNonQueryAsync(ct) > 0)
+                {
+                    var payload = new { ids = new[] { mid.ToString(CultureInfo.InvariantCulture) }, channel_id = cid.ToString(CultureInfo.InvariantCulture), guild_id = messageGuild?.ToString(CultureInfo.InvariantCulture) };
+                    if (messageGuild is long gid) _events.PublishToGuild(gid, "MESSAGE_DELETE_BULK", payload);
+                    else _events.PublishToUser(userId, "MESSAGE_DELETE_BULK", payload);
+                }
+            }
+        }
+
+        if (!dryRun) await ApplySlurActionAsync(db, userId, guildId, action, slurs.SuspendDays, ct);
+        var result = new AutomodResult(match, action, "A verified report matched a slur");
+        await LogReportActionAsync(db, userId, guildId, channelId, messageId, reportId, result, dryRun ? planned : null, content, ct);
+        return result;
+    }
+
+    private static async Task<AutomodConfig?> ReadConfigAsync(SqlConnection db, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT settings FROM dbo.instance_automod_config WHERE id = 1";
+        var json = await cmd.ExecuteScalarAsync(ct) as string;
+        return string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<AutomodConfig>(json);
+    }
+
+    // applyAutomodMatch's non-log branch, limited to the account-level effects this port already stores.
+    private static async Task ApplySlurActionAsync(SqlConnection db, long userId, long? guildId, string action, int suspendDays, CancellationToken ct)
+    {
+        if (action == ActionSuspend)
+        {
+            var days = Math.Clamp(suspendDays, 1, 365);
+            await using var merge = db.CreateCommand();
+            merge.CommandText = """
+                MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
+                WHEN MATCHED THEN UPDATE SET suspended_until = DATEADD(DAY, @days, SYSUTCDATETIME()), updated_at = SYSUTCDATETIME()
+                WHEN NOT MATCHED THEN INSERT (user_id, suspended_until) VALUES (@id, DATEADD(DAY, @days, SYSUTCDATETIME()));
+                """;
+            merge.Parameters.AddWithValue("@id", userId);
+            merge.Parameters.AddWithValue("@days", days);
+            await merge.ExecuteNonQueryAsync(ct);
+        }
+        else if (action == ActionDisable)
+        {
+            await using var disable = db.CreateCommand();
+            disable.CommandText = "UPDATE dbo.users SET disabled = 1 WHERE id = @id;";
+            disable.Parameters.AddWithValue("@id", userId);
+            await disable.ExecuteNonQueryAsync(ct);
+        }
+        else if (action == ActionHold)
+        {
+            await using var hold = db.CreateCommand();
+            hold.CommandText = """
+                MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
+                WHEN MATCHED THEN UPDATE SET join_status = N'pending', updated_at = SYSUTCDATETIME()
+                WHEN NOT MATCHED THEN INSERT (user_id, join_status) VALUES (@id, N'pending');
+                """;
+            hold.Parameters.AddWithValue("@id", userId);
+            await hold.ExecuteNonQueryAsync(ct);
+        }
+        else if (action == ActionTimeout && guildId is long gid)
+        {
+            await using var timeout = db.CreateCommand();
+            timeout.CommandText = "UPDATE dbo.members SET communication_disabled_until = DATEADD(MINUTE, 60, SYSUTCDATETIME()) WHERE id = @id AND guild_id = @guild;";
+            timeout.Parameters.AddWithValue("@id", userId);
+            timeout.Parameters.AddWithValue("@guild", gid);
+            await timeout.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    // SlurMatcher.ts HARD_R / SOFT_A. foldForMatching is NFKC, lower case, marks stripped,
+    // the named confusable letters swapped, then a run of three or more collapsed to two.
+    private static string? MatchSlur(string? text, bool softA, IReadOnlyCollection<string> allowList)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        var folded = FoldForMatching(text);
+        foreach (var entry in allowList)
+        {
+            var allowed = FoldForMatching(entry.Trim());
+            if (allowed.Length >= 2) folded = folded.Replace(allowed, new string(' ', allowed.Length), StringComparison.Ordinal);
+        }
+        var cyrillic = text.Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+        if (HardR.IsMatch(folded) || CyrillicHardR.IsMatch(cyrillic)) return RuleHardR;
+        if (!softA) return null;
+        return SoftA.IsMatch(folded) || CyrillicSoftA.IsMatch(cyrillic) ? RuleSoftA : null;
+    }
+
+    private static string FoldForMatching(string text)
+    {
+        var folded = text.Normalize(NormalizationForm.FormKC).ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var builder = new StringBuilder(folded.Length);
+        foreach (var character in folded.EnumerateRunes())
+        {
+            if (Rune.GetUnicodeCategory(character) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format) continue;
+            if (character.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0) continue;
+            var point = character.Value;
+            if (point is >= 0x1F1E6 and < 0x1F1E6 + 26) { builder.Append((char)('a' + point - 0x1F1E6)); continue; }
+            builder.Append(Confusables.TryGetValue(point, out var plain) ? plain : character.ToString());
+        }
+        return Repeated.Replace(builder.ToString(), "$1$1");
+    }
+
+    private static bool SlursPolicyOn(AutomodConfig config) =>
+        config.PolicySwitches?.Slurs ?? config.Policies?.Slurs?.Enabled ?? true;
+
+    private static string[] ReadAllowList(AutomodConfig config) => config.AllowList ?? [];
+
+    private static readonly HashSet<string> SlurActions = new(StringComparer.Ordinal) { ActionLog, ActionDelete, ActionTimeout, ActionHold, ActionSuspend, ActionDisable };
+    private const string Separator = @"[^\p{L}\p{N}]{0,4}";
+    private static string RepeatedLetter(string letter) => letter + "(?:" + Separator + letter + ")*";
+    private static readonly Regex HardR = new(@"(?<![s5$])" + RepeatedLetter("n") + Separator + RepeatedLetter(@"[i1!|l¡]") + Separator + @"[g69q](?:" + Separator + @"[g69q])+" + Separator + @"(?:" + RepeatedLetter(@"[e3]") + Separator + @"r|[a4@uo]+r(?!d))", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex SoftA = new(@"(?<![s5$])" + RepeatedLetter("n") + Separator + RepeatedLetter(@"[i1!|l¡]") + Separator + @"[g69q](?:" + Separator + @"[g69q])+" + Separator + @"(?:" + RepeatedLetter(@"[a4@]") + @"(?!r?d)|u+h)", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex CyrillicHardR = new(@"(?<![сc])н+и+г{2,}[еэ]+р", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex CyrillicSoftA = new(@"(?<![сc])н+и+г{2,}а", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex Repeated = new(@"(.)\1{2,}", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Dictionary<int, string> Confusables = new()
+    {
+        [0x0430] = "a", [0x0251] = "a", [0x03B1] = "a", [0x1D00] = "a",
+        [0x0435] = "e", [0x0451] = "e", [0x0454] = "e", [0x03B5] = "e", [0x025B] = "e", [0x0190] = "e", [0x1D07] = "e", [0x20AC] = "e",
+        [0x0131] = "i", [0x0456] = "i", [0x0457] = "i", [0x03B9] = "i", [0x026A] = "i", [0x0269] = "i", [0x04C0] = "i", [0xA781] = "i",
+        [0x0261] = "g", [0x0262] = "g", [0x01E5] = "g", [0x0260] = "g", [0x050D] = "g", [0x0561] = "g",
+        [0x03B7] = "n", [0x014B] = "n", [0x0274] = "n", [0x0272] = "n", [0x019E] = "n", [0x0578] = "n", [0x057C] = "n", [0x043F] = "n",
+        [0x0280] = "r", [0x027E] = "r", [0x027C] = "r", [0x044F] = "r", [0x00AE] = "r",
+        [0x043E] = "o", [0x03BF] = "o", [0x0441] = "c", [0x0440] = "p", [0x0445] = "x", [0x0443] = "y", [0x043A] = "k",
+        [0x0455] = "s", [0x0282] = "s", [0x0442] = "t", [0x03C4] = "t",
+    };
+
+    private async Task LogReportActionAsync(
+        SqlConnection db, long userId, long? guildId, long? channelId, long? messageId, long reportId,
+        AutomodResult result, string? wouldAction, string? content, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO dbo.instance_automod_log
+                    (id, user_id, guild_id, channel_id, message_id, [rule], action, would_action, source, matched_content, report_id, created_at)
+                VALUES
+                    (@id, @userId, @guildId, @channelId, @messageId, @rule, @action, @would, @source, @content, @reportId, SYSUTCDATETIME())
+            """;
+            cmd.Parameters.AddWithValue("@id", _snowflakes.Next());
+            cmd.Parameters.AddWithValue("@userId", userId);
+            cmd.Parameters.AddWithValue("@guildId", (object?)guildId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@channelId", (object?)channelId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@messageId", (object?)messageId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@rule", result.Rule);
+            cmd.Parameters.AddWithValue("@action", result.Action);
+            cmd.Parameters.AddWithValue("@would", (object?)wouldAction ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@source", SourceReport);
+            cmd.Parameters.AddWithValue("@content", content != null && content.Length > 500 ? content[..500] : (object?)content ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@reportId", reportId);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to log a verified-report automod action");
+        }
+    }
 
     // ========================================================================
     // Helpers
@@ -587,7 +793,65 @@ public sealed class InstanceAutomod
         public DuplicateAttachmentConfig DuplicateAttachment { get; set; } = new();
         public DmSpamConfig DmSpam { get; set; } = new();
 
+        // discord-oss AutomodConfiguration.slurs. The section is stored under "slurs" (camelCase),
+        // distinct from the engine sections, which keep the PascalCase property names above.
+        [JsonPropertyName("slurs")]
+        public SlurConfig Slurs { get; set; } = new();
+
+        // discord-oss automod.allowList, subtracted before a slur match.
+        [JsonPropertyName("allowList")]
+        public string[]? AllowList { get; set; }
+
+        // AdminAutomod stores the per-policy bag and the holder switches next to the engine sections.
+        [JsonPropertyName("Policies")]
+        public PolicyBag? Policies { get; set; }
+
+        [JsonPropertyName("PolicySwitches")]
+        public PolicySwitchBag? PolicySwitches { get; set; }
+
         public static AutomodConfig Default => new();
+    }
+
+    public sealed class SlurConfig
+    {
+        [JsonPropertyName("enabled")]
+        public bool Enabled { get; set; } = true;
+        [JsonPropertyName("action")]
+        public string Action { get; set; } = ActionSuspend;
+        [JsonPropertyName("includeSoftA")]
+        public bool IncludeSoftA { get; set; }
+        [JsonPropertyName("suspendDays")]
+        public int SuspendDays { get; set; } = 7;
+        [JsonPropertyName("deleteAllMessages")]
+        public bool DeleteAllMessages { get; set; } = true;
+        [JsonPropertyName("violationDays")]
+        public int ViolationDays { get; set; } = 90;
+
+        // Default true, matching AutomodSlurConfiguration. Off means a verified report is stored and nothing else.
+        [JsonPropertyName("actOnVerifiedReports")]
+        public bool ActOnVerifiedReports { get; set; } = true;
+    }
+
+    public sealed class PolicyBag
+    {
+        [JsonPropertyName("slurs")]
+        public PolicyEnabled? Slurs { get; set; }
+    }
+
+    public sealed class PolicySwitchBag
+    {
+        [JsonPropertyName("slurs")]
+        public bool? Slurs { get; set; }
+    }
+
+    public sealed class PolicyEnabled
+    {
+        [JsonPropertyName("enabled")]
+        public bool Enabled { get; set; } = true;
+        [JsonPropertyName("dryRun")]
+        public bool DryRun { get; set; }
+        [JsonPropertyName("action")]
+        public string? Action { get; set; }
     }
 
     public sealed class FloodConfig

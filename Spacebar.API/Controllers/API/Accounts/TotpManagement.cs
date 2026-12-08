@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Spacebar protocol: Copyright (C) Spacebar and Spacebar Contributors.
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
@@ -27,6 +28,68 @@ public static partial class AccountEndpoints
         await using var readSalt = AccountSql.Command(db, "SELECT JSON_VALUE(data,'$.backup_code_salt') FROM dbo.users WHERE id=@id;", tx, ("id", id));
         var salt = await readSalt.ExecuteScalarAsync(ct) as string;
         string verifier = salt is null ? code : BackupVerifier(code, Convert.FromBase64String(salt));
+        await using var backup = AccountSql.Command(db, """
+            UPDATE dbo.backup_codes SET consumed=1 WHERE user_id=@id AND code COLLATE Latin1_General_100_BIN2=@verifier
+              AND consumed=0 AND expired=0;
+            """, tx, ("id", id), ("verifier", verifier));
+        return await backup.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    // mfa/#authenticator_type.ts for type "backup". Same ticket as CompleteTotp (mfa on,
+    // webauthn off), then one unexpired backup code is consumed. TOTP and a password are not codes,
+    // and a wrong code still spends the ticket.
+    private static async Task<IResult> CompleteBackup(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration configuration, CancellationToken ct)
+    {
+        var ticket = Text(body, "ticket", 128, true)!;
+        var code = Text(body, "code", 16, true)!;
+        var invalid = Error(400, 60008, "Invalid two-factor code.");
+        if (!CurrentBackupTicket(ticket)) return invalid;
+        await using var db = await database.OpenAsync(ct);
+        var policy = await Policy.Read(db, configuration, ct);
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+        await using var consume = AccountSql.Command(db, $"""
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id, JSON_VALUE(inserted.data,'$.backup_code_salt')
+            FROM dbo.users u
+            WHERE totp_last_ticket=@ticket AND mfa_enabled=1 AND webauthn_enabled=0 AND disabled=0 AND deleted=0
+              AND (@verification=0 OR verified=1)
+              AND {AgeVerification.SignInOpen}
+              AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            """, tx, ("ticket", TicketHash(ticket)), ("verification", policy.Get("login_requireVerification", false)),
+            ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(configuration, Ip(http))), ("fp", Fingerprint(http)));
+        long id; string? salt;
+        await using (var reader = await consume.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return invalid;
+            id = reader.GetInt64(0);
+            salt = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+        var normalized = new string(code.Where(c => !char.IsWhiteSpace(c) && c != '-').ToArray()).ToLowerInvariant();
+        if (normalized.Length != 8 || !normalized.All(char.IsAsciiHexDigit) || !await ConsumeBackupOnly(db, tx, id, salt, normalized, ct))
+        {
+            await tx.CommitAsync(ct); // A failed attempt spends this challenge too. TOTP and passwords are not codes.
+            return invalid;
+        }
+        var token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
+        var settings = await ReadSettings(db, id, tx, ct);
+        await tx.CommitAsync(ct);
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
+    }
+
+    private static bool CurrentBackupTicket(string ticket)
+    {
+        var pieces = ticket.Split('.');
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        return pieces.Length == 2 && pieces[1].Length == 80
+            && long.TryParse(pieces[0], NumberStyles.None, CultureInfo.InvariantCulture, out long issued)
+            && issued <= now && issued >= now - 300;
+    }
+
+    // consumeBackupCode, without the TOTP branch UseFactor tries first.
+    private static async Task<bool> ConsumeBackupOnly(SqlConnection db, SqlTransaction tx, long id, string? salt, string code, CancellationToken ct)
+    {
+        string verifier;
+        try { verifier = salt is null ? code : BackupVerifier(code, Convert.FromBase64String(salt)); }
+        catch (FormatException) { return false; }
         await using var backup = AccountSql.Command(db, """
             UPDATE dbo.backup_codes SET consumed=1 WHERE user_id=@id AND code COLLATE Latin1_General_100_BIN2=@verifier
               AND consumed=0 AND expired=0;

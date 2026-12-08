@@ -235,9 +235,12 @@ public static partial class CommunityEndpoints
         // plain single-table SELECT converted to EF with identical string snowflakes and ordering.
         // EF twin of the pack scan. cover_sticker_id is already a string snowflake; the COALESCE falls
         // back to the bigint cover_sticker_fk_id rendered with the same invariant digits CONVERT produces.
+        // findPickerStickerPacks: hidden packs stay out of the picker, and the rest follow position then id.
+        // The single-pack route already returns position/hidden; this collection now uses the same columns.
         var packRows = await EfCommunityReads.Bound(r.Db, r.Tx).StickerPacks.AsNoTracking()
-            .OrderBy(p => p.Id)
-            .Select(p => new { p.Id, p.Name, p.Description, p.BannerAssetId, p.CoverStickerId, p.CoverStickerFkId })
+            .Where(p => !p.Hidden)
+            .OrderBy(p => p.Position).ThenBy(p => p.Id)
+            .Select(p => new { p.Id, p.Name, p.Description, p.BannerAssetId, p.CoverStickerId, p.CoverStickerFkId, p.SkuId, p.Position, p.Hidden })
             .ToListAsync(r.Ct);
         var packs = packRows.Select(p => new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -245,11 +248,18 @@ public static partial class CommunityEndpoints
             ["name"] = p.Name,
             ["description"] = p.Description,
             ["banner_asset_id"] = p.BannerAssetId,
-            ["cover_sticker_id"] = p.CoverStickerId ?? (p.CoverStickerFkId.HasValue ? p.CoverStickerFkId.Value.ToString(CultureInfo.InvariantCulture) : null)
+            ["cover_sticker_id"] = p.CoverStickerId ?? (p.CoverStickerFkId.HasValue ? p.CoverStickerFkId.Value.ToString(CultureInfo.InvariantCulture) : null),
+            ["sku_id"] = p.SkuId.HasValue ? p.SkuId.Value.ToString(CultureInfo.InvariantCulture) : null,
+            ["position"] = p.Position,
+            ["hidden"] = p.Hidden
         }).ToList();
-        var stickers = (await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, packed: true)).ToLookup(s=>s["pack_id"]);
-        foreach (var pack in packs) pack["stickers"]=stickers[pack["id"]];
-        return Results.Json(new { sticker_packs=packs });
+        var stickers = (await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, packed: true))
+            .OrderBy(s => s["sort_value"] is int sort ? sort : int.MaxValue).ThenBy(s => s["id"] as string, StringComparer.Ordinal)
+            .ToLookup(s => s["pack_id"]);
+        foreach (var pack in packs) pack["stickers"] = stickers[pack["id"]].ToList();
+        // A pack with no stickers is not offered in the picker.
+        packs.RemoveAll(pack => pack["stickers"] is not List<Dictionary<string, object?>> { Count: > 0 });
+        return Results.Json(new { sticker_packs = packs });
     }
 
     // discord-oss utility/StickerPacks.ts ensureStandardStickerPacks: when the externalRequests policy

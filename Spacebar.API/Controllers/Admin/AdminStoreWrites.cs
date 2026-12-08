@@ -7,8 +7,8 @@
 //   src/api/routes/admin/store/builtin/#sku_id.ts                     PATCH .../builtin/:sku
 //   src/api/util/utility/store.ts                                     art, serialization, selection cleanup
 // Schema failures are the route() AJV body (400 / 50035). Handler failures are HTTPError, whose
-// code is the HTTP status. unverified: profile_collectibles is not a column, so only
-// avatar_decoration_data and collectibles.nameplate are cleared when an item is deleted.
+// code is the HTTP status. Deleting an item clears avatar_decoration_data, collectibles.nameplate
+// and any profile_collectibles entry whose sku_id is the deleted item (store.ts clearStoreSelections).
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -635,7 +635,7 @@ public static partial class AdminCommerce
         foreach (var table in new[] { "users", "members" })
         {
             // JSON_VALUE throws 13609 on a non-object, so only rows ISJSON accepts as objects are touched.
-            // unverified: dbo.users/members have no profile_collectibles column, so that array is not filtered.
+            // profile_collectibles is an array; entries for a deleted sku are removed and the rest keep their order.
             await using var decorations = AccountSql.Command(db, $"""
                 UPDATE dbo.{table}
                 SET avatar_decoration_data = NULL
@@ -650,6 +650,36 @@ public static partial class AdminCommerce
                   AND JSON_VALUE(collectibles, '$.nameplate.sku_id') IN (SELECT value FROM OPENJSON(@ids));
                 """, tx, ("ids", json));
             await nameplates.ExecuteNonQueryAsync(ct);
+            // The array is filtered per row. OPENJSON of the column and of the id list cannot share
+            // a statement, and an aggregate over OPENJSON cannot sit in the UPDATE's FROM.
+            var gone = JsonSerializer.Deserialize<string[]>(json)!.ToHashSet(StringComparer.Ordinal);
+            var rows = new List<(long Key, string Json)>();
+            await using (var read = AccountSql.Command(db, $"""
+                SELECT {(table == "members" ? "[index]" : "id")}, profile_collectibles FROM dbo.{table}
+                WHERE ISJSON(profile_collectibles, ARRAY) = 1;
+                """, tx))
+            {
+                await using var reader = await read.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) rows.Add((Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), reader.GetString(1)));
+            }
+            foreach (var (key, stored) in rows)
+            {
+                if (JsonNode.Parse(stored) is not JsonArray entries) continue;
+                var kept = new JsonArray();
+                var hit = false;
+                foreach (var entry in entries.ToArray())
+                {
+                    string? sku = null;
+                    if (entry is JsonObject obj && obj["sku_id"] is JsonValue value) value.TryGetValue<string>(out sku);
+                    if (sku != null && gone.Contains(sku)) { hit = true; continue; }
+                    kept.Add(entry?.DeepClone());
+                }
+                if (!hit) continue;
+                await using var write = AccountSql.Command(db, $"""
+                    UPDATE dbo.{table} SET profile_collectibles = @json WHERE {(table == "members" ? "[index]" : "id")} = @key;
+                    """, tx, ("json", kept.ToJsonString()), ("key", key));
+                await write.ExecuteNonQueryAsync(ct);
+            }
         }
     }
 

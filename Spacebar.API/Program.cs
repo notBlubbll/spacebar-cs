@@ -124,6 +124,7 @@ app.MapExternalMedia();
 app.MapCdnAvatarMaintenance();
 app.MapUApiDisclosures();
 app.MapCommunity();
+app.MapCollectiblePurchases();
 app.MapIntegrations();
 app.MapE2ee();
 app.MapSavedMessages();

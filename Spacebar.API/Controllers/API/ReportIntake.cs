@@ -130,7 +130,7 @@ internal static class ReportIntake
 
     /// <summary>Resolved report target and snapshot; written to dbo.reports by Create.</summary>
     private sealed record Target(long? GuildId, long? ChannelId, long? MessageId, long? ApplicationId, long? StageInstanceId,
-        long? ScheduledEventId, long? ReportedUserId, string? WidgetId, JsonObject? Snapshot);
+        long? ScheduledEventId, long? ReportedUserId, string? WidgetId, JsonObject? Snapshot, string? VerifiedContent = null);
 
     internal static async Task<IResult> Create(HttpContext http, string type, JsonElement menu, JsonElement body, SpacebarDatabase database,
         SpacebarSnowflake snowflakes, IConfiguration configuration, CancellationToken ct)
@@ -213,6 +213,19 @@ internal static class ReportIntake
             await save.ExecuteNonQueryAsync(ct);
         }
         await tx.CommitAsync(ct);
+        // reports.ts actOnVerifiedReport: only a verified encrypted snapshot with content, a reported user and a message.
+        if (target.VerifiedContent is { Length: > 0 } verified && target.ReportedUserId is long reported && target.MessageId is long reportedMessage)
+        {
+            try
+            {
+                await http.RequestServices.GetRequiredService<InstanceAutomod>().ActOnVerifiedReportAsync(
+                    db, id, reported, verified, target.GuildId, target.ChannelId, reportedMessage, ct);
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+            {
+                // Upstream logs and still returns the stored report.
+            }
+        }
         return Results.Json(new { report_id = AccountSql.Id(id), id = AccountSql.Id(id) });
     }
 
@@ -268,12 +281,11 @@ internal static class ReportIntake
         }
         snapshot["attachments"] = files;
         var keys = ContextKeys(body);
+        string? verifiedSlur = null;
         if (message["encrypted"] is string envelope)
         {
             // reports.ts: the reporter's e2ee_content_key opens the reported message. A failed
             // check keeps the stored placeholder and records why; it does not reject the report.
-            // unverified: automodVerifiedReport (slur match, message delete, source "report") is not
-            // run. Native instance automod has no actOnVerifiedReports switch.
             DateTime? sent = message["timestamp"] is DateTimeOffset stamp ? stamp.UtcDateTime : message["timestamp"] as DateTime?;
             var opened = await MessageEnvelope.OpenAsync(db, mid, cid, IdOf(message, "author_id"), sent, message["nonce"] as string, envelope, ContentKey(body), ct);
             snapshot["content"] = opened.Verified ? opened.Content ?? "" : message["content"] as string ?? "";
@@ -282,9 +294,11 @@ internal static class ReportIntake
             if (opened.Reason is not null) encrypted["reason"] = opened.Reason;
             if (opened.Files.Count > 0) encrypted["files"] = new JsonArray(opened.Files.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
             snapshot["encrypted"] = encrypted;
+            // reports.ts actOnVerifiedReport runs once the row is stored. The snapshot has to be verified first.
+            verifiedSlur = opened.Verified ? opened.Content : null;
         }
         snapshot["context"] = await Context(db, mid, cid, keys, ct);
-        return (new Target(IdOf(message, "guild_id"), cid, mid, null, null, null, IdOf(message, "author_id"), null, snapshot), null);
+        return (new Target(IdOf(message, "guild_id"), cid, mid, null, null, null, IdOf(message, "author_id"), null, snapshot, verifiedSlur), null);
     }
 
     private static string? ContentKey(JsonElement body) =>

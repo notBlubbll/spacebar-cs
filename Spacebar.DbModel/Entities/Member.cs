@@ -71,6 +71,10 @@ public class Member
     [Column("collectibles")]
     public string? Collectibles { get; set; }
 
+    // Database/0041_storefront_gaps.sql. Same array as users.profile_collectibles.
+    [Column("profile_collectibles")]
+    public string? ProfileCollectibles { get; set; }
+
     [Column("flags")]
     public int Flags { get; set; }
 }

@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).absolute().parents[3] / "Server" / "Spacebar.Server"
 POWERUPS = "1340102344645283891"
 COLLECTIBLES = "1096190356233670716"
 PACK = "910000000000000001"
@@ -57,10 +57,11 @@ def http(origin, method, path, token=None, body=None):
 def sql(datasource, query):
     # Feed the batch through stdin: Windows command-line quoting mangles JSON double quotes in -Q.
     result = subprocess.run(
-        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b"],
+        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-y", "8000"],
         input="SET NOCOUNT ON;\n" + query + "\nGO\n", capture_output=True, text=True)
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr + "\n" + query)
+    return result.stdout.strip()
 
 
 def run_contract(origin, datasource):
@@ -104,6 +105,47 @@ def run_contract(origin, datasource):
     checks += 1
     _, missing = call("GET", "/collectibles-products/123", owner, expected=404)
     assert missing["code"] == 10027 and missing["message"] == "Unknown SKU", missing
+    checks += 1
+
+    # virtual-currency redeem and the premium claim. The Orbs badge is the only orb-priced SKU.
+    _, empty_purchases = call("GET", "/users/@me/collectibles-purchases", owner)
+    assert empty_purchases == [], empty_purchases
+    checks += 1
+    _, unknown_redeem = call("POST", "/virtual-currency/skus/123/redeem", owner, expected=404)
+    assert unknown_redeem["code"] == 10027 and unknown_redeem["message"] == "Unknown SKU", unknown_redeem
+    checks += 1
+    _, numeric_claim = call("PUT", "/users/@me/claim-premium-collectibles-product", owner, {"sku_id": 1}, expected=404)
+    assert numeric_claim["code"] == 10027, numeric_claim
+    checks += 1
+    _, missing_claim = call("PUT", "/users/@me/claim-premium-collectibles-product", owner, {}, expected=404)
+    assert missing_claim["code"] == 10027, missing_claim
+    checks += 1
+    _, redeemed = call("POST", f"/virtual-currency/skus/{BADGE}/redeem", owner)
+    assert len(redeemed) == 1, redeemed
+    entitlement = redeemed[0]
+    assert entitlement["sku_id"] == BADGE and entitlement["application_id"] == "521842831262875670"
+    assert entitlement["user_id"] == user_id and entitlement["type"] == 12 and entitlement["deleted"] is False
+    assert entitlement["consumed"] is False and entitlement["gift_code_flags"] == 0
+    assert entitlement["starts_at"] is None and entitlement["ends_at"] is None and len(entitlement["id"]) >= 17
+    checks += 1
+    _, again = call("POST", f"/virtual-currency/skus/{BADGE}/redeem", owner)
+    assert again[0]["id"] != entitlement["id"] and again[0]["sku_id"] == BADGE, again
+    checks += 1
+    _, purchases = call("GET", "/users/@me/collectibles-purchases", owner)
+    assert len(purchases) == 1 and purchases[0]["sku_id"] == BADGE and purchases[0]["purchase_type"] == 0
+    assert purchases[0]["expires_at"] is None and purchases[0]["name"] == "Orbs Apprentice Badge"
+    assert purchases[0]["purchased_at"].endswith("Z") and purchases[0]["type"] == 3000
+    checks += 1
+    _, claimed = call("PUT", "/users/@me/claim-premium-collectibles-product", owner, {"sku_id": BADGE})
+    assert len(claimed) == 1 and claimed[0]["sku_id"] == BADGE and claimed[0]["purchase_type"] == 0
+    assert claimed[0]["expires_at"] is None and "id" not in claimed[0], claimed
+    checks += 1
+    badge_row = sql(datasource, f"SELECT description + N'|' + icon FROM dbo.badges WHERE icon=N'83d8a1eb09a8d64e59233eec5d4d5c2d';")
+    assert badge_row == "Orbs Apprentice|83d8a1eb09a8d64e59233eec5d4d5c2d", badge_row
+    owned_badges = sql(datasource, f"SELECT badge_ids FROM dbo.users WHERE id={user_id};")
+    assert "83d8a1eb09a8d64e59233eec5d4d5c2d" not in owned_badges and owned_badges.startswith("["), owned_badges
+    rows = sql(datasource, f"SELECT COUNT(*) FROM dbo.user_collectibles WHERE user_id={user_id} AND sku_id=N'{BADGE}';")
+    assert rows.splitlines()[0].strip() == "1", rows
     checks += 1
     _, search = call("GET", "/shop/search?limit=0&offset=5&search=" + ("a" * 120), owner)
     assert search["skus"] == [] and search["pagination"] == {"offset": 5, "limit": 1, "total": 0, "has_more": False}, search
@@ -361,13 +403,41 @@ def run_contract(origin, datasource):
     orbs_row = next(row for row in with_builtin["builtin"] if row["sku_id"] == ORBS)
     assert orbs_row["hidden"] is True and orbs_row["name"] == "Local Orbs" and orbs_row["customized"] is True, orbs_row
     checks += 1
+    # A hidden builtin pack leaves the public shop. Custom packs stay in front of it.
+    _, hidden_public = call("GET", "/collectibles-categories/v2", owner)
+    hidden_ids = [row["sku_id"] for row in hidden_public["categories"]]
+    assert ORBS not in hidden_ids and hidden_ids[0] == other_pack["id"] and pack_id in hidden_ids, hidden_public
+    checks += 1
     _, restored = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"reset": True, "hidden": False})
     assert restored["name"] == "Orbs Exclusives" and restored["hidden"] is False and restored["customized"] is False, restored
     checks += 1
     _, still_public = call("GET", "/collectibles-categories/v2", owner)
-    assert len(still_public["categories"]) == 1 and still_public["categories"][0]["sku_id"] == ORBS, still_public
+    public_ids = [row["sku_id"] for row in still_public["categories"]]
+    assert public_ids[:2] == [other_pack["id"], pack_id] and public_ids[-1] == ORBS, still_public
+    custom = still_public["categories"][0]
+    assert custom["name"] == "Second" and custom["products"][0]["sku_id"] == item_id, custom
+    assert custom["products"][0]["name"] == "Nameplate" and custom["products"][0]["type"] == 2 and custom["products"][0]["hide_badge"] is True
+    assert custom["products"][0]["prices"]["0"]["country_prices"]["prices"][0] == {"amount": 0, "currency": "usd", "exponent": 2}
+    assert still_public["categories"][1]["products"] == [] and still_public["categories"][-1]["name"] == "Orbs Exclusives"
     checks += 1
+    _, custom_product = call("GET", f"/collectibles-products/{item_id}", owner)
+    assert custom_product["category_sku_id"] == other_pack["id"] and custom_product["items"][0]["asset"] == f"nameplates/custom/{item_id}/", custom_product
+    checks += 1
+    sql(datasource, f"""
+        UPDATE dbo.users SET
+            avatar_decoration_data = N'{{"sku_id":"{item_id}"}}',
+            collectibles = N'{{"nameplate":{{"sku_id":"{item_id}"}}}}',
+            profile_collectibles = N'[{{"sku_id":"{item_id}","asset":"gone"}},{{"sku_id":"999","asset":"kept"}}]'
+        WHERE id = {user_id};
+        UPDATE dbo.members SET profile_collectibles = N'[{{"sku_id":"{item_id}"}}]' WHERE id = {user_id};
+    """)
     call("DELETE", f"/admin/store/items/{item_id}", owner, expected=204)
+    kept = sql(datasource, f"SELECT profile_collectibles FROM dbo.users WHERE id = {user_id};")
+    assert "999" in kept and item_id not in kept, kept
+    assert sql(datasource, f"SELECT ISNULL(avatar_decoration_data, N'cleared') FROM dbo.users WHERE id = {user_id};") == "cleared"
+    assert item_id not in sql(datasource, f"SELECT ISNULL(collectibles, N'') FROM dbo.users WHERE id = {user_id};")
+    assert sql(datasource, f"SELECT profile_collectibles FROM dbo.members WHERE id = {user_id};") == "[]"
+    checks += 1
     _, gone_item = call("DELETE", f"/admin/store/items/{item_id}", owner, expected=404)
     assert gone_item["message"] == "Unknown store item", gone_item
     call("DELETE", f"/admin/store/packs/{pack_id}", owner, expected=204)
@@ -422,6 +492,20 @@ def run_contract(origin, datasource):
     assert public_pack["stickers"][0]["id"] == sticker_id and public_pack["stickers"][0]["version"] == 0
     assert "pack_upload" not in public_pack["stickers"][0]
     checks += 1
+    _, later = call("POST", "/admin/sticker-packs", owner, {"name": "Later", "position": 9}, expected=201)
+    _, later_sticker = call("POST", f"/admin/sticker-packs/{later['id']}/stickers", owner, {"name": "later", "file_data": png}, expected=201)
+    _, hidden_pack = call("POST", "/admin/sticker-packs", owner, {"name": "Secret", "position": 0, "hidden": True}, expected=201)
+    call("POST", f"/admin/sticker-packs/{hidden_pack['id']}/stickers", owner, {"name": "secret", "file_data": png}, expected=201)
+    _, picker = call("GET", "/sticker-packs", owner)
+    picker_ids = [row["id"] for row in picker["sticker_packs"]]
+    assert picker_ids.index(sticker_pack_id) < picker_ids.index(later["id"]), picker_ids
+    assert hidden_pack["id"] not in picker_ids and all(row["hidden"] is False for row in picker["sticker_packs"])
+    listed = next(row for row in picker["sticker_packs"] if row["id"] == sticker_pack_id)
+    assert listed["position"] == 2 and listed["stickers"][0]["id"] == sticker_id and listed["stickers"][0]["sort_value"] == 0
+    checks += 1
+    call("DELETE", f"/admin/sticker-packs/{later['id']}/stickers/{later_sticker['id']}", owner, expected=204)
+    call("DELETE", f"/admin/sticker-packs/{later['id']}", owner, expected=204)
+    call("DELETE", f"/admin/sticker-packs/{hidden_pack['id']}", owner, expected=204)
     call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}/stickers/{sticker_id}", owner, expected=204)
     call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}", owner, expected=204)
     checks += 1
@@ -456,6 +540,7 @@ def main(dll):
                 "Spacebar__guild__autoJoin__enabled": "false",
                 "Spacebar__externalRequests__discordGames": "false",
                 "Spacebar__externalRequests__discordStickerPacks": "false",
+                "Spacebar__Limits__Rate__Enabled": "false",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with tempfile.TemporaryFile() as log:

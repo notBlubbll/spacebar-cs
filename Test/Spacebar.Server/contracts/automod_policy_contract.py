@@ -9,6 +9,7 @@ Usage (from repo root, after a build):
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
 import json
 import os
@@ -22,7 +23,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
-PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 OPERATOR = 1 << 0
 MANAGE_MESSAGES = 1 << 3
 MANAGE_USERS = 1 << 7
@@ -328,6 +329,72 @@ def run_contract(origin, datasource):
     sql(datasource, f"UPDATE dbo.sessions SET last_seen_ip = N'198.51.100.20' WHERE user_id = {outsider_id};")
     legacy = call("GET", "/admin/ips?q=198.51.100.20", admin)["addresses"]
     assert legacy[0]["ip"] == "198.51.100.20" and len(legacy[0]["fingerprint"]) == 10, legacy
+
+    # automodVerifiedReport: a verified encrypted snapshot that matches the slur matcher deletes the
+    # message and logs source "report". actOnVerifiedReports defaults on; turning it off stores the report only.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    def b64url(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    def ed_pair():
+        secret = Ed25519PrivateKey.generate()
+        return secret, b64url(secret.public_key().public_bytes_raw())
+
+    def sign(secret, message):
+        return b64url(secret.sign(message.encode()))
+
+    author_identity, author_pub = ed_pair()
+    import hashlib
+    device_secret, device_pub = ed_pair()
+    device_id = b64url(hashlib.sha256(base64.urlsafe_b64decode(device_pub + "==")).digest()[:16])
+    prekey = b64url(os.urandom(32))
+    call("PUT", "/users/@me/e2ee/identity", owner, {"public_key": author_pub})
+    call("POST", "/users/@me/e2ee/devices", owner, {
+        "device_id": device_id, "signing_key": device_pub, "name": "report",
+        "identity_signature": sign(author_identity, f"fosscord-e2ee/v1/device\n{owner_id}\n{device_id}\n{device_pub}"),
+        "prekey": {"id": 1, "public_key": prekey, "signature": sign(device_secret, f"fosscord-e2ee/v1/prekey\n{device_id}\n1\n{prekey}")},
+    })
+    slur = "the hard r: n1gg3r"
+    key, iv, nonce = os.urandom(32), os.urandom(12), "report-slur"
+    aad = f"fosscord-e2ee/v1/msg\n{text}\n{owner_id}\n{device_id}\nn:{nonce}".encode()
+    sealed = AESGCM(key).encrypt(iv, json.dumps({"content": slur}).encode(), aad)
+    signed = ["fosscord-e2ee/v1/sig", text, str(owner_id), "n:" + nonce, 1, "x25519-hpke-aes256gcm-ed25519",
+              device_id, None, b64url(iv), b64url(sealed), []]
+    envelope = {"v": 1, "alg": "x25519-hpke-aes256gcm-ed25519", "sender_device": device_id,
+                "iv": b64url(iv), "ct": b64url(sealed), "keys": [], "sig": sign(device_secret, json.dumps(signed, separators=(",", ":"), ensure_ascii=False))}
+    message_id = 992000000000000201
+    sql(datasource, f"""
+        INSERT dbo.messages (id, channel_id, guild_id, author_id, content, type, embeds, reactions, nonce, encrypted)
+        VALUES ({message_id}, {text}, {gid}, {owner_id}, N'locked', 0, N'[]', N'[]', N'report-slur', N'{json.dumps(envelope)}');
+    """)
+    invite = call("POST", f"/channels/{text}/invites", owner, {}, expected=201)
+    call("POST", "/invites/" + invite["code"], outsider)
+    menu = call("GET", "/reporting/menu/message", outsider)
+    reason = menu["nodes"][str(menu["root_node_id"])]["children"][0][1]
+    reported = call("POST", "/reporting/message", outsider, {
+        "name": "message", "version": menu["version"], "variant": menu["variant"], "language": "en",
+        "breadcrumbs": [menu["root_node_id"], reason], "message_id": str(message_id), "channel_id": text,
+        "e2ee_content_key": b64url(key),
+    })
+    assert sql(datasource, f"SELECT COUNT(*) FROM dbo.messages WHERE id = {message_id};") == "0"
+    logged = sql(datasource, f"SELECT [rule] + '|' + action + '|' + source FROM dbo.instance_automod_log WHERE report_id = {reported['id']};")
+    assert logged == "hard_r|suspend|report", logged
+    checks += 1
+    call("PATCH", "/admin/automod/settings", admin, {"slurs": {"actOnVerifiedReports": False}})
+    spared_id = 992000000000000202
+    sql(datasource, f"""
+        INSERT dbo.messages (id, channel_id, guild_id, author_id, content, type, embeds, reactions, nonce, encrypted)
+        VALUES ({spared_id}, {text}, {gid}, {owner_id}, N'locked', 0, N'[]', N'[]', N'report-slur', N'{json.dumps(envelope)}');
+    """)
+    call("POST", "/reporting/message", outsider, {
+        "name": "message", "version": menu["version"], "variant": menu["variant"], "language": "en",
+        "breadcrumbs": [menu["root_node_id"], reason], "message_id": str(spared_id), "channel_id": text,
+        "e2ee_content_key": b64url(key),
+    })
+    assert sql(datasource, f"SELECT COUNT(*) FROM dbo.messages WHERE id = {spared_id};") == "1"
+    checks += 1
 
     print(f"PASS: {checks} automod policy catalog checks")
 

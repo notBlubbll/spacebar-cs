@@ -44,9 +44,31 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+import hmac
+import struct
 from websockets.sync.client import connect
 
-PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
+
+def totp(secret, step=30):
+    """Same six-digit step as AccountEndpoints.ValidTotp, so enable can be called without a clock fixture."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    cleaned = secret.rstrip("=").upper()
+    buffer = 0
+    bits = 0
+    key = bytearray()
+    for char in cleaned:
+        buffer = (buffer << 5) | alphabet.index(char)
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            key.append((buffer >> bits) & 0xFF)
+    counter = int(time.time()) // step
+    digest = hmac.new(bytes(key), struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
+
+PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 
 
 def run(*args, **kwargs):
@@ -268,6 +290,40 @@ def run_phase(origin):
     checks += 1
     print("PASS: SMS MFA login round trip (login -> ticket -> send code -> verify code -> real session; replay rejected)")
 
+    # ---- POST /auth/mfa/backup consumes one backup code (upstream authenticator type "backup") --
+    name_b = "AuthBak" + uuid4().hex[:8]
+    pw_b = "Check!9" + uuid4().hex
+    status, reg_b = http(origin, "POST", "/auth/register", body={
+        "username": name_b, "email": name_b.lower() + "@example.org", "password": pw_b,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, reg_b
+    token_b = reg_b["token"]
+    id_b = call("GET", "/auth/whoami", token_b)["id"]
+    secret = "JBSWY3DPEHPK3PXP"
+    enabled = call("POST", "/users/@me/mfa/totp/enable", token_b, {"password": pw_b, "secret": secret, "code": totp(secret)})
+    codes = [row["code"] for row in enabled["backup_codes"]]
+    assert len(codes) == 10 and all(len(code) == 8 for code in codes), enabled
+    status, challenged = http(origin, "POST", "/auth/login", body={"login": name_b.lower() + "@example.org", "password": pw_b})
+    assert status == 200 and challenged.get("ticket") and challenged.get("mfa") is True, challenged
+    backup_ticket = challenged["ticket"]
+    wrong = expect_error("POST", "/auth/mfa/backup", body={"ticket": backup_ticket, "code": "password"})
+    assert wrong["code"] == 60008, wrong
+    status, fresh = http(origin, "POST", "/auth/login", body={"login": name_b.lower() + "@example.org", "password": pw_b})
+    assert status == 200 and fresh.get("ticket"), fresh
+    backup_ticket = fresh["ticket"]
+    completed_backup = call("POST", "/auth/mfa/backup", body={"ticket": backup_ticket, "code": codes[0]})
+    assert completed_backup["user_id"] == id_b and completed_backup["token"]
+    assert set(completed_backup["user_settings"]) == {"locale", "theme"}, completed_backup
+    who_backup = call("GET", "/auth/whoami", completed_backup["token"])
+    assert who_backup["id"] == id_b, who_backup
+    replay_backup = expect_error("POST", "/auth/mfa/backup", body={"ticket": backup_ticket, "code": codes[1]})
+    assert replay_backup["code"] == 60008, replay_backup
+    status, once_more = http(origin, "POST", "/auth/login", body={"login": name_b.lower() + "@example.org", "password": pw_b})
+    spent = expect_error("POST", "/auth/mfa/backup", body={"ticket": once_more["ticket"], "code": codes[0]})
+    assert spent["code"] == 60008, spent
+    checks += 1
+    print("PASS: POST /auth/mfa/backup consumes one backup code and rejects a replay, a spent code, and a password")
+
     disable_result = call("POST", "/users/@me/mfa/sms/disable", new_token_c, {"password": pw_c})
     assert disable_result["token"], disable_result
     status, relogin = http(origin, "POST", "/auth/login", body={"login": name_c.lower() + "@example.org", "password": pw_c})
@@ -370,6 +426,10 @@ def main(dll):
     with tempfile.TemporaryDirectory(prefix="spacebar-authremainder-") as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
+            # Python's temp directory only carries OWNER RIGHTS. LocalDB's token does not match
+            # that ACE, so the database files are denied until the interactive user is granted.
+            account = chr(92).join((os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")))
+            run("icacls", directory, "/grant", account + ":(OI)(CI)F")
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "

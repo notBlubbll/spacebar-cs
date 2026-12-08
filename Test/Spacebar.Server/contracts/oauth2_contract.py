@@ -268,6 +268,12 @@ def run_oauth2_workflows(http, origin, datasource):
         "deleting a user must cascade-delete their oauth2_tokens rows"
     print("PASS: deleting a resource owner's account cascades through application_authorizations/oauth2_tokens with no orphans")
 
+    # A numeric sku_id on the premium claim is the same 10027 the shop uses for an unknown SKU.
+    # The real grant is covered by store_directory_contract; this only proves the route is mounted here.
+    numeric = call("PUT", "/api/v9/users/@me/claim-premium-collectibles-product", alice, {"sku_id": 1}, expected=404)
+    assert numeric["code"] == 10027 and numeric["message"] == "Unknown SKU", numeric
+    print("PASS: PUT /users/@me/claim-premium-collectibles-product rejects a numeric sku_id with 10027")
+
 
 def _http(origin, path, method="GET", body=None, headers=None):
     import json
@@ -346,6 +352,6 @@ if __name__ == "__main__":
     import argparse
     from pathlib import Path
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dll", type=Path, default=Path(__file__).resolve().parents[3] / "Spacebar.API" / "bin/Debug/net11.0/Spacebar.Server.dll")
+    parser.add_argument("--dll", type=Path, default=Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server" / "bin/Debug/net11.0/Spacebar.Server.dll")
     args = parser.parse_args()
     main(args.dll.resolve(strict=True))

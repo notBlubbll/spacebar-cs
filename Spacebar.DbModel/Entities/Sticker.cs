@@ -36,4 +36,11 @@ public class Sticker
 
     [Column("format_type")]
     public int FormatType { get; set; }
+
+    // Database/0036_store_catalog.sql. The picker orders a pack's stickers by sort_value, then id.
+    [Column("sort_value")]
+    public int? SortValue { get; set; }
+
+    [Column("version")]
+    public long Version { get; set; }
 }

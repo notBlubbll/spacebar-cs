@@ -28,6 +28,7 @@ public static partial class AccountEndpoints
         api.MapPost("/auth/register", Register);
         api.MapPost("/auth/login", Login);
         api.MapPost("/auth/mfa/totp", CompleteTotp);
+        api.MapPost("/auth/mfa/backup", CompleteBackup);
         api.MapPost("/auth/forgot", ForgotPassword);
         api.MapPost("/auth/reset", ResetPassword);
         api.MapPost("/auth/verify", VerifyAddress);

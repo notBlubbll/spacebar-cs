@@ -22,7 +22,8 @@ internal static class UserClientEndpoints
     internal static void MapUserClient(this WebApplication app)
     {
         var users = app.MapGroup("/api/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
-        foreach (var path in new[] { "/activities/statistics/applications", "/applications/{applicationId}/entitlements", "/billing/subscriptions", "/collectibles-purchases", "/entitlements/gifts", "/library" })
+        // /collectibles-purchases is the real list in Community/CollectiblePurchases.cs.
+        foreach (var path in new[] { "/activities/statistics/applications", "/applications/{applicationId}/entitlements", "/billing/subscriptions", "/entitlements/gifts", "/library" })
             users.MapGet(path, () => Array.Empty<object>());
         users.MapGet("/affinities/guilds", () => new { guild_affinities = Array.Empty<object>() });
         users.MapGet("/affinities/users", () => new { user_affinities = Array.Empty<object>(), inverse_user_affinities = Array.Empty<object>() });

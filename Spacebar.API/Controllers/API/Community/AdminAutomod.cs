@@ -316,6 +316,36 @@ public static class AdminAutomod
         settings[sectionKey] = target;
     }
 
+    // AdminAutomodSettingsSchema.slurs: the seven fields, additionalProperties false. An unknown
+    // field or a value outside the schema is the same 50035 the route() AJV body returns upstream.
+    private static readonly string[] SlurActions = ["delete", "disable", "hold", "log", "suspend", "timeout"];
+
+    private static IResult? ReadSlurPatch(JsonElement slurs)
+    {
+        static IResult Bad(string message) => Results.BadRequest(new { code = 50035, message });
+        foreach (var prop in slurs.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "enabled" or "includeSoftA" or "deleteAllMessages" or "actOnVerifiedReports":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Bad("Invalid " + prop.Name);
+                    break;
+                case "action":
+                    if (prop.Value.ValueKind != JsonValueKind.String || !SlurActions.Contains(prop.Value.GetString())) return Bad("This rule can't take that action");
+                    break;
+                case "suspendDays":
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var days) || days is < 1 or > 365) return Bad("Invalid suspendDays");
+                    break;
+                case "violationDays":
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var violation) || violation is < 1 or > 3650) return Bad("Invalid violationDays");
+                    break;
+                default:
+                    return Bad("Unknown slur setting: " + prop.Name);
+            }
+        }
+        return null;
+    }
+
     private static async Task<IResult> PatchSettings(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object) return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
@@ -350,6 +380,21 @@ public static class AdminAutomod
             var scamList = settings["ScamList"] as JsonObject ?? new JsonObject();
             scamList["RemoteListUrl"] = url.GetString()?.Trim();
             settings["ScamList"] = scamList;
+        }
+
+        // discord-oss settings.ts: body.slurs is assigned onto automod.slurs, including actOnVerifiedReports.
+        if (body.TryGetProperty("slurs", out var slurs) && slurs.ValueKind == JsonValueKind.Object)
+        {
+            if (ReadSlurPatch(slurs) is { } rejected) return rejected;
+            var stored = settings["slurs"] as JsonObject ?? new JsonObject();
+            foreach (var prop in slurs.EnumerateObject()) stored[prop.Name] = JsonNode.Parse(prop.Value.GetRawText());
+            settings["slurs"] = stored;
+        }
+        if (body.TryGetProperty("allowList", out var allow) && allow.ValueKind == JsonValueKind.Array)
+        {
+            var cleaned = allow.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.String).Select(t => t.GetString()!.Trim())
+                .Where(t => t.Length is > 0 and <= 200).Distinct(StringComparer.Ordinal).Take(500).ToArray();
+            settings["allowList"] = new JsonArray([.. cleaned.Select(t => JsonValue.Create(t))]);
         }
 
         await SaveSettingsAsync(db, null, settings, ct);

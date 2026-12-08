@@ -150,4 +150,9 @@ public class User
     // NULL until the gallery records one.
     [Column("recent_avatars")]
     public string? RecentAvatars { get; set; }
+
+    // Database/0041_storefront_gaps.sql. JSON array of equipped profile collectibles.
+    // NULL until one is set; deleted store items are removed from the array.
+    [Column("profile_collectibles")]
+    public string? ProfileCollectibles { get; set; }
 }

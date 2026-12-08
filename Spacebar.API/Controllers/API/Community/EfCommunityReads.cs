@@ -80,13 +80,13 @@ internal static class EfCommunityReads
         if (guild is long g) stickers = stickers.Where(s => s.GuildId == g);
         if (packed) stickers = stickers.Where(s => s.PackId != null);
         if (id is long sid) stickers = stickers.Where(s => s.Id == sid);
-        var rows = await stickers.OrderBy(s => s.Id)
+        var rows = await stickers.OrderBy(s => s.SortValue).ThenBy(s => s.Id)
             .Select(s => new
             {
-                s.Id, s.Name, s.Description, s.Available, s.Tags, s.PackId, s.GuildId, s.UserId, s.Type, s.FormatType
+                s.Id, s.Name, s.Description, s.Available, s.Tags, s.PackId, s.GuildId, s.UserId, s.Type, s.FormatType, s.SortValue, s.Version
             })
             .ToListAsync(ct);
-        return rows.Select(s => new Dictionary<string, object?>(StringComparer.Ordinal)
+        var result = rows.Select(s => new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["id"] = s.Id.ToString(CultureInfo.InvariantCulture),
             ["name"] = s.Name,
@@ -99,5 +99,13 @@ internal static class EfCommunityReads
             ["type"] = s.Type,
             ["format_type"] = s.FormatType
         }).ToList();
+        // Guild sticker routes keep the original ten columns. Only the pack picker needs the order.
+        if (packed)
+            for (var i = 0; i < rows.Count; i++)
+            {
+                result[i]["sort_value"] = rows[i].SortValue;
+                result[i]["version"] = rows[i].Version;
+            }
+        return result;
     }
 }
