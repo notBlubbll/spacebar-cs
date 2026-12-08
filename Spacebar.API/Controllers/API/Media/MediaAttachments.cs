@@ -47,7 +47,12 @@ internal static class MediaAttachments
         });
         routes.MapPut(Cloud, (HttpContext ctx, long channel, string batch, string clientId, string filename) => ChangeCloud(ctx, store, channel, $"{channel}/{batch}/{clientId}/{filename}", "put"));
         routes.MapDelete(Cloud, (HttpContext ctx, long channel, string batch, string clientId, string filename) => ChangeCloud(ctx, store, channel, $"{channel}/{batch}/{clientId}/{filename}", "delete"));
-        routes.MapPost(Cloud + "/clone_to_message/{message:long}", (HttpContext ctx, long channel, string batch, string clientId, string filename, long message) => ChangeCloud(ctx, store, channel, $"{channel}/{batch}/{clientId}/{filename}", "clone", message: message));
+        routes.MapPost(Cloud + "/clone_to_message/{message:long}", (HttpContext ctx, long channel, string batch, string clientId, string filename, long message) => {
+            // Upstream lets the caller redirect the clone with ?channel_id= and ?attachment_id= (each only when it is digits).
+            long target = long.TryParse(ctx.Request.Query["channel_id"], out var requestedChannel) && requestedChannel > 0 ? requestedChannel : channel;
+            long destination = long.TryParse(ctx.Request.Query["attachment_id"], out var requestedAttachment) && requestedAttachment > 0 ? requestedAttachment : message;
+            return ChangeCloud(ctx, store, channel, $"{channel}/{batch}/{clientId}/{filename}", "clone", message: destination, target: target);
+        });
     }
 
     internal static void MapApi(RouteGroupBuilder api, MediaStore store)
@@ -109,7 +114,7 @@ internal static class MediaAttachments
         return Results.Ok(new { attachments = result });
     }
 
-    private static async Task<IResult> ChangeCloud(HttpContext ctx, MediaStore store, long channel, string path, string op, long? user = null, long? message = null)
+    private static async Task<IResult> ChangeCloud(HttpContext ctx, MediaStore store, long channel, string path, string op, long? user = null, long? message = null, long? target = null)
     {
         var parts = path.Split('/');
         if (parts.Length != 4 || parts.Any(p => !MediaStore.Safe(p)) || parts[0] != channel.ToString(CultureInfo.InvariantCulture) || !parts[1].StartsWith("CLOUD_", StringComparison.Ordinal)) return Results.NotFound();
@@ -162,10 +167,10 @@ internal static class MediaAttachments
         else if (op == "clone")
         {
             if (!row.Value.Complete || message is null or <= 0) return Results.NotFound();
-            var target = $"attachments/{channel}/{message}/{parts[3]}";
-            if (!await store.CloneAsync(key,target,ct)) return Results.NotFound();
+            var destination = $"attachments/{target ?? channel}/{message}/{parts[3]}";
+            if (!await store.CloneAsync(key,destination,ct)) return Results.NotFound();
             await tx.CommitAsync(ct);
-            return Results.Ok(new { success = true, new_path = target });
+            return Results.Ok(new { success = true, new_path = destination });
         }
         else
         {

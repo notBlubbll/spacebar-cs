@@ -68,7 +68,8 @@ public static partial class AccountEndpoints
     private static async Task<IResult> RemoteAuthStart(JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         var fingerprint = Text(body, "fingerprint", 64, true)!;
-        if (!RemoteAuthFingerprintShape().IsMatch(fingerprint)) throw Field("fingerprint", "BASE_TYPE_INVALID", "Invalid remote auth fingerprint.");
+        // discord-oss remote-auth/index.ts: ResponseError(400, { message, code: 10061 }), not 50035.
+        if (!RemoteAuthFingerprintShape().IsMatch(fingerprint)) throw new AccountError(Error(400, 10061, "Invalid remote auth fingerprint"));
         var me = Me(http);
         await using var db = await database.OpenAsync(ct);
         // Plain autocommit identity read on the caller's connection.
@@ -89,7 +90,8 @@ public static partial class AccountEndpoints
         var token = Text(body, "handshake_token", 256, true)!;
         var me = Me(http);
         if (RemoteAuthHub.ReadHandshake(TicketHash(token)) is not { } handshake || handshake.UserId != me.UserId)
-            throw Field("handshake_token", "INVALID_FORM_BODY", "Invalid remote auth handshake token.");
+            // finish.ts readHandshake: ResponseError(400, { message, code: 10061 }).
+            throw new AccountError(Error(400, 10061, "Invalid remote auth handshake token"));
         return (handshake.UserId, handshake.Fingerprint);
     }
 
@@ -110,7 +112,7 @@ public static partial class AccountEndpoints
     private static async Task<IResult> RemoteAuthLogin(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, CancellationToken ct)
     {
         var ticket = Text(body, "ticket", 128, true)!;
-        var invalid = Error(400, 10061, "Invalid remote auth ticket.");
+        var invalid = Error(400, 10061, "Invalid remote auth ticket");
         if (RemoteAuthHub.ConsumeLoginTicket(ticket) is not { } claim) return invalid;
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);

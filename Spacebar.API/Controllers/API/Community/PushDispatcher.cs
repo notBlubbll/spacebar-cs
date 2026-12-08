@@ -99,21 +99,21 @@ internal sealed class PushDispatcher(IServiceProvider services, IConfiguration c
             var first = group.First();
             var recipients = group.Select(r => r.UserId).Where(u => u != first.AuthorId).Distinct().ToArray();
             if (recipients.Length == 0) continue;
-            await DispatchAsync(db, vapid, recipients, ct);
+            await DispatchAsync(db, vapid, first.MessageId, first.ChannelId, recipients, ct);
         }
     }
 
-    private async Task DispatchAsync(SqlConnection db, VapidSettings.Config vapid, long[] recipients, CancellationToken ct)
+    private async Task DispatchAsync(SqlConnection db, VapidSettings.Config vapid, long messageId, long channelId, long[] recipients, CancellationToken ct)
     {
-        var devices = new List<(long Id, string Token)>();
+        var devices = new List<(long Id, long UserId, string Token, string Keys)>();
         await using (var cmd = AccountSql.Command(db, """
-            SELECT id, token FROM dbo.push_devices
+            SELECT id, user_id, token, keys FROM dbo.push_devices
             WHERE provider = 'webpush' AND keys IS NOT NULL
               AND user_id IN (SELECT CONVERT(bigint,[value]) FROM OPENJSON(@ids));
             """, null, ("ids", JsonSerializer.Serialize(recipients))))
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
-                devices.Add((reader.GetInt64(0), reader.GetString(1)));
+                devices.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), reader.GetString(3)));
         if (devices.Count == 0) return;
 
         var client = clients.CreateClient();
@@ -126,7 +126,23 @@ internal sealed class PushDispatcher(IServiceProvider services, IConfiguration c
                 if (!Uri.TryCreate(device.Token, UriKind.Absolute, out var endpoint)) continue;
                 var audience = endpoint.GetLeftPart(UriPartial.Authority);
                 var jwt = VapidToken.Sign(vapid, audience);
-                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+                // webPush.ts pushPayload + dispatchMessagePush: the notification JSON is encrypted per
+                // device (RFC 8188 aes128gcm) and the device's user id is folded into its own payload.
+                var payload = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    title = "New message",
+                    body = "You were mentioned in a message",
+                    tag = channelId.ToString(CultureInfo.InvariantCulture),
+                    url = $"/channels/@me/{channelId}/{messageId}",
+                    channel_id = channelId.ToString(CultureInfo.InvariantCulture),
+                    guild_id = (string?)null,
+                    message_id = messageId.ToString(CultureInfo.InvariantCulture),
+                    user_id = device.UserId.ToString(CultureInfo.InvariantCulture)
+                });
+                using var content = new ByteArrayContent(WebPushPayload.Encrypt(payload, device.Keys));
+                content.Headers.TryAddWithoutValidation("Content-Encoding", "aes128gcm");
+                content.Headers.TryAddWithoutValidation("Content-Type", "application/octet-stream");
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = content };
                 request.Headers.TryAddWithoutValidation("Authorization", $"vapid t={jwt}, k={vapid.PublicKey}");
                 request.Headers.TryAddWithoutValidation("TTL", "86400");
                 request.Headers.TryAddWithoutValidation("Urgency", "high");
@@ -142,6 +158,61 @@ internal sealed class PushDispatcher(IServiceProvider services, IConfiguration c
         await using var delete = AccountSql.Command(db, "DELETE FROM dbo.push_devices WHERE id IN (SELECT CONVERT(bigint,[value]) FROM OPENJSON(@ids));",
             null, ("ids", JsonSerializer.Serialize(gone)));
         await delete.ExecuteNonQueryAsync(ct);
+    }
+}
+
+// webPush.ts#encryptWebPushPayload: RFC 8188 aes128gcm over ECDH(P-256) + HKDF-SHA256, with the
+// subscription's p256dh point and auth secret. The single 0x02 padding delimiter marks the last record.
+internal static class WebPushPayload
+{
+    private const int RecordSize = 4096;
+
+    internal static byte[] Encrypt(byte[] payload, string keysJson)
+    {
+        using var keys = JsonDocument.Parse(keysJson);
+        var p256dh = WebEncoders.Base64UrlDecode(keys.RootElement.GetProperty("p256dh").GetString()!);
+        var auth = WebEncoders.Base64UrlDecode(keys.RootElement.GetProperty("auth").GetString()!);
+        if (p256dh.Length != 65 || p256dh[0] != 4 || auth.Length != 16) throw new InvalidOperationException("Malformed web push keys.");
+
+        using var server = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        using var client = ECDiffieHellman.Create(new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256,
+            Q = new ECPoint { X = p256dh[1..33], Y = p256dh[33..65] }
+        });
+        var serverPublic = Uncompressed(server.PublicKey.ExportParameters().Q);
+        // Raw X coordinate: DeriveKeyMaterial would hash it and break RFC 8291 interoperability.
+        var shared = server.DeriveRawSecretAgreement(client.PublicKey);
+        var salt = RandomNumberGenerator.GetBytes(16);
+
+        var ikm = HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, salt: auth,
+            info: [.. "WebPush: info\u0000"u8, .. p256dh, .. serverPublic]);
+        var cek = HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, 16, salt, "Content-Encoding: aes128gcm\u0000"u8.ToArray());
+        var nonce = HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, 12, salt, "Content-Encoding: nonce\u0000"u8.ToArray());
+
+        var plaintext = new byte[payload.Length + 1];
+        payload.CopyTo(plaintext, 0);
+        plaintext[^1] = 2;
+        var ciphertext = new byte[plaintext.Length];
+        var tag = new byte[16];
+        using (var aes = new AesGcm(cek, 16)) aes.Encrypt(nonce, plaintext, ciphertext, tag);
+
+        var header = new byte[21 + serverPublic.Length];
+        salt.CopyTo(header, 0);
+        header[18] = RecordSize >> 8 & 0xff;
+        header[19] = RecordSize & 0xff;
+        header[20] = (byte)serverPublic.Length;
+        serverPublic.CopyTo(header, 21);
+        return [.. header, .. ciphertext, .. tag];
+    }
+
+    private static byte[] Uncompressed(ECPoint point)
+    {
+        var result = new byte[65];
+        result[0] = 4;
+        point.X!.CopyTo(result, 1 + (32 - point.X!.Length));
+        point.Y!.CopyTo(result, 33 + (32 - point.Y!.Length));
+        return result;
     }
 }
 

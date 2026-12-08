@@ -2,6 +2,7 @@
 // Spacebar guild API port; upstream copyright (C) 2023 Spacebar and Spacebar Contributors.
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using static Spacebar.Server.GuildInput;
 
@@ -42,6 +43,14 @@ public static partial class GuildEndpoints
         if ((bool)role["managed"]! || (!allowEveryone && role.Id() == role.Id("guild_id")) || (!auth.Owner && role.Int("position") >= auth.Highest)) throw GuildError.Denied();
     }
 
+    // discord-oss roleAuthorization.authorizeRolePermissions: a non-owner may only add permission
+    // bits they already hold (bits being removed are unrestricted), and never exceed their own.
+    private static string AuthorizeRolePermissions(GuildAuthority auth, ulong requested, ulong previous = 0)
+    {
+        if (!auth.Owner && (requested & ~previous & ~auth.Bits) != 0) throw GuildError.Denied();
+        return requested.ToString(CultureInfo.InvariantCulture);
+    }
+
     // Resolves the pending-icon marker left by RoleFields into the stored content hash.
     private static async Task ResolveRoleIcon(GuildRequest r, long roleId, Dictionary<string, object?> fields, JsonElement body)
     {
@@ -56,6 +65,7 @@ public static partial class GuildEndpoints
         long id = r.Next();
         await InsertRole(r, gid, id, await r.Body(), auth);
         var role = await RoleRow(r, gid, id);
+        await AuditRole(r, gid, 30, id, null, role);
         r.Emit(await r.Audience(gid), "GUILD_ROLE_CREATE", new { guild_id = Snow(gid), role });
         return Results.Json(role);
     }
@@ -68,7 +78,7 @@ public static partial class GuildEndpoints
             count = await ctx.Roles.AsNoTracking().CountAsync(role => role.GuildId == gid, r.Http.RequestAborted);
         if (count >= await Setting(r, "limits_guild_maxRoles", 1000)) throw new GuildError(400, 30005, "Maximum number of guild roles reached");
         var fields = RoleFields(body, auth, null, template);
-        if (!fields.ContainsKey("permissions")) fields["permissions"] = (ulong.Parse((string)everyone["permissions"]!, CultureInfo.InvariantCulture) & auth.Bits).ToString(CultureInfo.InvariantCulture);
+        if (!fields.ContainsKey("permissions")) fields["permissions"] = AuthorizeRolePermissions(auth, ulong.Parse((string)everyone["permissions"]!, CultureInfo.InvariantCulture));
         await ResolveRoleIcon(r, id, fields, body);
         int pos = body.TryGetProperty("position", out var position) ? Number(position, "position", 1, 999) : 1;
         pos = Math.Min(pos, count);
@@ -123,8 +133,7 @@ public static partial class GuildEndpoints
                 case "permissions":
                     ulong value = Bits(p.Value, p.Name);
                     ulong old = previous == null ? 0 : ulong.Parse((string)previous["permissions"]!, CultureInfo.InvariantCulture);
-                    if (((value ^ old) & ~auth.Bits) != 0) throw GuildError.Denied();
-                    fields[p.Name] = value.ToString(CultureInfo.InvariantCulture); break;
+                    fields[p.Name] = AuthorizeRolePermissions(auth, value, old); break;
                 case "mentionable": case "hoist": fields[p.Name] = Bool(p.Value, p.Name); break;
                 case "unicode_emoji": fields[p.Name] = p.Value.ValueKind == JsonValueKind.Null ? null : String(p.Value, p.Name, 0, 32); break;
                 case "icon":
@@ -166,6 +175,7 @@ public static partial class GuildEndpoints
         if (body.TryGetProperty("position", out var pos)) await MoveRole(r, gid, old, Number(pos, "position", 0, 999), auth);
         await r.Db.Update("roles", fields, "id=@id AND guild_id=@g", ("g", gid), ("id", id));
         var role = await RoleRow(r, gid, id);
+        await AuditRole(r, gid, 31, id, old, role);
         r.Emit(await r.Audience(gid), "GUILD_ROLE_UPDATE", new { guild_id = Snow(gid), role });
         return Results.Json(role);
     }
@@ -192,18 +202,37 @@ public static partial class GuildEndpoints
         var auth = await r.Authority(gid, GuildPerm.Roles);
         var body = await r.Body(JsonValueKind.Array);
         var seen = new HashSet<long>();
+        var updates = new List<(long Id, int Position)>();
         foreach (var item in body.EnumerateArray())
         {
             Only(item, "id", "position");
             if (!item.TryGetProperty("id", out var i) || !item.TryGetProperty("position", out var pos)) throw GuildError.Invalid("position");
             long id = Id(i, "id");
-            if (!seen.Add(id)) throw GuildError.Invalid("duplicate role");
-            await MoveRole(r, gid, await RoleRow(r, gid, id), Number(pos, "position", 0, 999), auth);
+            // authorizeRolePositions: duplicate ids and bad positions are MISSING_PERMISSIONS, not a 400.
+            if (!seen.Add(id)) throw GuildError.Denied();
+            var role = await RoleRow(r, gid, id);
+            int position = Number(pos, "position", 0, 999);
+            if (position != role.Int("position"))
+            {
+                // assertRoleEditable(..., allowEveryone: false, allowManaged: true): managed roles may be
+                // reordered, @everyone may not.
+                if (role.Id() == gid) throw GuildError.Denied();
+                if (!auth.Owner && (role.Int("position") >= auth.Highest || position >= auth.Highest)) throw GuildError.Denied();
+                if (position < 1) throw GuildError.Denied();
+            }
+            updates.Add((id, position));
         }
-        var changed = (await RoleRows(r, gid)).Where(x => seen.Contains(x.Id())).ToList();
+        // Upstream assigns each requested position directly (no shifting of neighbours).
+        await using (var ctx = GuildEfWrites.Bound(r))
+            foreach (var (id, position) in updates)
+                await ctx.Roles.Where(x => x.GuildId == gid && x.Id == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Position, position), r.Http.RequestAborted);
+        // discord-oss roles/index.ts PATCH answers every guild role ordered by position, not just the
+        // ones this request touched; every role named in the body gets GUILD_ROLE_UPDATE.
+        var all = await RoleRows(r, gid);
         var audience = await r.Audience(gid);
-        foreach (var role in changed) r.Emit(audience, "GUILD_ROLE_UPDATE", new { guild_id = Snow(gid), role });
-        return Results.Json(changed);
+        foreach (var role in all.Where(x => seen.Contains(x.Id()))) r.Emit(audience, "GUILD_ROLE_UPDATE", new { guild_id = Snow(gid), role });
+        return Results.Json(all);
     }
 
     private static async Task<IResult> DeleteRole(GuildRequest r)
@@ -211,7 +240,10 @@ public static partial class GuildEndpoints
         long gid = r.Guild, id = r.Id("roleId");
         var auth = await r.Authority(gid, GuildPerm.Roles);
         var role = await RoleRow(r, gid, id);
+        // discord-oss roles/#role_id/index.ts rejects the @everyone role with a plain 400 HTTPError.
+        if (id == gid) throw new GuildError(400, 0, "You can't delete the @everyone role");
         CanManageRole(auth, role);
+        await AuditRole(r, gid, 32, id, role, null);
         await r.Db.Write("DELETE FROM dbo.roles WHERE id=@id AND guild_id=@g; UPDATE dbo.roles SET position=position-1 WHERE guild_id=@g AND position>@p",
             ("id", id), ("g", gid), ("p", role.Int("position")));
         r.Emit(await r.Audience(gid), "GUILD_ROLE_DELETE", new { guild_id = Snow(gid), role_id = Snow(id) });
@@ -249,25 +281,60 @@ public static partial class GuildEndpoints
         return Results.Json(members.Select(Snow));
     }
 
+    // discord-oss roles/#role_id/members.ts: member_ids must be at most 30 numeric strings; the
+    // role is only ever added (never removed), and the response maps every found member id to its
+    // public member row (with @everyone filtered out of roles).
     private static async Task<IResult> BulkRoleMembers(GuildRequest r)
     {
         long gid = r.Guild, roleId = r.Id("roleId");
         var auth = await r.Authority(gid, GuildPerm.Roles);
-        var role = await RoleRow(r, gid, roleId);
-        CanManageRole(auth, role);
         var body = await r.Body();
         Only(body, "member_ids");
-        if (!body.TryGetProperty("member_ids", out var ids) || ids.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("member_ids");
-        var desired = ids.EnumerateArray().Select(i => Id(i, "member_ids")).ToHashSet();
+        if (!body.TryGetProperty("member_ids", out var ids) || ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() > 30)
+            throw GuildError.Invalid("member_ids");
+        var wanted = new List<long>();
+        foreach (var value in ids.EnumerateArray())
+        {
+            // Upstream requires strings matching /^[0-9]{1,20}$/, not numbers or arbitrary ids.
+            string? text = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            if (text == null || text.Length is < 1 or > 20 || !text.All(char.IsAsciiDigit)) throw GuildError.Invalid("member_ids");
+            long id = long.Parse(text, CultureInfo.InvariantCulture);
+            if (!wanted.Contains(id)) wanted.Add(id);
+        }
+        if (roleId == gid) throw new GuildError(400, 50028, "Invalid role");
+        var role = await RoleRow(r, gid, roleId);
+        CanManageRole(auth, role);
+        var audience = await r.Audience(gid);
         HashSet<long> holders;
+        Dictionary<long, long> indexes;
         await using (var ctx = GuildEfWrites.Bound(r))
+        {
+            indexes = await ctx.Members.AsNoTracking().Where(m => m.GuildId == gid && wanted.Contains(m.Id))
+                .ToDictionaryAsync(m => m.Id, m => (long)m.Index, r.Http.RequestAborted);
             holders = (await ctx.Members.AsNoTracking().Where(m => m.GuildId == gid)
                 .Join(ctx.MemberRoles.Where(mr => mr.RoleId == roleId), m => m.Index, mr => mr.Index, (m, _) => m.Id)
                 .ToListAsync(r.Http.RequestAborted)).ToHashSet();
-        var audience = await r.Audience(gid);
-        foreach (long id in holders.Except(desired).Concat(desired.Except(holders))) await AssignRole(r, gid, id, role, auth, desired.Contains(id), audience);
-        return Results.NoContent();
+        }
+        foreach (long id in wanted.Where(indexes.ContainsKey).Where(id => !holders.Contains(id)))
+        {
+            await SetRole(r, indexes[id], roleId, true);
+            r.Emit(audience, "GUILD_MEMBER_UPDATE", await MemberRow(r, gid, id));
+        }
+        var result = new Dictionary<string, object?>();
+        foreach (long id in wanted.Where(indexes.ContainsKey))
+        {
+            var row = await MemberRow(r, gid, id);
+            row["roles"] = MemberRoleIds(row, gid);
+            result[Snow(id)] = row;
+        }
+        return Results.Json(result);
     }
+
+    // Discord filters the implicit @everyone role out of member role arrays.
+    private static List<string> MemberRoleIds(GuildRow row, long gid) =>
+        row["roles"] is JsonElement roles && roles.ValueKind == JsonValueKind.Array
+            ? roles.EnumerateArray().Select(x => x.GetString()!).Where(x => x != Snow(gid)).ToList()
+            : [];
 
     // discord-oss guilds/#guild_id/bulk/role.ts: one request applies/removes up to 250 roles
     // across up to limits.guild.maxBulkBanUsers members, with per-member hierarchy checks and
@@ -330,6 +397,28 @@ public static partial class GuildEndpoints
         }
         if (result.Count == 0) throw GuildError.Invalid(field);
         return result;
+    }
+
+    // ROLE_CREATE/UPDATE/DELETE audit entries: AuditLog.diff over the same keys upstream lists.
+    private static readonly string[] RoleAuditKeys = ["name", "permissions", "color", "colors", "hoist", "mentionable", "icon", "unicode_emoji"];
+
+    private static async Task AuditRole(GuildRequest r, long gid, int action, long target, GuildRow? before, GuildRow? after)
+    {
+        var changes = new List<Dictionary<string, object?>>();
+        foreach (string key in RoleAuditKeys)
+        {
+            object? oldValue = before?[key];
+            object? newValue = after?[key];
+            if (JsonSerializer.Serialize(oldValue) == JsonSerializer.Serialize(newValue)) continue;
+            changes.Add(new Dictionary<string, object?> { ["key"] = key, ["old_value"] = oldValue, ["new_value"] = newValue });
+        }
+        if (changes.Count == 0) return;
+        // target_id is polymorphic (0048 dropped the stray user FK), so a role id goes there like upstream.
+        await r.Db.Write("""
+            INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason)
+            VALUES(@id,@g,@u,@target,@action,@changes,NULL,@reason)
+            """, ("id", r.Next()), ("g", gid), ("u", r.User), ("target", target), ("action", action),
+            ("changes", JsonSerializer.Serialize(changes)), ("reason", Reason(r)));
     }
 
     private static async Task AuditBulkRole(GuildRequest r, long gid, long member, string action, List<GuildRow> changed)

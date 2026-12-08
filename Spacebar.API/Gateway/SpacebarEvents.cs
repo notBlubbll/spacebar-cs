@@ -59,6 +59,12 @@ public sealed class SpacebarEvents
     {
         internal long User { get; } = user;
         internal string Session { get; } = session;
+        // Identify.ts:151-152 values, kept so a RESUMEd socket filters exactly like the original
+        // connection (Resume.ts:44 restores both from the previous socket).
+        internal bool IsBot;
+        internal long Intents;
+        // Identify's large_threshold, restored by Resume.ts:44 so a later op 8 filters the same way.
+        internal int Threshold = 250;
         internal HashSet<(long Guild, long User)> PresenceWatches { get; } = [];
         internal Channel<Dispatch> Queue { get; } = Channel.CreateBounded<Dispatch>(new BoundedChannelOptions(256) { SingleReader = true });
         internal volatile bool Overflow;
@@ -112,14 +118,17 @@ public sealed class SpacebarEvents
     /// resolves its own connected members and applies the event's audience rule (Gateway/Replication/
     /// GuildAudience.cs) per receiver, so a member lacking the right a given event demands (for example
     /// MANAGE_GUILD for GUILD_INTEGRATIONS_UPDATE) does not receive it.</summary>
-    public void PublishToGuild(long guildId, string name, object data)
+    public void PublishToGuild(long guildId, string name, object data) => PublishGuild(guildId, name, data, null);
+
+    // Overload that can keep one socket out of the local fan-out (identify's own presence echo).
+    internal void PublishGuild(long guildId, string name, object data, Subscription? exclude)
     {
         var value = JsonSerializer.SerializeToElement(data);
         lock (gate) Replicate?.Invoke(new("guild", guildId, null, name, value));
         // Local fan-out to this process's own connected members. In local mode (no transport) this is
         // the only delivery; with a transport the frame is not echoed back (same-source discard), so
         // this is never a duplicate of what the router delivers.
-        if (GuildStoreFactory is { } resolver) _ = DeliverToGuildMembers(resolver, guildId, name, value);
+        if (GuildStoreFactory is { } resolver) _ = DeliverToGuildMembers(resolver, guildId, name, value, exclude);
     }
 
     // Opens a connection for one guild-audience lookup. Set by GatewayReplication in every mode (it
@@ -129,7 +138,7 @@ public sealed class SpacebarEvents
     // database and simply have no guild audience to deliver to.
     internal Func<CancellationToken, Task<SqlConnection>>? GuildStoreFactory { get; set; }
 
-    private async Task DeliverToGuildMembers(Func<CancellationToken, Task<SqlConnection>> factory, long guildId, string name, JsonElement value)
+    private async Task DeliverToGuildMembers(Func<CancellationToken, Task<SqlConnection>> factory, long guildId, string name, JsonElement value, Subscription? exclude = null)
     {
         // The address is the publishing process's guild; the audience rule comes from the ported
         // upstream switch and is applied per receiver from current SQL state.
@@ -152,7 +161,7 @@ public sealed class SpacebarEvents
         lock (gate)
             foreach (var (user, itemAccess) in receivers)
                 if (byUser.TryGetValue(user, out var sockets))
-                    foreach (var socket in sockets) socket.Enqueue(new(name, value, Access: itemAccess, Transaction: transaction));
+                    foreach (var socket in sockets) if (socket != exclude) socket.Enqueue(new(name, value, Access: itemAccess, Transaction: transaction));
     }
 
     internal void PublishExcept(long userId, string name, object data, Subscription? exclude)

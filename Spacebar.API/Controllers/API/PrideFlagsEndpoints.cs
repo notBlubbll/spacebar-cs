@@ -116,6 +116,9 @@ public static class PrideFlagsEndpoints
 
     private static readonly HashSet<string> ValidSlugs = new(Catalog.Select(b => b.Slug), StringComparer.Ordinal);
 
+    /// <summary>isPrideBadgeSelection's per-slug check, shared with registration.</summary>
+    internal static bool IsCatalogSlug(string slug) => ValidSlugs.Contains(slug);
+
     private record PrideBadge(string Slug, string Id, string Description, string Icon, string Source, string[] Aliases);
 
     private static IResult PrideFlagError() => Results.Json(new

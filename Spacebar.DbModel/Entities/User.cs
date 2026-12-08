@@ -165,4 +165,9 @@ public class User
     // equality comparison uses that collation without a COLLATE clause.
     [Column("registration_ip")]
     public string? RegistrationIp { get; set; }
+
+    // Database/0044_account_profile_fields.sql. JSON object from
+    // src/api/util/utility/typingIndicator.ts normalizeTypingIndicatorStyle.
+    [Column("typing_indicator_style")]
+    public string? TypingIndicatorStyle { get; set; }
 }

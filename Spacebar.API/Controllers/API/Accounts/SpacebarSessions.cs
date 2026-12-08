@@ -22,15 +22,28 @@ public sealed partial class SpacebarSessions : IDisposable
     private readonly Lazy<ECDsa>? legacyPublicKey;
     private readonly Lazy<string?>? legacyFileSecret;
     private readonly Lock keyLock = new();
-    private static readonly AsyncLocal<(string? Ip, string? Fingerprint)?> RequestOrigin = new();
+    private static readonly AsyncLocal<(string? Ip, string? Fingerprint, bool WebSocket)?> RequestOrigin = new();
+
+    // Token.ts rejectAndLog statuses: 401 for a sign-in block, 418 for an instance ban. REST filters
+    // only see a null identity, so the status travels as an exception that CaptureOrigin turns into
+    // the same {code,message,request} body upstream's ErrorHandler writes.
+    private sealed class AuthFailure(int status, string message) : Exception(message)
+    {
+        internal int Status { get; } = status;
+    }
 
     // The shared lookup is also called without an HttpContext (gateway jobs, tests). HTTP callers
     // must still enforce the same IP/fingerprint bans, including routes outside the Accounts group.
     internal static async Task CaptureOrigin(HttpContext context, RequestDelegate next)
     {
         var previous = RequestOrigin.Value;
-        RequestOrigin.Value = (context.Connection.RemoteIpAddress?.ToString(), RequestFingerprint(context));
+        RequestOrigin.Value = (context.Connection.RemoteIpAddress?.ToString(), RequestFingerprint(context), context.WebSockets.IsWebSocketRequest);
         try { await next(context); }
+        catch (AuthFailure failure) when (!context.Response.HasStarted)
+        {
+            await Results.Json(new { code = failure.Status, message = failure.Message, request = SpacebarHttp.RequestLine(context.Request) },
+                statusCode: failure.Status).ExecuteAsync(context);
+        }
         finally { RequestOrigin.Value = previous; }
     }
 
@@ -70,8 +83,10 @@ public sealed partial class SpacebarSessions : IDisposable
 
     public async Task<long?> FindUserAsync(string? authorization, CancellationToken cancellationToken)
     {
+        // Optional-auth routes treat an unusable token as anonymous (upstream swallows checkToken
+        // errors in Authentication), unlike the required-auth AuthenticateAsync callers.
         var origin = RequestOrigin.Value;
-        return (await AuthenticateAsync(authorization, origin?.Ip, origin?.Fingerprint, cancellationToken))?.UserId;
+        return (await LookupAsync(authorization, origin?.Ip, origin?.Fingerprint, readOnly: false, strict: false, cancellationToken))?.Identity.UserId;
     }
 
     // Token.ts isSignInBlocked, for session JWTs and compact remote credentials (both reach this predicate).
@@ -79,7 +94,8 @@ public sealed partial class SpacebarSessions : IDisposable
     private const string EligibleUser = $$"""
         u.id=@id AND u.disabled=0 AND u.deleted=0
         AND {{AgeVerification.SignInOpen}}
-        AND DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since'))) <= @iat
+        AND (TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since')) IS NULL
+             OR DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since'))) <= @iat)
         AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp OR fingerprint=@requestFp))
         """;
 
@@ -94,36 +110,52 @@ public sealed partial class SpacebarSessions : IDisposable
             VALUES (@device,@id,N'[]',N'{}',N'{}',N'offline',0,SYSUTCDATETIME(),@ipHash,@ipGroup);
         """;
 
+    // Required-auth callers surface Token.ts's rejectAndLog statuses; optional-auth callers
+    // (FindUserAsync) and the rate limiter keep treating a bad token as anonymous, exactly like
+    // upstream's Authentication middleware, which swallows checkToken errors.
     internal async Task<Identity?> AuthenticateAsync(string? authorization, string? ip, string? fingerprint, CancellationToken ct) =>
-        (await LookupAsync(authorization, ip, fingerprint, readOnly: false, ct))?.Identity;
+        (await LookupAsync(authorization, ip, fingerprint, readOnly: false, strict: true, ct))?.Identity;
 
     internal async Task<(long UserId, long Rights, bool Bot)?> InspectForRateLimitAsync(string? authorization, string? ip, string? fingerprint, CancellationToken ct)
     {
-        var result = await LookupAsync(authorization, ip, fingerprint, readOnly: true, ct);
+        var result = await LookupAsync(authorization, ip, fingerprint, readOnly: true, strict: false, ct);
         return result is { } user ? (user.Identity.UserId, user.Identity.Rights, user.Bot) : null;
     }
 
-    private async Task<(Identity Identity, bool Bot)?> LookupAsync(string? authorization, string? ip, string? fingerprint, bool readOnly, CancellationToken ct)
+    // 401/418 only over REST; a gateway socket keeps its 4004 close and non-HTTP callers stay quiet.
+    private static void Fail(int status, string message)
     {
+        if (RequestOrigin.Value is { WebSocket: false }) throw new AuthFailure(status, message);
+    }
+
+    private async Task<(Identity Identity, bool Bot)?> LookupAsync(string? authorization, string? ip, string? fingerprint, bool readOnly, bool strict, CancellationToken ct)
+    {
+        bool supplied = !string.IsNullOrWhiteSpace(authorization);
         var compact = ParseVerifiedRemoteCredential(authorization);
         var token = compact ?? ParseCredential(authorization);
-        if (token is null) return null;
+        if (token is null)
+        {
+            // 40001 stays only for no credential at all; a present-but-unusable token is upstream's 401.
+            if (strict && supplied) Fail(401, "Invalid Token");
+            return null;
+        }
         if (compact is null && token.Version != 1)
         {
             var key = token.Version == 2 && legacyPublicKey is not null ? legacyPublicKey.Value : GetSigningKey(forSigning: false)?.Key;
-            if (key is null) return null;
-            lock (keyLock)
-                if (!key.VerifyData(token.Input, token.Signature, HashAlgorithmName.SHA512, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)) return null;
+            if (key is null) { if (strict) Fail(401, "Invalid Token"); return null; }
+            bool valid;
+            lock (keyLock) valid = key.VerifyData(token.Input, token.Signature, HashAlgorithmName.SHA512, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            if (!valid) { if (strict) Fail(401, "Invalid Token"); return null; }
         }
         await using var connection = await database.OpenAsync(ct);
-        if (token.Version == 1 && !await VerifyLegacyHmacAsync(connection, token, ct)) return null;
+        if (token.Version == 1 && !await VerifyLegacyHmacAsync(connection, token, ct)) { if (strict) Fail(401, "Invalid Token"); return null; }
 
         bool legacy = token.Version < 3;
         bool claim = legacy && !readOnly;
         await using var transaction = claim ? (SqlTransaction)await connection.BeginTransactionAsync(ct) : null;
         var sql = (claim ? ClaimLegacySession + "\n" : "") + $"""
             SELECT u.flags,u.rights,u.bot FROM dbo.sessions s JOIN dbo.users u ON u.id=s.user_id
-            WHERE {EligibleUser} AND s.session_id=@device AND s.is_admin_session=0
+            WHERE {EligibleUser} AND s.session_id=@device
             """;
         if (legacy) sql += " AND JSON_PATH_EXISTS(u.data,'$.legacy_disabled')=0 AND JSON_VALUE(u.data,@claim)=N'true'";
         var ipHash = IpIdentity.Hash(configuration, ip);
@@ -131,10 +163,18 @@ public sealed partial class SpacebarSessions : IDisposable
         await using var command = AccountSql.Command(connection, sql, transaction, ("device", token.Device), ("id", token.Id), ("iat", token.Issued),
             ("ip", ip), ("ipHash", ipHash), ("ipGroup", ipGroup), ("fp", fingerprint), ("requestFp", RequestOrigin.Value?.Fingerprint), ("claim", "$." + token.Device));
         (Identity Identity, bool Bot) result;
+        bool found;
         await using (var reader = await command.ExecuteReaderAsync(ct))
         {
-            if (!await reader.ReadAsync(ct)) return null;
-            result = (new(token.Id, token.Device, DateTimeOffset.FromUnixTimeSeconds(token.Issued), reader.GetInt64(0), reader.GetInt64(1)), reader.GetBoolean(2));
+            found = await reader.ReadAsync(ct);
+            result = found
+                ? (new(token.Id, token.Device, DateTimeOffset.FromUnixTimeSeconds(token.Issued), reader.GetInt64(0), reader.GetInt64(1)), reader.GetBoolean(2))
+                : default;
+        }
+        if (!found)
+        {
+            if (strict) await ThrowAuthFailureAsync(connection, token, ip, fingerprint, ipHash, transaction, ct);
+            return null;
         }
         if (readOnly) return result;
         await using var touch = AccountSql.Command(connection, """
@@ -145,6 +185,34 @@ public sealed partial class SpacebarSessions : IDisposable
         await touch.ExecuteNonQueryAsync(ct);
         if (transaction is not null) await transaction.CommitAsync(ct);
         return result;
+    }
+
+    // Token.ts validateUser order: user not found, revoked session (`did` only), valid_tokens_since,
+    // disabled/isSignInBlocked, deleted, then the instance ban (the only 418).
+    private static async Task ThrowAuthFailureAsync(SqlConnection connection, Credential token, string? ip, string? fingerprint, string? ipHash, SqlTransaction? transaction, CancellationToken ct)
+    {
+        // Same gate as Fail: the gateway keeps its 4004 close, non-HTTP callers keep the old null.
+        if (RequestOrigin.Value is not { WebSocket: false }) return;
+        await using var command = AccountSql.Command(connection, $$"""
+            SELECT
+              CASE WHEN u.id IS NULL THEN 0 ELSE 1 END,
+              CASE WHEN EXISTS (SELECT 1 FROM dbo.sessions s WHERE s.session_id=@device AND s.user_id=@id) THEN 1 ELSE 0 END,
+              CASE WHEN u.id IS NOT NULL AND TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since')) IS NOT NULL
+                    AND DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since'))) > @iat THEN 1 ELSE 0 END,
+              CASE WHEN u.id IS NOT NULL AND (u.disabled=1 OR NOT ({{AgeVerification.SignInOpen}})) THEN 1 ELSE 0 END,
+              CASE WHEN u.id IS NOT NULL AND u.deleted=1 THEN 1 ELSE 0 END,
+              CASE WHEN u.id IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0
+                    AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp OR fingerprint=@requestFp)) THEN 1 ELSE 0 END
+            FROM (SELECT 1 AS seed) z LEFT JOIN dbo.users u ON u.id=@id;
+            """, transaction, ("id", token.Id), ("device", token.Device), ("iat", token.Issued), ("ip", ip), ("ipHash", ipHash), ("fp", fingerprint), ("requestFp", RequestOrigin.Value?.Fingerprint));
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return;
+        if (!reader.GetBoolean(0)) throw new AuthFailure(401, "User not found");
+        if (token.Version >= 3 && !reader.GetBoolean(1)) throw new AuthFailure(401, "Invalid Token");
+        if (reader.GetBoolean(2)) throw new AuthFailure(401, "Invalid Token");
+        if (reader.GetBoolean(3)) throw new AuthFailure(401, "User disabled");
+        if (reader.GetBoolean(4)) throw new AuthFailure(401, "User not found");
+        if (reader.GetBoolean(5)) throw new AuthFailure(418, "Invalid Token");
     }
 
     private async Task<(string Device, DateTimeOffset Created)> CreateDeviceAsync(SqlConnection connection, SqlTransaction transaction, long userId, string? ip, CancellationToken ct)
@@ -192,11 +260,17 @@ public sealed partial class SpacebarSessions : IDisposable
 
             using var json = JsonDocument.Parse(WebEncoders.Base64UrlDecode(parts[1]), options);
             var payload = json.RootElement;
-            // Only the full-session payload is understood. Never drop scopes, admin restrictions,
-            // ticket purposes, lifetime or audience claims when authorizing an ordinary API call.
-            if (payload.EnumerateObject().Any(p => p.Name is not ("id" or "iat" or "kid" or "ver" or "did"))) return null;
+            // Only the full-session payload is understood. exp/nbf are enforced exactly like
+            // jwt.verify; scopes is emitted by generateToken but is not authoritative for a session
+            // (OAuth access tokens use checkOAuth2Token). Ticket purposes, audience and any other
+            // extra claim are still rejected rather than silently dropped.
+            if (payload.EnumerateObject().Any(p => p.Name is not ("id" or "iat" or "kid" or "ver" or "did" or "scopes" or "exp" or "nbf"))) return null;
             if (!payload.TryGetProperty("id", out var uid) || !long.TryParse(uid.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out long id) || id <= 0) return null;
-            if (!payload.TryGetProperty("iat", out var iat) || !iat.TryGetInt64(out long issued) || issued < 0 || issued > DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeSeconds()) return null;
+            long nowSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (!payload.TryGetProperty("iat", out var iat) || !iat.TryGetInt64(out long issued) || issued < 0 || issued > nowSeconds + 60) return null;
+            if (payload.TryGetProperty("exp", out var exp) && (!exp.TryGetInt64(out long expires) || expires <= nowSeconds)) return null;
+            if (payload.TryGetProperty("nbf", out var nbf) && (!nbf.TryGetInt64(out long notBefore) || notBefore > nowSeconds)) return null;
+            if (payload.TryGetProperty("scopes", out var scopes) && scopes.ValueKind != JsonValueKind.Array) return null;
             int version = algorithm == "HS256" ? 1 : 2; // Neither of the original legacy formats emitted ver or did.
             if (payload.TryGetProperty("ver", out var ver) && !ver.TryGetInt32(out version)) return null;
             if (version is < 1 or > 3 || (version == 1) != (algorithm == "HS256")) return null;

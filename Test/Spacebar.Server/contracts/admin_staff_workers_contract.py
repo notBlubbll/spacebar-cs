@@ -76,7 +76,16 @@ def sql(datasource, query):
     return result.stdout.strip()
 
 
+def check_limits_fixture():
+    # /api/policies/instance/limits is Template() from this embedded asset with an empty
+    # configuration overlay, so the asset must equal the refreshed e9d908f3 fixture body.
+    asset = json.loads((PROJECT / "Resources/Assets/limits.json").read_bytes())
+    fixture = json.loads((Path(__file__).resolve().parents[1] / "fixtures/upstream-http.json").read_bytes())
+    assert asset == fixture["/api/policies/instance/limits"]["body"], "limits.json drifted from the e9d908f3 fixture"
+
+
 def main(dll):
+    check_limits_fixture()
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminstaff-") as directory:
@@ -260,8 +269,20 @@ def run_contract(origin, datasource):
     checks += 1
     status_page, status_headers = call("GET", "/status", api=False)
     assert "Status" in status_page and "no-cache" in status_headers["Cache-Control"] and "summary.json" in status_page, status_page[:180]
-    discovery, _ = call("GET", "/.well-known/discord-oss", api=False)
+    discovery, discovery_headers = call("GET", "/.well-known/discord-oss", api=False)
     assert discovery["software"]["name"] == "discord-oss" and discovery["links"]["guidelines"].endswith("/guidelines"), discovery
+    # instanceDiscovery.ts buildInstanceDiscovery: version from the package, an absolute icon, the
+    # registration defaults and the cache header.
+    assert discovery["protocol"] == 1 and discovery["e2ee"] == {"protocol": 1, "direct_messages": True}, discovery
+    assert isinstance(discovery["software"]["version"], str) and discovery["software"]["version"], discovery["software"]
+    assert discovery["instance"]["icon"].startswith("http"), discovery["instance"]
+    assert discovery["instance"]["contact_email"] is None or discovery["instance"]["contact_email"] == discovery["instance"]["contact_email"].strip()
+    registration = discovery["registration"]
+    assert registration["minimum_age"] == 13 and registration["approval_required"] is False, registration
+    assert registration["join_reason"] is None and isinstance(registration["open"], bool), registration
+    assert isinstance(discovery["voice"]["regions"], list) and discovery["voice"]["dave"] is True, discovery["voice"]
+    assert "max-age=300" in discovery_headers["Cache-Control"], discovery_headers["Cache-Control"]
+    checks += 1
     overrides, _ = call("GET", "/__development/build_overrides", api=False)
     assert overrides == {}
 
@@ -271,15 +292,15 @@ def run_contract(origin, datasource):
     history, _ = call("GET", "/status/incidents.json")
     assert "from" in history and "to" in history and history["page"] == 0, history
 
-    # statusMetrics.ts: a few timed requests fill the open 5-minute bucket, so the chart has
-    # a non-null point. /api/status/metrics.json itself is not timed (UNTIMED_PATHS).
-    for _ in range(3):
-        call("GET", "/.well-known/discord-oss", api=False)
+    # statusMetrics.ts getStatusMetrics aggregates stored buckets only: the 5-minute bucket still
+    # open in the process is not shown until it rotates. Seed one stored bucket so the chart
+    # aggregation is checked deterministically instead of racing a rotation.
+    sql(datasource, "INSERT INTO dbo.api_response_metrics (id, bucket_at, requests, median_ms) "
+                    "VALUES (999000000000000777, DATEADD(minute, -10, SYSUTCDATETIME()), 1, 4242);")
     metrics, metric_headers = call("GET", "/status/metrics.json")
     assert metrics["period"] == "day" and metrics["interval_ms"] == 300000 and len(metrics["points"]) == 288, metrics
     assert "max-age=60" in metric_headers["Cache-Control"], metric_headers["Cache-Control"]
-    filled = [point for point in metrics["points"] if point["ms"] is not None]
-    assert filled, metrics["points"][-1]
+    assert any(point["ms"] == 4242 for point in metrics["points"]), metrics["points"][-1]
     assert metrics["average_ms"] is not None and metrics["average_ms"] >= 0, metrics["average_ms"]
     bad_period, _ = call("GET", "/status/metrics.json?period=year", expected=400)
     assert bad_period["message"] == "period must be day, week or month", bad_period

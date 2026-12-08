@@ -31,7 +31,10 @@ public static partial class ChatEndpoints
     private static async Task<IResult> ListReactions(Request r)
     {
         var ch = await r.GetChannel();
-        var reaction = FindReaction(await Reactions(r,ch,EfChatReads.Context(r.Services)),Emoji(r)) ?? throw UnknownReaction();
+        // Upstream answers an empty list when the emoji has no reaction (the message itself
+        // still has to exist, which Reactions() enforces with Unknown Message).
+        var reaction = FindReaction(await Reactions(r,ch,EfChatReads.Context(r.Services)),Emoji(r));
+        if (reaction == null) return Results.Json(Array.Empty<object>());
         var limit = r.Number("limit",25,1,100);
         var after = QueryId(r,"after") ?? 0;
         var users = await r.Rows($"""
@@ -85,7 +88,11 @@ public static partial class ChatEndpoints
                 users.Add(Id(r.User));
                 reaction["count"] = users.Count;
                 name = "MESSAGE_REACTION_ADD";
+                // Upstream add payload: type/burst markers plus the reacted message's author.
                 data["type"] = 0;
+                data["burst"] = false;
+                data["burst_colors"] = new JsonArray();
+                data["message_author_id"] = Id(await EfChatReads.MessageAuthorById(ef,r.Ct,r.MessageId) ?? 0);
                 data["user_id"] = Id(r.User);
                 if (await Member(r,ch,r.User) is {} member) data["member"] = member;
             }
@@ -107,6 +114,7 @@ public static partial class ChatEndpoints
                     if (users.Count == 0) reactions.Remove(reaction);
                     name = "MESSAGE_REACTION_REMOVE";
                     data["type"] = 0;
+                    data["burst"] = false;
                     data["user_id"] = Id(uid);
                 }
             }
@@ -151,7 +159,8 @@ public static partial class ChatEndpoints
     private static async Task<IResult> ChangePin(Request r)
     {
         var ch = await r.GetChannel();
-        await r.Require(ch,Pin);
+        // Upstream checks MANAGE_MESSAGES only for guild messages; anyone who can view a DM may pin.
+        if (ch.Guild != null) await r.Require(ch,Manage);
         var target = r.MessageId;
         var m = await OneMessage(r,ch.Id,target,false);
         var pin = r.Method == "PUT";

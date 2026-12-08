@@ -245,6 +245,8 @@ public static partial class CommunityEndpoints
     private static async Task ValidateInviteRoles(Request r,long guild,string[] ids)
     {
         if (ids.Length == 0) return;
+        // discord-oss authorizeInviteRoles calls getRoleAuthority, which requires MANAGE_ROLES.
+        await r.GuildPermission(guild, (long)GuildPerm.Roles);
         // EF twins of the highest-role probe (members JOIN member_roles JOIN roles) and the
         // managed/position role scan; the OPENJSON id expansion collapses to an in-memory
         // Contains with identical semantics (unknown ids simply miss).
@@ -290,6 +292,12 @@ public static partial class CommunityEndpoints
         await r.Begin();
         await r.Right(43);
         var raw = (await r.Rows(RawInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
+        // Invite.joinGuild / joinGroupDm both delete an expired/exhausted invite first.
+        if (InviteExpired(raw))
+        {
+            await EfCommunityReads.Bound(r.Db, r.Tx).Invites.Where(i => i.Code == code).ExecuteDeleteAsync(r.Ct);
+            throw Missing(10006,"Invite");
+        }
         // discord-oss invites/index.ts: a group-DM invite seats the caller as a recipient of that channel.
         if (raw["guild_id"] == null)
         {
@@ -363,14 +371,18 @@ public static partial class CommunityEndpoints
             raw["join_request"] = joinRequest;
             return Results.Json(raw);
         }
-        if (alreadyMember) throw Invalid("You are already a member of this guild");
-        if (await ctx.Members.CountAsync(m => m.Id == r.User, r.Ct) >= await r.Setting("limits_user_maxGuilds",1048576)) throw new Failure(403,30001,"Maximum number of guilds reached");
-        if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members",("g",guild))!=null) throw new Failure(403,30019,"Maximum number of guild members reached");
-        await GuildEndpoints.JoinByInvite(join, guild, code);
-        // Single-statement UPDATE over the shared connection inside the serializable transaction.
-        await EfCommunityReads.Bound(r.Db, r.Tx).Invites.Where(i => i.Code == code)
-            .ExecuteUpdateAsync(s => s.SetProperty(i => i.Uses, i => i.Uses + 1), r.Ct);
-        raw["uses"]=Convert.ToInt32(raw["uses"])+1;
+        // discord-oss Invite.joinGuild: an existing member is not an error -- the invite's roles are
+        // still granted and the invite is returned with new_member=false (and uses is not bumped).
+        if (!alreadyMember)
+        {
+            if (await ctx.Members.CountAsync(m => m.Id == r.User, r.Ct) >= await r.Setting("limits_user_maxGuilds",1048576)) throw new Failure(403,30001,"Maximum number of guilds reached");
+            if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members",("g",guild))!=null) throw new Failure(403,30019,"Maximum number of guild members reached");
+            await GuildEndpoints.JoinByInvite(join, guild, code);
+            // Single-statement UPDATE over the shared connection inside the serializable transaction.
+            await EfCommunityReads.Bound(r.Db, r.Tx).Invites.Where(i => i.Code == code)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.Uses, i => i.Uses + 1), r.Ct);
+            raw["uses"]=Convert.ToInt32(raw["uses"])+1;
+        }
         // Grant the invite's still-existing unmanaged roles, then announce one GUILD_MEMBER_UPDATE with the final member row.
         Dictionary<string,object?>? memberRow = null;
         if (JsonSerializer.Deserialize<string[]>((string?)raw["role_ids"] ?? "[]") is { Length: > 0 } inviteRoles)
@@ -391,10 +403,11 @@ public static partial class CommunityEndpoints
             await ctx.SaveChangesAsync(r.Ct);
             memberRow = (await GuildEndpoints.ThreadMemberRows(join,guild,[r.User])).Values.FirstOrDefault();
         }
-        await WelcomeMessage(join,guild,user,await SystemChannel(ctx,r,guild));
+        if (!alreadyMember) await WelcomeMessage(join,guild,user,await SystemChannel(ctx,r,guild));
         await r.Commit();
         foreach (var (recipient,name,data) in join.Events) r.Events.PublishToUser(recipient,name,data);
         if (memberRow != null) await r.Publish(guild,"GUILD_MEMBER_UPDATE",memberRow);
+        if (alreadyMember) { invite["new_member"] = false; return Results.Json(invite); }
         return Results.Json(raw);
     }
 

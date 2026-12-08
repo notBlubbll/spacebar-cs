@@ -11,7 +11,7 @@ internal static class ReportEndpoints
         ["guild"] = ["guild_id"], ["guild_discovery"] = ["guild_id"], ["guild_directory_entry"] = ["guild_id", "channel_id"],
         ["guild_scheduled_event"] = ["guild_id", "guild_scheduled_event_id"], ["message"] = ["channel_id", "message_id"],
         ["stage_channel"] = ["channel_id", "guild_id", "stage_instance_id"], ["first_dm"] = ["channel_id", "message_id"],
-        ["user"] = ["reported_user_id"], ["application"] = ["application_id"], ["widget"] = ["user_id", "widget_id"]
+        ["user"] = [], ["application"] = ["application_id"], ["widget"] = ["user_id", "widget_id"]
     };
 
     public static void MapReports(this WebApplication app)
@@ -42,7 +42,7 @@ internal static class ReportEndpoints
         foreach (var field in new[] { "name", "version", "variant", "language" })
             if (!body.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)
                 return Invalid(field, "MISSING_FIELD", $"Missing required field {field}.");
-        if (body.GetProperty("name").GetString() != type) return Invalid("name", "INVALID_REPORT_TYPE", $"Expected report type {type}.");
+        if (body.GetProperty("name").GetString() != type) return Invalid("name", "INVALID_REPORT_TYPE", $"Expected report type {type} but got {body.GetProperty("name").GetString()}");
         foreach (var field in new[] { "version", "variant" })
             if (body.GetProperty(field).GetString() != menu.GetProperty(field).GetString())
                 return Invalid(field, $"INVALID_REPORT_MENU_{field.ToUpperInvariant()}", $"Expected report menu {field} {menu.GetProperty(field)}.");
@@ -63,6 +63,9 @@ internal static class ReportEndpoints
         }
         foreach (var field in required)
             if (!body.TryGetProperty(field, out _)) return Invalid(field, "MISSING_FIELD", $"Missing required field {field}.");
+        // reporting/index.ts: a user report needs user_id OR reported_user_id, and only then is user_id demanded.
+        if (type == "user" && !body.TryGetProperty("user_id", out _) && !body.TryGetProperty("reported_user_id", out _))
+            return Invalid("user_id", "MISSING_FIELD", "Missing required field user_id.");
         return null;
     }
 }

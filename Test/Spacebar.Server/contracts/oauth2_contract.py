@@ -303,7 +303,12 @@ def main(dll):
     with tempfile.TemporaryDirectory(prefix="spacebar-oauth2-", dir=root) as directory:
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         try:
-            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "CREATE DATABASE [SpacebarTest];"], check=True)
+            # A bare CREATE DATABASE puts SpacebarTest.mdf in the shared LocalDB default data
+            # directory, which collides with a parallel contract run. Keep the files in this
+            # run's temp directory.
+            path = str(Path(directory)).replace("'", "''")
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');"], check=True)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]

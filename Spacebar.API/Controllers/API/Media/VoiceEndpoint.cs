@@ -81,7 +81,8 @@ internal sealed partial class VoiceEndpoint
             SELECT vs.channel_id, vs.guild_id, CAST(CASE WHEN vs.mute=0 AND vs.self_mute=0 AND vs.suppress=0 AND ISNULL(m.mute,0)=0 THEN 1 ELSE 0 END AS bit),
               CAST(CASE WHEN vs.deaf=0 AND vs.self_deaf=0 AND ISNULL(m.deaf,0)=0 THEN 1 ELSE 0 END AS bit),
               CAST(CASE WHEN vs.mute=1 OR vs.suppress=1 OR ISNULL(m.mute,0)=1 THEN 1 ELSE 0 END AS bit),
-              CAST(CASE WHEN vs.deaf=1 OR ISNULL(m.deaf,0)=1 THEN 1 ELSE 0 END AS bit)
+              CAST(CASE WHEN vs.deaf=1 OR ISNULL(m.deaf,0)=1 THEN 1 ELSE 0 END AS bit),
+              CAST(CASE WHEN vs.suppress=1 THEN 1 ELSE 0 END AS bit)
             FROM dbo.voice_states vs JOIN dbo.channels ch ON ch.id=vs.channel_id JOIN dbo.users u ON u.id=vs.user_id
             JOIN dbo.sessions s ON s.user_id=vs.user_id AND s.session_id=vs.session_id AND s.is_admin_session=0
             LEFT JOIN dbo.members m ON m.guild_id=vs.guild_id AND m.id=vs.user_id
@@ -94,7 +95,7 @@ internal sealed partial class VoiceEndpoint
         await using (var r = await cmd.ExecuteReaderAsync(ct))
         {
             if (!await r.ReadAsync(ct)) return null;
-            t = new(r.GetInt64(0), r.IsDBNull(1) ? null : r.GetInt64(1), r.GetBoolean(2), r.GetBoolean(3)) { ServerMute = r.GetBoolean(4), ServerDeaf = r.GetBoolean(5) };
+            t = new(r.GetInt64(0), r.IsDBNull(1) ? null : r.GetInt64(1), r.GetBoolean(2), r.GetBoolean(3)) { ServerMute = r.GetBoolean(4), ServerDeaf = r.GetBoolean(5), Suppress = r.GetBoolean(6) };
         }
         // One permission probe: CONNECT (required), SPEAK and STREAM (moderation inputs).
         ulong bits = await ChannelAccess.BitsAsync(new GuildStore(conn, null, ct), c.User, t.Channel);
@@ -178,8 +179,12 @@ internal sealed partial class VoiceEndpoint
             int version = 3;
             if (ctx.Request.Query.TryGetValue("v", out var v))
             {
-                if (!int.TryParse(v, out int parsed) || parsed < 3) throw new Closed(4020,"Invalid voice version");
+                // Connection.ts: version = Math.min(Number(v) || 3, 9). A non-numeric, absent or 0
+                // value falls back to 3 (NaN/0 are falsy); anything below 3 is refused.
+                int parsed = int.TryParse(v, out int p) ? p : 0;
+                if (parsed == 0) parsed = 3;
                 version = Math.Min(parsed, 9);
+                if (version < 3) throw new Closed(4020,"Invalid voice version");
             }
             var bind = IPAddress.Parse(config["Spacebar:Voice:BindIp"] ?? "127.0.0.1");
             var ip = IPAddress.Parse(config["WRTC_PUBLIC_IP"] ?? bind.ToString());
@@ -262,12 +267,18 @@ internal sealed partial class VoiceEndpoint
                     }
 
                     case 3: // HEARTBEAT
+                    {
                         // Heartbeat.ts: nonce is d.t for objects, else d; v >= 8 answers {t: nonce}.
                         if (d.ValueKind is not (JsonValueKind.Number or JsonValueKind.Object)) throw new Closed(4002,"Invalid heartbeat");
                         if (d.ValueKind == JsonValueKind.Object && !(d.TryGetProperty("t", out var nonce) && nonce.ValueKind == JsonValueKind.Number)) throw new Closed(4002,"Invalid heartbeat");
-                        await Send(client!, 6, version >= 8 ? new { t = d.ValueKind == JsonValueKind.Object ? d.GetProperty("t") : d } : (object)d, ct);
+                        object ack = version >= 8 ? new { t = d.ValueKind == JsonValueKind.Object ? d.GetProperty("t") : d }
+                            : d.ValueKind == JsonValueKind.Object ? d.GetProperty("t") : d;
+                        // Before IDENTIFY there is no session to sequence through: answer on the socket itself.
+                        if (client is null) await SendRaw(ws, 6, ack, ct);
+                        else await Send(client, 6, ack, ct);
                         deadline = DateTime.UtcNow.AddSeconds(45);
                         break;
+                    }
 
                     case 1: // SELECT_PROTOCOL
                         await SelectProtocol(client!, d, transport, credentials!, ct);
@@ -350,6 +361,12 @@ internal sealed partial class VoiceEndpoint
         // Proves the libdave Opus frame codec (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips
         // before any client connects. The key is local: it is not an MLS epoch exporter output.
         DaveMediaCryptor.SelfCheck();
+    }
+
+    private static async Task SendRaw(WebSocket ws, int op, object d, CancellationToken ct)
+    {
+        var frame = JsonSerializer.SerializeToUtf8Bytes(new { op, d });
+        await ws.SendAsync(frame, WebSocketMessageType.Text, true, ct);
     }
 
     private static async Task SendHello(WebSocket ws, int version, CancellationToken ct)
@@ -442,7 +459,7 @@ internal sealed partial class VoiceEndpoint
         var moderation = new VoiceModeration(
             Mute: ticket.ServerMute,                       // server mute or stage suppression
             Deaf: ticket.ServerDeaf,                       // server deafen (self-deaf is not moderation)
-            Video: stage && ticket.ServerMute || !ticket.CanStream);
+            Video: (stage && ticket.Suppress) || !ticket.CanStream);
         session.Moderation = moderation;
         if (session.TwoPeer is { } peer) { peer.MaySend = !moderation.Mute; peer.MayHear = !moderation.Deaf; }
         if (session.PionClient is { } pc && pion is not null) await pion.ModerateAsync(pc, new PionModeration(moderation.Mute, moderation.Video, moderation.Deaf), ct);

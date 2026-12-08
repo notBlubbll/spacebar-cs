@@ -14,7 +14,8 @@ public static partial class ChatEndpoints
     // particularly answers/@me.ts (PUT replaces the user's complete set of votes).
     private static async Task<JsonObject> CreatePoll(Request r, Channel channel, JsonNode? input, DateTime timestamp)
     {
-        if (channel.Type is not (0 or 1 or 2 or 3 or 5 or 10 or 11 or 12)) throw new ChatError(400,520002,"Invalid channel type for poll creation");
+        // Upstream: isTextChannel(channel.type); only store, category, forum and directory are not.
+        if (channel.Type is 4 or 6 or 14 or 15) throw new ChatError(400,520002,"Invalid channel type for poll creation");
         if (!channel.Dm) await r.Require(channel,1UL<<49); // SEND_POLLS
         if (input is not JsonObject spec || spec["question"] is not JsonObject question) throw Invalid("poll.question must be a poll media object");
         string QuestionText(JsonObject media, int length) => Text(media,"text") is { } text && !string.IsNullOrWhiteSpace(text) && text.Length <= length

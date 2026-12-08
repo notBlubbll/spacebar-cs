@@ -11,6 +11,7 @@ this test. An optional --capacity pass also checks the 100-open-event cap.
 """
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -27,6 +28,32 @@ def http(origin, method, path, token=None, body=None):
     data = None if body is None else json.dumps(body).encode()
     request = Request(origin + "/api/v9" + path, data=data, method=method,
                       headers={"Content-Type": "application/json", **({"Authorization": token} if token else {})})
+    try:
+        response = urlopen(request, timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        return response.status, json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else None
+
+
+def fetch(url):
+    try:
+        response = urlopen(url, timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, response.read(), dict(response.headers)
+
+
+def upload(origin, path, token, data, content_type="image/png", filename="event.png"):
+    boundary = "----Zircord" + uuid4().hex
+    body = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    request = Request(origin + "/api/v9" + path, data=body, method="POST",
+                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                               **({"Authorization": token} if token else {})})
     try:
         response = urlopen(request, timeout=20)
     except HTTPError as error:
@@ -110,6 +137,22 @@ def run_contract(origin, capacity=False, sweep=False):
         # round-trip precision mismatch would silently show scheduled_start_time as "changed").
         assert set(edit_changes) == {"name"}, edit_changes
 
+        # Event image upload goes through the media pipeline: the response carries the content
+        # hash, and that hash is what GET/list expose in "image".
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+        upload_status, uploaded = upload(origin, path + "/images", creator, png)
+        checks += 1
+        assert upload_status == 200 and isinstance(uploaded["id"], str) and uploaded["content_type"] == "image/png", (upload_status, uploaded)
+        assert upload(origin, path + "/images", viewer, png)[0] == 403
+        assert upload(origin, path + "/images", creator, b"not an image", "text/plain", "x.txt")[0] == 400
+        checks += 2
+        # The upload's URL must resolve through the CDN mount with the stored bytes and an image type.
+        cdn_status, cdn_body, cdn_headers = fetch(uploaded["url"])
+        assert cdn_status == 200 and cdn_body == png and cdn_headers.get("Content-Type", "").startswith("image/"), (uploaded["url"], cdn_status, cdn_headers, len(cdn_body))
+        checks += 1
+        assert call("GET", path, viewer)["image"] == uploaded["id"]
+        assert next(e for e in call("GET", base, viewer) if e["id"] == event_id)["image"] == uploaded["id"]
+
         owner_event = call("POST", base, owner, external(name="Owner event"))
         call("PATCH", base + "/" + owner_event["id"], creator, {"name": "Cannot manage another creator"}, 403)
         call("DELETE", base + "/" + owner_event["id"], owner, expected=204)
@@ -173,6 +216,8 @@ def run_contract(origin, capacity=False, sweep=False):
         call("DELETE", base + "/" + private_event["id"], owner, expected=204)
 
         # Stage create/end drives the corresponding scheduled event through the parent's hooks.
+        # GUILD_STAGE_VOICE requires the guild COMMUNITY feature (discord-oss guilds/#guild_id/channels.ts).
+        call("PATCH", f"/guilds/{gid}", owner, {"features": ["COMMUNITY"]})
         stage_channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "event-stage", "type": 13}, expected=201)
         stage_event = call("POST", base, owner, {"name": "Stage contract", "entity_type": 1, "channel_id": stage_channel["id"], "scheduled_start_time": stamp(start)})
         stage = call("POST", "/stage-instances", owner, {"channel_id": stage_channel["id"], "topic": "Contract stage", "guild_scheduled_event_id": stage_event["id"]})

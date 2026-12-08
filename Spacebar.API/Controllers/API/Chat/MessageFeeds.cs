@@ -10,7 +10,9 @@ public static partial class ChatEndpoints
     {
         var body = await r.Body();
         var requested = ArrayField(body,body["channels"] == null ? "channel_ids" : "channels");
-        if (requested.Count > r.Policy.Number("limits_message_maxPreloadCount",100)) throw Invalid("Too many channels to preload");
+        // Upstream answers this one with code 400 (not the generic 50035) and the limit in the text.
+        var maxPreload = r.Policy.Number("limits_message_maxPreloadCount",100);
+        if (requested.Count > maxPreload) throw new ChatError(400,400,$"Cannot preload more than {maxPreload} channels at once.");
         var channels = requested.Select(n => Snowflake(n?.ToString(),"channels")).Distinct().ToArray();
         var ids = new List<long>();
         // One context for the page: each probe is the raw TOP(1) visible-message read, newest first.

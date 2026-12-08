@@ -474,6 +474,15 @@ public sealed class InstanceAutomod
 
     // SlurMatcher.ts HARD_R / SOFT_A. foldForMatching is NFKC, lower case, marks stripped,
     // the named confusable letters swapped, then a run of three or more collapsed to two.
+    /// <summary>
+    /// Reusable slur predicate for callers outside automod (for example the registration join
+    /// reason). It runs the same matcher, folding and allow-list subtraction as a verified report,
+    /// and records or acts on nothing. Pass the instance's configured allow list and soft-a switch
+    /// to get exactly the report classification.
+    /// </summary>
+    public static bool MatchesSlur(string? text, IReadOnlyCollection<string>? allowList = null, bool includeSoftA = true) =>
+        MatchSlur(text, includeSoftA, allowList ?? []) is not null;
+
     private static string? MatchSlur(string? text, bool softA, IReadOnlyCollection<string> allowList)
     {
         if (string.IsNullOrEmpty(text)) return null;

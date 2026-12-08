@@ -127,6 +127,8 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     private string? gatewaySessionId;
     private GatewayResumeStore.State? resumeState;
     private bool terminalClose;
+    private bool isBot;
+    private long intents;
     private int threshold = 250;
     private long sequence;
     private TimeSpan lastHeartbeat;
@@ -138,6 +140,14 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     private int frameCount;
     private long commandWindowStart;
     private int commandCount;
+    // PresenceUpdate.ts: five presence saves per 20s per socket; a sixth is coalesced and saved
+    // once the window frees up, so the final status is never lost.
+    private const int PresenceLimit = 5;
+    private const long PresenceWindowMs = 20_000;
+    private readonly object presenceGate = new();
+    private readonly List<long> presenceWindow = [];
+    private JsonElement? pendingPresence;
+    private int presenceFlush;
 
     private void ChargeInbound(int op)
     {
@@ -158,6 +168,14 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     }
     private async Task Dispatch(string name, object data)
     {
+        // gateway/util/Send.ts:21: every bot dispatch is filtered by the socket's intents before it
+        // is sent or recorded for resume. A filtered dispatch is never part of the sequence.
+        if (isBot)
+        {
+            var filtered = GatewayIntents.Filter(intents, me!.UserId, name, JsonSerializer.SerializeToElement(data));
+            if (filtered is not JsonElement kept) return;
+            data = kept;
+        }
         long seq = sequence++;
         await Send(new { op = 0, t = name, s = seq, d = data });
         if (resumeState != null)
@@ -174,6 +192,69 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             bool stored = events.RecordDispatch(resumeState, seq, name, data, access, presenceUser, presenceGuild);
             if (!stored && RemoteAccess.ResourceEvent(name)) events.MarkTerminal(resumeState);
         }
+    }
+
+    // PresenceUpdate.ts: the session row is written on every update, but the broadcast (and
+    // SESSIONS_REPLACE) is limited to five per 20s; later updates are coalesced and flushed once.
+    private async Task Presence(GatewayState state, JsonElement data)
+    {
+        await state.UpdatePresence(data, false);
+        int wait;
+        lock (presenceGate)
+        {
+            long now = Environment.TickCount64;
+            presenceWindow.RemoveAll(t => now - t >= PresenceWindowMs);
+            if (presenceWindow.Count < PresenceLimit)
+            {
+                presenceWindow.Add(now);
+                wait = 0;
+            }
+            else
+            {
+                pendingPresence = data.Clone();
+                wait = (int)Math.Max(1, PresenceWindowMs - (now - presenceWindow[0]));
+            }
+        }
+        if (wait == 0)
+        {
+            await BroadcastPresence(state);
+            return;
+        }
+        SchedulePresenceFlush(wait);
+    }
+
+    private async Task BroadcastPresence(GatewayState state)
+    {
+        await state.DistributePresence(events);
+        events.PublishToUser(me!.UserId, "SESSIONS_REPLACE", await state.Sessions());
+    }
+
+    private void SchedulePresenceFlush(int delay)
+    {
+        if (Interlocked.Exchange(ref presenceFlush, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, ct);
+                JsonElement? pending;
+                lock (presenceGate) { pending = pendingPresence; pendingPresence = null; }
+                if (pending is not JsonElement value) return;
+                await using var db = await database.OpenAsync(ct);
+                var state = new GatewayState(db, null, http, me!, ct);
+                await state.UpdatePresence(value, false);
+                lock (presenceGate) { presenceWindow.Add(Environment.TickCount64); }
+                await BroadcastPresence(state);
+            }
+            catch (Exception e) when (e is OperationCanceledException or IOException or Microsoft.Data.SqlClient.SqlException or ObjectDisposedException) { }
+            finally
+            {
+                Interlocked.Exchange(ref presenceFlush, 0);
+                int again;
+                lock (presenceGate) again = pendingPresence == null ? 0 : 1000;
+                if (again != 0) SchedulePresenceFlush(again);
+            }
+        });
     }
 
     private async Task<JsonElement?> Receive()
@@ -200,7 +281,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             await Send(new { op = 10, d = new { heartbeat_interval = 30000 } });
             while (socket.State == WebSocketState.Open)
             {
-                if (stopping.IsCancellationRequested || sub?.Resync == true || events.IsResumeResync(resumeState)) { terminalClose = true; await Send(new { op = 7, d = Random.Shared.Next(5001) }); return; }
+                if (stopping.IsCancellationRequested || sub?.Resync == true || events.IsResumeResync(resumeState)) { terminalClose = true; await Send(new { op = 7, s = sequence++, d = Random.Shared.Next(5001) }); return; }
                 ct.ThrowIfCancellationRequested();
                 var remaining = me == null ? TimeSpan.FromSeconds(30) - elapsed.Elapsed : lastHeartbeat + TimeSpan.FromSeconds(45) - elapsed.Elapsed;
                 if (remaining <= TimeSpan.Zero) throw new GatewayError(4009, "Session timed out");
@@ -254,7 +335,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                         }
                         if (item.SessionControl)
                         {
-                            if (item.Name == "SB_SESSION_CLOSE") { terminalClose = true; await Send(new { op = 7, d = item.Data }); return; }
+                            if (item.Name == "SB_SESSION_CLOSE") { terminalClose = true; await Send(new { op = 7, s = sequence++, d = item.Data }); return; }
                             terminalClose = true;
                             await Send(new { op = 9, s = sequence++ });
                             throw new GatewayError(4006, "Session removed");
@@ -336,9 +417,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         var state = new GatewayState(db, null, http, me, ct);
         switch (op)
         {
-            case 3: await state.UpdatePresence(data, false); await state.DistributePresence(events); break;
+            case 3: await Presence(state, data); break;
             case 8: case 12: case 14: case 36: case 37: case 43:
-                await state.HandleGuildOp(op, data, threshold, Dispatch, events, sub!); break;
+                await state.HandleGuildOp(op, data, threshold, Dispatch, events, sub!, isBot, intents); break;
             case 4: case 18: case 19: case 20:
                 await state.HandleVoice(op, data, events); break;
             case 28: await state.RequestForumUnreads(data, Dispatch); break;
@@ -357,6 +438,33 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         if (me != null) throw new GatewayError(4005, "Already authenticated");
         credential = GatewayInput.Text(data, "token");
         me = await CheckIdentity(credential);
+        // Identify.ts:151-157: intents default to every user bit for an account and to none for a
+        // bot; a bot may only ask for a privileged intent its application is approved for (or, under
+        // 100 guilds, the limited bit).
+        bool bot;
+        long applicationFlags = 0;
+        int guildCount = 0;
+        await using (var probe = await database.OpenAsync(ct))
+        {
+            var lookup = new GuildStore(probe, null, ct);
+            bot = await lookup.Scalar("SELECT bot FROM dbo.users WHERE id=@u", ("u", me.UserId)) is bool flag && flag;
+            if (bot)
+            {
+                applicationFlags = await lookup.Scalar("SELECT flags FROM dbo.applications WHERE id=@u", ("u", me.UserId)) is long flags ? flags : 0;
+                guildCount = Convert.ToInt32(await lookup.Scalar("SELECT COUNT(*) FROM dbo.members WHERE id=@u", ("u", me.UserId)) ?? 0);
+            }
+        }
+        var intentsValue = GatewayInput.Property(data, "intents");
+        long requestedIntents = intentsValue.ValueKind switch {
+            JsonValueKind.Undefined or JsonValueKind.Null => bot ? 0 : GatewayIntents.AllUser,
+            JsonValueKind.Number when intentsValue.TryGetInt64(out long number) && number >= 0 => number,
+            JsonValueKind.String when long.TryParse(intentsValue.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out long number) && number >= 0 => number,
+            _ => throw new GatewayError(4002, "Invalid gateway payload")
+        };
+        isBot = bot;
+        intents = requestedIntents;
+        if (bot && !GatewayIntents.BotIntentsAllowed(requestedIntents, applicationFlags, guildCount))
+            throw new GatewayError(4014, "Disallowed intent(s)");
         // discord-oss gateway identify bucket: 12 requests / 60s (bot 60), keyed per identified account.
         var rateWindows = http.RequestServices.GetRequiredService<RateWindows>();
         if (rateWindows.Policy.Enabled)
@@ -366,7 +474,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             var secret = ClientAddress.Secret(configuration);
             var ipExecutor = ClientAddress.Executor(address, secret);
             var admission = await rateWindows.BeginAsync(me.UserId.ToString(CultureInfo.InvariantCulture), ipExecutor, "POST", "/gateway", credential?.StartsWith("Bot ", StringComparison.OrdinalIgnoreCase) == true, RateScope.Identify, 0, ct);
-            if (admission.Rejected) { terminalClose = true; throw new GatewayError(4008, "Rate limited."); }
+            if (admission.Rejected) { terminalClose = true; await Send(new { op = 9, d = false }); throw new GatewayError(4008, "You are identifying too fast."); }
         }
         var shard = GatewayInput.Property(data, "shard");
         if (shard.ValueKind != JsonValueKind.Undefined && (shard.ValueKind != JsonValueKind.Array || shard.GetArrayLength() != 2 ||
@@ -379,12 +487,15 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         // connection commits during our hydration (or a retry of it) is queued, never lost or queued twice.
         gatewaySessionId = Guid.NewGuid().ToString("N");
         sub = events.Subscribe(me.UserId, me.DeviceId);
+        sub.IsBot = isBot;
+        sub.Intents = intents;
+        sub.Threshold = threshold;
         var presence = GatewayInput.Property(data, "presence");
         var properties = GatewayInput.Property(data, "properties");
         bool clientStateV2 = (capabilities & (1 << 10)) != 0;
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
-        var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url);
+        var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url, gatewaySessionId);
         await using (db)
         {
             if (snapshot.Ready is Dictionary<string, object?> ready) ready["session_id"] = gatewaySessionId;
@@ -499,6 +610,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             credential = token;
             gatewaySessionId = session;
             sub = state.Subscription;
+            isBot = sub.IsBot;
+            intents = sub.Intents;
+            threshold = sub.Threshold;
             deviceLease = state.Lease;
             resumeState = state;
             sequence = state.NextSequence;
@@ -542,7 +656,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     // Nothing has been dispatched to the client yet at this point: a retry here repeats only SQL work,
     // never duplicates the one subscription made above, and never produces a partial/duplicate READY.
     private async Task<(SqlConnection Connection, GatewayState.Snapshot Snapshot)> HydrateReady(
-        JsonElement presence, JsonElement properties, bool clientStateV2, string url)
+        JsonElement presence, JsonElement properties, bool clientStateV2, string url, string gatewaySessionId)
     {
         const int maxAttempts = 5;
         for (int attempt = 1; ; attempt++)
@@ -562,7 +676,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 // mutual friend's presence) - not just the one guild-member path that reproduced it.
                 var state = new GatewayState(db, null, http, me!, ct);
                 await state.UpdatePresence(presence, true, properties);
-                var snapshot = await state.Ready(clientStateV2, url);
+                var snapshot = await state.Ready(clientStateV2, url, gatewaySessionId);
                 return (db, snapshot);
             }
             catch (SqlException error) when (error.Number == 1205 && attempt < maxAttempts)

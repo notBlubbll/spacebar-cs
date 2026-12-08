@@ -353,6 +353,15 @@ def run_contract(dll):
                 sm, sp = Socket(mod), Socket(plain)
                 sm.identify(owner)
                 sp.identify(member)
+                # Identifying broadcasts the new session's presence to guild co-members; drain
+                # those dispatches before asserting on the op-8 replies.
+                for sock in (sm, sp):
+                    settle = time.monotonic() + 1
+                    while time.monotonic() < settle:
+                        try:
+                            sock.recv(timeout=max(0.05, settle - time.monotonic()))
+                        except TimeoutError:
+                            break
                 sm.send(8, {"guild_id": gid, "query": ""})
                 first = sm.recv()
                 assert first["t"] == "GUILD_MEMBERS_CHUNK", first

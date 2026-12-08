@@ -57,6 +57,10 @@ internal sealed class ContractRoutes
         contracts.Remove(("POST", hook + "/github"));
         var callback = ("POST", "/api/interactions/{interaction_id}/{interaction_token}/callback");
         contracts[callback] = contracts[callback] with { StripAll = true };
+        // reset.ts reads optional MFA fields (ticket, code, method) that the pinned
+        // PasswordResetSchema does not declare. The handler validates token/password itself.
+        var reset = ("POST", "/api/auth/reset");
+        if (contracts.TryGetValue(reset, out var resetContract)) contracts[reset] = resetContract with { Schema = null };
     }
 
     internal static JsonDocument Asset(string file)

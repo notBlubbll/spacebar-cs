@@ -196,7 +196,11 @@ def main(dll):
     with tempfile.TemporaryDirectory(prefix="spacebar-linking-", dir=root) as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
-            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "CREATE DATABASE [SpacebarTest];")
+            # Keep the catalog files in this run's temp directory: a bare CREATE DATABASE
+            # uses the shared LocalDB default path and collides with a parallel contract run.
+            path = str(Path(directory)).replace("'", "''")
+            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]

@@ -102,6 +102,9 @@ public class Guild
     [Column("system_channel_flags")]
     public int? SystemChannelFlags { get; set; }
 
+    [Column("safety_alerts_channel_id")]
+    public long? SafetyAlertsChannelId { get; set; }
+
     [Column("unavailable")]
     public bool Unavailable { get; set; }
 

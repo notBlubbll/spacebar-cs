@@ -158,7 +158,13 @@ def run_contract(origin, datasource):
     assert reset["email_available"] and reset["emailed"] and reset["expires_in"] == 3600 and "#token=" in reset["link"]
     reset_token = reset["link"].split("#token=", 1)[1]
     new_password = "Reset!9" + uuid4().hex
+    reset_device = "dev-reset-" + uuid4().hex[:12]
+    sql(datasource, "SET NOCOUNT ON; "
+        f"INSERT dbo.e2ee_devices (id,user_id,signing_key,status,prekey_id,prekey_public,prekey_signature,prekey_updated_at) "
+        f"VALUES (N'{reset_device}',{target_id},N'contract',N'active',1,N'contract',N'contract',SYSUTCDATETIME());")
     redeemed = call("POST", "/auth/reset", body={"token": reset_token, "password": new_password})
+    sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{reset_device}' AND status=N'revoked') "
+        "THROW 51000, 'E2EE device was not revoked on password reset', 1;")
     assert redeemed.get("login_required") or redeemed.get("token"), redeemed
     logged_in = call("POST", "/auth/login", body={"login": target_email, "password": new_password})
     assert logged_in.get("token"), logged_in

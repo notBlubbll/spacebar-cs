@@ -108,6 +108,19 @@ internal sealed partial class GatewayState
         return rows.Select(PublicPresence).ToList();
     }
 
+    // Identify.ts:379-450 guild presences: members of this guild with a connected session, as
+    // {user, status, activities, client_status}. Bounded like the reference's overall 1,000 cap.
+    internal async Task<List<JsonObject>> GuildPresences(long guild, int limit = 1000)
+    {
+        var rows = await Rows($"""
+            SELECT TOP (@limit) {PublicUser} [user],presence.status,presence.activities,presence.client_status
+            FROM dbo.members m JOIN dbo.users u ON u.id=m.id {RelevantSession}
+            WHERE m.guild_id=@g AND presence.status IN ('online','idle','dnd')
+            ORDER BY m.id
+            """, ["user", "activities", "client_status"], ("g", guild), ("limit", limit));
+        return rows.Select(PublicPresence).ToList();
+    }
+
     internal async Task<bool> CanReceivePresence(long subject, long? guild)
     {
         if (subject == User) return true;
@@ -159,19 +172,35 @@ internal sealed partial class GatewayState
             FROM dbo.users u {RelevantSession} WHERE u.id=@u
             """, ["user", "activities", "client_status"], ("u", User));
         if (rows.Count == 0) return;
+        var presence = PublicPresence(rows[0]);
         var audience = await store.Rows(PresenceAudience, ("subject", User));
-        events.PublishPresence(User, PublicPresence(rows[0]), audience.Select(peer => peer.Id()).ToHashSet(), exclude);
+        events.PublishPresence(User, presence, audience.Select(peer => peer.Id()).ToHashSet(), exclude);
+        // Presence.ts broadcastPresence: the same presence also goes to every guild the user is in,
+        // carrying guild_id. Each receiver is resolved from current membership by the guild fan-out.
+        foreach (var guild in await store.Rows("SELECT guild_id FROM dbo.members WHERE id=@u", ("u", User)))
+        {
+            long id = guild.Id("guild_id");
+            var scoped = presence.DeepClone().AsObject();
+            scoped["guild_id"] = AccountSql.Id(id);
+            events.PublishGuild(id, "PRESENCE_UPDATE", scoped, exclude);
+        }
     }
 
-    internal async Task HandleGuildOp(int op, JsonElement data, int threshold, Func<string, object, Task> send, SpacebarEvents events, SpacebarEvents.Subscription sub)
+    internal async Task HandleGuildOp(int op, JsonElement data, int threshold, Func<string, object, Task> send, SpacebarEvents events, SpacebarEvents.Subscription sub,
+        bool isBot = false, long intents = 0)
     {
         if (op == 12)
         {
             foreach (long id in GatewayInput.Ids(data, 250).Distinct())
             {
                 if (!await CanViewGuild(id)) continue;
+                // GuildSync.ts:51,71: a bot needs GUILD_MEMBERS for the member list and GUILD_PRESENCES
+                // for presences; a user always gets both.
+                if (isBot && (intents & GatewayIntents.GuildMembers) == 0) continue;
                 var members = await Members(id, null, null, 0, int.MaxValue);
-                var presences = members.Where(m => m.HasSession).Select(m => { m.Presence["guild_id"] = AccountSql.Id(id); return m.Presence; });
+                var presences = !isBot || (intents & GatewayIntents.GuildPresences) != 0
+                    ? members.Where(m => m.HasSession).Select(m => { m.Presence["guild_id"] = AccountSql.Id(id); return m.Presence; })
+                    : Enumerable.Empty<JsonObject>();
                 await send("GUILD_SYNC", new { id = AccountSql.Id(id), members = members.Select(m => m.Member), presences });
             }
             return;
@@ -179,8 +208,9 @@ internal sealed partial class GatewayState
         if (op == 37)
         {
             var subscriptions = GatewayInput.Property(data, "subscriptions");
-            if (subscriptions.ValueKind != JsonValueKind.Object || subscriptions.GetPropertyCount() > 250) throw GatewayInput.Invalid();
-            foreach (var (name, value) in subscriptions.EnumerateObject().Select(p => (p.Name, p.Value)))
+            if (subscriptions.ValueKind != JsonValueKind.Object) throw GatewayInput.Invalid();
+            // GuildSubscriptionsBulk.ts MAX_BULK_SUBSCRIPTIONS: extra guilds are ignored, not rejected.
+            foreach (var (name, value) in subscriptions.EnumerateObject().Take(100).Select(p => (p.Name, p.Value)))
                 await Lazy(GatewayInput.Id(name), value, send, events, sub);
             return;
         }
@@ -188,7 +218,7 @@ internal sealed partial class GatewayState
         if (op == 8 && guildValue.ValueKind == JsonValueKind.Array && guildValue.GetArrayLength() > 0) guildValue = guildValue[0];
         long guild = GatewayInput.Id(guildValue.ToString());
         if (!await CanViewGuild(guild)) return;
-        if (op == 8) { await RequestMembers(guild, data, threshold, send, sub!); return; }
+        if (op == 8) { await RequestMembers(guild, data, threshold, send, sub!, isBot, intents); return; }
         if (op == 14) { await Lazy(guild, data, send, events, sub); return; }
         if (op == 36)
         {
@@ -237,7 +267,8 @@ internal sealed partial class GatewayState
 // holder is allowed to make the expensive full-list request at all.
 private const ulong ModeratorBits = GuildPerm.Roles | GuildPerm.Kick | 1UL << 2;
 
-private async Task RequestMembers(long guild, JsonElement data, int threshold, Func<string, object, Task> send, SpacebarEvents.Subscription sub)
+private async Task RequestMembers(long guild, JsonElement data, int threshold, Func<string, object, Task> send, SpacebarEvents.Subscription sub,
+    bool isBot, long intents)
 {
     string? query = GatewayInput.Text(data, "query");
     var idsValue = GatewayInput.Property(data, "user_ids");
@@ -250,10 +281,15 @@ private async Task RequestMembers(long guild, JsonElement data, int threshold, F
     // not make - it receives no chunk at all and must lazy-load instead. A moderator gets a 30s
     // per-socket-per-guild window: the first request is answered normally, and a second full-list
     // request inside the window is answered with RATE_LIMITED carrying the remaining seconds.
+    ulong guildBits = (await ChannelAccess.GuildAsync(store, User, guild))?.Bits ?? 0;
+    bool moderator = (guildBits & ModeratorBits) != 0;
+    // RequestGuildMembers.ts:56: a bot full-list request needs GUILD_MEMBERS.
+    if (isBot && !filtered && (intents & GatewayIntents.GuildMembers) == 0) return;
+    // RequestGuildMembers.ts:58: a non-bot, non-moderator full list is capped at 100.
+    if (!filtered && limit > 0 && !isBot && !moderator) limit = Math.Min(limit, 100);
     if (!filtered && limit == 0)
     {
-        ulong bits = (await ChannelAccess.GuildAsync(store, User, guild))?.Bits ?? 0;
-        if ((bits & ModeratorBits) == 0) return;
+        if (!moderator) return;
         long now = Environment.TickCount64;
         long last = sub.MemberListRequests.GetValueOrDefault(guild);
         if (now - last is > 0 and < 30_000)
@@ -265,9 +301,10 @@ private async Task RequestMembers(long guild, JsonElement data, int threshold, F
         }
         sub.MemberListRequests[guild] = now;
     }
-    var membersCount = await EfGatewayReads.MemberCount(EfGatewayReads.Context(http), ct, guild);
-    var members = await Members(guild, membersCount > 75000 ? [User] : ids, membersCount > 75000 ? null : query, 0,
-        limit == 0 ? (filtered ? 100 : int.MaxValue) : filtered ? Math.Min(100, limit) : limit, large: membersCount <= 75000 && membersCount > threshold && !filtered);
+    // RequestGuildMembers.ts has no large-guild shortcut: an explicit request pages the real
+    // result set in 1,000-member chunks.
+    var members = await Members(guild, ids, query, 0,
+        limit == 0 ? (filtered ? 100 : int.MaxValue) : filtered ? Math.Min(100, limit) : limit);
     var found = members.Select(m => m.Member["id"]!.ToString()).ToHashSet();
     var missing = (ids ?? []).Select(AccountSql.Id).Where(id => !found.Contains(id)).ToList();
     var total = Math.Max(1, (members.Count + 999) / 1000);
@@ -277,7 +314,8 @@ private async Task RequestMembers(long guild, JsonElement data, int threshold, F
         var payload = new Dictionary<string,object?> { ["guild_id"] = AccountSql.Id(guild), ["members"] = chunk.Select(m => m.Member), ["chunk_index"] = i, ["chunk_count"] = total };
         if (i == 0) payload["not_found"] = missing;
         if (nonce != null) payload["nonce"] = nonce;
-        if (GatewayInput.Property(data,"presences").ValueKind == JsonValueKind.True) payload["presences"] = chunk.Where(m => m.Recent).Select(m => m.Presence);
+        if (GatewayInput.Property(data,"presences").ValueKind == JsonValueKind.True && (!isBot || (intents & GatewayIntents.GuildPresences) != 0))
+            payload["presences"] = chunk.Where(m => m.Recent).Select(m => m.Presence);
         await send("GUILD_MEMBERS_CHUNK", payload);
     }
 }

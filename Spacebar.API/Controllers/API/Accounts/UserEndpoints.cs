@@ -2,7 +2,10 @@
 // Spacebar protocol: Copyright (C) Spacebar and Spacebar Contributors.
 using System.Data;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Spacebar.Server.Data.Entities;
@@ -11,9 +14,11 @@ namespace Spacebar.Server;
 
 public static partial class AccountEndpoints
 {
-    private const string PublicColumns = "id,username,discriminator,public_flags,avatar,accent_color,banner,bio,bot,premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,collectibles,primary_guild,pride_badges";
+    private const string PublicColumns = "id,username,discriminator,JSON_VALUE(data,'$.global_name') AS global_name,public_flags,avatar,accent_color,banner,bio,bot,premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,typing_indicator_style,collectibles,primary_guild,pride_badges";
     private const string PrivateColumns = ",flags,mfa_enabled,email,phone,verified,nsfw_allowed,premium,purchased_flags,premium_usage_flags,disabled";
-    private static readonly string[] UserJson = ["theme_colors","badge_ids","avatar_decoration_data","display_name_styles","collectibles","primary_guild","pride_badges"];
+    private static readonly string[] UserJson = ["theme_colors","badge_ids","avatar_decoration_data","display_name_styles","typing_indicator_style","collectibles","primary_guild","pride_badges"];
+    // Pinned UserFlags.FLAGS.PREMIUM_PROMO_DISMISSED (1<<5) | HAS_UNREAD_URGENT_MESSAGES (1<<13).
+    private const long MutableFlags = (1L << 5) | (1L << 13);
 
     internal static Task<Dictionary<string,object?>> GatewayUser(SqlConnection db,long id,bool self,SqlTransaction? tx,CancellationToken ct) => ReadUser(db,id,self,tx,ct);
 
@@ -45,11 +50,32 @@ public static partial class AccountEndpoints
         if (self) row["settings"] = await ReadSettings(db,id,tx,ct);
         return row;
     }
+
+    // Pinned SecurityKey.authenticatorTypes: 1 = security key, 2 = TOTP, 3 = SMS MFA.
+    private static async Task<List<int>> AuthenticatorTypes(SqlConnection db, SqlTransaction? tx, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            SELECT (SELECT COUNT(*) FROM dbo.security_keys WHERE user_id=@id) AS keys,
+              CASE WHEN u.mfa_enabled=1 AND u.totp_secret IS NOT NULL THEN 1 ELSE 0 END AS totp,
+              CASE WHEN u.mfa_enabled=1 AND u.totp_secret IS NOT NULL AND u.phone IS NOT NULL
+                AND (CONVERT(bigint,u.flags) & 16) = 16 THEN 1 ELSE 0 END AS sms
+            FROM dbo.users u WHERE u.id=@id;
+            """, tx, ("id", id));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return [];
+        var types = new List<int>();
+        if (reader.GetInt32(0) > 0) types.Add(1);
+        if (reader.GetInt32(1) == 1) types.Add(2);
+        if (reader.GetInt32(2) == 1) types.Add(3);
+        return types;
+    }
+
     private static async Task<IResult> GetSelf(HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         var row = await EfAccountReads.User(http,Me(http).UserId,true,ct) ?? throw new AccountError(Error(404,10013,"Unknown User"));
         await using var db = await database.OpenAsync(ct);
         row["settings"] = await ReadSettings(db,Me(http).UserId,null,ct);
+        row["authenticator_types"] = await AuthenticatorTypes(db,null,Me(http).UserId,ct);
         return Results.Json(row);
     }
     private static async Task<IResult> GetPublic(HttpContext http,long userId,CancellationToken ct)
@@ -58,14 +84,21 @@ public static partial class AccountEndpoints
     }
     private static async Task<IResult> GetProfile(string userId,HttpContext http,SpacebarDatabase database,CancellationToken ct)
     {
+        // Pinned #user_id/profile.ts sets this on every profile response.
+        http.Response.Headers.CacheControl = "private, no-store";
         long self = Me(http).UserId;
         long id = self;
         if (userId != "@me" && !long.TryParse(userId,NumberStyles.None,CultureInfo.InvariantCulture,out id)) return Error(404,10013,"Unknown User");
         await using var db = await database.OpenAsync(ct);
         var user = await ReadUser(db,id,false,null,ct);
+        string? widgetJson;
+        await using (var ef = EfAccountReads.Bound(db))
+            widgetJson = await EfAccountReads.ProfileWidgets(ef, id, ct);
         var data = new Dictionary<string,object?> {
-            ["user"]=user, ["premium_type"]=user["premium_type"], ["premium_since"]=user["premium_since"], ["profile_themes_experiment_bucket"]=4,
-            ["guild_member"]=new { user }, ["user_profile"]=Profile(user)
+            ["user"]=user, ["premium_type"]=user["premium_type"], ["premium_since"]=(long?)null, ["premium_guild_since"]=(long?)null,
+            ["profile_themes_experiment_bucket"]=4, ["user_profile"]=await ProfileMetadata(db,null,id,user,ct), ["guild_badges"]=Array.Empty<object>(),
+            ["widgets"]=widgetJson is null ? Array.Empty<object>() : JsonSerializer.Deserialize<JsonElement>(widgetJson),
+            ["legacy_username"]=(string?)null
         };
         async Task<List<Dictionary<string,object?>>> Rows(string sql, string[]? json = null, long? guild = null)
         {
@@ -125,14 +158,88 @@ public static partial class AccountEndpoints
             data["guild_member"]=member;
             data["guild_member_profile"]=new { guild_id=AccountSql.Id(guild), accent_color=(int?)null, banner=member["banner"], bio=member["bio"] ?? "" };
         }
+        // Pinned #user_id/profile.ts: only a full-profile viewer sees bio, pronouns, connected
+        // accounts, badges, widgets or premium dates; everyone else gets limitedProfile().
+        if (!await ViewerSeesFullProfile(db,id,self,Me(http).Rights,ct)) LimitedProfile(data);
         return Results.Json(data);
     }
 
-    private static object Profile(Dictionary<string,object?> user) => new { bio=user["bio"],banner=user["banner"],accent_color=user["accent_color"],pronouns=user["pronouns"],theme_colors=user["theme_colors"] };
-    private static Task<IResult> PatchSelf(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,CancellationToken ct) => UpdateUser(body,http,database,sessions,config,false,ct);
-    private static Task<IResult> PatchProfile(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,CancellationToken ct) => UpdateUser(body,http,database,sessions,config,true,ct);
+    private const long ViewUsersRight = 1L << 51;
+    private const int SmallGuildMaxMembers = 200;
 
-    private static async Task<IResult> UpdateUser(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,bool profile,CancellationToken ct)
+    // Pinned profile.ts profileMetadata(): the profile fields plus equipped collectibles.
+    private static async Task<Dictionary<string,object?>> ProfileMetadata(SqlConnection db, SqlTransaction? tx, long id, Dictionary<string,object?> user, CancellationToken ct)
+    {
+        string? raw;
+        await using (var cmd = AccountSql.Command(db, "SELECT profile_collectibles FROM dbo.users WHERE id=@id;", tx, ("id", id)))
+            raw = await cmd.ExecuteScalarAsync(ct) as string;
+        JsonElement collectibles = raw is null ? default : JsonSerializer.Deserialize<JsonElement>(raw);
+        object? effect = null;
+        if (collectibles.ValueKind == JsonValueKind.Array)
+            foreach (var item in collectibles.EnumerateArray())
+                if (item.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number && type.GetInt32() == 1)
+                {
+                    effect = new { id = item.TryGetProperty("sku_id", out var sku) ? sku.ToString() : null, expires_at = (string?)null };
+                    break;
+                }
+        return new Dictionary<string,object?>(StringComparer.Ordinal)
+        {
+            ["bio"] = user["bio"] ?? "", ["accent_color"] = user["accent_color"], ["banner"] = user["banner"],
+            ["pronouns"] = user["pronouns"] ?? "", ["theme_colors"] = user["theme_colors"],
+            ["popout_animation_particle_type"] = null, ["emoji"] = null, ["profile_effect"] = effect,
+            ["collectibles"] = raw is null ? Array.Empty<object>() : collectibles
+        };
+    }
+
+    // Pinned profilePrivacy.ts viewerSeesFullProfile + profileVisibility.ts sharesFullProfile.
+    private static async Task<bool> ViewerSeesFullProfile(SqlConnection db, long target, long viewer, long rights, CancellationToken ct)
+    {
+        if (target == viewer) return true;
+        int? visibility;
+        await using (var cmd = AccountSql.Command(db, "SELECT TRY_CONVERT(int,JSON_VALUE(user_settings,'$.privacy.profileVisibility')) FROM dbo.user_settings_protos WHERE user_id=@id;", null, ("id", target)))
+            visibility = await cmd.ExecuteScalarAsync(ct) is int value ? value : null;
+        if (visibility is not (1 or 2)) return true;
+        bool staff = (rights & ViewUsersRight) != 0;
+        bool friend = staff;
+        if (!friend)
+        {
+            await using var rel = AccountSql.Command(db, "SELECT 1 FROM dbo.relationships WHERE from_id=@target AND to_id=@viewer AND type=1;", null, ("target", target), ("viewer", viewer));
+            friend = await rel.ExecuteScalarAsync(ct) is not null;
+        }
+        if (friend || staff) return true;
+        if (visibility == 1) return false;
+        await using var guilds = AccountSql.Command(db, """
+            SELECT COALESCE(g.member_count,0) FROM dbo.members mv
+            JOIN dbo.members mt ON mt.guild_id=mv.guild_id AND mt.id=@target
+            JOIN dbo.guilds g ON g.id=mv.guild_id WHERE mv.id=@viewer;
+            """, null, ("target", target), ("viewer", viewer));
+        await using var reader = await guilds.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) if (reader.GetInt32(0) <= SmallGuildMaxMembers) return true;
+        return false;
+    }
+
+    // Pinned profileVisibility.ts limitedProfile().
+    private static void LimitedProfile(Dictionary<string,object?> data)
+    {
+        if (data.GetValueOrDefault("user") is Dictionary<string,object?> user) user["bio"] = "";
+        if (data.GetValueOrDefault("user_profile") is Dictionary<string,object?> profile) { profile["bio"] = ""; profile["pronouns"] = ""; }
+        if (data.ContainsKey("guild_member_profile"))
+        {
+            var member = data.GetValueOrDefault("guild_member") as Dictionary<string,object?>;
+            data["guild_member_profile"] = new { guild_id = member?.GetValueOrDefault("guild_id"), accent_color = (int?)null, banner = member?.GetValueOrDefault("banner"), bio = "" };
+        }
+        data["connected_accounts"] = Array.Empty<object>();
+        data["badges"] = Array.Empty<object>();
+        data["guild_badges"] = Array.Empty<object>();
+        data["widgets"] = Array.Empty<object>();
+        data["premium_since"] = (long?)null;
+        data["premium_guild_since"] = (long?)null;
+        data["private"] = true;
+    }
+    private static Task<IResult> PatchSelf(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,SpacebarSnowflake snowflakes,CancellationToken ct) => UpdateUser(body,http,database,sessions,config,snowflakes,false,ct);
+    private static Task<IResult> PatchProfile(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,SpacebarSnowflake snowflakes,CancellationToken ct) => UpdateUser(body,http,database,sessions,config,snowflakes,true,ct);
+
+    private static async Task<IResult> UpdateUser(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSessions sessions,IConfiguration config,SpacebarSnowflake snowflakes,bool profile,CancellationToken ct)
     {
         Object(body);
         var me=Me(http);
@@ -143,6 +250,9 @@ public static partial class AccountEndpoints
         var styleFields=new Dictionary<string,JsonElement>();
         long? decorationId=null; bool decorationChanged=false;
         string? supplied=null, newPassword=null;
+        string? avatarId=null, avatarDescription=null, nameplateSku=null, effectId=null;
+        bool globalNameSet=false, typingSet=false, nameplateSet=false, collectiblesSet=false, effectSet=false;
+        string? globalName=null; long? requestedFlags=null; JsonElement typingValue=default, collectiblesValue=default;
         foreach (var p in body.EnumerateObject())
         {
             switch (p.Name)
@@ -154,6 +264,34 @@ public static partial class AccountEndpoints
                         var image=await DecodeProfileImage(http,p.Name,p.Value);
                         images.Add(image); changes[p.Name]=image.Hash;
                     }
+                    break;
+                case "avatar_id" when !profile:
+                    avatarId = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,64,true);
+                    break;
+                case "avatar_description" when !profile:
+                    avatarDescription = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,1024);
+                    break;
+                case "global_name" when !profile:
+                    globalNameSet=true;
+                    globalName = p.Value.ValueKind==JsonValueKind.Null ? null : (Text(body,p.Name,32) ?? "").Trim();
+                    if (globalName is { Length: 0 }) globalName=null;
+                    break;
+                case "flags" when !profile:
+                    if (p.Value.ValueKind!=JsonValueKind.Number || !p.Value.TryGetInt64(out var flagValue)) throw Field(p.Name,"BASE_TYPE_INVALID","Expected an integer.");
+                    requestedFlags=flagValue; break;
+                case "typing_indicator_style" when !profile:
+                    typingSet=true; typingValue=p.Value; break;
+                case "nameplate_sku_id" when !profile:
+                    nameplateSet=true;
+                    nameplateSku = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,64,true);
+                    if (nameplateSku is { Length: 0 }) nameplateSku=null;
+                    break;
+                case "collectibles_sku_ids" when profile:
+                    collectiblesSet=true; collectiblesValue=p.Value; break;
+                case "profile_effect_id" when profile:
+                    effectSet=true;
+                    effectId = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,64,true);
+                    if (effectId is { Length: 0 }) effectId=null;
                     break;
                 case "avatar_decoration_sku_id" when !profile:
                     decorationChanged=true;
@@ -229,6 +367,26 @@ public static partial class AccountEndpoints
             changes["avatar_decoration_data"]=decorationId is long sku ? await DecorationData(db,tx,me.UserId,sku,ct) : null;
         }
         if (styleFields.Count>0) changes["display_name_styles"]=await DisplayStyle(db,tx,me.UserId,styleFields,ct);
+        if (avatarId is { Length: > 0 })
+        {
+            // Pinned @me/index.ts: avatar_id selects a stored gallery entry and wins over a raw avatar upload.
+            var recent = await RecentAvatars(db,tx,me.UserId,ct);
+            var match = recent.FirstOrDefault(x => x["id"]?.ToString() == avatarId);
+            if (match is null) throw Field("avatar_id","UNKNOWN_AVATAR","Unknown avatar");
+            changes["avatar"] = match["storage_hash"]?.ToString();
+            images.RemoveAll(i => i.Category == "avatars");
+        }
+        else if (changes.TryGetValue("avatar", out var avatarChange) && avatarChange is string avatarHash)
+            await RecordRecentAvatar(db,tx,me.UserId,avatarHash,avatarDescription,snowflakes.Next(),ct);
+        if (requestedFlags is long flagBits) changes["flags"] = flagBits;
+        if (typingSet) changes["typing_indicator_style"] = await NormalizeTypingIndicator(db,tx,typingValue,ct);
+        if (nameplateSet) changes["collectibles"] = await Nameplate(db,tx,me.UserId,nameplateSku,ct);
+        if (collectiblesSet || effectSet) changes["profile_collectibles"] = await ProfileCollectibles(db,tx,me.UserId,collectiblesSet,collectiblesValue,effectSet,effectId,ct);
+        if (globalNameSet)
+        {
+            await using var g = AccountSql.Command(db,"UPDATE dbo.users SET data=JSON_MODIFY(data,'$.global_name',@v) WHERE id=@id;",tx,("v",globalName),("id",me.UserId));
+            await g.ExecuteNonQueryAsync(ct);
+        }
         if (changes.ContainsKey("email"))
         {
             await CheckEmailChangeToken(db,tx,me.UserId,body,(string)changes["email"]!,ct);
@@ -272,6 +430,7 @@ public static partial class AccountEndpoints
             newToken=await sessions.IssueAsync(db,tx,me.UserId,Ip(http),ct);
         }
         var result=await ReadUser(db,me.UserId,true,tx,ct);
+        result["authenticator_types"]=await AuthenticatorTypes(db,tx,me.UserId,ct);
         if (images.Count>0)
         {
             var store=new MediaStore(config,http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
@@ -279,8 +438,8 @@ public static partial class AccountEndpoints
         }
         await tx.CommitAsync(ct);
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId,"USER_UPDATE",new Dictionary<string,object?>(result));
-        if (newToken is not null) result["newToken"]=newToken;
-        return Results.Json(profile ? Profile(result) : result);
+        if (newToken is not null) result["token"]=newToken;
+        return Results.Json(profile ? await ProfileMetadata(db,null,me.UserId,result,ct) : result);
     }
     // Maps the closed set of PATCH keys onto the user entity. Values are already typed by the switch
     // that filled the dictionary (string, long?, int?, bool).
@@ -302,9 +461,177 @@ public static partial class AccountEndpoints
             case "theme_colors": user.ThemeColors = (string?)value; break;
             case "primary_guild": user.PrimaryGuild = (string?)value; break;
             case "verified": user.Verified = (bool)value!; break;
+            case "flags": user.Flags = (user.Flags & ~MutableFlags) | ((long)value! & MutableFlags); break;
+            case "typing_indicator_style": user.TypingIndicatorStyle = (string?)value; break;
+            case "collectibles": user.Collectibles = (string?)value; break;
+            case "profile_collectibles": user.ProfileCollectibles = (string?)value; break;
             default: throw new InvalidOperationException("Unsupported account field " + key);
         }
     }
+    private static async Task<JsonArray> RecentAvatars(SqlConnection db, SqlTransaction tx, long userId, CancellationToken ct)
+    {
+        string? raw;
+        await using (var ef = EfAccountReads.Bound(db, tx))
+            raw = await EfAccountReads.RecentAvatars(ef, userId, ct);
+        return raw is null ? [] : JsonNode.Parse(raw) as JsonArray ?? [];
+    }
+
+    // Pinned @me/index.ts: prepend the uploaded avatar, drop an older copy of the same hash, keep ten.
+    private static async Task RecordRecentAvatar(SqlConnection db, SqlTransaction tx, long userId, string hash, string? description, long id, CancellationToken ct)
+    {
+        var recent = await RecentAvatars(db, tx, userId, ct);
+        var next = new JsonArray { new JsonObject { ["id"] = AccountSql.Id(id), ["storage_hash"] = hash, ["description"] = description } };
+        foreach (var entry in recent)
+            if (entry?["storage_hash"]?.ToString() != hash && next.Count < 10) next.Add(entry?.DeepClone());
+        await using (var ef = EfAccountReads.Bound(db, tx))
+            await EfAccountReads.SetRecentAvatars(ef, userId, next.ToJsonString(), ct);
+    }
+
+    private static string? CleanTypingText(string? value)
+    {
+        if (value is null) return null;
+        var text = Regex.Replace(value, @"\s+", " ");
+        text = Regex.Replace(text, @"[\p{Cc}\p{Cf}]", "");
+        text = string.Concat(text.Trim().EnumerateRunes().Take(32).Select(r => r.ToString())).Trim();
+        return text.Length == 0 ? null : text;
+    }
+
+    private static string CleanUnicodeEmoji(string value)
+    {
+        var emoji = new string(value.Trim().Where(c => c is '\u200d' or '\ufe0f' or '\u20e3' ||
+            char.GetUnicodeCategory(c) is not (UnicodeCategory.Control or UnicodeCategory.Format)).ToArray());
+        var runes = emoji.EnumerateRunes().ToArray();
+        bool pictographic = runes.Any(r => Rune.GetUnicodeCategory(r) == UnicodeCategory.OtherSymbol || r.Value == 0x20e3 || r.Value is >= 0x1F1E6 and <= 0x1F1FF);
+        if (runes.Length == 0 || runes.Length > 16 || !pictographic || Regex.IsMatch(emoji, @"\s") || Regex.IsMatch(emoji, @"[\p{L}\p{N}]{2,}"))
+            throw new AccountError(Error(400, 0, "Pick emojis for the typing indicator"));
+        return emoji;
+    }
+
+    // Pinned typingIndicator.ts normalizeTypingIndicatorStyle.
+    private static async Task<string?> NormalizeTypingIndicator(SqlConnection db, SqlTransaction tx, JsonElement value, CancellationToken ct)
+    {
+        if (value.ValueKind == JsonValueKind.Null) return null;
+        AccountError Invalid() => new(Error(400, 0, "Pick emojis for the typing indicator"));
+        if (value.ValueKind != JsonValueKind.Object) throw Invalid();
+        var emojis = new JsonArray();
+        if (value.TryGetProperty("emojis", out var requested) && requested.ValueKind != JsonValueKind.Null)
+        {
+            if (requested.ValueKind != JsonValueKind.Array) throw Invalid();
+            var items = requested.EnumerateArray().Take(3).ToArray();
+            var customIds = items.Where(x => x.ValueKind == JsonValueKind.Object && x.TryGetProperty("custom_emoji_id", out var c) && c.ValueKind == JsonValueKind.String)
+                .Select(x => x.GetProperty("custom_emoji_id").GetString()!).Where(x => long.TryParse(x, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                .Select(x => long.Parse(x, CultureInfo.InvariantCulture)).Distinct().ToArray();
+            var known = new Dictionary<long, bool>();
+            if (customIds.Length > 0)
+            {
+                await using var cmd = AccountSql.Command(db, "SELECT id,animated FROM dbo.emojis WHERE id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids));",
+                    tx, ("ids", JsonSerializer.Serialize(customIds)));
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) known[reader.GetInt64(0)] = !reader.IsDBNull(1) && reader.GetBoolean(1);
+            }
+            foreach (var item in items)
+            {
+                if (item.ValueKind != JsonValueKind.Object) throw Invalid();
+                if (item.TryGetProperty("custom_emoji_id", out var custom) && custom.ValueKind == JsonValueKind.String &&
+                    custom.GetString() is { Length: > 0 } customId && long.TryParse(customId, NumberStyles.None, CultureInfo.InvariantCulture, out var customKey))
+                {
+                    if (!known.TryGetValue(customKey, out var animated)) throw new AccountError(Error(400, 0, "That custom emoji doesn't exist"));
+                    emojis.Add(new JsonObject { ["custom_emoji_id"] = AccountSql.Id(customKey), ["animated"] = animated });
+                }
+                else if (item.TryGetProperty("unicode_emoji", out var unicode) && unicode.ValueKind == JsonValueKind.String)
+                    emojis.Add(new JsonObject { ["unicode_emoji"] = CleanUnicodeEmoji(unicode.GetString()!) });
+                else throw Invalid();
+            }
+        }
+        int Number(string name, int maximum)
+        {
+            if (!value.TryGetProperty(name, out var node) || node.ValueKind == JsonValueKind.Null) return 0;
+            if (node.ValueKind != JsonValueKind.Number || !node.TryGetInt32(out var n)) throw Invalid();
+            return Math.Clamp(n, 0, maximum);
+        }
+        var animation = Number("animation", 3);
+        var suggestion = Number("typing_suggestion", 7);
+        var customText = CleanTypingText(value.TryGetProperty("custom_text", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null);
+        if (emojis.Count == 0 && animation == 0 && suggestion == 0 && customText is null) return null;
+        return new JsonObject { ["emojis"] = emojis, ["animation"] = animation, ["typing_suggestion"] = suggestion, ["custom_text"] = customText }.ToJsonString();
+    }
+
+    // Resolves a SKU from the store catalogue. type is the upstream CollectibleItemType (0 decoration,
+    // 1 profile effect, 2 nameplate, 3 profile frame); null accepts any type.
+    private static async Task<(long Id, int Type, string Name, string Label, string? Palette)?> StoreItem(
+        SqlConnection db, SqlTransaction tx, string sku, int? type, CancellationToken ct)
+    {
+        if (!long.TryParse(sku, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0) return null;
+        await using var cmd = type is int wanted
+            ? AccountSql.Command(db, "SELECT id,type,name,label,JSON_VALUE(data,'$.palette') FROM dbo.store_items WHERE id=@id AND type=@type;", tx, ("id", id), ("type", wanted))
+            : AccountSql.Command(db, "SELECT id,type,name,label,JSON_VALUE(data,'$.palette') FROM dbo.store_items WHERE id=@id;", tx, ("id", id));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        return (reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4));
+    }
+
+    private static async Task<string> Nameplate(SqlConnection db, SqlTransaction tx, long userId, string? sku, CancellationToken ct)
+    {
+        string? current;
+        await using (var read = AccountSql.Command(db, "SELECT collectibles FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", userId)))
+            current = await read.ExecuteScalarAsync(ct) as string;
+        var node = current is not null && JsonNode.Parse(current) is JsonObject stored ? stored : new JsonObject();
+        if (sku is null) node["nameplate"] = null;
+        else
+        {
+            var item = await StoreItem(db, tx, sku, 2, ct) ?? throw Field("nameplate_sku_id", "50057", "Invalid SKU");
+            node["nameplate"] = new JsonObject {
+                ["asset"] = "nameplates/custom/" + AccountSql.Id(item.Id) + "/", ["sku_id"] = AccountSql.Id(item.Id),
+                ["label"] = item.Label, ["palette"] = item.Palette ?? "", ["expires_at"] = null
+            };
+        }
+        return node.ToJsonString();
+    }
+
+    private static void RemoveCollectibleType(JsonArray items, int type)
+    {
+        for (var i = items.Count - 1; i >= 0; i--)
+            if (items[i]?["type"] is JsonNode value && int.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var found) && found == type)
+                items.RemoveAt(i);
+    }
+
+    private static async Task<string> ProfileCollectibles(SqlConnection db, SqlTransaction tx, long userId,
+        bool replace, JsonElement skuIds, bool effectChanged, string? effectId, CancellationToken ct)
+    {
+        string? current;
+        await using (var read = AccountSql.Command(db, "SELECT profile_collectibles FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", userId)))
+            current = await read.ExecuteScalarAsync(ct) as string;
+        var items = current is not null && JsonNode.Parse(current) is JsonArray stored ? stored : new JsonArray();
+        if (replace)
+        {
+            if (skuIds.ValueKind == JsonValueKind.Null) items = new JsonArray();
+            else if (skuIds.ValueKind == JsonValueKind.Array)
+            {
+                items = new JsonArray();
+                foreach (var entry in skuIds.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.String) throw Field("collectibles_sku_ids", "BASE_TYPE_INVALID", "Expected a list of SKU strings.");
+                    var sku = entry.GetString()!;
+                    var item = await StoreItem(db, tx, sku, 1, ct) ?? await StoreItem(db, tx, sku, 3, ct)
+                        ?? throw Field("collectibles_sku_ids", "50057", "Invalid SKU");
+                    RemoveCollectibleType(items, item.Type);
+                    items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(item.Id), ["type"] = item.Type, ["expires_at"] = null });
+                }
+            }
+            else throw Field("collectibles_sku_ids", "BASE_TYPE_INVALID", "Expected a list of SKU strings.");
+        }
+        if (effectChanged)
+        {
+            RemoveCollectibleType(items, 1);
+            if (effectId is not null)
+            {
+                var item = await StoreItem(db, tx, effectId, 1, ct) ?? throw Field("profile_effect_id", "50057", "Invalid SKU");
+                items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(item.Id), ["type"] = item.Type, ["expires_at"] = null });
+            }
+        }
+        return items.ToJsonString();
+    }
+
     private static bool Color(JsonElement v,out int color)
     {
         color=0;

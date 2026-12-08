@@ -190,11 +190,11 @@ def run_contract(origin, datasource):
     dave, dave_id = register("Dave")
     print("PASS: registered 4 users")
 
-    # --- Block Dave from Alice up front: ring must silently exclude a blocked relationship. ---
-    call("PUT", f"/users/@me/relationships/{dave_id}", alice, {"type": 2}, expected=204)
-
+    # The group is created before the block: a group cannot be started with a blocked user
+    # (users/@me/channels.ts:68), but ring must still silently exclude an existing blocked pair.
     group = call("POST", "/users/@me/channels", alice, {"recipients": [bob_id, carol_id, dave_id]})
     dm = group["id"]
+    call("PUT", f"/users/@me/relationships/{dave_id}", alice, {"type": 2}, expected=204)
     print(f"PASS: group DM {dm} created (alice, bob, carol, dave; dave pre-blocked by alice)")
 
     # --- GET/PATCH /channels/:id/call: recipient-only "ringable" probe. ---

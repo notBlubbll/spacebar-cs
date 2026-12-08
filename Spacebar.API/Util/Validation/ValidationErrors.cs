@@ -13,12 +13,11 @@ internal static class ValidationErrors
 
     internal static Task Respond(HttpContext http, string name, RequestSchemas schemas, EvaluationResults root, JsonNode? body)
     {
-        var errors = new List<Error>();
+        var errors = new List<object>();
         var fields = new Dictionary<string, object>(StringComparer.Ordinal);
-        var resolved = new List<object>();
         Visit(root);
         return Results.Json(new { code = 50035, message = "Invalid Form Body", errors = fields,
-            _ajvErrors = errors, _ajvResolved = resolved, request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 400).ExecuteAsync(http);
+            _ajvErrors = errors, request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 400).ExecuteAsync(http);
 
         void Visit(EvaluationResults result)
         {
@@ -31,12 +30,13 @@ internal static class ValidationErrors
             var schemaPath = fragment.StartsWith("#/definitions/", StringComparison.Ordinal) ? fragment[14..] : "#";
             if (schemaPath == name || schemaPath.StartsWith(name + "/", StringComparison.Ordinal)) schemaPath = "#" + schemaPath[name.Length..];
 
-            void Add(string keyword, string message, object parameters, string? resolvedPath = null, object? resolvedValue = null)
+            // Route.ts: fields are keyed by the dot-joined instance path, length keywords become
+            // Spacebar's BASE_TYPE_* codes, and _ajvErrors keeps the raw Ajv keyword and message.
+            void Add(string keyword, string message, object parameters, string? code = null)
             {
                 if (errors.Count >= 128) return;
-                errors.Add(new(instance, schemaPath + "/" + keyword, keyword, parameters, message));
-                fields[instance.Length == 0 ? "" : instance[1..]] = new { _errors = new[] { new { code = keyword, message } } };
-                resolved.Add(new { instancePath = resolvedPath ?? instance, keyword, value = resolvedValue });
+                errors.Add(new { instancePath = instance, schemaPath = schemaPath + "/" + keyword, keyword, @params = parameters, message });
+                fields[instance.Length == 0 ? "" : instance[1..].Replace("/", ".")] = new { _errors = new[] { new { code = code ?? keyword, message } } };
             }
 
             if (known && failures != null)
@@ -45,14 +45,14 @@ internal static class ValidationErrors
                     foreach (var prop in schema.GetProperty("required").EnumerateArray())
                     {
                         var key = prop.GetString()!;
-                        if (!obj.ContainsKey(key)) Add("required", $"must have required property '{key}'", new { missingProperty = key }, instance + "/" + key, "<<undefined>>");
+                        if (!obj.ContainsKey(key)) Add("required", $"must have required property '{key}'", new { missingProperty = key });
                     }
                 if (failures.ContainsKey("additionalProperties") && value is JsonObject actual && schema.GetProperty("additionalProperties").ValueKind == JsonValueKind.False)
-                    foreach (var (key, extra) in actual)
+                    foreach (var (key, _) in actual)
                     {
                         if (schema.TryGetProperty("properties", out var props) && props.TryGetProperty(key, out _)) continue;
                         if (schema.TryGetProperty("patternProperties", out var pats) && pats.EnumerateObject().Any(p => Regex.IsMatch(key, p.Name, RegexOptions.NonBacktracking))) continue;
-                        Add("additionalProperties", "must NOT have additional properties", new { additionalProperty = key }, instance + "/" + key, Diagnostic(extra));
+                        Add("additionalProperties", "must NOT have additional properties", new { additionalProperty = key });
                     }
                 foreach (var (key, fallback) in failures)
                 {
@@ -75,13 +75,19 @@ internal static class ValidationErrors
                         "exclusiveMaximum" => ($"must be < {limit}", new { comparison = "<", limit = spec }),
                         _ => (fallback, new { })
                     };
-                    Add(key, message, parameters, resolvedValue: Diagnostic(value));
+                    var (code, text) = key switch
+                    {
+                        "maxLength" or "maxItems" => ("BASE_TYPE_MAX_LENGTH", $"Must be {limit} or fewer in length."),
+                        "minLength" or "minItems" => ("BASE_TYPE_MIN_LENGTH", $"Must be {limit} or more in length."),
+                        _ => (key, message)
+                    };
+                    Add(key, text, parameters, code);
                 }
             }
             if (result.Details != null)
                 foreach (var detail in result.Details) Visit(detail);
             if (known && schema.TryGetProperty("anyOf", out _) && result.Details?.Any(d => d.EvaluationPath.ToString().Contains("/anyOf/", StringComparison.Ordinal) && !d.IsValid) == true)
-                Add("anyOf", "must match a schema in anyOf", new { }, resolvedValue: "<<irrelevant>>");
+                Add("anyOf", "must match a schema in anyOf", new { });
         }
     }
 

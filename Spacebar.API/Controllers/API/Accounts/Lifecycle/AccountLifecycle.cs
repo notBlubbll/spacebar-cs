@@ -16,9 +16,9 @@ public static partial class AccountEndpoints
     }
 
     private static Task<IResult> PatchOwnProfile(long userId, JsonElement body, HttpContext http, SpacebarDatabase database,
-        SpacebarSessions sessions, IConfiguration config, CancellationToken ct) =>
-        userId == Me(http).UserId ? PatchProfile(body, http, database, sessions, config, ct)
-            : Task.FromResult(Error(403, 50013, "You can only modify your own profile."));
+        SpacebarSessions sessions, IConfiguration config, SpacebarSnowflake snowflakes, CancellationToken ct) =>
+        userId == Me(http).UserId ? PatchProfile(body, http, database, sessions, config, snowflakes, ct)
+            : Task.FromResult(Error(403, 50001, "Missing Access"));
 
     private static Task<IResult> DeleteSelf(JsonElement? body, HttpContext http, SpacebarDatabase database,
         SpacebarSnowflake snowflakes, CancellationToken ct) => DeleteAccount(null, body, http, database, snowflakes, ct);

@@ -11,7 +11,14 @@ namespace Spacebar.Server;
 
 internal static class StatusMetrics
 {
-    internal const int BucketMs = 5 * 60 * 1000;
+    internal const int DefaultBucketMs = 5 * 60 * 1000;
+    // Native test overrides (Spacebar:Status:MetricsBucketSeconds / MetricsRotationSeconds) so a
+    // contract can observe the idle rotation flush without waiting five minutes. Defaults match
+    // statusMetrics.ts (METRIC_BUCKET_MS and the 60 s startStatusMetrics interval).
+    private static long bucketMs = DefaultBucketMs;
+    private static long rotationMs = 60_000;
+    private static int configured;
+    private static long BucketMs => Interlocked.Read(ref bucketMs);
     private const int SampleLimit = 2000;
     private const long RetentionMs = 32L * 24 * 60 * 60 * 1000;
     private const long PruneEveryMs = 60L * 60 * 1000;
@@ -27,8 +34,11 @@ internal static class StatusMetrics
     {
         if (HttpMethods.IsOptions(request.Method)) return false;
         var path = request.Path.Value ?? "";
-        // ApiVersionPath has already folded /api/v9 into /api. Upstream matches the path under the API mount.
-        if (path.StartsWith("/api/", StringComparison.Ordinal) || path == "/api") path = path.Length == 4 ? "/" : path[4..];
+        // Upstream mounts recordApiResponseTime on the /api router only (Server.ts api.use), so
+        // top-level pages (/blog, /support, /static, ...) are never timed. ApiVersionPath has
+        // already folded /api/v9 into /api.
+        if (path != "/api" && !path.StartsWith("/api/", StringComparison.Ordinal)) return false;
+        path = path.Length == 4 ? "/" : path[4..];
         return path is not ("/status" or "/science" or "/metrics" or "/track")
             && !path.StartsWith("/status/", StringComparison.Ordinal)
             && !path.StartsWith("/science/", StringComparison.Ordinal)
@@ -40,6 +50,9 @@ internal static class StatusMetrics
     internal static async Task Observe(HttpContext http, RequestDelegate next)
     {
         if (!Timed(http.Request)) { await next(http); return; }
+        Configure(http);
+        App.Seen(http);
+        EnsureRotation();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         try { await next(http); }
         finally
@@ -86,7 +99,8 @@ internal static class StatusMetrics
 
     internal static async Task<Chart> LoadAsync(SpacebarDatabase database, string period, CancellationToken ct)
     {
-        await FlushAsync(database, ct, force: true);
+        // statusMetrics.ts getStatusMetrics reads the stored buckets only: the bucket still open in
+        // this process is not flushed (or shown) until the next rotate closes it.
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var (span, step) = Period(period);
         var end = now / step * step + step;
@@ -114,6 +128,36 @@ internal static class StatusMetrics
         DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
 
     private static int flushing;
+    private static readonly Lock RotationGate = new();
+    private static Timer? rotation;
+
+    /// <summary>statusMetrics.ts startStatusMetrics: rotate once a minute so a closed bucket is
+    /// flushed even when no request arrives after it. Started lazily from the first timed request;
+    /// the flush no-ops until a database is known.</summary>
+    private static void Configure(HttpContext http)
+    {
+        if (Volatile.Read(ref configured) == 1) return;
+        var config = http.RequestServices.GetService<IConfiguration>();
+        Interlocked.Exchange(ref bucketMs, (long)Math.Round(Math.Max(0.1, config?.GetValue<double?>("Spacebar:Status:MetricsBucketSeconds") ?? 300) * 1000));
+        Interlocked.Exchange(ref rotationMs, (long)Math.Round(Math.Max(0.05, config?.GetValue<double?>("Spacebar:Status:MetricsRotationSeconds") ?? 60) * 1000));
+        Volatile.Write(ref configured, 1);
+    }
+
+    private static void EnsureRotation()
+    {
+        if (rotation is not null) return;
+        lock (RotationGate)
+        {
+            long period = Interlocked.Read(ref rotationMs);
+            rotation ??= new Timer(
+                _ =>
+                {
+                    try { FlushDue(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); }
+                    catch (Exception error) { Console.Error.WriteLine("[Status] Could not save API response times: " + error.Message); }
+                },
+                null, period, period);
+        }
+    }
 
     private static void FlushDue(long nowMs)
     {

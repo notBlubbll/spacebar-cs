@@ -151,7 +151,7 @@ def run_contract(origin, datasource, secret):
     blocked_session()
     checks += 1
     status, body = http(origin, "POST", "/auth/login", body={"login": email, "password": password})
-    assert status == 400 and field_code(body, "login")["code"] == "INVALID_LOGIN", body
+    assert status == 403 and body["message"] == "Sign-in from this network is blocked on this instance", body
     checks += 1
     status, body = http(origin, "POST", "/auth/register", body={
         "username": "IpBan" + uuid4().hex[:8], "email": uuid4().hex[:8] + "@example.org",
@@ -165,7 +165,7 @@ def run_contract(origin, datasource, secret):
     blocked_session()
     checks += 1
     status, body = http(origin, "POST", "/auth/login", body={"login": email, "password": password})
-    assert status == 400 and field_code(body, "login")["code"] == "INVALID_LOGIN", body
+    assert status == 403 and body["message"] == "Sign-in from this network is blocked on this instance", body
     checks += 1
     unban(910000000000000002)
     assert call("GET", "/auth/whoami", token)["id"] == str(user_id)
@@ -229,6 +229,118 @@ def run_contract(origin, datasource, secret):
     checks += 1
     # The other account's session still authenticates after the caller's widget writes.
     assert call("GET", "/auth/whoami", other_token)["id"] == str(other_id)
+
+    # ---------------------------------------------------------------- 8. account/profile fields
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg=="
+
+    # global_name: trim, 32-char cap, empty -> null, projected privately and publicly.
+    renamed = call("PATCH", "/users/@me", token, {"global_name": "  Display Name  "})
+    assert renamed["global_name"] == "Display Name", renamed
+    too_long = call("PATCH", "/users/@me", token, {"global_name": "x" * 33}, expected=400)
+    assert "global_name" in too_long["errors"], too_long
+    cleared = call("PATCH", "/users/@me", token, {"global_name": "   "})
+    assert cleared.get("global_name") is None, cleared
+    call("PATCH", "/users/@me", token, {"global_name": "Public Name"})
+    assert call("GET", "/users/@me", token)["global_name"] == "Public Name"
+    assert call("GET", f"/users/{user_id}", token)["global_name"] == "Public Name"
+
+    # flags: only PREMIUM_PROMO_DISMISSED (1<<5) and HAS_UNREAD_URGENT_MESSAGES (1<<13) mutate.
+    flagged = call("PATCH", "/users/@me", token, {"flags": (1 << 5) | (1 << 13) | 1})
+    assert int(flagged["flags"]) & 8224 == 8224 and int(flagged["flags"]) & 1 == 0, flagged["flags"]
+    cleared_flags = call("PATCH", "/users/@me", token, {"flags": 0})
+    assert int(cleared_flags["flags"]) & 8224 == 0, cleared_flags["flags"]
+
+    # recent_avatars: seed ten, upload prepends/de-dupes/caps at ten, avatar_id selects and wins.
+    seed = json.dumps([{"id": str(1000 + i), "storage_hash": f"seed{i}", "description": None} for i in range(1, 11)])
+    sql(datasource, f"UPDATE dbo.users SET recent_avatars=N'{seed}' WHERE id={user_id};")
+    uploaded = call("PATCH", "/users/@me", token, {"avatar": png, "avatar_description": "uploaded"})
+    uploaded_hash = uploaded["avatar"]
+    assert uploaded_hash
+    gallery = call("GET", "/users/@me/avatars", token)["avatars"]
+    assert len(gallery) == 10 and gallery[0]["storage_hash"] == uploaded_hash and gallery[0]["description"] == "uploaded", gallery
+    assert [x["storage_hash"] for x in gallery].count(uploaded_hash) == 1 and gallery[-1]["storage_hash"] == "seed9", gallery
+    call("PATCH", "/users/@me", token, {"avatar": png})
+    again = call("GET", "/users/@me/avatars", token)["avatars"]
+    assert len(again) == 10 and [x["storage_hash"] for x in again].count(uploaded_hash) == 1, again
+    picked = again[4]
+    selected = call("PATCH", "/users/@me", token, {"avatar_id": picked["id"]})
+    assert selected["avatar"] == picked["storage_hash"], selected
+    over = call("PATCH", "/users/@me", token, {"avatar_id": picked["id"], "avatar": png})
+    assert over["avatar"] == picked["storage_hash"], over
+    assert call("GET", "/users/@me/avatars", token)["avatars"][0]["storage_hash"] == uploaded_hash
+    unknown_avatar = call("PATCH", "/users/@me", token, {"avatar_id": "999999999999999999"}, expected=400)
+    assert field_code(unknown_avatar, "avatar_id")["code"] == "UNKNOWN_AVATAR", unknown_avatar
+    call("DELETE", f"/users/@me/avatars/{picked['id']}", token, expected=204)
+    assert all(x["id"] != picked["id"] for x in call("GET", "/users/@me/avatars", token)["avatars"])
+
+    # typing_indicator_style: emoji lookup, clamps, 32 code points, empty -> null.
+    emoji_id = 943000000000000001
+    sql(datasource, f"INSERT dbo.emojis (id, animated, available, guild_id, user_id, managed, name, require_colons, roles) VALUES ({emoji_id}, 1, 1, NULL, {user_id}, 0, N'party', 1, N'[]');")
+    styled = call("PATCH", "/users/@me", token, {"typing_indicator_style": {
+        "emojis": [{"custom_emoji_id": str(emoji_id)}, {"unicode_emoji": "😀"}],
+        "animation": 9, "typing_suggestion": 9, "custom_text": "  hi   there  "}})
+    style = styled["typing_indicator_style"]
+    assert style["animation"] == 3 and style["typing_suggestion"] == 7 and style["custom_text"] == "hi there", style
+    assert style["emojis"][0] == {"custom_emoji_id": str(emoji_id), "animated": True}, style
+    assert style["emojis"][1]["unicode_emoji"] == "😀", style
+    long_text = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"custom_text": "y" * 40}})
+    assert long_text["typing_indicator_style"]["custom_text"] == "y" * 32
+    empty_style = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [], "animation": 0, "typing_suggestion": 0, "custom_text": "   "}})
+    assert empty_style["typing_indicator_style"] is None
+    missing_emoji = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [{"custom_emoji_id": "999999999999"}]}}, expected=400)
+    assert missing_emoji["message"] == "That custom emoji doesn't exist", missing_emoji
+    bad_emoji = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [{}]}}, expected=400)
+    assert bad_emoji["message"] == "Pick emojis for the typing indicator", bad_emoji
+
+    # nameplate / profile collectibles resolved from store rows this test creates.
+    pack, nameplate, effect, frame = 941000000000000001, 941000000000000002, 941000000000000003, 941000000000000004
+    sql(datasource, f"""
+        INSERT dbo.store_packs (id, name) VALUES ({pack}, N'Contract pack');
+        INSERT dbo.store_items (id, pack_id, type, name, label, data) VALUES
+          ({nameplate}, {pack}, 2, N'Gold', N'Gold label', N'{{"palette":"#abcdef"}}'),
+          ({effect}, {pack}, 1, N'Glow', N'Glow label', N'{{"palette":"#123456"}}'),
+          ({frame}, {pack}, 3, N'Frame', N'Frame label', N'{{}}');
+        """)
+    plate = call("PATCH", "/users/@me", token, {"nameplate_sku_id": str(nameplate)})
+    assert plate["collectibles"]["nameplate"] == {"asset": f"nameplates/custom/{nameplate}/", "sku_id": str(nameplate), "label": "Gold label", "palette": "#abcdef", "expires_at": None}, plate["collectibles"]
+    assert call("PATCH", "/users/@me", token, {"nameplate_sku_id": None})["collectibles"]["nameplate"] is None
+    unknown_plate = call("PATCH", "/users/@me", token, {"nameplate_sku_id": "999999999999999999"}, expected=400)
+    assert field_code(unknown_plate, "nameplate_sku_id")["code"] == "50057", unknown_plate
+    profile_effect = call("PATCH", "/users/@me/profile", token, {"collectibles_sku_ids": [str(effect)]})
+    assert any(x["sku_id"] == str(effect) and x["type"] == 1 for x in profile_effect["collectibles"]), profile_effect
+    profile_frame = call("PATCH", "/users/@me/profile", token, {"collectibles_sku_ids": [str(frame)]})
+    assert any(x["sku_id"] == str(frame) and x["type"] == 3 for x in profile_frame["collectibles"]), profile_frame
+    effect_only = call("PATCH", "/users/@me/profile", token, {"profile_effect_id": str(effect)})
+    assert any(x["sku_id"] == str(effect) and x["type"] == 1 for x in effect_only["collectibles"]), effect_only
+    cleared_effect = call("PATCH", "/users/@me/profile", token, {"profile_effect_id": None})
+    assert all(x["type"] != 1 for x in cleared_effect["collectibles"]), cleared_effect
+    unknown_effect = call("PATCH", "/users/@me/profile", token, {"profile_effect_id": "999999999999999999"}, expected=400)
+    assert field_code(unknown_effect, "profile_effect_id")["code"] == "50057", unknown_effect
+
+    # Legacy settings GET overlays the proto document.
+    call("PATCH", "/users/@me/settings", token, {"afk_timeout": 120})
+    assert call("GET", "/users/@me/settings", token)["afk_timeout"] == 120
+    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=JSON_MODIFY(user_settings,'$.voiceAndVideo.afkTimeout.value',77) WHERE user_id={user_id};")
+    assert call("GET", "/users/@me/settings", token)["afk_timeout"] == 77
+
+    # Profile privacy: FRIENDS_ONLY hides the profile from a stranger, shows it to self and a friend.
+    sql(datasource, f"UPDATE dbo.users SET bio=N'secret bio' WHERE id={user_id};")
+    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=JSON_MODIFY(user_settings,'$.privacy.profileVisibility',1) WHERE user_id={user_id};")
+    limited = call("GET", f"/users/{user_id}/profile", other_token)
+    assert limited.get("private") is True, limited
+    assert limited["connected_accounts"] == [] and limited["badges"] == [] and limited["widgets"] == [], limited
+    assert limited["user_profile"]["bio"] == "" and limited["user_profile"]["pronouns"] == "", limited["user_profile"]
+    own = call("GET", f"/users/{user_id}/profile", token)
+    assert not own.get("private") and own["user_profile"]["bio"] == "secret bio", own["user_profile"]
+    sql(datasource, f"INSERT dbo.relationships (id, from_id, to_id, type) VALUES (942000000000000001, {user_id}, {other_id}, 1);")
+    friend_view = call("GET", f"/users/{user_id}/profile", other_token)
+    assert not friend_view.get("private") and friend_view["user_profile"]["bio"] == "secret bio", friend_view["user_profile"]
+
+    # PATCH /users/@me with a new password returns the key the upstream handler sends.
+    pw_token, _, _, pw = register("Password")
+    rotated = call("PATCH", "/users/@me", pw_token, {"password": pw, "new_password": "Test!9" + uuid4().hex})
+    assert "token" in rotated and "newToken" not in rotated, rotated.keys()
+    assert call("GET", "/auth/whoami", rotated["token"])["id"]
 
     print(f"PASS: {checks} ip-identity and profile-widget checks")
 

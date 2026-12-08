@@ -48,6 +48,7 @@ public static partial class ApplicationEndpoints
         // discord-oss allowlist.ts inserts testers already accepted. There is no accept route and no invitation token, so this native path cannot authorize one.
         Map("POST", OAuth + "/applications/allowlist/accept", _ => throw new GuildError(400, 50014, "Invalid tester invitation token"));
         var interactions = new InteractionRegistry(app.Services.GetRequiredService<SpacebarEvents>());
+        Registry = interactions;
         app.Lifetime.ApplicationStopping.Register(interactions.Dispose);
         Map("POST", "/api/interactions", r => StartInteraction(r, interactions));
         Map("POST", "/api/interactions/{interactionId:long}/{interactionToken}/callback", r => InteractionCallback(r, interactions));
@@ -73,7 +74,8 @@ public static partial class ApplicationEndpoints
             foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, path, Hook);
         Map("POST", TokenHook, HookMessage);
         Map("POST", TokenHook + "/github", GithubMessage);
-        foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId:long}", HookMessage);
+        // messageId is unconstrained so "@original" (the callback's response message) can reach the handler.
+        foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId}", HookMessage);
         Map("POST", App + "/reset", ResetClientSecret);
     }
 
@@ -299,6 +301,14 @@ public static partial class ApplicationEndpoints
         var app = await AuthorizedApp(r, ownerRoute);
         var body = await r.Body();
         if (ownerRoute) await CheckMfa(r, body);
+        else
+        {
+            // applications/@me.ts: the bot-token route only accepts profile fields; everything else
+            // is owner-only and refused before any validation or write.
+            string[] selfEditable = ["description", "icon", "cover_image", "tags"];
+            if (body.ValueKind == JsonValueKind.Object && body.EnumerateObject().FirstOrDefault(prop => !selfEditable.Contains(prop.Name, StringComparer.Ordinal)) is { Name: string forbidden })
+                throw new GuildError(403, 0, $"{forbidden} can only be changed by the application's owner");
+        }
         GuildInput.Only(body, "name", "description", "icon", "cover_image", "tags", "flags", "bot_public", "bot_require_code_grant", "guild_id", "terms_of_service_url", "privacy_policy_url", "custom_install_url", "interactions_endpoint_url", "code");
         var fields = new Dictionary<string, object?>();
         foreach (var prop in body.EnumerateObject())
@@ -351,16 +361,33 @@ public static partial class ApplicationEndpoints
     {
         var app = await AuthorizedApp(r, true);
         await CheckMfa(r, await r.OptionalBody());
-        if (app["bot_user_id"] != null)
+        var events = r.Http.RequestServices.GetRequiredService<SpacebarEvents>();
+        if (app["bot_user_id"] is not null)
         {
-            await r.Db.Write("""
-                UPDATE g SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END
-                FROM dbo.guilds g JOIN dbo.members m ON m.guild_id=g.id WHERE m.id=@bot;
-                DELETE r FROM dbo.roles r WHERE r.managed=1 AND JSON_VALUE(r.tags,'$.bot_id')=@botText;
-                """, ("bot", app["bot_user_id"]), ("botText", app["bot_user_id"]!.ToString()));
+            long bot = app.Id("bot_user_id");
+            // applications/#application_id/index.ts: leave every guild the bot does not own, then
+            // announce the integration change and refresh each guild's command index.
+            var memberships = await r.Db.Rows("SELECT m.guild_id FROM dbo.members m JOIN dbo.guilds g ON g.id=m.guild_id WHERE m.id=@bot AND g.owner_id<>@bot ORDER BY m.guild_id", ("bot", bot));
+            foreach (var membership in memberships)
+            {
+                long guild = membership.Id("guild_id");
+                await r.Db.Write("DELETE FROM dbo.members WHERE id=@bot AND guild_id=@g; UPDATE dbo.guilds SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END WHERE id=@g", ("bot", bot), ("g", guild));
+                GatewayEventProducers.GuildIntegrationsUpdate(events, guild);
+                var counts = await r.Db.Rows("""
+                    SELECT c.type, COUNT_BIG(*) AS n FROM dbo.application_commands c
+                    JOIN dbo.applications a ON a.id=c.application_id
+                    JOIN dbo.members m ON m.id=a.bot_user_id AND m.guild_id=@g
+                    WHERE c.guild_id IS NULL OR c.guild_id=@g GROUP BY c.type
+                    """, ("g", guild));
+                var index = new Dictionary<string, int> { ["1"] = 0, ["2"] = 0, ["3"] = 0 };
+                foreach (var row in counts) index[Convert.ToString(row["type"], CultureInfo.InvariantCulture)!] = Convert.ToInt32(row["n"], CultureInfo.InvariantCulture);
+                GatewayEventProducers.GuildApplicationCommandIndexUpdate(events, guild, new { guild_id = Snow(guild), application_command_counts = index, version = Snow(r.Next()) });
+            }
+            await r.Db.Write("DELETE FROM dbo.sessions WHERE user_id=@bot", ("bot", bot));
+            // Soft delete: keep the row, rename it, so references from messages and the audit trail survive.
+            await r.Db.Write("UPDATE dbo.users SET deleted=1, username=N'Deleted User', discriminator=N'0000', avatar=NULL, banner=NULL, bio=N'' WHERE id=@bot", ("bot", bot));
         }
         await r.Db.Write("DELETE dbo.oauth2_tokens WHERE application_id=@id; DELETE dbo.oauth2_authorization_codes WHERE application_id=@id; DELETE dbo.application_authorizations WHERE application_id=@id; DELETE FROM dbo.application_commands WHERE application_id=@id; DELETE FROM dbo.messages WHERE webhook_id IN (SELECT id FROM dbo.webhooks WHERE application_id=@id); UPDATE dbo.messages SET application_id=NULL WHERE application_id=@id; DELETE FROM dbo.applications WHERE id=@id", ("id", app.Id()));
-        if (app["bot_user_id"] != null) await r.Db.Write("DELETE FROM dbo.users WHERE bot=1 AND id=@bot", ("bot", app["bot_user_id"]));
         return Results.Ok();
     }
 }

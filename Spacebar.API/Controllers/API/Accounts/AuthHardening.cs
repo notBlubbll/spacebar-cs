@@ -175,6 +175,7 @@ public static partial class AccountEndpoints
         var state = await TakePasswordlessChallenge(db, tx, ticket, rp, ct);
         if (state is null) { await tx.CommitAsync(ct); return invalid; }
         var assertion = WebAuthnCredential.Parse(credentialJson, false);
+        IResult? refusal = null;
         long ownerId = 0;
         // Passwordless requires user verification (UV), not just user presence. The flags
         // are part of the authenticator data whose signature PerformAssertionAsync checks.
@@ -195,8 +196,13 @@ public static partial class AccountEndpoints
                 });
                 if (verified.Succeeded && verified.User == AccountSql.Id(ownerId))
                 {
-                    await using var check = AccountSql.Command(db, "SELECT id FROM dbo.users WITH (UPDLOCK) WHERE id=@id AND disabled=0 AND deleted=0;", tx, ("id", ownerId));
-                    if (await check.ExecuteScalarAsync(ct) is long)
+                    // conditional/finish.ts checks the account after the assertion: deleted is 20011,
+                    // disabled is 20013. The ticket was already deleted above, so both still commit.
+                    bool exists = false, disabled = false, deleted = false;
+                    await using (var check = AccountSql.Command(db, "SELECT disabled,deleted FROM dbo.users WITH (UPDLOCK) WHERE id=@id;", tx, ("id", ownerId)))
+                    await using (var reader = await check.ExecuteReaderAsync(ct))
+                        if (await reader.ReadAsync(ct)) { disabled = reader.GetBoolean(0); deleted = reader.GetBoolean(1); exists = true; }
+                    if (exists && !disabled && !deleted)
                     {
                         await store.SaveAssertion(verified.Passkey);
                         var token = await sessions.IssueAsync(db, tx, ownerId, Ip(http), ct);
@@ -204,11 +210,13 @@ public static partial class AccountEndpoints
                         await tx.CommitAsync(ct);
                         return Results.Json(new { user_id = AccountSql.Id(ownerId), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
                     }
+                    refusal = deleted ? Error(400, 20011, "This account is scheduled for deletion.")
+                        : exists ? Error(400, 20013, "This account is disabled.") : null;
                 }
             }
         }
         await tx.CommitAsync(ct); // A failed/unresolved assertion also spends the matching ticket.
-        return invalid;
+        return refusal ?? invalid;
     }
 
     // ---- POST /auth/handoff (authenticated), /auth/handoff/exchange (unauth) --------------------
@@ -359,7 +367,7 @@ public static partial class AccountEndpoints
         var token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
         var settings = await ReadSettings(db, id, tx, ct);
         await tx.CommitAsync(ct);
-        return Results.Json(new { token, settings });
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
     }
 
     private static async Task<IResult> EnableSms(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration configuration, CancellationToken ct)
@@ -449,17 +457,25 @@ public static partial class AccountEndpoints
 
     // ---- POST /auth/appeal -----------------------------------------------------------------------
 
-    private static async Task<IResult> SubmitAppeal(JsonElement body, SpacebarDatabase database, SpacebarSnowflake snowflakes, IConfiguration configuration, CancellationToken ct)
+    private static async Task<IResult> SubmitAppeal(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, IConfiguration configuration, CancellationToken ct)
     {
         var login = Text(body, "login", 254, true)!.Trim();
         var password = Text(body, "password", 72, true)!;
         var message = Text(body, "message", 1000);
         await using var db = await database.OpenAsync(ct);
+        var policy = await Policy.Read(db, configuration, ct);
         long id = 0; string? hash = null; bool disabled = false;
         await using (var lookup = AccountSql.Command(db, "SELECT id,JSON_VALUE(data,'$.hash'),disabled FROM dbo.users WHERE email=@login OR phone=@login;", null, ("login", login)))
         await using (var reader = await lookup.ExecuteReaderAsync(ct))
             if (await reader.ReadAsync(ct)) { id = reader.GetInt64(0); hash = reader.IsDBNull(1) ? null : reader.GetString(1); disabled = reader.GetBoolean(2); }
-        if (!Matches(password, hash)) return InvalidLogin();
+        var ipHash = IpIdentity.Hash(configuration, Ip(http));
+        if (id != 0) await AssertLoginNotLocked(db, id, ipHash, policy, ct);
+        if (!Matches(password, hash))
+        {
+            if (id != 0) await RecordFailedLogin(db, id, ipHash, policy, ct);
+            return InvalidLogin();
+        }
+        if (id != 0) await ClearFailedLogins(db, id, ipHash, ct);
         // appeal.ts: an age restriction is its own suspended state when automod has not disabled the account.
         // A disabled account keeps the existing appeal_submitted response, including when it is also age-restricted.
         if (!disabled)

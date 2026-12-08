@@ -113,7 +113,9 @@ public static partial class ChatEndpoints
         await r.Require(ch,ch.IsThread ? ThreadSend : Send);
         var body = await r.Body();
         if (ch.Locked) throw new ChatError(403,160005,"Thread is locked");
-        if (ch.Type is 4 or 13) throw Invalid("Cannot send messages to this channel type");
+        // Upstream Channel.isWritable: category, forum, media and directory cannot receive
+        // messages; stage/voice/news/store/text/threads/DMs can.
+        if (ch.Type is 4 or 14 or 15 or 16) throw new ChatError(400,0,$"Cannot send messages to channel of type {ch.Type}");
         var backfill = r.Method == "PUT";
         if (backfill) await r.Right(RightBackdate);
         // Same-connection EF probe: inside the write transaction the Bound() context sees the same
@@ -137,7 +139,10 @@ public static partial class ChatEndpoints
             // exactly the connection-local state the raw layer would see.
             await using var ef = EfChatReads.Bound(r.Db);
             var found = await EfChatReads.NonceMessage(ef,r.Ct,ch.Id,r.User,nonce);
-            if (found != null) return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
+            // Upstream only deduplicates a nonce from the last five minutes; an older row with the
+            // same client nonce is not the same send and must not suppress the new message.
+            if (found != null && await r.Scalar("SELECT 1 FROM dbo.messages WHERE id=@m AND [timestamp]>DATEADD(minute,-5,SYSUTCDATETIME())", ("@m", found.Value)) != null)
+                return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
         }
         CheckMessageFeatures(body,false);
         // discord-oss applyE2eeToMessage: an encrypted channel stores the envelope and the
@@ -195,8 +200,10 @@ public static partial class ChatEndpoints
         }
         if (!backfill && r.Policy.Flag("limits_absoluteRate_sendMessage_enabled",true) && !await r.HasRight(1L<<9))
         {
-            var count = await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.messages WHERE channel_id=@c AND [timestamp]>DATEADD(millisecond,-@window,SYSUTCDATETIME())",
-                ("@c",ch.Id),("@window",r.Policy.Number("limits_absoluteRate_sendMessage_window",60000)));
+            // Upstream counts this author's messages in this channel inside the window, not every
+            // member's, so a busy channel does not rate-limit an unrelated sender.
+            var count = await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.messages WHERE channel_id=@c AND author_id=@u AND [timestamp]>DATEADD(millisecond,-@window,SYSUTCDATETIME())",
+                ("@c",ch.Id),("@u",r.User),("@window",r.Policy.Number("limits_absoluteRate_sendMessage_window",60000)));
             if (Convert.ToInt64(count) >= r.Policy.Number("limits_absoluteRate_sendMessage_limit",200)) throw new ChatError(429,0,"Too many messages");
         }
         bool attachments = ArrayField(body,"attachments").Count > 0 || r.Uploads.Count > 0;

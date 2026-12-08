@@ -213,8 +213,15 @@ def join_voice(origin, gateway_ws, token, guild_id, channel_id, seen=None):
     session to the same channel re-uses the existing voice token, so the previously seen
     payload (kept in the caller's `seen` dict) is the answer there too."""
     frame(gateway_ws, 4, {"guild_id": guild_id, "channel_id": channel_id, "self_mute": False, "self_deaf": False})
-    state = wait_for(gateway_ws, "VOICE_STATE_UPDATE")
-    assert state["channel_id"] == channel_id, state
+    # A channel change also emits the leave (channel_id null) for the previous channel to the
+    # same audience, so skip events until the join for the requested channel arrives.
+    state = None
+    deadline = time.monotonic() + 10
+    while state is None and time.monotonic() < deadline:
+        candidate = wait_for(gateway_ws, "VOICE_STATE_UPDATE", timeout=max(0.5, deadline - time.monotonic()))
+        if candidate.get("channel_id") == channel_id:
+            state = candidate
+    assert state is not None, "no VOICE_STATE_UPDATE for the joined channel"
     server = seen.get("server") if seen is not None else None
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline:
@@ -366,6 +373,33 @@ def run_contract(origin, datasource):
     call("PUT", f"/guilds/{gid}/members/@me", bob)
     voice_channel = call("POST", f"/guilds/{gid}/channels", alice, {"name": "voice", "type": 2}, expected=201)["id"]
     print(f"PASS: registered 2 users and a guild voice channel ({checks} checks)")
+
+    # --- 0. Version negotiation and a pre-IDENTIFY heartbeat --------------------------------
+    # Connection.ts: version = Math.min(Number(v) || 3, 9). NaN and 0 are falsy, so they fall
+    # back to 3; only a value below 3 is refused (4020).
+    for query in ("abc", "0"):
+        raw, hello_v = voice_connect(origin, query)
+        assert hello_v["d"]["v"] == 3, (query, hello_v)
+        raw.close()
+    for query in ("1", "2"):
+        refused = connect(origin.replace("http:", "ws:") + f"/voice?v={query}", compression=None, max_size=2 ** 21)
+        vexpect_close(refused, 4020)
+    checks += 1
+    print("PASS: ?v=abc and ?v=0 fall back to v3; ?v=1 and ?v=2 close with 4020")
+
+    # Heartbeat.ts: HEARTBEAT is allowed before IDENTIFY and is answered on the connection
+    # itself (there is no session to sequence through yet).
+    early, early_hello = voice_connect(origin)
+    assert early_hello["d"]["v"] == VOICE_VERSION, early_hello
+    frame(early, 3, 9876)
+    early_ack = vrecv(early, 6)
+    assert early_ack["d"] == {"t": 9876} and "seq" not in early_ack, early_ack
+    frame(early, 3, {"t": 4321})
+    early_ack2 = vrecv(early, 6)
+    assert early_ack2["d"] == {"t": 4321}, early_ack2
+    early.close()
+    checks += 1
+    print("PASS: pre-IDENTIFY HEARTBEAT is answered with HEARTBEAT_ACK (number and {t} nonce)")
 
     with connect(wsurl, compression=None) as alice_gw, connect(wsurl, compression=None) as bob_gw:
         identify_gateway(alice_gw, alice)
@@ -778,6 +812,48 @@ def run_contract(origin, datasource):
         vexpect_close(ws3, 4012)
         checks += 1
         print("PASS: VIDEO with a video ssrc on the two-peer path closes with 4012 (video unsupported there)")
+
+        # --- 6b. Stage: suppression is persisted, broadcast and applied to the voice session -----
+        stage = call("POST", f"/guilds/{gid}/channels", alice, {"name": "stage", "type": 2}, expected=201)["id"]
+        # Channel-create type validation is another worker's surface; stage behaviour is what this
+        # contract covers, so promote the voice channel to a stage channel in the fixture directly.
+        sql(datasource, f"UPDATE dbo.channels SET type=13 WHERE id={stage};")
+        stage_ticket = join_voice(origin, alice_gw, alice, gid, stage, seen)
+
+        def next_state(predicate):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = wait_for(alice_gw, "VOICE_STATE_UPDATE", timeout=max(0.5, deadline - time.monotonic()))
+                if predicate(state):
+                    return state
+            raise AssertionError("no matching VOICE_STATE_UPDATE")
+
+        # StageVoice PATCH: a moderator (here the owner, on herself) sets suppress=true.
+        call("PATCH", f"/guilds/{gid}/voice-states/{alice_id}", alice, {"channel_id": stage, "suppress": True, "self_mute": False, "self_deaf": False}, expected=204)
+        suppressed = next_state(lambda state: str(state.get("channel_id")) == str(stage) and state.get("suppress") is True)
+        assert suppressed.get("suppress") is True, suppressed
+        checks += 1
+        print("PASS: stage suppression is persisted and broadcast (suppress=true)")
+
+        # A suppressed stage session still IDENTIFYs and heartbeats: moderation mutes it, it does not close it.
+        stage_ws, _ = voice_connect(origin)
+        videntify(stage_ws, stage_ticket, max_dave_protocol_version=0)
+        frame(stage_ws, 3, 321)
+        assert vrecv(stage_ws, 6)["d"] == {"t": 321}
+        stage_ws.close()
+        time.sleep(0.3)
+        checks += 1
+        print("PASS: suppressed stage voice session still IDENTIFYs and heartbeats")
+
+        call("PATCH", f"/guilds/{gid}/voice-states/{alice_id}", alice, {"channel_id": stage, "suppress": False, "self_mute": False, "self_deaf": False}, expected=204)
+        cleared = next_state(lambda state: str(state.get("channel_id")) == str(stage) and state.get("suppress") is False)
+        assert cleared.get("suppress") is False, cleared
+        checks += 1
+        print("PASS: clearing stage suppression is persisted and broadcast (suppress=false)")
+        # unverified: with a Pion SFU, ApplyModeration would additionally relay this session's
+        # speaking as 0 and block its video. On this two-peer contract RelaySpeaking has no
+        # outgoing ssrc and VIDEO is 4012 for everyone, so neither effect is observable here.
+        print("unverified: stage suppression media effects (speaking relayed as 0, video blocked) need an SFU")
 
     # --- 7. A never-answered DM call stops ringing after RING_TIMEOUT (60 s) ---------------------------
     dm = call("POST", "/users/@me/channels", alice, {"recipients": [bob_id]})["id"]

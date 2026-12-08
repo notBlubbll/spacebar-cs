@@ -47,7 +47,7 @@ public sealed class RaidProtection
     /// <summary>
     /// Track a guild join and check for join raids.
     /// </summary>
-    public async Task<RaidCheckResult> OnGuildJoinAsync(long guildId, long userId, DateTime accountCreatedAt, SqlConnection db, CancellationToken ct)
+    public async Task<RaidCheckResult> OnGuildJoinAsync(long guildId, long userId, DateTime accountCreatedAt, SqlConnection db, CancellationToken ct, string? inviteCode = null)
     {
         await EnsureConfigAsync(db, ct);
 
@@ -60,19 +60,29 @@ public sealed class RaidProtection
             return new RaidCheckResult(false, true, state.InvitesPausedUntil.Value);
         }
 
+        // The incident log is awaited on the caller's shared connection/transaction, and an
+        // await cannot appear inside a lock; capture what to log here and write it after the lock.
+        List<long>? raidJoined = null;
+        string? raidReason = null;
+        DateTime raidUntil = default;
+
         lock (state)
         {
             // Prune old joins
             var joinCutoff = now.AddSeconds(-_config.JoinWindowSeconds);
             state.RecentJoins.RemoveAll(j => j.Time < joinCutoff);
+            state.RecentInvites.RemoveAll(j => j.Time < joinCutoff);
 
             // Add this join
             var isNewAccount = (now - accountCreatedAt).TotalHours < _config.NewAccountHours;
             state.RecentJoins.Add((userId, now, isNewAccount));
+            if (inviteCode is not null) state.RecentInvites.Add((inviteCode, now));
 
             // Check thresholds
             var totalJoins = state.RecentJoins.Count;
             var newAccountJoins = state.RecentJoins.Count(j => j.IsNew);
+            // safety.ts recordGuildJoin also counts joins through one invite code.
+            var inviteJoins = inviteCode is null ? 0 : state.RecentInvites.Count(j => j.Invite == inviteCode);
 
             bool isRaid = false;
             string? reason = null;
@@ -87,30 +97,42 @@ public sealed class RaidProtection
                 isRaid = true;
                 reason = $"{newAccountJoins} new account joins in {_config.JoinWindowSeconds}s";
             }
+            else if (_config.InviteJoinThreshold > 0 && inviteJoins >= _config.InviteJoinThreshold)
+            {
+                isRaid = true;
+                reason = $"{inviteJoins} joins through invite {inviteCode} in {_config.JoinWindowSeconds}s";
+            }
 
             if (isRaid && _config.PauseInvitesMinutes > 0)
             {
                 state.InvitesPausedUntil = now.AddMinutes(_config.PauseInvitesMinutes);
-                var joined = state.RecentJoins.Select(j => j.UserId).ToList();
+                // Capture the joins that tripped it before clearing the window.
+                raidJoined = state.RecentJoins.Select(j => j.UserId).ToList();
+                raidReason = reason;
+                raidUntil = state.InvitesPausedUntil.Value;
                 state.RecentJoins.Clear();
-
-                // Log the incident with the joins that tripped it; clearing the window first would store nobody.
-                _ = LogRaidIncidentAsync(db, guildId, TypeJoinRaid, joined, reason!, state.InvitesPausedUntil.Value, ct);
-
-                // Emit event to guild
-                _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
-                {
-                    guild_id = guildId.ToString(),
-                    raid_type = TypeJoinRaid,
-                    invites_paused_until = state.InvitesPausedUntil.Value.ToString("O"),
-                    reason
-                });
-
-                _logger.LogWarning("Join raid detected in guild {GuildId}: {Reason}. Invites paused until {Until}",
-                    guildId, reason, state.InvitesPausedUntil.Value);
-
-                return new RaidCheckResult(true, true, state.InvitesPausedUntil.Value);
+                state.RecentInvites.Clear();
             }
+        }
+
+        if (raidJoined is not null)
+        {
+            // Awaited: the caller shares this connection (and transaction) with the join, so a
+            // fire-and-forget task must not run a second command on it concurrently.
+            await LogRaidIncidentAsync(db, guildId, TypeJoinRaid, raidJoined, raidReason!, raidUntil, ct);
+
+            _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
+            {
+                guild_id = guildId.ToString(),
+                raid_type = TypeJoinRaid,
+                invites_paused_until = raidUntil.ToString("O"),
+                reason = raidReason
+            });
+
+            _logger.LogWarning("Join raid detected in guild {GuildId}: {Reason}. Invites paused until {Until}",
+                guildId, raidReason, raidUntil);
+
+            return new RaidCheckResult(true, true, raidUntil);
         }
 
         return new RaidCheckResult(false, false, null);
@@ -133,6 +155,10 @@ public sealed class RaidProtection
             return new RaidCheckResult(false, true, state.DmsPausedUntil.Value);
         }
 
+        List<long>? raidUsers = null;
+        string? raidReason = null;
+        DateTime raidUntil = default;
+
         lock (state)
         {
             // Prune old DMs
@@ -150,28 +176,31 @@ public sealed class RaidProtection
             if (uniqueSenders >= _config.DmRaidThreshold && _config.PauseDmsMinutes > 0)
             {
                 state.DmsPausedUntil = now.AddMinutes(_config.PauseDmsMinutes);
-                var affectedUsers = state.RecentDms.Select(d => d.UserId).ToList();
+                raidUsers = state.RecentDms.Select(d => d.UserId).ToList();
                 state.RecentDms.Clear();
 
-                var reason = $"{uniqueSenders} members starting DMs in {_config.DmWindowSeconds}s";
-
-                // Log the incident
-                _ = LogRaidIncidentAsync(db, guildId, TypeDmRaid, affectedUsers, reason, state.DmsPausedUntil.Value, ct);
-
-                // Emit event to guild
-                _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
-                {
-                    guild_id = guildId.ToString(),
-                    raid_type = TypeDmRaid,
-                    dms_paused_until = state.DmsPausedUntil.Value.ToString("O"),
-                    reason
-                });
-
-                _logger.LogWarning("DM raid detected in guild {GuildId}: {Reason}. DMs paused until {Until}",
-                    guildId, reason, state.DmsPausedUntil.Value);
-
-                return new RaidCheckResult(true, true, state.DmsPausedUntil.Value);
+                raidReason = $"{uniqueSenders} members starting DMs in {_config.DmWindowSeconds}s";
+                raidUntil = state.DmsPausedUntil.Value;
             }
+        }
+
+        if (raidUsers is not null)
+        {
+            // Awaited for the same shared-connection reason as the join raid.
+            await LogRaidIncidentAsync(db, guildId, TypeDmRaid, raidUsers, raidReason!, raidUntil, ct);
+
+            _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
+            {
+                guild_id = guildId.ToString(),
+                raid_type = TypeDmRaid,
+                dms_paused_until = raidUntil.ToString("O"),
+                reason = raidReason
+            });
+
+            _logger.LogWarning("DM raid detected in guild {GuildId}: {Reason}. DMs paused until {Until}",
+                guildId, raidReason, raidUntil);
+
+            return new RaidCheckResult(true, true, raidUntil);
         }
 
         return new RaidCheckResult(false, false, null);
@@ -320,11 +349,15 @@ public sealed class RaidProtection
             var metadata = JsonSerializer.Serialize(new { reason, paused_until = pausedUntil.ToString("O") });
 
             await using var cmd = db.CreateCommand();
+            // Legacy columns (type/affected_users/metadata/paused_until) and the upstream
+            // RaidIncident columns added by 0047 are written together.
             cmd.CommandText = """
                 INSERT INTO dbo.raid_incidents
-                    (id, guild_id, type, status, started_at, paused_until, affected_users, metadata)
+                    (id, guild_id, type, status, started_at, last_event_at, paused_until, affected_users, metadata,
+                     event_count, deleted_messages, invite_code, details, actions)
                 VALUES
-                    (@id, @guildId, @type, @status, SYSUTCDATETIME(), @pausedUntil, @users, @metadata)
+                    (@id, @guildId, @type, @status, SYSUTCDATETIME(), SYSUTCDATETIME(), @pausedUntil, @users, @metadata,
+                     1, 0, NULL, @metadata, N'[]')
             """;
             cmd.Parameters.AddWithValue("@id", id);
             cmd.Parameters.AddWithValue("@guildId", guildId);
@@ -370,6 +403,7 @@ public sealed class RaidProtection
         public DateTime? InvitesPausedUntil { get; set; }
         public DateTime? DmsPausedUntil { get; set; }
         public List<(long UserId, DateTime Time, bool IsNew)> RecentJoins { get; } = new();
+        public List<(string Invite, DateTime Time)> RecentInvites { get; } = new();
         public List<(long UserId, DateTime Time)> RecentDms { get; } = new();
         public DateTime LastActivity { get; set; } = DateTime.UtcNow;
     }

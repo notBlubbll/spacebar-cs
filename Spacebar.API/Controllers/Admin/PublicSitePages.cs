@@ -48,9 +48,12 @@ public static class PublicSitePages
         app.MapGet("/developers/portal.js", (HttpContext http) => DeveloperAsset(http, "portal.js", "text/javascript; charset=utf-8"));
         app.MapGet("/developers/{**path}", (HttpContext http, InstanceSettings settings, string path) =>
             path is "portal.css" or "portal.js" ? Results.StatusCode(404) : DeveloperPortal(http, settings));
-        app.MapGet("/static/email/{file}", EmailImage);
-        app.MapGet("/static/wordmark", (HttpContext http, InstanceSettings settings) => Wordmark(http, settings));
-        app.MapGet("/.well-known/discord-oss", (HttpContext http, InstanceSettings settings) => Discovery(http, settings));
+        app.MapGet("/static/email/{file}", (HttpContext http, string file, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+            EmailImage(http, file, database, configuration, ct));
+        app.MapGet("/static/wordmark", (HttpContext http, InstanceSettings settings, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+            Wordmark(http, settings, database, configuration, ct));
+        app.MapGet("/.well-known/discord-oss", (HttpContext http, InstanceSettings settings, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+            Discovery(http, settings, database, configuration, ct));
         app.MapGet("/__development/build_overrides", () => Results.Json(new { }));
     }
 
@@ -88,11 +91,20 @@ public static class PublicSitePages
         return Results.Stream(stream, type);
     }
 
-    // static/email/#file.ts: icon.png is the instance icon (the embedded logo when none is configured).
-    // wordmark.png needs a configured logo; without one the route is 404. Anything else is 404.
-    private static IResult EmailImage(HttpContext http, string file)
+    // static/email/#file.ts: icon.png is the instance icon (the embedded logo when none is
+    // configured); wordmark.png needs a configured logo, otherwise 404. Anything else is 404.
+    private static async Task<IResult> EmailImage(HttpContext http, string file, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
-        if (file != "icon.png") return Results.StatusCode(404);
+        if (file is not ("icon.png" or "wordmark.png")) return Results.StatusCode(404);
+        var (icon, logo) = await Brand(database, configuration, ct);
+        var source = file == "icon.png" ? icon : logo;
+        // Branding.ts sendBrandImage redirects a http(s) brand image and answers 404 when there is none.
+        if (Web(source) is { } url)
+        {
+            http.Response.Headers.CacheControl = "public, max-age=21600";
+            return Results.Redirect(url, permanent: false);
+        }
+        if (file == "wordmark.png") return Results.StatusCode(404);
         http.Response.Headers.CacheControl = "public, max-age=21600";
         var stream = typeof(PublicSitePages).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.logo.png")
             ?? throw new InvalidDataException("Missing embedded asset logo.png");
@@ -107,40 +119,110 @@ public static class PublicSitePages
         return reader.ReadToEnd();
     }
 
-    private static IResult Wordmark(HttpContext http, InstanceSettings settings)
+    // static/wordmark.ts + Branding.ts wordmarkSvg: a configured logo is sent as-is; otherwise the
+    // instance name drawn next to the icon.
+    private static async Task<IResult> Wordmark(HttpContext http, InstanceSettings settings, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
+        var (icon, logo) = await Brand(database, configuration, ct);
+        if (Web(logo) is { } logoUrl)
+        {
+            http.Response.Headers.CacheControl = "public, max-age=21600";
+            return Results.Redirect(logoUrl, permanent: false);
+        }
         http.Response.Headers.CacheControl = "public, max-age=21600";
         var name = System.Net.WebUtility.HtmlEncode(settings.Name);
-        var svg = $"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48" role="img"><title>{name}</title><text x="0" y="32" font-size="24" font-family="sans-serif">{name}</text></svg>""";
+        var width = 34 + settings.Name.Length * 12.5;
+        var iconMarkup = IconMarkup(0, 0, 24, Web(icon) ?? EmbeddedIconDataUri());
+        var widthText = width.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + widthText + "\" height=\"24\" viewBox=\"0 0 " + widthText + " 24\" fill=\"none\">" + iconMarkup +
+            "<text x=\"32\" y=\"19.5\" fill=\"#fff\" font-family=\"'gg sans','Noto Sans','Helvetica Neue',Helvetica,Arial,sans-serif\" font-size=\"20\" font-weight=\"800\">" + name + "</text></svg>";
         return Results.Content(svg, "image/svg+xml; charset=utf-8");
     }
 
+    // BrandMarkup.ts iconMarkup: the icon image, or nothing when there is no icon URI.
+    private static string IconMarkup(int x, int y, int size, string? iconUri) =>
+        iconUri is null
+            ? ""
+            : "<image href=\"" + System.Net.WebUtility.HtmlEncode(iconUri) + "\" x=\"" + x + "\" y=\"" + y + "\" width=\"" + size + "\" height=\"" + size + "\" preserveAspectRatio=\"xMidYMid meet\"/>";
+
+    private static string? EmbeddedIconDataUri()
+    {
+        using var stream = typeof(PublicSitePages).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.logo.png");
+        if (stream is null) return null;
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return "data:image/png;base64," + Convert.ToBase64String(buffer.ToArray());
+    }
+
+    /// <summary>
+    /// Branding.ts instanceIcon()/instanceLogo(): client.icon (general_image here) and client.logo.
+    /// The host configuration wins over the dbo.config row. Only http(s) URLs are used; a bare file
+    /// path is not served (unverified: file-based branding).
+    /// </summary>
+    private static async Task<(string? Icon, string? Logo)> Brand(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
+    {
+        var rows = await Config(database, ct, ["general_image", "client_logo"]);
+        string? Pick(string key) => configuration["Spacebar:" + key.Replace('_', ':')] ?? rows.GetValueOrDefault(key);
+        return (Pick("general_image")?.Trim(), Pick("client_logo")?.Trim());
+    }
+
     // instanceDiscovery.ts buildInstanceDiscovery, the fields this port can fill without a captcha vendor.
-    private static IResult Discovery(HttpContext http, InstanceSettings settings)
+    private static async Task<IResult> Discovery(HttpContext http, InstanceSettings settings, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
         http.Response.Headers.CacheControl = "public, max-age=300";
         var origin = $"{http.Request.Scheme}://{http.Request.Host}";
         var config = settings.PublicSettings;
         bool Flag(string key, bool fallback) => config.GetValue("Spacebar:" + key, fallback);
+        int Number(string key, int fallback) => config.GetValue<int?>("Spacebar:" + key) ?? fallback;
         var open = Flag("Register:AllowNewRegistration", true) && !Flag("Register:Disabled", false);
+        var (brandIcon, brandLogo) = await Brand(database, configuration, ct);
+        var rows = await Config(database, ct, ["general_correspondenceEmail"]);
+        var contact = (configuration["Spacebar:General:CorrespondenceEmail"] ?? rows.GetValueOrDefault("general_correspondenceEmail"))?.Trim();
+        // instanceDiscovery.ts appIconUrl(512): an absolute icon URL for the instance. This port
+        // serves the icon at /static/logo.png (the PWA /assets/pwa route is not mounted), with the
+        // same version query appIconUrl adds.
+        var icon = Web(brandIcon) ?? origin + "/static/logo.png?v=" + IconVersion();
+        var joinReasonRequired = Flag("Register:JoinReason:Required", false);
+        var defaultRegion = configuration["Spacebar:regions:default"] ?? "spacebar";
+        var regions = configuration.GetSection("Spacebar:regions:available").GetChildren()
+            .Select(section => new
+            {
+                Id = section["id"] ?? section.Key, Name = section["name"] ?? section.Key,
+                Endpoint = section["endpoint"], Deprecated = bool.TryParse(section["deprecated"], out var deprecated) && deprecated,
+                IsDefault = (section["id"] ?? section.Key) == defaultRegion
+            })
+            .Where(region => !region.Deprecated)
+            .Select(region => new Dictionary<string, object?>
+            {
+                ["id"] = region.Id, ["name"] = region.Name, ["endpoint"] = region.Endpoint, ["default"] = region.IsDefault
+            })
+            .ToList();
         return Results.Json(new
         {
-            software = new { name = "discord-oss", version = "native" },
+            // Version.ts packageVersion(): the assembly's informational/package version.
+            software = new { name = "discord-oss", version = PackageVersion() },
             protocol = 1,
             instance = new
             {
                 id = settings.Id, name = settings.Name, description = settings.Description, url = origin,
-                icon = origin + "/static/logo.png", logo = (string?)null, theme_color = "#3BA3E8",
-                contact_email = settings.Get("CorrespondenceEmail"),
+                icon, logo = Web(brandLogo), theme_color = "#3BA3E8",
+                contact_email = string.IsNullOrEmpty(contact) ? null : contact,
             },
             api = new { url = settings.Api.Split("/api/", 2)[0] + "/api", default_version = settings.DefaultVersion, versions = settings.ActiveVersions },
             gateway = new { url = settings.Gateway, encodings = new[] { "json", "etf" }, compression = new[] { "zlib-stream", "zstd-stream" } },
             cdn = new { url = settings.Cdn },
-            voice = new { dave = true, regions = Array.Empty<object>() },
+            voice = new { dave = true, regions },
             registration = new
             {
-                open, invite_required = Flag("Register:RequireInvite", false), approval_required = false,
-                email_required = Flag("Register:Email:Required", false), minimum_age = 13, join_reason = (object?)null, captcha = (object?)null,
+                open, invite_required = Flag("Register:RequireInvite", false),
+                approval_required = Flag("Register:RequireApproval", false),
+                email_required = Flag("Register:Email:Required", false),
+                minimum_age = Number("Register:DateOfBirth:Minimum", 13),
+                join_reason = joinReasonRequired
+                    ? new { required = true, min_length = Number("Register:JoinReason:MinLength", 20), max_length = Number("Register:JoinReason:MaxLength", 1000) }
+                    : null,
+                // No captcha vendor is configured in this port, so this stays null like upstream when cap is off.
+                captcha = (object?)null,
             },
             e2ee = new { protocol = 1, direct_messages = true },
             links = new
@@ -149,6 +231,23 @@ public static class PublicSitePages
                 terms = origin + "/terms", privacy = origin + "/privacy", guidelines = origin + "/guidelines", developers = origin + "/developers",
             },
         });
+    }
+
+    /// <summary>Version.ts packageVersion(): informational version without build metadata, else the assembly version.</summary>
+    private static string PackageVersion()
+    {
+        var assembly = typeof(PublicSitePages).Assembly;
+        var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrEmpty(informational)) return informational.Split('+')[0];
+        return assembly.GetName().Version?.ToString() ?? "0.0.0";
+    }
+
+    // Stable version query for the icon, the shape appIconUrl(size) uses.
+    private static string IconVersion()
+    {
+        using var stream = typeof(PublicSitePages).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.logo.png");
+        if (stream is null) return "default";
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA1.HashData(stream))[..8];
     }
 
     private static async Task<IResult> Page(HttpContext http, IConfiguration configuration, SpacebarDatabase database, InstanceSettings settings, string kind, CancellationToken ct)
@@ -184,13 +283,14 @@ public static class PublicSitePages
         return Results.Content(html, "text/html; charset=utf-8");
     }
 
-    private static async Task<Dictionary<string, string?>> Config(SpacebarDatabase database, CancellationToken ct)
+    private static readonly string[] PageConfigKeys =
+        ["general_guidelinesPage", "general_tosPage", "general_privacyPage", "general_correspondenceEmail", "general_frontPage"];
+
+    private static async Task<Dictionary<string, string?>> Config(SpacebarDatabase database, CancellationToken ct, string[]? keys = null)
     {
         await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db, """
-            SELECT [key],[value] FROM dbo.config WHERE [key] IN
-            (N'general_guidelinesPage',N'general_tosPage',N'general_privacyPage',N'general_correspondenceEmail',N'general_frontPage');
-            """, null);
+        await using var cmd = AccountSql.Command(db, "SELECT [key],[value] FROM dbo.config WHERE [key] IN (SELECT [value] FROM OPENJSON(@keys));",
+            null, ("keys", JsonSerializer.Serialize(keys ?? PageConfigKeys)));
         var result = new Dictionary<string, string?>(StringComparer.Ordinal);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))

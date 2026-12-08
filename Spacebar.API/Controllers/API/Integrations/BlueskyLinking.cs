@@ -79,8 +79,13 @@ internal static class BlueskyLinking
         catch (JsonException) { return IntegrationEndpoints.Error(http.Request, 400, 50109, "The request body contains invalid JSON."); }
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("state", out var stateEl) || stateEl.ValueKind != JsonValueKind.String)
             return IntegrationEndpoints.FieldError(http.Request, "state", "A state is required.");
-        if (!body.TryGetProperty("friend_sync", out var sync) || sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-            return IntegrationEndpoints.FieldError(http.Request, "friend_sync", "Expected a boolean.");
+        // ConnectionCallbackSchema marks friend_sync optional; only a present value is type-checked.
+        bool friendSync=false;
+        if (body.TryGetProperty("friend_sync", out var sync))
+        {
+            if (sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return IntegrationEndpoints.FieldError(http.Request, "friend_sync", "Expected a boolean.");
+            friendSync=sync.GetBoolean();
+        }
         var grant = states.Take("bluesky", stateEl.GetString()!);
         if (grant?.Extra is null) return IntegrationEndpoints.Error(http.Request, 400, 50012, "Invalid OAuth2 state");
         var pending = JsonSerializer.Deserialize<Dictionary<string, string>>(grant.Extra);
@@ -112,12 +117,12 @@ internal static class BlueskyLinking
             return IntegrationEndpoints.Error(http.Request, 400, 0, "Bluesky: the account isn't hosted by the server that signed you in.");
         var claimed = BlueskyAtproto.ClaimedHandle(document);
         var name = claimed is not null && await BlueskyAtproto.ResolveHandleAsync(network, claimed, ct) == sub ? claimed : sub;
-        return await StoreAsync(database, snowflakes, events, grant.UserId, sub, name, sync.GetBoolean(), ct);
+        return await StoreAsync(database, snowflakes, events, grant.UserId, sub, name, friendSync, ct);
     }
 
     // Bluesky.isAvailable: third-party requests on, an origin to publish, and bluesky_enabled not stored as false.
     // The row is absent until an operator writes it; absence keeps the upstream default of enabled.
-    private static async Task<bool> AvailableAsync(IntegrationSettings settings, SpacebarDatabase database, CancellationToken ct)
+    internal static async Task<bool> AvailableAsync(IntegrationSettings settings, SpacebarDatabase database, CancellationToken ct)
     {
         if (!await settings.ThirdPartyAsync(ct)) return false;
         if (await settings.ConnectionOriginAsync(ct) is (null, _)) return false;

@@ -38,11 +38,14 @@ internal sealed class IntegrationSettings(SpacebarDatabase database, IConfigurat
     internal async Task<Dictionary<string, OAuthSettings>> ConnectionsAsync(CancellationToken ct)
     {
         var rows = await ReadSettingsAsync("SELECT [key],[value] FROM dbo.connection_config", ct);
+        // ConnectionLoader reads settings.enabled through a proxy that returns false while
+        // externalRequests.thirdParty is off, so every isAvailable (and the /connections map) follows it.
+        var thirdParty = await ThirdPartyAsync(ct);
         var result = new Dictionary<string, OAuthSettings>(StringComparer.Ordinal);
         foreach (var id in ConnectionProviders.All.Keys)
         {
             string? Get(string key) => configuration[$"Spacebar:Connections:{id}:{key}"] ?? rows.GetValueOrDefault(id + "_" + key);
-            result.Add(id, new(bool.TryParse(Get("enabled"), out var enabled) && enabled, Get("clientId"), Get("clientSecret")));
+            result.Add(id, new(thirdParty && bool.TryParse(Get("enabled"), out var enabled) && enabled, Get("clientId"), Get("clientSecret")));
         }
         return result;
     }

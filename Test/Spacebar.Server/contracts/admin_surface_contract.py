@@ -185,7 +185,13 @@ def run_contract(origin, datasource):
     # The guild the admin is NOT a member of: proves MANAGE_GUILDS works without membership.
     guild = call("POST", "/guilds", operator_token, {"name": "Admin Surface"}, expected=201)
     guild_id = int(guild["id"])
-    channel_id = int(guild["channels"][0]["id"])
+    # Guild creation seeds the upstream default channels, so channels[0] is the "Text Channels"
+    # category (type 4), not a chat channel. Invites and channel edits need a real text channel.
+    def default_channel(kind):
+        return int(next(channel["id"] for channel in guild["channels"] if channel["type"] == kind))
+
+    channel_id = default_channel(0)
+    category_channel_id = default_channel(4)
     # The operator owns this guild but is NOT a member of it after this point in spirit: the
     # admin routes below must work purely through MANAGE_GUILDS, never through membership.
     # Add a second plain account as the ordinary member.
@@ -413,6 +419,9 @@ def run_contract(origin, datasource):
     call("DELETE", f"/admin/guilds/{guild_id}/emojis/{emoji_id}", operator_token, expected=404)
 
     # ---- invites
+    # A category can't hold an invite: upstream answers 400 with the validation code 50035.
+    category_refused = call("POST", f"/admin/guilds/{guild_id}/invites", operator_token, {"channel_id": str(category_channel_id)}, expected=400)
+    assert category_refused["code"] == 50035, category_refused
     invite = call("POST", f"/admin/guilds/{guild_id}/invites", operator_token, {"channel_id": str(channel_id)}, expected=201)
     assert invite["inviter"]["id"] == str(operator_id) and invite["channel"]["id"] == str(channel_id) and invite["expired"] is False, invite
     invite2 = call("POST", f"/admin/guilds/{guild_id}/invites", operator_token, {"channel_id": str(channel_id), "max_age": 60}, expected=201)

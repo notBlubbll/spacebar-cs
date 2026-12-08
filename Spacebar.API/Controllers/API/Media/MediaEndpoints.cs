@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapted from spacebarchat/server fb69198a src/cdn/routes and extra/admin-api/Spacebar.Cdn/Controllers.
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -37,7 +39,15 @@ public static class MediaEndpoints
             }
             foreach (var kind in new[] { "avatars", "banners" })
                 MapImage(routes, store, "/guilds/{guild}/users/{id}/" + kind, kind, false, guild: true);
-            routes.MapMethods("/badge-icons/{id}", ReadMethods, async (HttpContext ctx, string id) => await MediaContent.Serve(ctx, await store.OpenAsync($"badge-icons/{id}",false,ctx.RequestAborted)));
+            routes.MapMethods("/badge-icons/{id}", ReadMethods, async (HttpContext ctx, string id) => {
+                // Upstream badge-icons.ts serves <icon>.png only (the bundled art folder is not shipped here).
+                if (!Regex.IsMatch(id, "^[A-Za-z0-9_-]+\\.png$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
+                var stored = await store.OpenAsync($"badge-icons/{id}", false, ctx.RequestAborted);
+                if (stored != null) return await MediaContent.Serve(ctx, stored);
+                // A 32-hex hash is Discord's own badge art: fetch it once and cache it like the other CDN assets.
+                if (!Regex.IsMatch(id, "^[0-9a-f]{32}\\.png$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
+                return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"badge-icons-upstream/{id}", $"https://cdn.discordapp.com/badge-icons/{id}", id);
+            });
             // Custom instance badges: clients always request <icon>.png whatever the real format (upstream badge-icons POST).
             routes.MapPost("/badge-icons", (Func<HttpContext, Task<IResult>>)(ctx => SaveBadge(ctx, store)));
             routes.MapMethods("/avatar-decoration-presets/{id}", ReadMethods, async (HttpContext ctx, string id, SpacebarDatabase database) => {
@@ -155,7 +165,13 @@ public static class MediaEndpoints
         }
         string ObjectKey(HttpContext ctx, string hash) => Key(ctx) + "/" + Original(hash) + (category == "role-icons" ? ".png" : "");
         routes.MapPost(route, (Func<HttpContext,Task<IResult>>)(ctx => SaveImage(ctx, store, Key(ctx), !flat, category)));
-        routes.MapMethods(route, ReadMethods, (Func<HttpContext,Task<IResult>>)(async ctx => await MediaContent.Serve(ctx, await store.OpenAsync(Key(ctx), !flat,ctx.RequestAborted))));
+        routes.MapMethods(route, ReadMethods, (Func<HttpContext,Task<IResult>>)(async ctx => {
+            string key = Key(ctx);
+            var file = await store.OpenAsync(key, !flat, ctx.RequestAborted);
+            // Standard sticker art is not stored locally: upstream stickers.ts fetches it from Discord's CDN once.
+            if (file == null && category == "stickers" && !guild) return await StandardSticker(ctx, store, key);
+            return await MediaContent.Serve(ctx, file);
+        }));
         if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, async (HttpContext ctx, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
         // Upstream avatars.ts also serves /:user_id/archived/:avatar_id/:hash from the same objects.
         if (category == "avatars" && !guild) routes.MapMethods(route + "/archived/{avatarId}/{hash}", ReadMethods, async (HttpContext ctx, string avatarId, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
@@ -164,6 +180,21 @@ public static class MediaEndpoints
             await store.DeleteAsync(flat ? Key(ctx) : ObjectKey(ctx, (string)ctx.Request.RouteValues["hash"]!),ctx.RequestAborted);
             return Results.Ok(new { success = true });
         });
+    }
+
+    // discord-oss stickers.ts fetchStandardSticker: only a STANDARD sticker row is proxied, with the
+    // extension chosen by its format (Lottie json, GIF gif, anything else png).
+    private static async Task<IResult> StandardSticker(HttpContext ctx, MediaStore store, string key)
+    {
+        string id = key["stickers/".Length..];
+        if (!MediaStore.Id(id)) return MediaContent.NotFound(ctx);
+        long snowflake = long.Parse(id, System.Globalization.CultureInfo.InvariantCulture);
+        int format = await EfMediaReads.Context(ctx).Stickers
+            .Where(s => s.Id == snowflake && s.Type == 1)
+            .Select(s => s.FormatType).FirstOrDefaultAsync(ctx.RequestAborted);
+        if (format == 0) return MediaContent.NotFound(ctx);
+        string extension = format switch { 3 => "json", 4 => "gif", _ => "png" };
+        return await CdnAssetRoutes.UpstreamAsset(ctx, store, key, "https://cdn.discordapp.com/stickers/" + id + "." + extension, id + "." + extension);
     }
 
     private static async Task<IResult> SaveImage(HttpContext ctx, MediaStore store, string key, bool hashed, string category, string? kind = null)

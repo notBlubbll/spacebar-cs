@@ -156,13 +156,12 @@ public static partial class ChatEndpoints
             if (!await EfChatReads.MessageInChannel(ef, r.Ct, id, channel.Id)) throw MissingMessage();
             await r.Require(channel, History);
             existing = await SavedRows(r, "message_id=@m", ("@m", id));
-            if (existing.Count == 0)
-            {
-                if (await EfChatReads.SavedCount(ef, r.Ct, r.User, false) >= SavedMessageLimit)
-                    throw new ChatError(400, 0, $"Maximum number of saved messages reached ({SavedMessageLimit})");
-                if (remindAt != null && await EfChatReads.SavedCount(ef, r.Ct, r.User, true) >= ReminderLimit)
-                    throw new ChatError(400, 0, $"Maximum number of reminders reached ({ReminderLimit})");
-            }
+            if (existing.Count == 0 && await EfChatReads.SavedCount(ef, r.Ct, r.User, false) >= SavedMessageLimit)
+                throw new ChatError(400, 0, $"Maximum number of saved messages reached ({SavedMessageLimit})");
+            // Upstream checks the reminder cap whenever this save turns a bookmark into a
+            // reminder (new row or an existing row without due_at), not only on a new row.
+            if (remindAt != null && existing.FirstOrDefault()?.RemindAt == null && await EfChatReads.SavedCount(ef, r.Ct, r.User, true) >= ReminderLimit)
+                throw new ChatError(400, 0, $"Maximum number of reminders reached ({ReminderLimit})");
         }
         long savedId = existing.Count != 0 ? existing[0].Id : r.Next();
         await r.Execute("""

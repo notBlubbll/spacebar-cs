@@ -248,6 +248,15 @@ def run_contract(origin, datasource):
     assert tested["name_block"] == {"blocked": True, "term": "scunthorpe"}, tested
     assert tested["ip"]["address"] == "198.51.100.9", tested
     assert tested["quarantine"]["hours"] == 48, tested
+    # InstanceAutomod.MatchesSlur: the classification a verified report uses, with the allow list.
+    assert tested["slur"]["matched"] is False, tested
+    call("PATCH", "/admin/automod/settings", admin_token, {"allowList": []})
+    assert call("POST", "/admin/automod/test", admin_token, {"text": "n1gg3r"})["slur"]["matched"] is True
+    call("PATCH", "/admin/automod/settings", admin_token, {"allowList": ["n1gg3r"]})
+    assert call("POST", "/admin/automod/test", admin_token, {"text": "n1gg3r"})["slur"]["matched"] is False
+    # An allowed word is not a slur, and the allow list goes back to empty for the rest of the run.
+    assert call("POST", "/admin/automod/test", admin_token, {"text": "hello there"})["slur"]["matched"] is False
+    call("PATCH", "/admin/automod/settings", admin_token, {"allowList": []})
     call("POST", "/admin/automod/test", admin_token, {}, expected=400)
     assert call("GET", "/admin/automod/actions", admin_token)["total"] == 0, "test must not persist"
 

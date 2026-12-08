@@ -92,14 +92,36 @@ internal sealed partial class GatewayState
         return new("spacebar", origin.Authority + origin.AbsolutePath.TrimEnd('/') + "/voice", true);
     }
 
-    private async Task RequireVoice(long channel, long? guild, ulong extra = 0)
+    private async Task RequireVoice(long channel, long? guild, ulong extra = 0, long? previous = null)
     {
         await using var ef = EfGatewayReads.Bound(db, tx);
         var row = await EfGatewayReads.ChannelGuildAndType(ef, ct, channel);
         if (row == null || row.Value.GuildId != guild ||
             (guild == null ? row.Value.Type is not (1 or 3) : row.Value.Type is not (2 or 13))) throw new GatewayError(4000, "Voice channel unavailable");
+        // VoiceStateUpdate.ts canJoin: a DM call is only joinable by its recipients and not while
+        // either side of a one-to-one DM has blocked the other.
+        if (guild == null && row.Value.Type == 1)
+        {
+            var recipients = await EfGatewayReads.RecipientIds(ef, ct, channel);
+            long other = recipients.FirstOrDefault(id => id != User);
+            if (other != 0 && await store.Scalar(
+                "SELECT 1 FROM dbo.relationships WHERE type=2 AND ((from_id=@u AND to_id=@o) OR (from_id=@o AND to_id=@u))",
+                ("u", User), ("o", other)) != null) throw new GatewayError(4000, "Voice channel unavailable");
+        }
         ulong required = GuildPerm.View | Connect | extra;
-        if ((await ChannelAccess.BitsAsync(store, User, channel) & required) != required) throw new GatewayError(4000, "Voice channel unavailable");
+        ulong bits = await ChannelAccess.BitsAsync(store, User, channel);
+        if ((bits & required) != required) throw new GatewayError(4000, "Voice channel unavailable");
+        // VoiceStateUpdate.ts canJoin: a full guild voice channel rejects a new occupant unless the
+        // caller may move members (MOVE_MEMBERS); staying in the same channel is always allowed.
+        if (guild is long && previous != channel)
+        {
+            long limit = Convert.ToInt64(await store.Scalar("SELECT user_limit FROM dbo.channels WHERE id=@c", ("c", channel)) ?? 0);
+            if (limit > 0 && (bits & (1UL << 4)) == 0)
+            {
+                int occupied = Convert.ToInt32(await store.Scalar("SELECT COUNT(*) FROM dbo.voice_states WHERE channel_id=@c", ("c", channel)) ?? 0);
+                if (occupied >= limit) throw new GatewayError(4000, "Voice channel unavailable");
+            }
+        }
     }
 
     // UpdateStream admission (was SELECT 1 FROM dbo.voice_states WHERE user_id=@u AND
@@ -152,7 +174,7 @@ internal sealed partial class GatewayState
         long? previousConnected = previous?["connected_at"] is JsonValue stamp && stamp.TryGetValue<long>(out var seconds) ? seconds : null;
         if (channel == null && (previousChannel == null || previous?["session_id"]?.ToString() != identity.DeviceId)) return;
         bool moved = channel != previousChannel || previous?["session_id"]?.ToString() != identity.DeviceId;
-        if (channel != null) await RequireVoice(channel.Value, guild);
+        if (channel != null) await RequireVoice(channel.Value, guild, previous: previousChannel);
         else guild = null;
         if (previousChannel != null && moved)
         {
@@ -186,9 +208,15 @@ internal sealed partial class GatewayState
         await store.Write("""
             UPDATE dbo.voice_states SET channel_id=@c,guild_id=@g,session_id=@s,token=COALESCE(@token,token),self_mute=@mute,self_deaf=@deaf,self_video=@video,
                 self_stream=CASE WHEN @moved=1 THEN 0 ELSE self_stream END,
+                mute=CASE WHEN @moved=1 THEN ISNULL((SELECT mute FROM dbo.members WHERE guild_id=@g AND id=@u),0) ELSE mute END,
+                deaf=CASE WHEN @moved=1 THEN ISNULL((SELECT deaf FROM dbo.members WHERE guild_id=@g AND id=@u),0) ELSE deaf END,
+                suppress=CASE WHEN @moved=1 THEN ISNULL((SELECT CASE WHEN type=13 THEN 1 ELSE 0 END FROM dbo.channels WHERE id=@c),0) ELSE suppress END,
                 connected_at=CASE WHEN @moved=1 THEN @connected ELSE connected_at END WHERE user_id=@u;
             IF @@ROWCOUNT=0 INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,token,self_mute,self_deaf,self_video,deaf,mute,self_stream,suppress,connected_at)
-                VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,0,0,0,0,@connected)
+                VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,
+                    ISNULL((SELECT deaf FROM dbo.members WHERE guild_id=@g AND id=@u),0),
+                    ISNULL((SELECT mute FROM dbo.members WHERE guild_id=@g AND id=@u),0),
+                    0, ISNULL((SELECT CASE WHEN type=13 THEN 1 ELSE 0 END FROM dbo.channels WHERE id=@c),0), @connected)
             """, ("c", channel), ("g", guild), ("s", identity.DeviceId), ("u", User), ("id", NextId()), ("token", ticket),
             ("mute", Flag("self_mute")), ("deaf", Flag("self_deaf")), ("video", video), ("moved", moved), ("connected", connectedAt));
         JsonObject current;

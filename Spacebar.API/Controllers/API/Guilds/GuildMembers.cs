@@ -14,7 +14,14 @@ public static partial class GuildEndpoints
     {
         Map(app, "GET", GuildPath + "/members", ListMembers);
         Map(app, "GET", GuildPath + "/members/search", ListMembers);
-        Map(app, "GET", MemberPath, async r => { await r.Authority(r.Guild); return Results.Json(await MemberRow(r, r.Guild, r.Member)); });
+        Map(app, "GET", MemberPath, async r =>
+        {
+            await r.Authority(r.Guild);
+            var row = await MemberRow(r, r.Guild, r.Member);
+            // discord-oss member GET filters the implicit @everyone role out of roles.
+            row["roles"] = MemberRoleIds(row, r.Guild);
+            return Results.Json(row);
+        });
         Map(app, "PATCH", MemberPath, EditMember);
         Map(app, "PATCH", MemberPath + "/nick", EditMember);
         Map(app, "PATCH", GuildPath + "/profile/{memberId}", EditMember);
@@ -66,11 +73,18 @@ public static partial class GuildEndpoints
         bool search = r.Http.Request.Path.Value!.EndsWith("/search", StringComparison.OrdinalIgnoreCase);
         string needle = q["query"].ToString();
         if (search && (!q.ContainsKey("query") || needle.Length > 100)) throw GuildError.Invalid("query");
-        return Results.Json(await r.Db.Rows(MemberSelect + """
+        // discord-oss members/search.ts matches a case-insensitive prefix on username/global_name/nick
+        // (LIKE with the wildcard characters escaped) and orders by joined_at, unlike the plain list.
+        if (search) needle = needle.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+        var rows = await r.Db.Rows(MemberSelect + """
 
-            AND m.id>@after AND (@search=0 OR CHARINDEX(@needle,u.username COLLATE Latin1_General_100_CI_AS)>0
-                OR CHARINDEX(@needle,m.nick COLLATE Latin1_General_100_CI_AS)>0) ORDER BY m.id
-            """, ("g", gid), ("after", after), ("limit", QueryLimit(r, 1000)), ("search", search), ("needle", needle)));
+            AND m.id>@after AND (@search=0 OR u.username COLLATE Latin1_General_100_CI_AS LIKE @needle + N'%' ESCAPE '\'
+                OR m.nick COLLATE Latin1_General_100_CI_AS LIKE @needle + N'%' ESCAPE '\')
+            ORDER BY CASE WHEN @search=1 THEN m.joined_at END,m.id
+            """, ("g", gid), ("after", after), ("limit", QueryLimit(r, 1000)), ("search", search), ("needle", needle));
+        // Upstream member list/search strip the @everyone role from each member.
+        foreach (var row in rows) row["roles"] = MemberRoleIds(row, gid);
+        return Results.Json(rows);
     }
 
     private static async Task CheckGuildLimit(GuildRequest r)
@@ -104,6 +118,16 @@ public static partial class GuildEndpoints
             """, ("g", gid), ("u", r.User));
         // discord-oss Member.addToGuild ends with GuildInsights.recordJoin(guild_id, source).
         await RecordInsightJoin(r.Db, gid, inviteCode, joinSource);
+        // discord-oss safety.ts recordGuildJoin runs on the member-join path (join/DM raid
+        // protection). Sequential on this request's connection, which the join transaction owns.
+        await using (var ctx = GuildEfWrites.Bound(r))
+        {
+            var accountCreatedAt = await ctx.Users.AsNoTracking().Where(u => u.Id == r.User)
+                .Select(u => (DateTime?)u.CreatedAt).FirstOrDefaultAsync(r.Http.RequestAborted);
+            if (accountCreatedAt is DateTime created)
+                await r.Http.RequestServices.GetRequiredService<RaidProtection>()
+                    .OnGuildJoinAsync(gid, r.User, created, r.Db.Connection, r.Http.RequestAborted, inviteCode);
+        }
     }
 
     private static async Task<GuildRow> JoinedGuild(GuildRequest r, long gid)
@@ -137,9 +161,11 @@ public static partial class GuildEndpoints
             already = await ctx.Members.AsNoTracking().AnyAsync(m => m.GuildId == gid && m.Id == r.User, r.Http.RequestAborted);
             full = await ctx.Guilds.AsNoTracking().AnyAsync(g => g.Id == gid && g.MemberCount >= g.MaxMembers, r.Http.RequestAborted);
         }
+        // discord-oss members/#member_id/index.ts PUT @me: an existing member is not an error and is
+        // not re-checked for DISCOVERABLE/ban; it gets the hydrated guild back.
+        if (already) return Results.Json(await LoadGuild(r, gid, true));
         if (json == null || !JsonSerializer.Deserialize<List<string>>(json)!.Contains("DISCOVERABLE")) throw GuildError.Guild();
         if (banned) throw new GuildError(403, 40007, "The user is banned from this guild");
-        if (already) throw new GuildError(400, 0, "Already a member");
         if (full) throw new GuildError(403, 30019, "Maximum number of guild members reached");
         await CheckGuildLimit(r);
         await AddMember(r, gid);
@@ -175,6 +201,7 @@ public static partial class GuildEndpoints
         await RecordInsightLeave(r.Db, gid, joinedAt);
         await r.Db.Write("DELETE FROM dbo.members WHERE guild_id=@g AND id=@u; UPDATE dbo.guilds SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END WHERE id=@g",
             ("g", gid), ("u", member));
+        if (!self) await AuditMemberAction(r, gid, member, 20, null);
         r.Emit([member], "GUILD_DELETE", new { id = Snow(gid) });
         r.Emit(await r.Audience(gid), "GUILD_MEMBER_REMOVE", new { guild_id = Snow(gid), user });
         return Results.NoContent();
@@ -191,6 +218,7 @@ public static partial class GuildEndpoints
         else Only(body, "nick", "roles", "bio", "avatar", "communication_disabled_until", "mute", "deaf", "channel_id");
         bool self = member == r.User;
         var target = await TargetMember(r, gid, member, auth, true);
+        var before = await MemberRow(r, gid, member);
         var fields = new Dictionary<string, object?>();
         // discord-oss members/#member_id/index.ts: mute/deaf/channel_id act on the target's live voice state.
         // Each needs its permission on the guild AND on the voice channel the target is connected to,
@@ -258,7 +286,9 @@ public static partial class GuildEndpoints
                 case "communication_disabled_until":
                     if ((auth.Bits & GuildPerm.Moderate) == 0 || self || target.Owner || (target.Base & GuildPerm.Admin) != 0) throw GuildError.Denied();
                     if (p.Value.ValueKind == JsonValueKind.Null) fields[p.Name] = null;
-                    else if (p.Value.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(p.Value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var until) && until <= DateTimeOffset.UtcNow.AddDays(28)) fields[p.Name] = until.UtcDateTime;
+                    else if (p.Value.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(p.Value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var until) && until <= DateTimeOffset.UtcNow.AddDays(28))
+                        // Upstream stores null for a timestamp that is not in the future.
+                        fields[p.Name] = until > DateTimeOffset.UtcNow ? until.UtcDateTime : null;
                     else throw GuildError.Invalid(p.Name);
                     break;
                 case "roles":
@@ -278,6 +308,10 @@ public static partial class GuildEndpoints
         }
         await r.Db.Update("members", fields, "id=@m AND guild_id=@g", ("m", member), ("g", gid));
         var updated = await MemberRow(r, gid, member);
+        await AuditMemberUpdate(r, gid, member, before, updated);
+        if (body.TryGetProperty("roles", out _)) await AuditMemberRoles(r, gid, member, MemberRoleIds(before, gid), MemberRoleIds(updated, gid));
+        // GUILD_MEMBER_UPDATE (and the PATCH response) omit the implicit @everyone role, like upstream.
+        updated["roles"] = MemberRoleIds(updated, gid);
         r.Emit(await r.Audience(gid), "GUILD_MEMBER_UPDATE", updated);
         // VoiceChannels.setServerMute / move: publish one VOICE_STATE_UPDATE per affected channel audience.
         if (voiceChannel != null && (body.TryGetProperty("mute", out _) || body.TryGetProperty("deaf", out _)) && !moving)
@@ -369,7 +403,9 @@ public static partial class GuildEndpoints
         if (target.Roles.Contains(role.Id()) == add) return;
         if (add) CanGrant(auth, role);
         await SetRole(r, target.MemberIndex, role.Id(), add);
-        r.Emit(audience, "GUILD_MEMBER_UPDATE", await MemberRow(r, gid, member));
+        var row = await MemberRow(r, gid, member);
+        row["roles"] = MemberRoleIds(row, gid);
+        r.Emit(audience, "GUILD_MEMBER_UPDATE", row);
     }
 
     private static async Task<IResult> ChangeMemberRole(GuildRequest r)
@@ -377,7 +413,51 @@ public static partial class GuildEndpoints
         long gid = r.Guild;
         var auth = await r.Authority(gid, GuildPerm.Roles);
         var role = await RoleRow(r, gid, r.Id("roleId"));
-        await AssignRole(r, gid, r.Member, role, auth, HttpMethods.IsPut(r.Http.Request.Method), await r.Audience(gid));
+        bool add = HttpMethods.IsPut(r.Http.Request.Method);
+        await AssignRole(r, gid, r.Member, role, auth, add, await r.Audience(gid));
+        // discord-oss members/#member_id/roles/#role_id/index.ts logs MEMBER_ROLE_UPDATE for the change.
+        await AuditMemberAction(r, gid, r.Member, 25, new[] { new Dictionary<string, object?> {
+            ["key"] = add ? "$add" : "$remove",
+            ["new_value"] = new[] { new { id = Snow(role.Id()), name = role["name"] } }
+        } });
         return Results.NoContent();
     }
+
+    // MEMBER_UPDATE (24): AuditLog.diff over the four member fields upstream watches.
+    private static async Task AuditMemberUpdate(GuildRequest r, long gid, long member, GuildRow before, GuildRow after)
+    {
+        var changes = new List<Dictionary<string, object?>>();
+        foreach (string key in new[] { "nick", "mute", "deaf", "communication_disabled_until" })
+        {
+            object? oldValue = before[key], newValue = after[key];
+            if (JsonSerializer.Serialize(oldValue) == JsonSerializer.Serialize(newValue)) continue;
+            changes.Add(new Dictionary<string, object?> { ["key"] = key, ["old_value"] = oldValue, ["new_value"] = newValue });
+        }
+        if (changes.Count > 0) await AuditMemberAction(r, gid, member, 24, changes);
+    }
+
+    // MEMBER_ROLE_UPDATE (25): $add / $remove with the role id+name, @everyone excluded like upstream.
+    private static async Task AuditMemberRoles(GuildRequest r, long gid, long member, IEnumerable<string> before, IEnumerable<string> after)
+    {
+        var oldRoles = before.ToHashSet(StringComparer.Ordinal);
+        var newRoles = after.ToHashSet(StringComparer.Ordinal);
+        var added = newRoles.Except(oldRoles).ToArray();
+        var removed = oldRoles.Except(newRoles).ToArray();
+        if (added.Length == 0 && removed.Length == 0) return;
+        Dictionary<string, string?> names;
+        await using (var ctx = GuildEfWrites.Bound(r))
+            names = await ctx.Roles.AsNoTracking().Where(x => x.GuildId == gid)
+                .ToDictionaryAsync(x => Snow(x.Id), x => x.Name, r.Http.RequestAborted);
+        var changes = new List<object>();
+        if (added.Length > 0) changes.Add(new Dictionary<string, object?> { ["key"] = "$add", ["new_value"] = added.Select(id => new { id, name = names.GetValueOrDefault(id) }).ToArray() });
+        if (removed.Length > 0) changes.Add(new Dictionary<string, object?> { ["key"] = "$remove", ["new_value"] = removed.Select(id => new { id, name = names.GetValueOrDefault(id) }).ToArray() });
+        await AuditMemberAction(r, gid, member, 25, changes);
+    }
+
+    private static Task AuditMemberAction(GuildRequest r, long gid, long? target, int action, object? changes) =>
+        r.Db.Write("""
+            INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason)
+            VALUES(@id,@g,@u,@target,@action,@changes,NULL,@reason)
+            """, ("id", r.Next()), ("g", gid), ("u", r.User), ("target", target), ("action", action),
+            ("changes", JsonSerializer.Serialize(changes ?? Array.Empty<object>())), ("reason", Reason(r)));
 }

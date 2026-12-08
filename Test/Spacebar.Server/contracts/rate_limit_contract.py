@@ -59,6 +59,13 @@ def disposable_host(dll, *, prefix="spacebar-contract-"):
                 "Spacebar__Auth__PrivateKeyPath": str(key_path),
                 "Spacebar__guild__autoJoin__enabled": "false",
                 "Spacebar__Limits__Rate__Enabled": "true",
+                # Deterministic buckets: keep each window far longer than this LocalDB needs to
+                # answer the probe requests, so the window never rolls over mid-assertion. The
+                # counts and the 429/retry_after/global shape stay upstream's.
+                "Spacebar__Limits__Rate__Routes__Channel__Window": "300",
+                "Spacebar__Limits__Rate__Routes__Ping__Window": "300",
+                "Spacebar__Limits__Rate__Routes__Cap__Window": "300",
+                "Spacebar__Limits__Rate__Routes__Auth__Login__Window": "600",
             })
             subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
@@ -112,14 +119,19 @@ def http(origin, method, path, token=None, body=None):
 def run_contract(origin, datasource):
     checks = 0
 
+    def limited(result):
+        # Every bucket rejection keeps the upstream body: retry_after present, global false.
+        status, body = result
+        assert status == 429, result
+        assert isinstance(body, dict) and body.get("retry_after") is not None, result
+        assert body.get("global") is False, result
+        return body
+
     # Login bucket: 5 per 60s.
     for _ in range(5):
         status, _ = http(origin, "POST", "/auth/login", body={"login": "nobody", "password": "wrong"})
         assert status in (400, 401, 403, 404), status
-    status, body = http(origin, "POST", "/auth/login", body={"login": "nobody", "password": "wrong"})
-    assert status == 429, (status, body)
-    assert body.get("retry_after") is not None
-    assert body.get("global") is False
+    limited(http(origin, "POST", "/auth/login", body={"login": "nobody", "password": "wrong"}))
     checks += 1
 
     # Register bucket: 2 per 12h (success-charged). Capture tokens for later buckets.
@@ -133,11 +145,10 @@ def run_contract(origin, datasource):
         assert status in (200, 201), (status, body)
         tokens.append(body["token"])
     name = "RateUserX" + uuid4().hex[:6]
-    status, body = http(origin, "POST", "/auth/register", body={
+    limited(http(origin, "POST", "/auth/register", body={
         "username": name, "email": name.lower() + "@example.org",
         "password": "SeCuRe99!" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True,
-    })
-    assert status == 429, (status, body)
+    }))
     checks += 1
 
     token = tokens[0]
@@ -151,32 +162,28 @@ def run_contract(origin, datasource):
     for _ in range(10):
         s, _ = http(origin, "POST", "/channels/" + cid + "/messages", token, {"content": "hi", "tts": False})
         assert s in (200, 201), s
-    s, b = http(origin, "POST", "/channels/" + cid + "/messages", token, {"content": "hi", "tts": False})
-    assert s == 429, (s, b)
+    limited(http(origin, "POST", "/channels/" + cid + "/messages", token, {"content": "hi", "tts": False}))
     checks += 1
 
     # Admin-action (guild-create) bucket: 10 per hour. Already created 1 guild above.
     for _ in range(9):
         s, _ = http(origin, "POST", "/guilds", token, {"name": "G" + uuid4().hex[:6]})
         assert s in (200, 201), s
-    s, b = http(origin, "POST", "/guilds", token, {"name": "G" + uuid4().hex[:6]})
-    assert s == 429, (s, b)
+    limited(http(origin, "POST", "/guilds", token, {"name": "G" + uuid4().hex[:6]}))
     checks += 1
 
     # Ping bucket: 60 per 30s (anonymous IP).
     for _ in range(60):
         status, _ = http(origin, "GET", "/ping")
         assert status in (200, 204, 404), status
-    status, body = http(origin, "GET", "/ping")
-    assert status == 429, (status, body)
+    limited(http(origin, "GET", "/ping"))
     checks += 1
 
     # Cap bucket: 60 per 30s (anonymous IP).
     for _ in range(60):
         status, _ = http(origin, "POST", "/auth/cap/challenge")
         assert status in (200, 201, 204, 400, 404), status
-    status, body = http(origin, "POST", "/auth/cap/challenge")
-    assert status == 429, (status, body)
+    limited(http(origin, "POST", "/auth/cap/challenge"))
     checks += 1
 
     print("rate_limit_contract: OK", checks, "checks")

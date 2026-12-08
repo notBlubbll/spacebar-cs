@@ -13,7 +13,7 @@ public static partial class GuildEndpoints
 {
     private static void MapChannels(WebApplication app)
     {
-        Map(app, "GET", GuildPath + "/channels", async r => { await r.Authority(r.Guild); return Results.Json(await VisibleChannels(r, r.Guild)); });
+        Map(app, "GET", GuildPath + "/channels", ListGuildChannels);
         Map(app, "POST", GuildPath + "/channels", CreateChannel);
         Map(app, "PATCH", GuildPath + "/channels", ReorderChannels);
         Map(app, "GET", ChannelPath, async r => { long id = r.Id("channelId"); await RequireChannel(r, id); return Results.Json(await ChannelRow(r, id)); });
@@ -66,13 +66,25 @@ public static partial class GuildEndpoints
         return row;
     }
 
-    private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid)
+    private static async Task<IResult> ListGuildChannels(GuildRequest r)
     {
-        var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g ORDER BY position,c.id", ("g", gid));
+        // Upstream getPermission admits members and DISCOVERABLE-guild lurkers; everyone else is
+        // rejected. The list itself stays filtered to channels the caller can VIEW.
+        var authority = await ChannelAccess.LurkerAsync(r.Db, r.User, r.Guild);
+        if (authority == null) throw GuildError.NotMember();
+        return Results.Json(await VisibleChannels(r, r.Guild, authority));
+    }
+
+    private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid, GuildAuthority? authority = null)
+    {
+        // discord-oss guilds/#guild_id/channels.ts lists only non-thread channels (threads are
+        // fetched per parent); the visibility filter below is this port's own.
+        var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g AND c.type NOT IN (10,11,12) ORDER BY position,c.id", ("g", gid));
         var visible = new List<GuildRow>(channels.Count);
         // dbo.channels rows are distinct per channel, but the (user,guild) authority repeats for
         // every channel of the same guild: one GuildAsync serves the whole sweep.
         var memo = new ChannelAccess.LoopCache();
+        if (authority != null) memo.Authorities[(r.User, gid)] = authority;
         foreach (var channel in channels)
             if ((await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id(), memo) & GuildPerm.View) != 0)
             {
@@ -87,8 +99,12 @@ public static partial class GuildEndpoints
 
     private static async Task<ulong> RequireChannel(GuildRequest r, long id, ulong perm = 0)
     {
-        ulong bits = await ChannelAccess.BitsAsync(r.Db, r.User, id);
-        if ((bits & GuildPerm.View) == 0) throw GuildError.Channel();
+        // discord-oss Route.ts: a known channel the caller cannot VIEW is MISSING_ACCESS (403),
+        // not UNKNOWN_CHANNEL; only an id with no row is 404.
+        var memo = new ChannelAccess.LoopCache();
+        if (await ChannelAccess.ProbeAsync(r.Db, id, memo) == null) throw GuildError.Channel();
+        ulong bits = await ChannelAccess.BitsAsync(r.Db, r.User, id, memo);
+        if ((bits & GuildPerm.View) == 0) throw GuildError.NotMember();
         if ((bits & perm) != perm) throw GuildError.Denied();
         return bits;
     }
@@ -121,9 +137,17 @@ public static partial class GuildEndpoints
         var order = await ChannelOrder(r, gid);
         if (order.Count >= await Setting(r, "limits_guild_maxChannels", 65535)) throw new GuildError(400, 30013, "Maximum number of guild channels reached");
         int type = body.TryGetProperty("type", out var t) ? Number(t, "type", 0, 21) : 0;
-        if (type is not (0 or 2 or 4 or 5 or 13 or 15 or 16 or 21)) throw GuildError.Invalid("type");
+        // discord-oss Channel.createChannel admits directory channels (14) too; 20 (space) is
+        // rejected by the route before this point.
+        if (type is not (0 or 2 or 4 or 5 or 13 or 14 or 15 or 16 or 21)) throw GuildError.Invalid("type");
         await r.Db.Write("INSERT dbo.channels(id,guild_id,type,created_at,nsfw,flags,permission_overwrites) VALUES (@c,@g,@t,SYSUTCDATETIME(),0,0,N'[]')", ("c", id), ("g", gid), ("t", type));
         var fields = await ChannelFields(r, gid, id, type, body, bits, creating: true);
+        // discord-oss Channel.createChannel seeds voice defaults when the body omits them.
+        if (type is 2 or 13)
+        {
+            fields.TryAdd("bitrate", 64000);
+            fields.TryAdd("user_limit", 0);
+        }
         await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
         if (body.TryGetProperty("available_tags", out var tags)) await ReconcileTags(r, gid, id, tags);
         int at = body.TryGetProperty("position", out var pos) ? Number(pos, "position", 0, int.MaxValue) :
@@ -149,10 +173,18 @@ public static partial class GuildEndpoints
             if (availableTags.ValueKind != JsonValueKind.Array || availableTags.GetArrayLength() > 20) throw GuildError.Invalid("available_tags");
             if (!creating && type is not (15 or 16)) throw new GuildError(400, 0, "Cannot execute action on this channel type");
         }
+        bool convertingToNews = false;
         if (body.TryGetProperty("type", out var typeValue))
         {
             int requested = Number(typeValue, "type", 0, 21);
-            if (!creating && requested != type && !(type is 0 or 5 && requested is 0 or 5)) throw GuildError.Invalid("type");
+            if (!creating && requested != type)
+            {
+                // discord-oss #channel_id/index.ts: only GUILD_TEXT <-> GUILD_NEWS convert, otherwise
+                // CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE; 0 -> 5 additionally needs the NEWS feature.
+                if (!(type is 0 or 5 && requested is 0 or 5))
+                    throw new GuildError(400, 50024, "Cannot execute action on this channel type");
+                convertingToNews = type != 5 && requested == 5;
+            }
             fields["type"] = type = requested;
         }
         // EF twin of SELECT features FROM dbo.guilds WHERE id=@g (null when the guild row is absent).
@@ -161,6 +193,19 @@ public static partial class GuildEndpoints
             featuresJson = await featuresCtx.Guilds.AsNoTracking().Where(g => g.Id == gid)
                 .Select(g => (string?)g.Features).FirstOrDefaultAsync(r.Http.RequestAborted);
         var features = JsonSerializer.Deserialize<HashSet<string>>(featuresJson ?? "[]")!;
+        if (convertingToNews && !features.Contains("NEWS"))
+            throw new GuildError(400, 50035, "Invalid form body: type (Value must be one of {0}.)");
+        // discord-oss guilds/#guild_id/channels.ts rejects GUILD_NEWS without the NEWS feature and
+        // GUILD_STAGE_VOICE without COMMUNITY, listing the types that would be accepted.
+        if (creating && type is 5 or 13 && !features.Contains(type == 5 ? "NEWS" : "COMMUNITY"))
+        {
+            var allowed = new List<int> { 0, 2, 4 };
+            if (features.Contains("NEWS")) allowed.Add(5);
+            if (features.Contains("COMMUNITY")) allowed.Add(13);
+            allowed.AddRange([15, 16]);
+            throw new GuildError(400, 50035,
+                $"Invalid form body: type (Value must be one of {{{string.Join(", ", allowed)}}})");
+        }
         if (creating && !body.TryGetProperty("name", out _) && !features.Contains("ALLOW_UNNAMED_CHANNELS")) throw GuildError.Invalid("name");
         foreach (var prop in body.EnumerateObject())
         {
@@ -199,8 +244,9 @@ public static partial class GuildEndpoints
                     if ((flags & RoomDisabledFlag) != 0 && type != 2) throw GuildError.Invalid("flags");
                     fields[prop.Name] = flags; break;
                 case "parent_id":
-                    if (type == 4 && v.ValueKind != JsonValueKind.Null) throw GuildError.Invalid("parent_id");
-                    long? parent = v.ValueKind == JsonValueKind.Null ? null : Id(v, prop.Name);
+                    // discord-oss Channel.createChannel forces parent_id null on a category instead of
+                    // rejecting the field.
+                    long? parent = type == 4 || v.ValueKind == JsonValueKind.Null ? null : Id(v, prop.Name);
                     if (parent != null)
                     {
                         await ValidateParent(r, gid, parent.Value);
@@ -209,7 +255,7 @@ public static partial class GuildEndpoints
                     }
                     fields[prop.Name] = parent; break;
                 case "nsfw": fields[prop.Name] = Bool(v, prop.Name); break;
-                case "topic": fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null : String(v, prop.Name, 0, await Setting(r, "limits_channel_maxTopic", 1024)); break;
+                case "topic": fields[prop.Name] = v.ValueKind == JsonValueKind.Null || (v.ValueKind == JsonValueKind.String && v.GetString() == "") ? null : String(v, prop.Name, 0, await Setting(r, "limits_channel_maxTopic", 1024)); break;
                 default:
                     int max = prop.Name switch { "rate_limit_per_user" or "default_thread_rate_limit_per_user" => 21600, "video_quality_mode" => 2, _ => int.MaxValue };
                     fields[prop.Name] = Number(v, prop.Name, 0, max); break;
@@ -256,11 +302,25 @@ public static partial class GuildEndpoints
         var body = await r.Body();
         if (channel["guild_id"] == null)
         {
-            if (channel.Int("type") != 3) throw GuildError.Denied();
-            Only(body, "name", "icon");
+            int dmType = channel.Int("type");
+            if (dmType is not (1 or 3)) throw GuildError.Denied();
+            Only(body, "name", "icon", "owner");
             var dmFields = new Dictionary<string, object?>();
             if (body.TryGetProperty("name", out var n)) dmFields["name"] = String(n, "name", 1, 100);
+            // discord-oss #channel_id/index.ts: icon goes through handleFile (not ported here).
             if (body.TryGetProperty("icon", out var icon)) dmFields["icon"] = icon.ValueKind == JsonValueKind.Null ? null : throw GuildError.Invalid("icon upload");
+            if (body.TryGetProperty("owner", out var ownerValue))
+            {
+                if (dmType != 3) throw new GuildError(400, 50024, "Cannot execute action on this channel type");
+                if (channel["owner_id"] == null || channel.Id("owner_id") != r.User) throw GuildError.Denied();
+                long newOwner = Id(ownerValue, "owner");
+                bool isRecipient;
+                await using (var ctx = GuildEfWrites.Bound(r))
+                    isRecipient = await ctx.Recipients.AsNoTracking()
+                        .AnyAsync(x => x.ChannelId == id && x.UserId == newOwner, r.Http.RequestAborted);
+                if (!isRecipient) throw new GuildError(400, 50033, "Invalid Recipient(s)");
+                dmFields["owner_id"] = newOwner;
+            }
             await r.Db.Update("channels", dmFields, "id=@c", ("c", id));
             var data = await ChannelRow(r, id);
             r.Emit(await Recipients(r, id), "CHANNEL_UPDATE", data);
@@ -279,6 +339,14 @@ public static partial class GuildEndpoints
         if ((bits & GuildPerm.Channels) == 0) throw GuildError.Denied();
         var before = await r.Audience(gid, id);
         var fields = await ChannelFields(r, gid, id, type, body, bits, false);
+        // discord-oss #channel_id/index.ts drops voice-only fields for every other channel type.
+        if (type is not (2 or 13))
+        {
+            fields.Remove("bitrate");
+            fields.Remove("user_limit");
+            fields.Remove("video_quality_mode");
+        }
+        var aclBefore = type == 4 && body.TryGetProperty("permission_overwrites", out _) ? await StoredAcl(r, id) : null;
         await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
         if (body.TryGetProperty("available_tags", out var tags)) await ReconcileTags(r, gid, id, tags);
         if (body.TryGetProperty("position", out var pos))
@@ -288,7 +356,56 @@ public static partial class GuildEndpoints
             order.Insert(Math.Min(pos.GetInt32(), order.Count), Snow(id));
             await SaveOrder(r, gid, order);
         }
-        return Results.Json(await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before));
+        var result = await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before);
+        if (aclBefore != null) await SyncCategoryChildren(r, gid, id, aclBefore);
+        return Results.Json(result);
+    }
+
+    // AclKey canonicalises an overwrite set the way discord-oss categorySync.overwriteKey does:
+    // id:type:allow:deny with numeric allow/deny, sorted. A stored JSON string is parsed leniently.
+    private static string AclKey(IEnumerable<GuildOverwrite> acl) =>
+        string.Join("|", acl.Select(x => string.Join(":", x.Id, x.Type,
+            NormalizeBits(x.Allow), NormalizeBits(x.Deny))).OrderBy(x => x, StringComparer.Ordinal));
+
+    private static string NormalizeBits(string? value) =>
+        ulong.TryParse(value ?? "0", NumberStyles.None, CultureInfo.InvariantCulture, out ulong bits)
+            ? bits.ToString(CultureInfo.InvariantCulture) : (value ?? "0");
+
+    private static string AclKey(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return "";
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<JsonElement>(json);
+            if (parsed.ValueKind != JsonValueKind.Array) return json;
+            return AclKey(parsed.EnumerateArray().Select(x => GuildOverwrite.Parse(x)).ToList());
+        }
+        catch (Exception e) when (e is JsonException or GuildError) { return json; }
+    }
+
+    // discord-oss api/util/utility/categorySync.ts: when a category's overwrites change, children
+    // that still carried the old category set inherit the new one and re-emit CHANNEL_UPDATE.
+    private static async Task SyncCategoryChildren(GuildRequest r, long gid, long categoryId, List<GuildOverwrite> before)
+    {
+        var after = await StoredAcl(r, categoryId);
+        var beforeKey = AclKey(before);
+        if (beforeKey == AclKey(after)) return;
+        List<(long Id, string? Acl)> children;
+        await using (var ctx = GuildEfWrites.Bound(r))
+            children = (await ctx.Channels.AsNoTracking()
+                .Where(c => c.ParentId == categoryId && c.GuildId == gid)
+                .Select(c => new { c.Id, c.PermissionOverwrites })
+                .ToListAsync(r.Http.RequestAborted))
+                .Select(c => (c.Id, c.PermissionOverwrites)).ToList();
+        var json = JsonSerializer.Serialize(after);
+        foreach (var child in children)
+        {
+            if (AclKey(child.Acl) != beforeKey) continue;
+            await using (var ctx = GuildEfWrites.Bound(r))
+                await ctx.Channels.Where(c => c.Id == child.Id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(c => c.PermissionOverwrites, json), r.Http.RequestAborted);
+            await EmitChannel(r, gid, child.Id, "CHANNEL_UPDATE");
+        }
     }
 
     private static async Task<IResult> EditThread(GuildRequest r, long gid, long id, GuildRow channel, JsonElement body, ulong bits)
@@ -504,7 +621,8 @@ public static partial class GuildEndpoints
         if (type == 2) EmitRoomEvict(r, gid, id, before);
         await r.Db.Write("""
             UPDATE dbo.guilds SET afk_channel_id=NULLIF(afk_channel_id,@c),system_channel_id=NULLIF(system_channel_id,@c),
-            rules_channel_id=NULLIF(rules_channel_id,@c),public_updates_channel_id=NULLIF(public_updates_channel_id,@c),widget_channel_id=NULLIF(widget_channel_id,@c) WHERE id=@g;
+            rules_channel_id=NULLIF(rules_channel_id,@c),public_updates_channel_id=NULLIF(public_updates_channel_id,@c),
+            widget_channel_id=NULLIF(widget_channel_id,@c),safety_alerts_channel_id=NULLIF(safety_alerts_channel_id,@c) WHERE id=@g;
             DELETE FROM dbo.channels WHERE id=@c AND guild_id=@g
             """, ("c", id), ("g", gid));
         order.Remove(Snow(id));
@@ -631,6 +749,7 @@ public static partial class GuildEndpoints
                 .ExecuteUpdateAsync(s => s.SetProperty(c => c.PermissionOverwrites, JsonSerializer.Serialize(acl)), r.Http.RequestAborted);
         }
         await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before);
+        if (channel.Int("type") == 4) await SyncCategoryChildren(r, gid, id, old);
         return Results.NoContent();
     }
 

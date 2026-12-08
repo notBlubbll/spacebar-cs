@@ -69,14 +69,25 @@ public static partial class AccountEndpoints
     private static async Task<IResult> FriendByName(JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSnowflake snowflakes,IConfiguration config,CancellationToken ct)
     {
         var username=Text(body,"username",256,true)!;
-        if (!body.TryGetProperty("discriminator",out var tag) || tag.ValueKind is not (JsonValueKind.String or JsonValueKind.Number) || !int.TryParse(tag.ToString(),NumberStyles.None,CultureInfo.InvariantCulture,out int discriminator) || discriminator is <1 or >9999)
-            throw Field("discriminator","DISCRIMINATOR_INVALID","Invalid discriminator.");
+        // relationships.ts: a non-zero numeric discriminator is padded to four digits and matched
+        // exactly; anything else (absent, null, non-numeric or 0) is the pomelo lookup against
+        // discriminator "0" with a case-insensitive username.
+        int discriminator=0;
+        if (body.TryGetProperty("discriminator",out var tag) && tag.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+            int.TryParse(tag.ToString(),NumberStyles.None,CultureInfo.InvariantCulture,out discriminator);
         await using var db=await database.OpenAsync(ct);
         // Plain autocommit user-resolution read (no lock hints); the Serializable mutation path
         // below re-validates both users under UPDLOCK before any change.
-        var target=await EfAccountReads.UserIdByName(http,username,discriminator.ToString("D4",CultureInfo.InvariantCulture),ct);
+        long? target;
+        if (discriminator!=0)
+            target=await EfAccountReads.UserIdByName(http,username,discriminator.ToString("D4",CultureInfo.InvariantCulture),ct);
+        else
+        {
+            await using var pomelo=AccountSql.Command(db,"SELECT TOP (1) id FROM dbo.users WHERE username=@name AND discriminator=N'0';",null,("name",username));
+            target=await pomelo.ExecuteScalarAsync(ct) is long id ? id : null;
+        }
         if (target is null) return Error(404,10013,"Unknown User");
-        return await ChangeRelationship(db,http,target.Value,Friend,snowflakes,config,ct);
+        return await ChangeRelationship(db,http,target.Value,Friend,RequestNote(body),snowflakes,config,ct);
     }
     private static async Task<IResult> PutRelationship(long userId,JsonElement body,HttpContext http,SpacebarDatabase database,SpacebarSnowflake snowflakes,IConfiguration config,CancellationToken ct)
     {
@@ -84,12 +95,12 @@ public static partial class AccountEndpoints
         if (body.TryGetProperty("type",out var value) && (value.ValueKind!=JsonValueKind.Number || !value.TryGetInt32(out type) || type is not (-1 or Friend or Blocked)))
             throw Field("type","BASE_TYPE_INVALID","Only a friend request or a block may be created.");
         await using var db=await database.OpenAsync(ct);
-        return await ChangeRelationship(db,http,userId,type,snowflakes,config,ct);
+        return await ChangeRelationship(db,http,userId,type,RequestNote(body),snowflakes,config,ct);
     }
     private static async Task<IResult> DeleteRelationship(long userId,HttpContext http,SpacebarDatabase database,SpacebarSnowflake snowflakes,IConfiguration config,CancellationToken ct)
     {
         await using var db=await database.OpenAsync(ct);
-        return await ChangeRelationship(db,http,userId,0,snowflakes,config,ct);
+        return await ChangeRelationship(db,http,userId,0,null,snowflakes,config,ct);
     }
     private static async Task<IResult> Nickname(long userId,JsonElement body,HttpContext http,SpacebarDatabase database,CancellationToken ct)
     {
@@ -109,12 +120,41 @@ public static partial class AccountEndpoints
         return Results.NoContent();
     }
 
-    private static async Task<IResult> ChangeRelationship(SqlConnection db,HttpContext http,long target,int action,SpacebarSnowflake snowflakes,IConfiguration config,CancellationToken ct)
+    /// <summary>The optional request note: newlines collapse to spaces, trimmed, empty means absent, 120 max (pinned relationships.ts).</summary>
+    private static string? RequestNote(JsonElement body)
+    {
+        var note = body.ValueKind==JsonValueKind.Object && body.TryGetProperty("note",out var value) && value.ValueKind==JsonValueKind.String
+            ? value.GetString()!.Replace("\n"," ").Trim() : "";
+        if (note.Length > 120) throw Field("note","BASE_TYPE_MAX_LENGTH","Must be 120 or fewer in length.");
+        return note.Length == 0 ? null : note;
+    }
+
+    /// <summary>The recipient's privacy.hideFriendRequestNotes flag (pinned relationships.ts reads targetPrivacy).</summary>
+    private static async Task<bool> HidesFriendRequestNotes(SqlConnection db,SqlTransaction tx,long target,CancellationToken ct)
+    {
+        string? proto;
+        await using (var ef = EfAccountReads.Bound(db, tx))
+        {
+            var privacy = await EfAccountReads.FriendPrivacy(ef, target, ct);
+            if (privacy is null) return false;
+            proto = privacy.Value.Proto;
+        }
+        var parsed = proto is null ? null : JsonNode.Parse(proto);
+        if (parsed is not JsonObject root) return false;
+        if (root["privacy"] is not JsonObject settings) return false;
+        // google.protobuf.BoolValue is a bare JSON boolean; older rows may keep the {"value":bool} wrapper.
+        var value = settings["hideFriendRequestNotes"] is JsonObject wrapper ? wrapper["value"] : settings["hideFriendRequestNotes"];
+        return value is JsonValue flag && flag.TryGetValue<bool>(out var hidden) && hidden;
+    }
+
+    private static async Task<IResult> ChangeRelationship(SqlConnection db,HttpContext http,long target,int action,string? note,SpacebarSnowflake snowflakes,IConfiguration config,CancellationToken ct)
     {
         long self=Me(http).UserId;
         var events=new List<(long User,string Name,object Data)>();
-        long? openedDm=null;
-        if (self==target) return Error(400,50007,"Cannot create or remove a relationship with yourself.");
+        long? openedDm=null; string? acceptedNote=null; bool becameFriends=false;
+        if (self==target) return action==0
+            ? Error(400,0,"You can't remove yourself as a friend")
+            : Error(400,80003,"Cannot send friend request to self");
         var policy=await Policy.Read(db,config,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
         // Lock the two account rows in the same order for both directions, including initially absent relationships.
@@ -130,19 +170,28 @@ public static partial class AccountEndpoints
         await using (var ef = EfAccountReads.Bound(db, tx))
             pair = await EfAccountReads.RelationshipPair(ef, self, target, ct);
         foreach (var (from, type) in pair) { if (from==self) own=type; else other=type; }
-        async Task Remove(long from,long to)
+        async Task Remove(long from,long to,bool partial=false)
         {
             var before=(await RelationshipRows(db,from,to,tx,ct)).Single();
             await using var cmd=AccountSql.Command(db,"DELETE dbo.relationships WHERE from_id=@from AND to_id=@to;",tx,("from",from),("to",to));
             await cmd.ExecuteNonQueryAsync(ct);
-            events.Add((from,"RELATIONSHIP_REMOVE",before));
+            // toPartialRelationship: the counterpart row removed by a block carries only these fields.
+            events.Add((from,"RELATIONSHIP_REMOVE",partial
+                ? before.Where(x => x.Key is "id" or "nickname" or "type" or "user_ignored" or "since" or "stranger_request").ToDictionary()
+                : before));
         }
-        async Task Set(long from,long to,int type,bool? stranger=null)
+        // writeStranger/writeNote/stampSince mirror the upstream branches that leave a column
+        // untouched (blocking keeps an existing note and since; accepting only stamps since).
+        async Task Set(long from,long to,int type,bool? stranger=null,bool writeStranger=false,string? note=null,bool writeNote=false,bool stampSince=false)
         {
             await using var cmd=AccountSql.Command(db,"""
-                UPDATE dbo.relationships SET type=@type,stranger_request=@stranger WHERE from_id=@from AND to_id=@to;
-                IF @@ROWCOUNT=0 INSERT INTO dbo.relationships (id,from_id,to_id,type,user_ignored,since,stranger_request) VALUES (@id,@from,@to,@type,0,SYSUTCDATETIME(),@stranger);
-                """,tx,("id",snowflakes.Next()),("from",from),("to",to),("type",type),("stranger",stranger));
+                UPDATE dbo.relationships SET type=@type,
+                    stranger_request=CASE WHEN @writeStranger=1 THEN CAST(@stranger AS bit) ELSE stranger_request END,
+                    note=CASE WHEN @writeNote=1 THEN @note ELSE note END,
+                    since=CASE WHEN @stampSince=1 THEN SYSUTCDATETIME() ELSE since END
+                WHERE from_id=@from AND to_id=@to;
+                IF @@ROWCOUNT=0 INSERT INTO dbo.relationships (id,from_id,to_id,type,user_ignored,since,stranger_request,note) VALUES (@id,@from,@to,@type,0,SYSUTCDATETIME(),CAST(@stranger AS bit),@note);
+                """,tx,("id",snowflakes.Next()),("from",from),("to",to),("type",type),("stranger",stranger),("writeStranger",writeStranger),("note",note),("writeNote",writeNote),("stampSince",stampSince));
             await cmd.ExecuteNonQueryAsync(ct);
             var after=(await RelationshipRows(db,from,to,tx,ct)).Single();
             if (from==target && type is Incoming or Friend) after["should_notify"]=true;
@@ -150,7 +199,7 @@ public static partial class AccountEndpoints
         }
         if (action==0)
         {
-            if (own==0) return Error(404,0,"Unknown relationship.");
+            if (own==0) return Error(404,0,"You are not friends with the user");
             await Remove(self,target);
             if (own!=Blocked && other is not (0 or Blocked)) await Remove(target,self);
         }
@@ -158,42 +207,76 @@ public static partial class AccountEndpoints
         {
             if (own==Blocked) return Error(400,0,"You already blocked this user.");
             await Set(self,target,Blocked);
-            if (other is not (0 or Blocked)) await Remove(target,self);
+            if (other is not (0 or Blocked)) await Remove(target,self,partial:true);
         }
         else
         {
-            if (own==Blocked || other==Blocked) return Error(400,50007,"Cannot send a friend request to this user.");
-            if (own==Friend || other==Friend) return Error(400,0,"You are already friends.");
+            // Upstream checks the cap for every non-block action, including accepting a request.
+            await using (var ef = EfAccountReads.Bound(db, tx))
+                if (await EfAccountReads.RelationshipCount(ef, self, ct) >= policy.Get("limits_user_maxFriends",5000)) return Error(400,30002,"Maximum number of friends reached.");
+            // Same order as relationships.ts: their blocked/friend row, then your outgoing, blocked, friend.
+            if (other==Blocked) return Error(400,80001,"Friend request blocked");
+            if (other==Friend) return Error(400,80007,"You are already friends with this user");
             if (own==Outgoing) return Error(400,0,"You already sent a friend request.");
+            if (own==Blocked) return Error(400,0,"Unblock the user before sending a friend request");
+            if (own==Friend) return Error(400,80007,"You are already friends with this user");
             long? friendDm=null;
             if (own==Incoming && other==Outgoing)
             {
                 // Accepting their request is always allowed. New friends get a DM opened between them (pinned
-                // openNewFriendDirectMessage), announced once the relationship rows are committed.
-                await Set(self,target,Friend); await Set(target,self,Friend);
+                // openNewFriendDirectMessage), announced once the relationship rows are committed. Both rows
+                // become FRIEND with a fresh since and no request note (pinned relationships.ts).
+                // acceptedNote is the request note still on the accepter's row before it is cleared.
+                acceptedNote=(await RelationshipRows(db,self,target,tx,ct)).Single()["note"] as string;
+                await Set(self,target,Friend,writeNote:true,stampSince:true); await Set(target,self,Friend,writeNote:true,stampSince:true);
                 friendDm=await OpenFriendDm(db,tx,snowflakes,self,target,ct);
+                becameFriends=true;
             }
             else
             {
                 if (own!=0 || other!=0) return Error(409,0,"Inconsistent relationship state.");
-                // Two plain probes on the caller's connection and transaction.
                 bool stranger;
                 await using (var ef = EfAccountReads.Bound(db, tx))
-                {
-                    if (await EfAccountReads.RelationshipCount(ef, self, ct) >= policy.Get("limits_user_maxFriends",5000)) return Error(400,30002,"Maximum number of friends reached.");
                     stranger = !await EfAccountReads.ShareGuild(ef, self, target, ct);
-                }
                 // A new request has to get past the recipient's "allow friend requests from" setting
                 // (everyone, mutual servers or mutual friends). An unset setting allows everyone.
                 if (!await AcceptsFriendRequestFrom(db,tx,self,target,stranger,ct)) return Error(400,80000,"Incoming friend requests disabled.");
-                await Set(self,target,Outgoing); await Set(target,self,Incoming,stranger);
+                // spamGuard.checkContactSpam runs for a new request, never for an accept, and skips bots.
+                DateTime createdAt; bool bot;
+                await using (var info=AccountSql.Command(db,"SELECT created_at,bot FROM dbo.users WHERE id=@self;",tx,("self",self)))
+                await using (var reader=await info.ExecuteReaderAsync(ct))
+                {
+                    if (!await reader.ReadAsync(ct)) return Error(404,10013,"Unknown User");
+                    createdAt=AccountSql.Utc(reader.GetValue(0)).UtcDateTime; bot=!reader.IsDBNull(1) && reader.GetBoolean(1);
+                }
+                if (!bot)
+                {
+                    var spam=await http.RequestServices.GetRequiredService<InstanceAutomod>().CheckDmAsync(self,target,true,note,createdAt,db,ct);
+                    if (spam is not null && spam.Action != InstanceAutomod.ActionLog)
+                        return Error(429,40003,"You are sending friend requests too fast. This instance's spam protection stopped this one.");
+                }
+                // "show personalized messages" off leaves the note off their side of the request.
+                var theirNote = await HidesFriendRequestNotes(db,tx,target,ct) ? null : note;
+                await Set(self,target,Outgoing,writeNote:true,note:note);
+                await Set(target,self,Incoming,stranger,writeStranger:true,writeNote:true,note:theirNote);
             }
             openedDm=friendDm;
         }
         await tx.CommitAsync(ct);
         var gateway=http.RequestServices.GetRequiredService<SpacebarEvents>();
         foreach (var e in events) gateway.PublishToUser(e.User,e.Name,e.Data);
-        if (openedDm is long channel) await AnnounceFriendDm(db,gateway,channel,self,target,ct);
+        if (openedDm is long channel)
+        {
+            // newFriends.ts sends the system message before the CHANNEL_CREATE events.
+            await SendFriendAcceptedMessage(db,gateway,channel,self,target,acceptedNote,snowflakes,ct);
+            await AnnounceFriendDm(db,gateway,channel,self,target,ct);
+        }
+        // relationships.ts refreshes both users' presence once they are friends.
+        if (becameFriends)
+        {
+            await BroadcastPresence(db,gateway,self,ct);
+            await BroadcastPresence(db,gateway,target,ct);
+        }
         return Results.NoContent();
     }
 
@@ -278,20 +361,74 @@ public static partial class AccountEndpoints
         if (existing is long id)
         {
             channel=id;
-            // A DM that was closed or sat in the message-request folder is reopened for both friends.
-            // Single-statement write on the caller's connection and transaction.
-            await using (var ef = EfAccountReads.Bound(db, tx))
-                await EfAccountReads.ReopenFriendDm(ef, channel, accepter, requester, ct);
+            // newFriends.ts: a DM with no user-authored message gets HAS_ONLY_SYSTEM_MESSAGES back, and any
+            // recipient still closed or in the message-request folder is reopened with no request timestamp.
+            await using (var reset = AccountSql.Command(db, """
+                UPDATE dbo.recipients SET closed=0,message_request_timestamp=NULL
+                WHERE channel_id=@c AND (closed=1 OR message_request_timestamp IS NOT NULL);
+                UPDATE dbo.channels SET flags=flags|8388608
+                WHERE id=@c AND (flags & 8388608)=0
+                  AND NOT EXISTS (SELECT 1 FROM dbo.messages m WHERE m.channel_id=@c AND m.type IN (0,19,20,23));
+                """, tx, ("c", channel)))
+                await reset.ExecuteNonQueryAsync(ct);
         }
         else
         {
             channel=snowflakes.Next();
-            await using var create = AccountSql.Command(db,"INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES (@c,SYSUTCDATETIME(),1,NULL,NULL,0,0);",tx,("c",channel));
+            // HAS_ONLY_SYSTEM_MESSAGES (1 << 23): the friend-request-accepted message is the first one.
+            await using var create = AccountSql.Command(db,"INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES (@c,SYSUTCDATETIME(),1,NULL,NULL,8388608,0);",tx,("c",channel));
             await create.ExecuteNonQueryAsync(ct);
             await using var recipients = AccountSql.Command(db,"INSERT dbo.recipients (id,channel_id,user_id,closed) VALUES (@r1,@c,@a,0),(@r2,@c,@b,0);",tx,("r1",snowflakes.Next()),("r2",snowflakes.Next()),("c",channel),("a",accepter),("b",requester));
             await recipients.ExecuteNonQueryAsync(ct);
         }
         return channel;
+    }
+
+    // FRIEND_REQUEST_ACCEPTED (type 67): Channel.sendSystemMessage in newFriends.ts inserts the message,
+    // advances last_message_id and emits MESSAGE_CREATE to the channel. The note the requester left is the content.
+    private static async Task SendFriendAcceptedMessage(SqlConnection db,SpacebarEvents gateway,long channel,long accepter,long requester,string? note,SpacebarSnowflake snowflakes,CancellationToken ct)
+    {
+        long id=snowflakes.Next();
+        var timestamp=DateTime.UtcNow;
+        await using (var insert=AccountSql.Command(db, """
+            INSERT dbo.messages (id,channel_id,guild_id,author_id,type,content,embeds,reactions,tts,mention_everyone,[timestamp])
+            VALUES (@id,@c,NULL,@u,67,@note,N'[]',N'[]',0,0,@ts);
+            UPDATE dbo.channels SET last_message_id=@id WHERE id=@c AND (last_message_id IS NULL OR last_message_id<@id);
+            """, null, ("id",id), ("c",channel), ("u",accepter), ("note",note??""), ("ts",timestamp)))
+            await insert.ExecuteNonQueryAsync(ct);
+        Dictionary<string,object?> author;
+        await using (var cmd=AccountSql.Command(db,"""
+            SELECT id,username,discriminator,avatar,public_flags,bot,accent_color,banner,avatar_decoration_data
+            FROM dbo.users WHERE id=@u;
+            """, null, ("u",accepter)))
+        await using (var reader=await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return;
+            author=AccountSql.Row(reader,"avatar_decoration_data");
+        }
+        var dto=new Dictionary<string,object?> {
+            ["id"]=AccountSql.Id(id), ["type"]=67, ["content"]=note??"", ["channel_id"]=AccountSql.Id(channel),
+            ["author"]=author, ["timestamp"]=timestamp, ["edited_timestamp"]=(object?)null,
+            ["tts"]=false, ["mention_everyone"]=false, ["mentions"]=Array.Empty<object>(),
+            ["mention_roles"]=Array.Empty<object>(), ["mention_channels"]=Array.Empty<object>(),
+            ["attachments"]=Array.Empty<object>(), ["embeds"]=Array.Empty<object>(),
+            ["reactions"]=Array.Empty<object>(), ["pinned"]=false, ["flags"]=0,
+            ["components"]=Array.Empty<object>(), ["sticker_items"]=Array.Empty<object>()
+        };
+        foreach (long viewer in new[] { accepter, requester }) gateway.PublishToUser(viewer,"MESSAGE_CREATE",dto);
+    }
+
+    // friendInvites.ts accept side effects, reused by NetworkInvites: presence to both, then the shared DM
+    // with its FRIEND_REQUEST_ACCEPTED message and CHANNEL_CREATE. Runs on its own transaction.
+    internal static async Task OpenFriendDirectMessageAfterAccept(SqlConnection db,SpacebarEvents gateway,SpacebarSnowflake snowflakes,long accepter,long requester,CancellationToken ct)
+    {
+        await BroadcastPresence(db,gateway,accepter,ct);
+        await BroadcastPresence(db,gateway,requester,ct);
+        await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
+        var channel=await OpenFriendDm(db,tx,snowflakes,accepter,requester,ct);
+        await tx.CommitAsync(ct);
+        await SendFriendAcceptedMessage(db,gateway,channel,accepter,requester,null,snowflakes,ct);
+        await AnnounceFriendDm(db,gateway,channel,accepter,requester,ct);
     }
 
     // CHANNEL_CREATE of the shared DM to each friend, with the other recipient's row shaped like Accounts.RelationshipRows.

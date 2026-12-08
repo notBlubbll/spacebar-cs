@@ -261,7 +261,8 @@ internal sealed partial class VoiceEndpoint
             FlushTransitions();
             if (sockets.Count == 0)
             {
-                foreach (var id in transitions.Keys) Execute(id);
+                // Execute removes the transition, so snapshot the keys first.
+                foreach (var id in transitions.Keys.ToArray()) Execute(id);
                 Endpoint.daveSessions.Remove(RoomId);
                 return;
             }

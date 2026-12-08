@@ -217,6 +217,33 @@ public static class E2eeEndpoints
         return row is null ? null : new { public_key = row.BackupPublicKey, signature = row.BackupKeySignature };
     }
 
+    // e2ee.ts revokeStaleE2eeDevices: a device whose session row is gone can never be re-signed,
+    // so revoke it and notify the owner plus everyone sharing a DM/group-DM channel with them.
+    internal static async Task RevokeStaleE2eeDevices(SqlConnection db, long userId, IServiceProvider services, CancellationToken ct)
+    {
+        var live = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking()
+            .Where(s => s.UserId == userId).Select(s => s.SessionId).ToListAsync(ct));
+        var liveIds = new HashSet<string>(live, StringComparer.Ordinal);
+        var devices = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking()
+            .Where(d => d.UserId == userId && d.Status != "revoked")
+            .Select(d => new { d.Id, d.SessionId }).ToListAsync(ct));
+        var stale = devices.Where(d => d.SessionId == null || !liveIds.Contains(d.SessionId)).Select(d => d.Id).ToList();
+        if (stale.Count == 0) return;
+
+        var revokedAt = DateTime.UtcNow;
+        await EfAdminReads.Write(db, null, ctx => ctx.E2eeDevices.Where(d => stale.Contains(d.Id))
+            .ExecuteUpdateAsync(s => s.SetProperty(d => d.Status, "revoked").SetProperty(d => d.RevokedAt, revokedAt), ct));
+
+        var peers = await EfAdminReads.Read(db, null, ctx =>
+            (from mine in ctx.Recipients.AsNoTracking()
+             where mine.UserId == userId
+             join peer in ctx.Recipients.AsNoTracking() on mine.ChannelId equals peer.ChannelId
+             select peer.UserId).Distinct().ToListAsync(ct));
+        var events = services.GetRequiredService<SpacebarEvents>();
+        foreach (var target in new HashSet<long>(peers) { userId })
+            events.PublishToUser(target, "E2EE_DEVICES_UPDATE", new { user_id = Id(userId) });
+    }
+
     // ========================================================================
     // Device Endpoints
     // ========================================================================

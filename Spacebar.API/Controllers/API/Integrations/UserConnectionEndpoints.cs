@@ -2,6 +2,7 @@
 // Wire projections: spacebar/server, src/api/routes/users/@me/connections and ConnectedAccountDTO.
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
@@ -22,27 +23,40 @@ internal static class UserConnectionEndpoints
 
     // The list returns the external ID and, when present, the owner's access token. Neither
     // the provider registry nor the current enable flag controls access to an existing link.
-    private static async Task<IResult> List(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> List(HttpContext http, SpacebarDatabase database, TimeProvider clock, CancellationToken ct)
     {
         http.Response.Headers.CacheControl = "no-store";
         await using var db = await database.OpenAsync(ct);
         await using var command = AccountSql.Command(db, """
-            SELECT ca.external_id AS id,ca.type,ca.name,ca.verified,ca.visibility,ca.show_activity,ca.revoked,
-                   ca.friend_sync,ca.integrations,0 AS metadata_visibility,CAST(0 AS bit) AS two_way_link,token.access_token
+            SELECT ca.external_id AS id,ca.user_id,ca.type,ca.name,ca.verified,ca.visibility,ca.show_activity,ca.revoked,
+                   ca.friend_sync,ca.integrations,ca.metadata AS metadata_,ca.metadata_visibility,ca.two_way_link,ca.token_data
             FROM dbo.connected_accounts AS ca
-            OUTER APPLY OPENJSON(CASE WHEN ISJSON(ca.token_data, OBJECT)=1 THEN ca.token_data END)
-                WITH (access_token nvarchar(max) '$.access_token') AS token
             WHERE ca.user_id=@owner ORDER BY ca.id;
             """, null, ("owner", ClientCompatibility.UserId(http)));
         await using var reader = await command.ExecuteReaderAsync(ct);
         var accounts = new List<Dictionary<string,object?>>();
         while (await reader.ReadAsync(ct))
         {
-            var row = AccountSql.Row(reader, "integrations");
-            if (row["access_token"] is null) row.Remove("access_token");
+            var row = AccountSql.Row(reader, "integrations", "metadata_");
+            // ConnectedAccountDTO: with_token is true for a session request, but an expired token
+            // is never returned (isTokenExpired, 60s margin).
+            var tokenData = row.TryGetValue("token_data", out var raw) ? raw as string : null;
+            row.Remove("token_data");
+            if (AccessTokenOf(tokenData, clock) is { } accessToken) row["access_token"] = accessToken;
             accounts.Add(row);
         }
         return Results.Ok(accounts);
+    }
+
+    // isTokenExpired: no data is expired; expires_at or fetched_at + expires_in within 60s of now is expired.
+    private static string? AccessTokenOf(string? tokenData, TimeProvider clock)
+    {
+        if (tokenData is null) return null;
+        JsonElement token;
+        try { token = JsonSerializer.Deserialize<JsonElement>(tokenData); }
+        catch (JsonException) { return null; }
+        if (token.ValueKind != JsonValueKind.Object || Expired(token, clock.GetUtcNow().ToUnixTimeMilliseconds())) return null;
+        return token.TryGetProperty("access_token", out var access) && access.ValueKind == JsonValueKind.String ? access.GetString() : null;
     }
 
     // POST is domain verification only (users/@me/connections/#connection_name/#connection_id/index.ts).
@@ -115,11 +129,12 @@ internal static class UserConnectionEndpoints
     private static async Task<Dictionary<string, object?>?> ReadDomainAsync(Microsoft.Data.SqlClient.SqlConnection db, Microsoft.Data.SqlClient.SqlTransaction? tx, long owner, string domain, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, """
-            SELECT TOP (1) id, external_id, user_id, name, type, verified, integrations, metadata_visibility, two_way_link
+            SELECT TOP (1) id, external_id, user_id, name, type, verified, integrations, metadata AS metadata_,
+                   metadata_visibility, two_way_link, friend_sync, revoked, show_activity, visibility
             FROM dbo.connected_accounts WHERE user_id=@owner AND type=N'domain' AND external_id=@external;
             """, tx, ("owner", owner), ("external", domain));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        return await reader.ReadAsync(ct) ? AccountSql.Row(reader, "integrations") : null;
+        return await reader.ReadAsync(ct) ? AccountSql.Row(reader, "integrations", "metadata_") : null;
     }
 
     // now-playing.ts: last.fm only, and only after the provider is enabled and this account owns the link.
@@ -177,8 +192,7 @@ internal static class UserConnectionEndpoints
             UPDATE dbo.connected_accounts SET visibility=COALESCE(@visibility,visibility),show_activity=COALESCE(@activity,show_activity),
                 metadata_visibility=COALESCE(@metadata,metadata_visibility)
             OUTPUT inserted.id,inserted.external_id,inserted.type,inserted.name,inserted.verified,inserted.visibility,
-                inserted.show_activity,inserted.revoked,inserted.friend_sync,inserted.integrations,
-                CONVERT(int,COALESCE(@metadata,0)) AS metadata_visibility,CAST(0 AS bit) AS two_way_link
+                inserted.show_activity,inserted.revoked,inserted.friend_sync,inserted.integrations
             WHERE user_id=@owner AND type=@type AND external_id=@external;
             """, null, ("owner", ClientCompatibility.UserId(http)), ("type", connection_name), ("external", connection_id),
             ("visibility", Flag("visibility")), ("activity", Flag("show_activity")), ("metadata", Flag("metadata_visibility")));
@@ -215,8 +229,8 @@ internal static class UserConnectionEndpoints
         IntegrationSettings settings, IHttpClientFactory clients, TimeProvider clock, IHostApplicationLifetime lifetime, CancellationToken ct)
     {
         http.Response.Headers.CacheControl = "no-store";
-        if (connection_name is not ("twitch" or "youtube"))
-            return IntegrationEndpoints.FieldError(http.Request, "provider_id", "This field must be one of (twitch, youtube)", "BASE_TYPE_CHOICES");
+        if (connection_name is not ("spotify" or "twitch" or "youtube"))
+            return IntegrationEndpoints.FieldError(http.Request, "provider_id", "This field must be one of (spotify, twitch, youtube)", "BASE_TYPE_CHOICES");
         var options = (await settings.ConnectionsAsync(ct))[connection_name];
         if (!options.Available) return IntegrationEndpoints.DisabledProvider(http.Request);
         var owner = ClientCompatibility.UserId(http);
@@ -243,20 +257,30 @@ internal static class UserConnectionEndpoints
         if (token.ValueKind != JsonValueKind.Object || !token.TryGetProperty("access_token", out var access) || access.ValueKind != JsonValueKind.String)
             return IntegrationEndpoints.Error(http.Request, 400, 0, "No token data");
         if (!Expired(token, clock.GetUtcNow().ToUnixTimeMilliseconds())) return Results.Ok(new { access_token = access.GetString() });
-        if (connection_name != "twitch") return IntegrationEndpoints.Error(http.Request, 400, 0, "Access token expired");
-        if (!token.TryGetProperty("refresh_token", out var refresh) || refresh.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(refresh.GetString()))
-            return IntegrationEndpoints.Error(http.Request, 500, 500, "Error: No refresh token available.");
+        // access-token.ts: a non-refreshable provider (youtube) or a missing refresh token is "Access token expired".
+        var refreshable = connection_name is "spotify" or "twitch";
+        if (!refreshable || !token.TryGetProperty("refresh_token", out var refresh) || refresh.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(refresh.GetString()))
+            return IntegrationEndpoints.Error(http.Request, 400, 0, "Access token expired");
 
         // Once a refresh starts, finish storing any rotated token even if the HTTP client disconnects.
         var save = lifetime.ApplicationStopping;
         using var client = clients.CreateClient(ProviderHttp.ClientName);
-        using var request = new HttpRequestMessage(HttpMethod.Post, ConnectionProviders.All["twitch"].TokenUrl)
+        var provider = ConnectionProviders.All[connection_name];
+        using var request = new HttpRequestMessage(HttpMethod.Post, provider.TokenUrl);
+        if (connection_name == "spotify")
         {
-            Content = new FormUrlEncodedContent(new Dictionary<string,string>
+            // Spotify.refreshToken: Basic client credentials, refresh_token in the body.
+            request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(options.ClientId + ":" + options.ClientSecret)));
+            request.Content = new FormUrlEncodedContent(new Dictionary<string,string> { ["grant_type"] = "refresh_token", ["refresh_token"] = refresh.GetString()! });
+        }
+        else
+        {
+            // Twitch.refreshToken: client credentials in the body.
+            request.Content = new FormUrlEncodedContent(new Dictionary<string,string>
             {
                 ["grant_type"] = "refresh_token", ["client_id"] = options.ClientId!, ["client_secret"] = options.ClientSecret!, ["refresh_token"] = refresh.GetString()!
-            })
-        };
+            });
+        }
         try
         {
             var fresh = await ProviderHttp.ReadAsync(client, request, save);
@@ -293,7 +317,9 @@ internal static class UserConnectionEndpoints
             if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var n)) return n;
             return value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var result) ? result : null;
         }
-        return Number("expires_at") is { } absolute && absolute != 0 && absolute < now ||
-               Number("expires_in") is { } seconds && seconds != 0 && Number("fetched_at") is { } issued && issued + seconds * 1000 < now;
+        // RefreshableConnection.TOKEN_EXPIRY_MARGIN_MS: a token within 60s of expiry counts as expired.
+        const long margin = 60_000;
+        return Number("expires_at") is { } absolute && absolute != 0 && absolute - margin < now ||
+               Number("expires_in") is { } seconds && seconds != 0 && Number("fetched_at") is { } issued && issued + seconds * 1000 - margin < now;
     }
 }

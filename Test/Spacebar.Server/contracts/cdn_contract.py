@@ -181,7 +181,7 @@ def serve_fixture(handler):
     return server, server.server_address[1]
 
 
-def run_checks(origin, datasource):
+def run_checks(origin, datasource, directory):
     signed = {"signature": SIGNATURE}
 
     # ---- detectables: discord-oss detectables.ts answers the minimal catalog (remote when
@@ -272,12 +272,74 @@ def run_checks(origin, datasource):
         status, result2, _ = request(origin, "DELETE", delete, headers=signed)
         check(f"DELETE {label}", status == 200 and result2 == {"success": True}, (status, result2))
 
+    # The scheduled-events worker returns /cdn/guild-events/{eventId}/{md5}; the read route is the
+    # same family mounted under the /cdn prefix (CdnCatalogRoutes), not the generic Images family.
+    body, headers = multipart("file", "a.png", picture, "image/png")
+    status, result, _ = request(origin, "POST", "/cdn/guild-events/123", body, {**headers, **signed})
+    check("POST /cdn/guild-events/{id}", status == 200, (status, result))
+    status, payload, response_headers = request(origin, "GET", "/cdn/guild-events/123/" + result["id"], raw=True)
+    check("GET /cdn/guild-events/{id}/{hash} serves the event image", status == 200 and payload == picture and response_headers.get("content-type", "").startswith("image/png"), (status, response_headers.get("content-type")))
+    check("GET /cdn/guild-events immutable cache", "immutable" in response_headers.get("cache-control", ""), response_headers.get("cache-control"))
+    status, result2, _ = request(origin, "DELETE", "/cdn/guild-events/123/" + result["id"], headers=signed)
+    check("DELETE /cdn/guild-events/{id}/{hash}", status == 200 and result2 == {"success": True}, (status, result2))
+
     # ---- badge icons, collectibles wildcard, archived avatar -----------------------------------
     body, headers = multipart("file", "b.png", picture, "image/png")
     status, result, _ = request(origin, "POST", "/badge-icons", body, {**headers, **signed})
     check("POST /badge-icons", status == 200 and result["url"].endswith("/badge-icons/" + result["id"] + ".png"), (status, result))
     status, payload, _ = request(origin, "GET", "/badge-icons/" + result["id"] + ".png", raw=True)
     check("GET /badge-icons/{id} after upload", status == 200 and payload == picture, status)
+
+    # Only <icon>.png resolves; anything else is a 404 with no-store (upstream badge-icons.ts regex).
+    for bad in (result["id"], result["id"] + ".jpg", result["id"] + ".webp", "0123456789abcdef0123456789abcdef", "nothex.png"):
+        status, _, headers = request(origin, "GET", "/badge-icons/" + bad)
+        check(f"GET /badge-icons/{bad} is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    # A 32-hex .png miss goes to the Discord CDN. The host cannot reach it here, so the miss is 404 no-store;
+    # the fetch would cache under badge-icons-upstream/{id}. Seed that cache entry to prove the fallback serves it.
+    unknown = "0" * 32 + ".png"
+    status, _, headers = request(origin, "GET", "/badge-icons/" + unknown)
+    check("GET /badge-icons/{unknown 32-hex}.png is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    cached = "1" * 32 + ".png"
+    upstream = Path(directory) / "files" / "badge-icons-upstream"
+    upstream.mkdir(parents=True, exist_ok=True)
+    (upstream / cached).write_bytes(picture)
+    status, payload, headers = request(origin, "GET", "/badge-icons/" + cached, raw=True)
+    check("GET /badge-icons/{cached 32-hex}.png serves the CDN cache", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    check("GET /badge-icons cached immutable", "immutable" in headers.get("cache-control", ""), headers.get("cache-control"))
+
+    # ---- stickers: standard-sticker CDN fallback --------------------------------------
+    standard, guild_sticker = 910000000000000123, 910000000000000124
+    sql(datasource, f"INSERT dbo.stickers(id,name,description,tags,type,format_type,available) VALUES ({standard},N'regression',N'sticker',N'test',1,1,1);"
+                    f"INSERT dbo.stickers(id,name,description,tags,type,format_type,available) VALUES ({guild_sticker},N'guild',N'sticker',N'test',2,1,1);")
+    # The STANDARD row reaches the CDN fallback, which is an upstream miss here -> 404 no-store.
+    status, _, headers = request(origin, "GET", f"/stickers/{standard}")
+    check("GET /stickers/{standard id} without stored art is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    # A guild sticker is never proxied from Discord's CDN.
+    status, _, _ = request(origin, "GET", f"/stickers/{guild_sticker}")
+    check("GET /stickers/{guild sticker id} without stored art is 404", status == 404, status)
+
+    # ---- clone_to_message honours the upstream query overrides ------------------------
+    name = "CdnClone" + uuid4().hex[:8]
+    status, registered, _ = request(origin, "POST", "/api/v9/auth/register", {
+        "username": name, "email": name.lower() + "@example.org", "password": "Test!9" + uuid4().hex,
+        "date_of_birth": "1990-01-01", "consent": True})
+    check("POST /auth/register for clone", status == 200 and registered.get("token"), status)
+    auth = {"Authorization": registered["token"]}
+    status, created, _ = request(origin, "POST", "/api/v9/guilds", {"name": "CdnClone-" + uuid4().hex[:8]}, auth)
+    check("POST /guilds for clone", status == 201, status)
+    guild_id = created["id"]
+    status, channel, _ = request(origin, "POST", f"/api/v9/guilds/{guild_id}/channels", {"name": "cdn", "type": 0}, auth)
+    check("POST channel for clone", status == 201, status)
+    channel_id = channel["id"]
+    status, reserved, _ = request(origin, "POST", f"/api/v9/channels/{channel_id}/attachments", {"files": [{"id": "0", "filename": "a.txt", "file_size": 5}]}, auth)
+    check("POST attachment reservation", status == 200 and len(reserved.get("attachments", [])) == 1, (status, reserved))
+    upload_path = "/attachments/" + reserved["attachments"][0]["upload_filename"]
+    status, _, _ = request(origin, "PUT", upload_path, b"hello")
+    check("PUT attachment upload", status == 200, status)
+    status, cloned, _ = request(origin, "POST", upload_path + "/clone_to_message/77777?channel_id=999&attachment_id=888", None, signed)
+    check("POST clone_to_message honours ?channel_id/?attachment_id", status == 200 and cloned.get("new_path") == "attachments/999/888/a.txt", (status, cloned))
+    status, payload, _ = request(origin, "GET", "/attachments/999/888/a.txt", None, signed, raw=True)
+    check("GET the overridden clone destination", status == 200 and payload == b"hello", (status, payload))
 
     body, headers = multipart("file", "v.webm", b"\x1a\x45\xdf\xa3webm", "video/webm")
     status, result, _ = request(origin, "POST", "/media/v1/collectibles-shop/1234/video", body, {**headers, **signed})
@@ -476,7 +538,7 @@ def main(dll):
                 process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
                 try:
                     wait_ready(origin, process, log_path)
-                    run_checks(origin, datasource)
+                    run_checks(origin, datasource, directory)
                 finally:
                     if process.poll() is None:
                         process.terminate()

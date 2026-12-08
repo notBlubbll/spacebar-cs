@@ -22,6 +22,7 @@ public static partial class ChatEndpoints
                         EF.Functions.Like(c.Key, "limits[_]message[_]%")
                         || EF.Functions.Like(c.Key, "limits[_]absoluteRate[_]sendMessage[_]%")
                         || c.Key == "limits_channel_maxPins" || c.Key == "limits_channel_maxWebhooks"
+                        || c.Key == "limits_channel_maxGroupDmRecipients" || c.Key == "limits_channel_maxStaffGroupDmRecipients"
                         || EF.Functions.Like(c.Key, "security[_]cdn%")
                         || c.Key == "cdn_endpointPublic" || c.Key == "cdn_maxAttachmentSize"
                         || c.Key == "components_actionRowLimit" || c.Key == "components_mediaGalleryLimit"))

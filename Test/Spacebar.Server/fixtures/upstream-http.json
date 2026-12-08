@@ -88,16 +88,17 @@
   "/api/policies/instance": {
     "status": 200,
     "body": {
-      "instanceName": "Spacebar Instance",
+      "instanceName": "Discord OSS",
       "serverName": "localhost",
-      "instanceDescription": "This is a Spacebar instance made in the pre-release days",
+      "instanceDescription": null,
       "frontPage": null,
       "tosPage": null,
+      "privacyPage": null,
+      "guidelinesPage": null,
       "correspondenceEmail": null,
       "correspondenceUserID": null,
       "image": null,
-      "instanceId": "9007199254740993",
-      "autoCreateBotUsers": false
+      "instanceId": "9007199254740993"
     }
   },
   "/api/policies/instance/domains": {
@@ -141,8 +142,13 @@
   "/api/scheduled-maintenances/upcoming.json": {
     "status": 200,
     "body": {
-      "page": {},
-      "scheduled_maintenances": {}
+      "page": {
+        "id": "9007199254740993",
+        "name": "Discord OSS",
+        "url": null,
+        "updated_at": "1970-01-01T00:00:00.000Z"
+      },
+      "scheduled_maintenances": []
     }
   },
   "/api/policies/stats": {
@@ -238,16 +244,16 @@
   "/api/v9/policies/instance/config": {
     "status": 200,
     "body": {
-      "limits_user_maxGuilds": 1048576,
+      "limits_user_maxGuilds": 200,
       "limits_user_maxBio": 190,
       "limits_guild_maxEmojis": 2000,
       "limits_guild_maxRoles": 1000,
-      "limits_message_maxCharacters": 1048576,
+      "limits_message_maxCharacters": 4000,
       "limits_message_maxAttachmentSize": 1073741824,
       "limits_message_maxEmbedDownloadSize": 5242880,
       "limits_channel_maxWebhooks": 100,
-      "register_dateOfBirth_required": true,
-      "register_password_required": false,
+      "register_dateOfBirth_required": false,
+      "register_password_required": true,
       "register_disabled": false,
       "register_requireInvite": false,
       "register_allowNewRegistration": true,
@@ -262,14 +268,10 @@
     "status": 200,
     "body": {
       "application": {
-        "maxEmojis": 1000,
-        "maxTesters": 50,
-        "commandLimits": {
-          "maxNameLength": 32
-        }
+        "maxEmojis": 100
       },
       "user": {
-        "maxGuilds": 1048576,
+        "maxGuilds": 200,
         "maxUsername": 32,
         "maxFriends": 5000,
         "maxBio": 190,
@@ -285,21 +287,25 @@
         "maxChannelsInCategory": 65535
       },
       "message": {
-        "maxCharacters": 1048576,
+        "maxCharacters": 4000,
         "maxTTSCharacters": 160,
         "maxReactions": 2048,
         "maxAttachments": 15,
         "maxAttachmentSize": 1073741824,
-        "maxBulkDelete": 1000,
+        "maxBulkDelete": 100,
         "maxEmbedDownloadSize": 5242880,
         "maxPreloadCount": 100,
-        "maxEmbeds": 20
+        "maxEmbeds": 10,
+        "maxEmbedCharacters": 6000
       },
       "channel": {
+        "allowSlowmodeBypass": true,
         "maxPins": 500,
         "maxTopic": 1024,
         "maxWebhooks": 100,
-        "maxName": 32
+        "maxName": 100,
+        "maxGroupDmRecipients": 25,
+        "maxStaffGroupDmRecipients": 100
       },
       "rate": {
         "enabled": true,
@@ -314,6 +320,11 @@
         "error": {
           "count": 10000,
           "window": 600
+        },
+        "identify": {
+          "count": 12,
+          "bot": 60,
+          "window": 60
         },
         "routes": {
           "guild": {
@@ -405,18 +416,6 @@
               "count": 5,
               "window": 600
             }
-          },
-          "ageAppealStatus": {
-            "count": 12,
-            "window": 60
-          },
-          "ageWallet": {
-            "count": 12,
-            "window": 300
-          },
-          "gamesDetectable": {
-            "count": 10,
-            "window": 60
           }
         }
       },
@@ -424,7 +423,208 @@
         "register": {
           "limit": 25,
           "window": 3600000,
+          "enabled": false
+        },
+        "sendMessage": {
+          "limit": 200,
+          "window": 60000,
           "enabled": true
+        }
+      },
+      "e2ee": {
+        "trustServerByDefault": true,
+        "maxEnvelopeBytes": 65536,
+        "maxEnvelopeDevices": 256,
+        "pendingDeviceTtlHours": 168,
+        "deviceRegistrationsPerHour": 30,
+        "deviceUpdatesPerHour": 60,
+        "keyQueriesPerMinute": 60
+      },
+      "gateway": {
+        "retainedDispatchBytes": 1073741824,
+        "retainedDispatchBytesPerUser": 67108864,
+        "pendingConnectionsPerIp": 50
+      }
+    }
+  },
+  "/api/updates": {
+    "status": 400,
+    "body": {
+      "code": 50035,
+      "message": "Invalid Form Body",
+      "errors": {
+        "platform": {
+          "_errors": [
+            {
+              "message": "This field is required",
+              "code": "BASE_TYPE_REQUIRED"
+            }
+          ]
+        }
+      },
+      "request": "GET /api/updates"
+    }
+  },
+  "/api/policies/instance/limits": {
+    "status": 200,
+    "body": {
+      "application": {
+        "maxEmojis": 100
+      },
+      "user": {
+        "maxGuilds": 200,
+        "maxUsername": 32,
+        "maxFriends": 5000,
+        "maxBio": 190,
+        "maxPronouns": 40
+      },
+      "guild": {
+        "maxRoles": 1000,
+        "maxEmojis": 2000,
+        "maxStickers": 500,
+        "maxMembers": 25000000,
+        "maxChannels": 65535,
+        "maxBulkBanUsers": 200,
+        "maxChannelsInCategory": 65535
+      },
+      "message": {
+        "maxCharacters": 4000,
+        "maxTTSCharacters": 160,
+        "maxReactions": 2048,
+        "maxAttachments": 15,
+        "maxAttachmentSize": 1073741824,
+        "maxBulkDelete": 100,
+        "maxEmbedDownloadSize": 5242880,
+        "maxPreloadCount": 100,
+        "maxEmbeds": 10,
+        "maxEmbedCharacters": 6000
+      },
+      "channel": {
+        "allowSlowmodeBypass": true,
+        "maxPins": 500,
+        "maxTopic": 1024,
+        "maxWebhooks": 100,
+        "maxName": 100,
+        "maxGroupDmRecipients": 25,
+        "maxStaffGroupDmRecipients": 100
+      },
+      "rate": {
+        "enabled": true,
+        "ip": {
+          "count": 500,
+          "window": 5
+        },
+        "global": {
+          "count": 250,
+          "window": 5
+        },
+        "error": {
+          "count": 10000,
+          "window": 600
+        },
+        "identify": {
+          "count": 12,
+          "bot": 60,
+          "window": 60
+        },
+        "routes": {
+          "guild": {
+            "count": 5,
+            "GET": 50,
+            "window": 5
+          },
+          "guildCreate": {
+            "count": 10,
+            "window": 3600
+          },
+          "webhook": {
+            "count": 10,
+            "window": 5
+          },
+          "channel": {
+            "count": 10,
+            "GET": 50,
+            "window": 5
+          },
+          "user": {
+            "count": 10,
+            "window": 10
+          },
+          "userProfile": {
+            "count": 5,
+            "window": 60
+          },
+          "invite": {
+            "count": 5,
+            "window": 10
+          },
+          "application": {
+            "count": 10,
+            "bot": 50,
+            "window": 10
+          },
+          "expression": {
+            "count": 20,
+            "window": 60
+          },
+          "interaction": {
+            "count": 10,
+            "window": 5
+          },
+          "oauth2": {
+            "count": 5,
+            "window": 10
+          },
+          "report": {
+            "count": 5,
+            "window": 60
+          },
+          "readState": {
+            "count": 10,
+            "window": 10
+          },
+          "stream": {
+            "count": 10,
+            "window": 60
+          },
+          "connection": {
+            "count": 5,
+            "window": 60
+          },
+          "domainConnection": {
+            "count": 10,
+            "window": 60
+          },
+          "attachment": {
+            "count": 20,
+            "window": 10
+          },
+          "instanceInvite": {
+            "count": 10,
+            "GET": 60,
+            "window": 60
+          },
+          "auth": {
+            "login": {
+              "count": 5,
+              "window": 60
+            },
+            "register": {
+              "count": 2,
+              "window": 43200
+            },
+            "phone": {
+              "count": 5,
+              "window": 600
+            }
+          }
+        }
+      },
+      "absoluteRate": {
+        "register": {
+          "limit": 25,
+          "window": 3600000,
+          "enabled": false
         },
         "sendMessage": {
           "limit": 200,

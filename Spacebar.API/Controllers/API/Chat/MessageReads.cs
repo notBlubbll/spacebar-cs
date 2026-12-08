@@ -182,6 +182,10 @@ public static partial class ChatEndpoints
     private static async Task<IResult> ListMessages(Request r)
     {
         var ch = await r.GetChannel();
+        // Upstream index.ts: a forum/media channel (threadOnly) answers an empty list, and a
+        // store/category/directory channel is rejected by isTextChannel before paging.
+        if (ch.Type is 15 or 16) return Results.Json(new JsonArray());
+        if (ch.Type is 4 or 6 or 14) throw new ChatError(400, 0, "not a text channel");
         var limit = r.Number("limit",50,1,100);
         var around = QueryId(r,"around");
         var after = QueryId(r,"after");
@@ -195,9 +199,10 @@ public static partial class ChatEndpoints
 
     private static async Task<IResult> SearchMessages(Request r)
     {
-        var limit = r.Number("limit",50,1,100);
-        var offset = r.Number("offset",0,0,int.MaxValue);
-        var order = r.Query("sort_order") switch { null or "desc" => "DESC", "asc" => "ASC", _ => throw Invalid("sort_order must be desc or asc") };
+        var limit = r.Number("limit",25,1,100);
+        var offset = r.Number("offset",0,0,5000);
+        var order = (r.Query("sort_order") ?? "desc").ToLowerInvariant() switch
+            { "desc" => "DESC", "asc" => "ASC", _ => throw Invalid("sort_order must be desc or asc") };
         var channels = new List<long>();
         long? guild = null;
         var ctx = EfChatReads.Context(r.Services);
@@ -230,15 +235,14 @@ public static partial class ChatEndpoints
         var mentions = QueryIds(r,"mentions");
         var min = QueryId(r,"min_id");
         var max = QueryId(r,"max_id");
-        static DateTime? Stamp(long? id) => id is long n ? DateTimeOffset.FromUnixTimeMilliseconds((n >> 22) + Epoch).UtcDateTime : null;
         string filter = $"""
             FROM dbo.messages m WHERE {VisibleMessage}
             AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
             AND (@g IS NULL OR m.guild_id=@g)
             AND (@content IS NULL OR CHARINDEX(@content,m.content)>0)
             AND (@authors=N'[]' OR m.author_id IN (SELECT id FROM OPENJSON(@authors) WITH (id bigint '$')))
-            AND (@min IS NULL OR m.[timestamp]>@min OR (@max IS NOT NULL AND m.[timestamp]=@min))
-            AND (@max IS NULL OR m.[timestamp]<@max OR (@min IS NOT NULL AND m.[timestamp]=@max))
+            AND (@min IS NULL OR m.id>@min)
+            AND (@max IS NULL OR m.id<@max)
             AND (@mentions=N'[]' OR m.mention_everyone=1 OR EXISTS (
                 SELECT 1 FROM dbo.message_user_mentions u JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=u.user_id WHERE u.message_id=m.id)
                 OR EXISTS (SELECT 1 FROM dbo.message_role_mentions mr JOIN dbo.member_roles rr ON rr.role_id=mr.role_id
@@ -248,8 +252,9 @@ public static partial class ChatEndpoints
         var content = r.Query("content");
         if (content?.Length > 8000) throw Invalid("Search text exceeds the SQL Server search limit");
         (string,object?)[] args = [("@channels",Ids(channels)),("@g",guild),("@authors",Ids(authors)),("@mentions",Ids(mentions)),
-            ("@content",content),("@min",Stamp(min)),("@max",Stamp(max)),("@offset",offset),("@limit",limit)];
-        var count = await r.Scalar("SELECT COUNT_BIG(*) " + filter,args);
+            ("@content",content),("@min",min),("@max",max),("@offset",offset),("@limit",limit)];
+        // Upstream caps the counted hits at SEARCH_COUNT_CAP (10000).
+        var count = Math.Min(Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) " + filter,args)),10000);
         var page = await r.Rows($"SELECT m.id {filter} ORDER BY m.[timestamp] {order},m.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY",
             row => row.GetInt64(0),args);
         var results = (await ForViewer(r,await LoadMessages(r,page,channels,false))).Select(message =>
@@ -257,6 +262,7 @@ public static partial class ChatEndpoints
             message["hit"] = true;
             return new[] { message };
         }).ToArray();
-        return Results.Json(new {messages=results,total_results=count});
+        return Results.Json(new {analytics_id=(string?)null,doing_deep_historical_index=false,total_results=count,
+            messages=results,threads=Array.Empty<object>(),members=Array.Empty<object>()});
     }
 }

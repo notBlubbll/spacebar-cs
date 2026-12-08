@@ -96,7 +96,7 @@ internal static class EfApplicationReads
         ("type", (object?)m.Type), ("content", (object?)m.Content), ("timestamp", (object?)m.Timestamp),
         ("edited_timestamp", (object?)m.EditedTimestamp), ("tts", (object?)m.Tts), ("mention_everyone", (object?)m.MentionEveryone),
         ("flags", (object?)m.Flags), ("pinned_at", (object?)m.PinnedAt), ("embeds", (object?)m.Embeds),
-        ("components", (object?)m.Components), ("nonce", (object?)m.Nonce), ("username", (object?)m.Username), ("avatar", (object?)m.Avatar));
+        ("components", (object?)m.Components), ("nonce", (object?)m.Nonce), ("username", (object?)m.Username), ("avatar", (object?)m.Avatar), ("poll", (object?)m.Poll));
 
 
     // EF twin of ApplicationEndpoints.PublicUser for pure-read call sites. Same ten-cell

@@ -105,7 +105,7 @@ internal sealed class GatewayResumeStore
     internal Resumed? TryResume(string session, long user, string device, long sequence, bool resync)
     {
         if (!sessions.TryGetValue(session, out var state) || !state.Detached || state.Resuming || state.User != user || state.Device != device ||
-            state.Terminal || state.Overflowed || resync || sequence < state.DroppedThrough || sequence < 0 || sequence >= state.NextSequence)
+            state.Terminal || state.Overflowed || resync || sequence < state.DroppedThrough || sequence < 0)
             return null;
         state.Resuming = true;
         state.Expiry?.Dispose();

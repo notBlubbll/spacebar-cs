@@ -1,0 +1,219 @@
+"""Interaction callback contract: autocomplete (4/8), modal (9/5 submit), with_response,
+and the /oauth2/userinfo default-avatar index.
+
+Upstream discord-oss e9d908f3:
+  - src/api/routes/interactions/index.ts (autocomplete + modal-submit input, payload shapes)
+  - src/api/util/handlers/Interaction.ts:446-520 (callback allowed map, autocomplete
+    result, modal create)
+  - src/api/routes/oauth2/userinfo.ts (embed avatar index is (id >> 22) % 6)
+
+Uses a disposable ZircordCheck<random> LocalDB and a real gateway socket (reusing the
+helpers from gateway_behavior_contract) to observe INTERACTION_CREATE tokens.
+
+    python Test/Spacebar.Server/contracts/interactions_contract.py --dll <Spacebar.Server.dll>
+"""
+import argparse
+import json
+import threading
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from websockets.sync.client import connect
+
+from gateway_behavior_contract import call, disposable_host, http, register
+
+
+class BotSocket:
+    """Minimal gateway client: identify, drain to READY, keep heartbeating.
+
+    The shared Socket helper in gateway_behavior_contract waits for READY_SUPPLEMENTAL,
+    which a bot session does not receive, so this contract uses its own tolerant client.
+    """
+
+    def __init__(self, origin, token):
+        self.ws = connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json", max_size=2 ** 22)
+        hello = json.loads(self.ws.recv(timeout=20))
+        assert hello["op"] == 10, hello
+        self.interval = hello["d"]["heartbeat_interval"] / 1000
+        self.ws.send(json.dumps({"op": 2, "d": {"token": token, "capabilities": 0, "presence": {"status": "online", "activities": []}}}))
+        self.stopping = False
+        while True:
+            frame = json.loads(self.ws.recv(timeout=30))
+            if frame.get("t") == "READY":
+                break
+            if frame.get("op") == 9:
+                raise AssertionError(frame)
+        self.thread = threading.Thread(target=self._beat, daemon=True)
+        self.thread.start()
+
+    def _beat(self):
+        while not self.stopping:
+            time.sleep(self.interval)
+            if self.stopping:
+                return
+            try:
+                self.ws.send(json.dumps({"op": 1, "d": {}}))
+            except Exception:
+                return
+
+    def recv(self, timeout=20):
+        return json.loads(self.ws.recv(timeout=timeout))
+
+    def close(self):
+        self.stopping = True
+        self.ws.close()
+
+
+def next_of(sock, name, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = sock.recv(timeout=max(0.5, deadline - time.monotonic()))
+        if frame.get("t") == name:
+            return frame["d"]
+    raise AssertionError("no " + name)
+
+
+def multipart(origin, path, payload, files, token=None):
+    """POST payload_json plus files[n] as multipart/form-data (the callback upload shape)."""
+    boundary = "----spacebar" + uuid4().hex
+    chunks = [f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n'.encode()]
+    for index, (filename, content, content_type) in enumerate(files):
+        chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="files[{index}]"; filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n'.encode())
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if token:
+        headers["Authorization"] = token
+    request = Request(origin + "/api/v9" + path, data=b"".join(chunks), method="POST", headers=headers)
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        return response.status, (json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else None)
+
+
+def main(dll):
+    with disposable_host(dll) as (origin, _datasource):
+        checks = 0
+
+        def check(condition, detail):
+            nonlocal checks
+            assert condition, detail
+            checks += 1
+
+        owner_token, owner_id = register(origin, "IntOwner")
+        gid = call(origin, "POST", "/guilds", owner_token, {"name": "Int-" + uuid4().hex[:6]}, expected=201)["id"]
+        call(origin, "PATCH", f"/guilds/{gid}", owner_token, {"features": ["DISCOVERABLE"]})
+        channel = call(origin, "POST", f"/guilds/{gid}/channels", owner_token, {"name": "chat", "type": 0}, expected=201)["id"]
+        app_id = call(origin, "POST", "/applications", owner_token, {"name": "IntApp" + uuid4().hex[:6]})["id"]
+        bot_token = call(origin, "POST", f"/applications/{app_id}/bot", owner_token, {})["token"]
+        granted = call(origin, "POST", f"/oauth2/authorize?client_id={app_id}&scope=bot", owner_token, {"authorize": True, "guild_id": gid})
+        assert granted["location"] == "/oauth2/authorized", granted
+        command = call(origin, "POST", f"/applications/{app_id}/commands", owner_token, {
+            "name": "ping", "description": "Ping", "type": 1,
+            "options": [{"name": "q", "description": "Query", "type": 3, "autocomplete": True},
+                        {"name": "u", "description": "User", "type": 6}],
+        })
+
+        bot = BotSocket(origin, bot_token)
+        owner = BotSocket(origin, owner_token)
+
+        def invoke(body):
+            call(origin, "POST", "/interactions", owner_token, {
+                "application_id": app_id, "guild_id": gid, "channel_id": channel, **body}, expected=204)
+
+        # --- normal command callback, with_response=true --------------------------------
+        invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1,
+                                     "options": [{"name": "u", "type": 6, "value": owner_id}]}})
+        first = next_of(bot, "INTERACTION_CREATE")
+        # resolved entities are projected with the same access checks as upstream buildResolved
+        check(first["data"]["resolved"]["users"][owner_id]["id"] == owner_id, first["data"].get("resolved"))
+        check(owner_id in first["data"]["resolved"]["members"], first["data"].get("resolved"))
+        response = call(origin, "POST", f"/interactions/{first['id']}/{first['token']}/callback?with_response=true", None,
+                        {"type": 4, "data": {"content": "hello"}})
+        check(response["interaction"]["response_message_id"] is not None and response["resource"]["type"] == 4, response)
+        check(response["resource"]["message"]["content"] == "hello", response)
+        plain = call(origin, "POST", f"/interactions/{first['id']}/{first['token']}/callback", None,
+                     {"type": 4, "data": {"content": "again"}}, expected=404)
+        check(plain["code"] == 10062, plain)
+
+        # --- autocomplete input (4) and result (8) ---------------------------------------
+        invoke({"type": 4, "data": {"id": command["id"], "name": "ping", "type": 1,
+                                    "options": [{"name": "u", "type": 6, "value": owner_id},
+                                                {"name": "q", "type": 3, "value": "he", "focused": True}]}})
+        auto = next_of(bot, "INTERACTION_CREATE")
+        check(auto["type"] == 4, auto)
+        check(auto["data"]["resolved"]["users"][owner_id]["id"] == owner_id, auto["data"].get("resolved"))
+        result = call(origin, "POST", f"/interactions/{auto['id']}/{auto['token']}/callback?with_response=true", None,
+                      {"type": 8, "data": {"choices": [{"name": "hello", "value": "hello"}, {"name": "help", "value": "help"}]}})
+        check(result["resource"]["type"] == 8, result)
+        event = next_of(owner, "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE")
+        check([row["name"] for row in event["choices"]] == ["hello", "help"], event)
+
+        # --- uploaded attachment (multipart) and poll -----------------------------------
+        invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+        up = next_of(bot, "INTERACTION_CREATE")
+        status, uploaded = multipart(origin, f"/interactions/{up['id']}/{up['token']}/callback?with_response=true",
+                                     {"type": 4, "data": {"content": "", "attachments": [{"id": "0", "filename": "note.txt", "description": "hi"}]}},
+                                     [("note.txt", b"hello", "text/plain")])
+        file = uploaded["resource"]["message"]["attachments"][0] if status == 200 else None
+        check(file is not None and file["filename"] == "note.txt" and file["size"] == 5 and file["description"] == "hi", (status, uploaded))
+        check(bool(file["content_type"]), file)
+
+        invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+        polled = next_of(bot, "INTERACTION_CREATE")
+        poll_response = call(origin, "POST", f"/interactions/{polled['id']}/{polled['token']}/callback?with_response=true", None,
+                             {"type": 4, "data": {"poll": {"question": {"text": "Favorite?"}, "answers": [{"poll_media": {"text": "A"}}, {"poll_media": {"text": "B"}}], "duration": 24, "allow_multiselect": False}}})
+        poll = poll_response["resource"]["message"]["poll"]
+        check(poll["question"]["text"] == "Favorite?" and len(poll["answers"]) == 2, poll)
+        check(poll["results"]["is_finalized"] is False and poll["expiry"], poll)
+
+        # --- modal create (9) and submit (5) --------------------------------------------
+        def open_modal(label):
+            invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+            base = next_of(bot, "INTERACTION_CREATE")
+            call(origin, "POST", f"/interactions/{base['id']}/{base['token']}/callback", None, {
+                "type": 9, "data": {"custom_id": label, "title": "Test modal", "components": [
+                    {"type": 1, "components": [
+                        {"type": 4, "custom_id": "field", "label": "Field", "style": 1, "required": True, "min_length": 2, "max_length": 10}]}]}}, expected=204)
+            shown = next_of(owner, "INTERACTION_MODAL_CREATE")
+            check(shown["custom_id"] == label and isinstance(shown["components"][0]["components"][0].get("id"), int), shown)
+            return base["id"]
+
+        modal_id = open_modal("m1")
+        invoke({"type": 5, "data": {"id": modal_id, "custom_id": "m1", "components": [
+            {"type": 1, "components": [{"type": 4, "custom_id": "field", "value": "hi"}]}]}})
+        submit = next_of(bot, "INTERACTION_CREATE")
+        check(submit["type"] == 5 and submit["data"]["custom_id"] == "m1" and submit["data"]["components"][0]["value"] == "hi", submit)
+        done = call(origin, "POST", f"/interactions/{submit['id']}/{submit['token']}/callback?with_response=true", None,
+                    {"type": 4, "data": {"content": "done"}})
+        check(done["resource"]["message"]["content"] == "done", done)
+
+        # A value shorter than min_length is a 50035 field error before an interaction is created.
+        modal_id = open_modal("m2")
+        status, body = http(origin, "POST", "/interactions", owner_token, {
+            "application_id": app_id, "guild_id": gid, "channel_id": channel, "type": 5,
+            "data": {"id": modal_id, "custom_id": "m2", "components": [
+                {"type": 1, "components": [{"type": 4, "custom_id": "field", "value": "x"}]}]}})
+        check(status == 400 and body["code"] == 50035, (status, body))
+
+        # --- avatar index ----------------------------------------------------------------
+        info = call(origin, "GET", "/oauth2/userinfo", owner_token)
+        expected = (int(owner_id) >> 22) % 6
+        check(info["picture"].endswith(f"/embed/avatars/{expected}.png"), (info["picture"], expected))
+
+        bot.close()
+        owner.close()
+        print(f"PASS: {checks} interaction autocomplete/modal/with_response/avatar checks")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, default=Path(__file__).absolute().parents[3] / "Spacebar.API" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
+    main(parser.parse_args().dll.resolve(strict=True))

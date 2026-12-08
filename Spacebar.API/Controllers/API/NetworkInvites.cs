@@ -176,6 +176,8 @@ internal static class FriendInviteEndpoints
         {
             events.PublishToUser(self, "RELATIONSHIP_ADD", payloadMine);
             events.PublishToUser(owner, "RELATIONSHIP_ADD", payloadTheirs);
+            // friendInvites.ts: presence to both, then openNewFriendDirectMessage (system message + CHANNEL_CREATE).
+            await AccountEndpoints.OpenFriendDirectMessageAfterAccept(db, events, snowflakes, self, owner, ct);
         }
         return Results.Json(new { code, type = 2, guild_id = (string?)null, new_member = newFriend });
     }

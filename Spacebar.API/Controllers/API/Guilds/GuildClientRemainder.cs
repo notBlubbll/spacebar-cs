@@ -47,7 +47,7 @@ public static partial class GuildEndpoints
         SELECT g.id,g.name,g.icon,g.description,g.banner,g.splash,g.discovery_splash,g.features,NULL vanity_url_code,
           COALESCE(NULLIF(g.preferred_locale,''),'en') preferred_locale,COALESCE(g.premium_subscription_count,0) premium_subscription_count,
           COALESCE(g.member_count,1) approximate_member_count,COALESCE(g.presence_count,0) approximate_presence_count,
-          CAST(0 AS bit) auto_removed,g.primary_category_id,CAST(0 AS bit) is_published,
+          CAST(0 AS bit) auto_removed,g.primary_category_id,CASE WHEN EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE') THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END is_published,
           (SELECT c.id,c.name,c.is_primary,c.icon,JSON_QUERY(c.localizations) localizations FROM dbo.categories c WHERE c.id=g.primary_category_id
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) primary_category FROM dbo.guilds g
         """;
@@ -57,8 +57,11 @@ public static partial class GuildEndpoints
         var q = r.Http.Request.Query;
         string query = (q["query"].ToString() + "").Trim();
         if (query.Length > 100) throw GuildError.Invalid("query");
-        int limit = q.ContainsKey("limit") ? int.TryParse(q["limit"], NumberStyles.None, CultureInfo.InvariantCulture, out var l) && l is >= 1 and <= 48 ? l : throw GuildError.Invalid("limit") : 24;
-        int offset = q.ContainsKey("offset") ? int.TryParse(q["offset"], NumberStyles.None, CultureInfo.InvariantCulture, out var o) && o is >= 0 and <= 10000 ? o : throw GuildError.Invalid("offset") : 0;
+        // discoveryPage(): Math.min(Math.max(Math.floor(Number(v)) || fallback, min), max) -- never an error.
+        static int Page(string? raw, int fallback, int min, int max) =>
+            Math.Clamp((int.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? (int)Math.Floor((double)n) : 0) is var value && value != 0 ? value : fallback, min, max);
+        int limit = Page(q["limit"], 24, 1, 48);
+        int offset = Page(q["offset"], 0, 0, 10000);
         // category_id accepts a single id or a comma list; negative / unparsable ids are dropped (discoveryCategories).
         var categories = new List<int>();
         foreach (var part in (q["category_id"].ToString() + "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -94,7 +97,10 @@ public static partial class GuildEndpoints
               AND (@categories=0 OR g.primary_category_id IN (SELECT value FROM OPENJSON(@ids)) OR g.id IN
                 (SELECT TRY_CONVERT(bigint,j.value) FROM dbo.guild_misc_profiles p CROSS APPLY OPENJSON(p.discovery_category_ids) j WHERE TRY_CONVERT(int,j.value) IN (SELECT value FROM OPENJSON(@ids))))
             """, ("all", showAll), ("hide", hideJoined), ("u", r.User), ("needle", needle), ("categories", categories.Count), ("ids", JsonSerializer.Serialize(categories))));
-        return Results.Json(new { guilds = rows, total_count = total, offset, limit, categories = categoryCounts });
+        // discord-oss search.ts sends categories only for with_counts=true (JSON.stringify drops undefined).
+        var response = new Dictionary<string, object?> { ["guilds"] = rows, ["total_count"] = total, ["offset"] = offset, ["limit"] = limit };
+        if (categoryCounts != null) response["categories"] = categoryCounts;
+        return Results.Json(response);
     }
 
     // ---- emoji Ã¢â€ â€™ guild (emojis/#emoji_id/guild.ts: emoji.guild.toDiscoverableGuild()) -------------------
@@ -153,15 +159,11 @@ public static partial class GuildEndpoints
         var visible = new List<GuildRow>();
         foreach (var channel in channels)
         {
-            if ((auth.Bits & GuildPerm.Admin) != 0) { visible.Add(channel); continue; }
-            ulong permission = 0;
-            if (channel["permission_overwrites"] is JsonElement overwrites && overwrites.ValueKind == JsonValueKind.Array)
-                foreach (var entry in overwrites.EnumerateArray())
-                {
-                    var rule = GuildOverwrite.Parse(entry);
-                    if (rule.Type == 1 && rule.Id == Snow(r.User)) permission |= ulong.Parse(rule.Allow, CultureInfo.InvariantCulture);
-                }
-            if ((permission & GuildPerm.View) != 0) visible.Add(channel);
+            // Upstream: permission.has("ADMINISTRATOR") || permission.overwriteChannel(...).has("VIEW_CHANNEL"),
+            // i.e. the caller's effective channel permission (everyone + every held role + user overwrite,
+            // with denies), not just an explicit user allow.
+            if ((auth.Bits & GuildPerm.Admin) != 0 || (await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id()) & GuildPerm.View) != 0)
+                visible.Add(channel);
         }
         return Results.Json(visible.OrderByDescending(c => c.Id("last_message_id")).Take(10).Select(c => c["id"]).ToList());
     }
@@ -225,9 +227,11 @@ public static partial class GuildEndpoints
 
     private static async Task<IResult> IntegrationApplicationIds(GuildRequest r)
     {
+        // discord-oss integration-application-ids.ts selects bot.guild_id and bot.id (the bot user id),
+        // with no join to applications; the field is named application_id but carries the bot's user id.
         var rows = await r.Db.Rows("""
-            SELECT CONVERT(varchar(20),m.guild_id) guild_id,CONVERT(varchar(20),a.id) application_id
-            FROM dbo.members m JOIN dbo.users u ON u.id=m.id AND u.bot=1 JOIN dbo.applications a ON a.bot_user_id=m.id
+            SELECT CONVERT(varchar(20),m.guild_id) guild_id,CONVERT(varchar(20),m.id) application_id
+            FROM dbo.members m JOIN dbo.users u ON u.id=m.id AND u.bot=1
             WHERE EXISTS(SELECT 1 FROM dbo.members me WHERE me.guild_id=m.guild_id AND me.id=@u) ORDER BY m.guild_id,m.id
             """, ("u", r.User));
         var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -289,6 +293,16 @@ public static partial class GuildEndpoints
                 checks.Add(idQueries.EnumerateArray().Select(x => x.ToString()).Contains(Snow(m.Id())));
             if (orQuery.TryGetProperty("role_ids", out var roleIds) && roleIds.TryGetProperty("or_query", out var anyRole))
                 checks.Add(RolesOf(m).Overlaps(anyRole.EnumerateArray().Select(x => Id(x, "role_ids")).ToHashSet()));
+            if (orQuery.TryGetProperty("safety_signals", out var signals))
+            {
+                // discord-oss members-search.ts signals(): unusual_account_activity is hardcoded false and
+                // there is no unusual_dm_activity_until column, so a requested dm timestamp never matches.
+                if (signals.TryGetProperty("unusual_dm_activity_until", out _)) checks.Add(false);
+                if (signals.TryGetProperty("communication_disabled_until", out var timeout))
+                    checks.Add(DisabledUntil(m) is double until && InRange(until, timeout.TryGetProperty("range", out var range) ? range : null));
+                if (signals.TryGetProperty("automod_quarantined_username", out _)) checks.Add((Convert.ToInt32(m["flags"]) & 128) != 0);
+                if (signals.TryGetProperty("unusual_account_activity", out _)) checks.Add(false);
+            }
             return checks.Count == 0 || checks.Any(x => x);
         }
 
@@ -310,9 +324,22 @@ public static partial class GuildEndpoints
             double joined = new DateTimeOffset((DateTime)m["joined_at"]!).ToUnixTimeMilliseconds();
             if (andQuery.TryGetProperty("guild_joined_at", out var joinedAt) && joinedAt.TryGetProperty("range", out var joinedRange) && !InRange(joined, joinedRange)) return false;
             if (andQuery.TryGetProperty("is_pending", out var pending) && pending.ValueKind is JsonValueKind.True or JsonValueKind.False && Convert.ToBoolean(m["pending"]) != pending.GetBoolean()) return false;
-            if (andQuery.TryGetProperty("safety_signals", out var signals) && signals.TryGetProperty("automod_quarantined_username", out var quarantined) && quarantined.ValueKind == JsonValueKind.True && (Convert.ToInt32(m["flags"]) & 128) == 0) return false;
+            if (andQuery.TryGetProperty("source_invite_code", out var source) && source.TryGetProperty("or_query", out var codes) &&
+                !codes.EnumerateArray().Any(x => x.ToString() == "")) return false; // supplemental members carry no source invite
+            if (andQuery.TryGetProperty("join_source_type", out var joinSource) && joinSource.TryGetProperty("or_query", out var joinTypes) &&
+                !joinTypes.EnumerateArray().Any(x => double.TryParse(x.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value == 0)) return false;
+            if (andQuery.TryGetProperty("safety_signals", out var signals))
+            {
+                if (signals.TryGetProperty("unusual_dm_activity_until", out _)) return false; // no column; upstream needs a non-null timestamp
+                if (signals.TryGetProperty("communication_disabled_until", out var timeout))
+                    if (DisabledUntil(m) is not double until || !InRange(until, timeout.TryGetProperty("range", out var range) ? range : null)) return false;
+                if (signals.TryGetProperty("automod_quarantined_username", out var quarantined) && quarantined.ValueKind == JsonValueKind.True && (Convert.ToInt32(m["flags"]) & 128) == 0) return false;
+                if (signals.TryGetProperty("unusual_account_activity", out var unusual) && unusual.ValueKind == JsonValueKind.True) return false; // upstream hardcodes false
+            }
             return true;
         }
+
+        double? DisabledUntil(GuildRow m) => m["communication_disabled_until"] is DateTime until ? new DateTimeOffset(until).ToUnixTimeMilliseconds() : null;
 
         long Joined(GuildRow m) => new DateTimeOffset((DateTime)m["joined_at"]!).ToUnixTimeMilliseconds();
         long Created(GuildRow m) => (m.Id() >> 22) + 1420070400000L;
@@ -327,9 +354,10 @@ public static partial class GuildEndpoints
         sorted = sorted.Where(m => AndMatch(m) && OrMatch(m)).ToList();
         string? after = body.TryGetProperty("after", out var a) && a.ValueKind == JsonValueKind.Object && a.TryGetProperty("user_id", out var afterId) ? afterId.ToString() : null;
         string? before = body.TryGetProperty("before", out var b) && b.ValueKind == JsonValueKind.Object && b.TryGetProperty("user_id", out var beforeId) ? beforeId.ToString() : null;
+        // Upstream cursorIndex is findIndex (=> -1 when absent): after slices from index+1, before from 0..index.
         IEnumerable<GuildRow> page = sorted;
-        if (after != null) page = page.SkipWhile(m => Snow(m.Id()) != after).Skip(1);
-        else if (before != null) page = page.TakeWhile(m => Snow(m.Id()) != before);
+        if (after != null) page = sorted.Skip(sorted.FindIndex(m => Snow(m.Id()) == after) + 1);
+        else if (before != null) page = sorted.Take(Math.Max(0, sorted.FindIndex(m => Snow(m.Id()) == before)));
         page = before != null && after == null ? page.TakeLast(Math.Min(1000, limit)) : page.Take(Math.Min(1000, limit));
         var items = new JsonArray();
         foreach (var m in page)
@@ -511,8 +539,11 @@ public static partial class GuildEndpoints
             if (profile?["tag"] is not string tag || tag.Length == 0) throw new GuildError(400, 0, "This server does not have a server tag");
             primary = new JsonObject { ["identity_guild_id"] = Snow(gid), ["identity_enabled"] = true, ["tag"] = tag, ["badge"] = profile["badge_hash"] is string hash && hash.Length > 0 ? hash : null };
         }
+        // discord-oss clan.ts answers user.toPrivateUser(); read that projection before the write and
+        // patch in the primary_guild value this request just computed.
+        var user = await EfAccountReads.User(r.Http, r.User, true, r.Http.RequestAborted) ?? throw GuildError.Member();
+        user["primary_guild"] = primary;
         await r.Db.Write("UPDATE dbo.users SET primary_guild=@p WHERE id=@u", ("p", primary.ToJsonString()), ("u", r.User));
-        var user = await PublicUser(r, r.User);
         r.Emit([r.User], "USER_UPDATE", user);
         return Results.Json(user);
     }

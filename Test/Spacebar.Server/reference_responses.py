@@ -14,7 +14,7 @@ from smoke import http
 from chat_contract import capture_chat
 
 
-REVISION = "fb69198aa297df1a01f4a6a50ff2d10e62523b85"
+REVISION = "e9d908f3d373fe4b18621e6862300739814c600c"
 REQUESTS = [
     "/api/ping", "/api/v6/ping", "/api/v10/ping", "/.well-known/spacebar", "/.well-known/spacebar/client",
     "/api/policies/instance", "/api/policies/instance/domains", "/api/gateway", "/api/gateway/bot",

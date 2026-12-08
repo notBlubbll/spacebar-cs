@@ -60,7 +60,7 @@ def contract(origin, datasource):
         return result
 
     owner, _, _ = register(origin, "AppChOwn")
-    member, _, _ = register(origin, "AppChMem")
+    member, member_id, _ = register(origin, "AppChMem")
     outsider, _, _ = register(origin, "AppChOut")
     guild = call("POST", "/guilds", owner, {"name": "AppChannels"}, expected=201)
     gid = guild["id"]
@@ -121,6 +121,62 @@ def contract(origin, datasource):
     assert by_id[app_channel["id"]]["application_id"] == installed
     assert "application_id" not in by_id[text["id"]] and "application_id" not in by_id[voice["id"]]
     assert "application_id" not in by_id[carried["id"]]
+
+    # Channel-list visibility: a VIEW_CHANNEL deny hides a channel from a member, and from a
+    # DISCOVERABLE-guild lurker (@everyone permissions masked to VIEW|HISTORY). A non-member of a
+    # guild that is not DISCOVERABLE is rejected.
+    hidden_member = call("POST", f"/guilds/{gid}/channels", owner, {"name": "hidden-member", "type": 0}, expected=201)
+    call("PATCH", f"/channels/{hidden_member['id']}", owner, {"permission_overwrites": [
+        {"id": member_id, "type": 1, "allow": "0", "deny": "1024"}]})
+    hidden_everyone = call("POST", f"/guilds/{gid}/channels", owner, {"name": "hidden-everyone", "type": 0}, expected=201)
+    call("PATCH", f"/channels/{hidden_everyone['id']}", owner, {"permission_overwrites": [
+        {"id": gid, "type": 0, "allow": "0", "deny": "1024"}]})
+    member_ids = {row["id"] for row in call("GET", f"/guilds/{gid}/channels", member)}
+    assert text["id"] in member_ids and hidden_member["id"] not in member_ids and hidden_everyone["id"] not in member_ids, member_ids
+    lurker_ids = {row["id"] for row in call("GET", f"/guilds/{gid}/channels", outsider)}
+    assert text["id"] in lurker_ids and hidden_everyone["id"] not in lurker_ids, lurker_ids
+    private_guild = call("POST", "/guilds", owner, {"name": "Private"}, expected=201)
+    expect_code("GET", f"/guilds/{private_guild['id']}/channels", outsider, None, 403, 50001)
+
+    # A known channel the caller cannot VIEW is MISSING_ACCESS (403 50001), not UNKNOWN_CHANNEL.
+    expect_code("GET", f"/channels/{hidden_member['id']}", member, None, 403, 50001)
+    expect_code("PATCH", f"/channels/{hidden_member['id']}", member, {"name": "nope"}, 403, 50001)
+    expect_code("GET", "/channels/999999999999999999", owner, None, 404, 10003)
+    private_channel = call("POST", f"/guilds/{private_guild['id']}/channels", owner, {"name": "secret", "type": 0}, expected=201)
+    expect_code("GET", f"/channels/{private_channel['id']}", outsider, None, 403, 50001)
+
+    # Channel-create type gates: 0/2/4/15/16 always, 5 needs NEWS, 13 needs COMMUNITY.
+    gate_guild = call("POST", "/guilds", owner, {"name": "Gates"}, expected=201)["id"]
+    def create_type(kind, expected=201):
+        return call("POST", f"/guilds/{gate_guild}/channels", owner, {"name": f"t{kind}", "type": kind}, expected=expected)
+    for kind in (0, 2, 4, 15, 16):
+        create_type(kind)
+    convertible = create_type(0)
+    news_error = expect_code("POST", f"/guilds/{gate_guild}/channels", owner, {"name": "news", "type": 5}, 400, 50035)
+    assert "type" in news_error["message"], news_error
+    conversion_error = expect_code("PATCH", f"/channels/{convertible['id']}", owner, {"type": 5}, 400, 50035)
+    assert "type" in conversion_error["message"], conversion_error
+    stage_error = expect_code("POST", f"/guilds/{gate_guild}/channels", owner, {"name": "stage", "type": 13}, 400, 50035)
+    assert "type" in stage_error["message"], stage_error
+    call("PATCH", f"/guilds/{gate_guild}", owner, {"features": ["NEWS"]})
+    create_type(5)
+    assert call("PATCH", f"/channels/{convertible['id']}", owner, {"type": 5})["type"] == 5
+    assert call("PATCH", f"/channels/{convertible['id']}", owner, {"type": 0})["type"] == 0
+    expect_code("PATCH", f"/channels/{convertible['id']}", owner, {"type": 2}, 400, 50024)
+    expect_code("POST", f"/guilds/{gate_guild}/channels", owner, {"name": "stage", "type": 13}, 400, 50035)
+    call("PATCH", f"/guilds/{gate_guild}", owner, {"features": ["NEWS", "COMMUNITY"]})
+    create_type(13)
+
+    # Deleting a channel clears every guild pointer column that referenced it (0049 adds
+    # safety_alerts_channel_id alongside the system/rules/public-updates/afk/widget columns).
+    doomed = call("POST", f"/guilds/{gid}/channels", owner, {"name": "doomed", "type": 0}, expected=201)
+    pointers = ["afk_channel_id", "system_channel_id", "rules_channel_id", "public_updates_channel_id",
+                "widget_channel_id", "safety_alerts_channel_id"]
+    sql(datasource, "UPDATE dbo.guilds SET " + ",".join(f"{column}={doomed['id']}" for column in pointers) + f" WHERE id={gid}")
+    call("DELETE", f"/channels/{doomed['id']}", owner)
+    assert sql_scalar(datasource, "SET NOCOUNT ON; SELECT CASE WHEN " +
+        " AND ".join(f"{column} IS NULL" for column in pointers) +
+        f" THEN 'cleared' ELSE 'stale' END FROM dbo.guilds WHERE id={gid}") == "cleared"
 
     picker = f"/guilds/{gid}/embedded-applications"
     items = call("GET", picker + "?surface=1", owner)["items"]

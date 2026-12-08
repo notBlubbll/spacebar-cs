@@ -173,7 +173,19 @@ public static partial class ApplicationEndpoints
         if (fields.Count == 0) throw GuildError.Invalid("Empty webhook update");
         await r.Db.Update("webhooks", fields, "id=@id", ("id", hook.Id()));
         await AnnounceHook(r, guild, channel);
-        return r.Http.Request.RouteValues.ContainsKey("hookToken") ? Results.NoContent() : Results.Json(await ProjectHook(r, await ReadHook(r, hook.Id())));
+        // Both webhook routes (with and without token) answer 200 with the webhook JSON.
+        return Results.Json(await ProjectHook(r, await ReadHook(r, hook.Id())));
+    }
+
+    // webhooks/util assertWebhookOwnerActive: a webhook whose owning user was disabled or deleted
+    // cannot be executed. The owning user is hook.user_id, not the pseudo-user that authored the
+    // messages (which is the webhook itself).
+    private static async Task AssertHookOwnerActive(Request r, GuildRow hook)
+    {
+        if (hook["user_id"] == null) return;
+        var owner = await r.Db.Rows("SELECT disabled,deleted FROM dbo.users WHERE id=@id", ("id", hook["user_id"]));
+        if (owner.Count == 0 || owner[0]["disabled"] is true || owner[0]["deleted"] is true)
+            throw new GuildError(403, 0, "Webhook owner account unavailable");
     }
 
     private static async Task RepairChannel(Request r, long channel, int removed)
@@ -246,6 +258,7 @@ public static partial class ApplicationEndpoints
     {
         var hook = await AccessHook(r);
         if (hook.Int("type") != 1) throw GuildError.Denied();
+        await AssertHookOwnerActive(r, hook);
         var channel = await TargetChannel(r, hook);
         JsonElement raw;
         if (r.Http.Request.HasFormContentType)

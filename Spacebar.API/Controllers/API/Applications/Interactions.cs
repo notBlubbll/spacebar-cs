@@ -123,6 +123,7 @@ public static partial class ApplicationEndpoints
         long? guild = body.TryGetProperty("guild_id", out var g) && g.ValueKind != JsonValueKind.Null ? GuildInput.Id(g,"guild_id") : null;
         long? message = body.TryGetProperty("message_id", out var m) ? GuildInput.Id(m,"message_id") : null;
         string? nonce = body.TryGetProperty("nonce", out var n) ? GuildInput.String(n,"nonce",0,128) : null;
+        string? sessionId = body.TryGetProperty("session_id", out var sessionValue) && sessionValue.ValueKind == JsonValueKind.String ? sessionValue.GetString() : null;
         var scope = await InteractionAccess(r, r.User, GuildInput.Id(RequiredText(body,"application_id",1,20),"application_id"), GuildInput.Id(RequiredText(body,"channel_id",1,20),"channel_id"), guild);
         var data = body.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object ? d : JsonSerializer.SerializeToElement(new { });
         if (body.TryGetProperty("files", out var files) && (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() != 0)) throw Unsupported("Interaction file uploads");
@@ -130,7 +131,7 @@ public static partial class ApplicationEndpoints
         var payload = new Dictionary<string,object?> { ["id"]=Snow(id), ["type"]=type, ["version"]=1, ["application_id"]=Snow(scope.App), ["channel_id"]=Snow(scope.Channel), ["channel"]=scope.Room,
             ["app_permissions"]=scope.BotBits.ToString(CultureInfo.InvariantCulture), ["entitlements"]=Array.Empty<object>(), ["context"]=guild != null ? 0 : 1,
             ["authorizing_integration_owners"]=new Dictionary<string,string>{ [guild != null ? "0" : "1"] = Snow(guild ?? r.User) }, ["attachment_size_limit"] = await r.Setting("cdn_maxAttachmentSize",25*1024*1024) };
-        string name = ""; long? command = null; int commandType = 0;
+        string name = ""; long? command = null; int commandType = 0; int focusedType = 0;
         if (type == 2)
         {
             command = GuildInput.Id(RequiredText(data,"id",1,20),"command.id");
@@ -180,7 +181,30 @@ public static partial class ApplicationEndpoints
             name = custom; commandType = componentType;
             payload["data"] = component; payload["message"] = source;
         }
-        else if (type != 1) throw Unsupported(type == 4 ? "Application autocomplete" : "Modal submissions without a server-issued modal");
+        else if (type == 4)
+        {
+            // Autocomplete: same command resolution/permission path as a command, but the client is
+            // not told; only the application receives the interaction (interactions/index.ts).
+            command = GuildInput.Id(RequiredText(data,"id",1,20),"command.id");
+            var cmd = await InvocableCommand(r, scope, command.Value);
+            name = (string)cmd["name"]!; commandType = cmd.Int("type");
+            focusedType = AutocompleteFocusedType(data);
+            payload["data"] = await AutocompleteData(r, scope, data, cmd);
+        }
+        else if (type == 5)
+        {
+            // Modal submit: data.id references the modal interaction a type-9 callback created.
+            var triggeringId = GuildInput.Id(RequiredText(data,"id",1,20),"id");
+            var triggering = registry.FindById(triggeringId) ?? throw new GuildError(404,10062,"Unknown interaction");
+            if (triggering.User != r.User || triggering.App != scope.App || triggering.Channel != scope.Channel || triggering.ModalComponents is not string storedModal)
+                throw new GuildError(404,10062,"Unknown interaction");
+            var custom = RequiredText(data,"custom_id",1,100);
+            var submitted = data.TryGetProperty("components",out var comps) && comps.ValueKind==JsonValueKind.Array ? comps : EmptyElements;
+            payload["data"] = NormalizeModalSubmission(submitted, JsonSerializer.Deserialize<JsonElement>(storedModal), custom);
+            if (triggering.SourceMessageId is long source) payload["message"] = await InteractionMessage(r, scope, source, true);
+            name = custom;
+        }
+        else if (type != 1) throw GuildError.Invalid("type");
         if (type != 1) payload["locale"] = await Locale(r);
         var user = await PublicUser(r,r.User);
         if (guild != null)
@@ -192,10 +216,138 @@ public static partial class ApplicationEndpoints
         }
         else payload["user"] = user;
         payload["member_id"] = Snow(r.User);
-        payload["token"] = registry.Reserve(r,new(id,r.User,scope.App,scope.Bot,guild,scope.Channel,type,command,commandType,name,message,nonce));
-        r.Guild.Emit([r.User], "INTERACTION_CREATE", new { id=Snow(id), nonce });
+        payload["token"] = registry.Reserve(r,new(id,r.User,scope.App,scope.Bot,guild,scope.Channel,type,command,commandType,name,message,nonce,focusedType,sessionId));
+        // Autocomplete interactions are delivered only to the application; the client waits for the result.
+        if (type != 4) r.Guild.Emit([r.User], "INTERACTION_CREATE", new { id=Snow(id), nonce });
         r.Guild.Emit([scope.Bot], "INTERACTION_CREATE", payload);
         return Results.NoContent();
+    }
+
+    // interactions/index.ts autocomplete branch: options are forwarded as sent, and any concrete
+    // entity option value is resolved with the same projection/access checks as a command. Unknown
+    // entities are omitted (buildResolved filters) rather than failing the request.
+    private static async Task<Dictionary<string, object?>> AutocompleteData(Request r, InteractionContext c, JsonElement input, GuildRow cmd)
+    {
+        var options = input.TryGetProperty("options", out var supplied) && supplied.ValueKind == JsonValueKind.Array ? supplied : EmptyElements;
+        var resolved = new ResolvedOptions();
+        async Task Walk(JsonElement list)
+        {
+            if (list.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("options");
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("options");
+                int kind = item.TryGetProperty("type", out var tag) ? GuildInput.Number(tag, "option.type", 1, 11) : throw GuildError.Invalid("option.type");
+                bool focused = item.TryGetProperty("focused", out var flag) && flag.ValueKind == JsonValueKind.True;
+                if (!focused && (kind is 6 or 7 or 8 or 9) && item.TryGetProperty("value", out var value))
+                {
+                    try { await ResolveOption(r, c, kind, GuildInput.Id(value, "option.value"), resolved); }
+                    catch (GuildError) { }
+                }
+                if (item.TryGetProperty("options", out var nested)) await Walk(nested);
+            }
+        }
+        await Walk(options);
+        var data = new Dictionary<string, object?> { ["id"] = cmd["id"], ["name"] = cmd["name"], ["type"] = cmd["type"],
+            ["version"] = Snow(cmd.Id("version")), ["options"] = options };
+        if (resolved.Count > 0) data["resolved"] = resolved;
+        return data;
+    }
+
+    // interactions/index.ts autocomplete branch: exactly one focused option, whose type decides the
+    // allowed choice value type on the type-8 callback.
+    private static int AutocompleteFocusedType(JsonElement data)
+    {
+        if (!data.TryGetProperty("options", out var options) || options.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("options");
+        int focused = 0;
+        void Walk(JsonElement list)
+        {
+            if (list.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("options");
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("options");
+                Name(item, "name", 256);
+                int kind = item.TryGetProperty("type", out var tag) ? GuildInput.Number(tag, "option.type", 1, 11) : throw GuildError.Invalid("option.type");
+                if (item.TryGetProperty("focused", out var flag) && flag.ValueKind == JsonValueKind.True)
+                {
+                    if (focused != 0) throw GuildError.Invalid("options");
+                    focused = kind;
+                    if (!item.TryGetProperty("value", out _)) throw GuildError.Invalid("option.value");
+                }
+                if (item.TryGetProperty("options", out var nested)) Walk(nested);
+            }
+        }
+        Walk(options);
+        if (focused == 0) throw GuildError.Invalid("options");
+        return focused;
+    }
+
+    // interactions/index.ts modal-submit branch: match each submitted component to its definition in
+    // order, carry over the definition id, validate required/min/max, and reject duplicate custom_ids.
+    private static Dictionary<string, object?> NormalizeModalSubmission(JsonElement submitted, JsonElement defined, string customId)
+    {
+        var definitions = new List<JsonElement>();
+        void Collect(JsonElement nodes)
+        {
+            if (nodes.ValueKind != JsonValueKind.Array) return;
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                if (node.TryGetProperty("components", out var children)) Collect(children);
+                else definitions.Add(node);
+            }
+        }
+        Collect(defined);
+
+        var provided = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        void Walk(JsonElement nodes)
+        {
+            if (nodes.ValueKind != JsonValueKind.Array) throw GuildError.Invalid("components");
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("components");
+                if (node.TryGetProperty("components", out var children)) { Walk(children); continue; }
+                if (!node.TryGetProperty("custom_id", out var key) || key.ValueKind != JsonValueKind.String) throw GuildError.Invalid("components");
+                if (!provided.TryAdd(key.GetString()!, node)) throw GuildError.Invalid("components");
+            }
+        }
+        Walk(submitted);
+
+        var output = new List<Dictionary<string, object?>>();
+        foreach (var definition in definitions)
+        {
+            if (!definition.TryGetProperty("custom_id", out var key) || key.ValueKind != JsonValueKind.String) continue;
+            string cid = key.GetString()!;
+            int kind = definition.TryGetProperty("type", out var tag) ? tag.GetInt32() : 0;
+            bool has = provided.TryGetValue(cid, out var node);
+            var entry = new Dictionary<string, object?> { ["type"] = kind, ["custom_id"] = cid };
+            if (definition.TryGetProperty("id", out var definitionId)) entry["id"] = definitionId.GetInt32();
+            if (kind == 4)
+            {
+                string value = has && node.TryGetProperty("value", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString()! : "";
+                bool required = !definition.TryGetProperty("required", out var req) || req.ValueKind != JsonValueKind.False;
+                int min = definition.TryGetProperty("min_length", out var low) ? low.GetInt32() : 0;
+                int max = definition.TryGetProperty("max_length", out var high) ? high.GetInt32() : 4000;
+                if (value.Length > 4000 || (required && value.Trim().Length == 0) || value.Length < min || value.Length > max)
+                    throw GuildError.Invalid($"components.{cid}.value");
+                entry["value"] = value;
+            }
+            else if (kind is 3 or 5 or 6 or 7 or 8)
+            {
+                var values = has && node.TryGetProperty("values", out var list) && list.ValueKind == JsonValueKind.Array ? list : EmptyElements;
+                if (values.GetArrayLength() > 25 || values.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String)) throw GuildError.Invalid($"components.{cid}.values");
+                bool optional = definition.TryGetProperty("required", out var req) && req.ValueKind == JsonValueKind.False;
+                int min = definition.TryGetProperty("min_values", out var low) ? low.GetInt32() : optional ? 0 : 1;
+                int max = definition.TryGetProperty("max_values", out var high) ? high.GetInt32() : 1;
+                if (values.GetArrayLength() < min || values.GetArrayLength() > max ||
+                    values.EnumerateArray().Select(x => x.GetString()).Distinct().Count() != values.GetArrayLength())
+                    throw GuildError.Invalid($"components.{cid}.values");
+                entry["values"] = values;
+            }
+            else if (has && node.TryGetProperty("value", out var single)) entry["value"] = single;
+            else if (has && node.TryGetProperty("values", out var many)) entry["values"] = many;
+            output.Add(entry);
+        }
+        return new Dictionary<string, object?> { ["custom_id"] = customId, ["components"] = output };
     }
 
     // e9d908f findMessageComponent: skip a disabled node and everything under it, then walk

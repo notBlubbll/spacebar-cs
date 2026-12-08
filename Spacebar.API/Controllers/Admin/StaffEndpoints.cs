@@ -40,9 +40,27 @@ public static class StaffEndpoints
     private const int MaxStaffRoles = 50;
 
     /// <summary>
-    /// Assignable rights - rights that can be granted to staff roles (excludes OPERATOR)
+    /// Assignable rights - every named right except OPERATOR and the UNUSED_* gaps, exactly
+    /// staffRoleRules.ts ASSIGNABLE_RIGHTS. The old 0x1FFFFFFFFFFFFFF mask also admitted the
+    /// UNUSED bits, which upstream refuses as "rights contains unknown bits".
     /// </summary>
-    private const long AssignableRights = 0x1FFFFFFFFFFFFFF & ~OperatorRight;
+    private const long AssignableRights =
+        AdminAccess.ManageGuilds | AdminAccess.ManageMessages | AdminAccess.ManageUsers | AdminAccess.BypassRateLimits
+        | (1L << 14) | (1L << 15) | (1L << 19) | (1L << 21) | (1L << 22) | (1L << 23) | (1L << 25) | (1L << 33)
+        | (1L << 34) | (1L << 35) | AdminAccess.SendBackdatedEvents | (1L << 43) | (1L << 48) | (1L << 49)
+        | AdminAccess.CreateRegistrationTokens | AdminAccess.ViewUsers | AdminAccess.ModerateUsers | AdminAccess.ViewModeration
+        | AdminAccess.SupportUsers | AdminAccess.ManageStaff | AdminAccess.ViewAuditLog | (1L << 57);
+
+    // StaffRoles.ts isModeratorRole / roleBadge: moderation-only roles carry the alumni badge.
+    private const long ModerationRights = AdminAccess.ModerateUsers | AdminAccess.ManageMessages;
+    private const long AdministrationRights = AdminAccess.Operator | AdminAccess.ManageUsers | AdminAccess.ManageGuilds
+        | AdminAccess.ManageStaff | AdminAccess.BypassRateLimits | AdminAccess.SendBackdatedEvents | AdminAccess.CreateRegistrationTokens;
+
+    private static bool IsModeratorRole(long rights) =>
+        (rights & ModerationRights) != 0 && (rights & AdministrationRights) == 0;
+
+    private static string? RoleBadge(long rights, bool showBadge) =>
+        !showBadge ? null : IsModeratorRole(rights) ? "moderator_alumni" : "staff";
 
     private static async ValueTask<object?> RequireManageStaff(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
@@ -70,6 +88,23 @@ public static class StaffEndpoints
         await EfAdminReads.Read(db, tx, ctx => ctx.StaffRoleMembers.AsNoTracking().Where(m => m.UserId == actorId)
             .Join(ctx.StaffRoles, m => m.RoleId, r => r.Id, (m, r) => (int?)r.Position).MaxAsync(ct)) ?? 0;
 
+    // staffRoleRules.ts parseRoleRights(): a decimal string, no OPERATOR, no unknown bits.
+    // A JSON number is tolerated as well because the earlier handler accepted one.
+    private static long ParseRoleRights(JsonElement body)
+    {
+        if (!body.TryGetProperty("rights", out var prop)) return 0;
+        string text;
+        if (prop.ValueKind == JsonValueKind.String) text = prop.GetString()!;
+        else if (prop.ValueKind == JsonValueKind.Number) text = prop.GetRawText();
+        else throw new AdminAccess.Invalid("rights must be a decimal bitfield string");
+        if (text.Length is < 1 or > 20 || !text.All(c => c is >= '0' and <= '9'))
+            throw new AdminAccess.Invalid("rights must be a decimal bitfield string");
+        if (!long.TryParse(text, out var rights)) throw new AdminAccess.Invalid("rights must be a decimal bitfield string");
+        if ((rights & OperatorRight) != 0) throw new AdminAccess.Invalid("A staff role can't include OPERATOR");
+        if ((rights & ~AssignableRights) != 0) throw new AdminAccess.Invalid("rights contains unknown bits");
+        return rights;
+    }
+
     private static void AssignStaffRole(EfAdminReads.Sets<Data.Entities.StaffRole> sets, string key, object? value)
     {
         switch (key)
@@ -77,6 +112,7 @@ public static class StaffEndpoints
             case "name": sets.Set(r => r.Name, (string)value!); break;
             case "color": sets.Set(r => r.Color, value is DBNull ? null : (int?)value); break;
             case "rights": sets.Set(r => r.Rights, (long)value!); break;
+            case "position": sets.Set(r => r.Position, (int)value!); break;
             case "showBadge": sets.Set(r => r.ShowBadge, value is true); break;
             default: throw new InvalidOperationException($"Unknown staff role field: {key}");
         }
@@ -110,6 +146,7 @@ public static class StaffEndpoints
             ["rights"] = r.Rights.ToString(),
             ["position"] = r.Position,
             ["show_badge"] = r.ShowBadge,
+            ["badge"] = RoleBadge(r.Rights, r.ShowBadge),
             ["created_at"] = r.CreatedAt,
             ["members"] = new List<object>()
         }).ToList();
@@ -178,25 +215,17 @@ public static class StaffEndpoints
             return Results.BadRequest(new { code = 50035, message = "name is required" });
         var name = nameProp.GetString()!.Trim();
         if (string.IsNullOrEmpty(name))
-            return Results.BadRequest(new { code = 50035, message = "name cannot be empty" });
+            return Results.BadRequest(new { code = 50035, message = "Give the role a name" });
+        if (name.Length > 64)
+            return Results.BadRequest(new { code = 50035, message = "name must be 64 or fewer characters" });
 
         var actorRights = GetActorRights(http);
         var actorId = ClientCompatibility.UserId(http);
 
-        // Parse rights
-        long rights = 0;
-        if (body.TryGetProperty("rights", out var rightsProp))
-        {
-            if (rightsProp.ValueKind == JsonValueKind.String && long.TryParse(rightsProp.GetString(), out var r))
-                rights = r;
-            else if (rightsProp.ValueKind == JsonValueKind.Number)
-                rights = rightsProp.GetInt64();
-        }
+        long rights;
+        try { rights = ParseRoleRights(body); }
+        catch (AdminAccess.Invalid error) { return Results.BadRequest(new { code = 50035, message = error.Message }); }
 
-        // Can't include OPERATOR in role rights
-        if ((rights & OperatorRight) != 0)
-            return Results.BadRequest(new { code = 50035, message = "A staff role can't include OPERATOR" });
-        
         // Can only grant rights you have
         if (!IsOperator(actorRights) && (rights & ~actorRights) != 0)
             return Results.Json(new { code = 50013, message = "You can only grant rights you hold yourself" }, statusCode: 403);
@@ -217,9 +246,18 @@ public static class StaffEndpoints
 
         // Parse position
         int position;
-        if (body.TryGetProperty("position", out var posProp) && posProp.ValueKind == JsonValueKind.Number)
+        if (body.TryGetProperty("position", out var posProp))
         {
-            position = posProp.GetInt32();
+            if (posProp.ValueKind != JsonValueKind.Number || !posProp.TryGetInt32(out position))
+                return Results.BadRequest(new { code = 50035, message = "position must be between 1 and 1000" });
+            if (position is < 1 or > 1000)
+                return Results.BadRequest(new { code = 50035, message = "position must be between 1 and 1000" });
+        }
+        else if (actorLevel.HasValue)
+        {
+            // staffRoleRules.ts: a non-operator creates just below their own highest role.
+            position = actorLevel.Value - 1;
+            if (position < 1) return Results.BadRequest(new { code = 50035, message = "There is no room below your own role for a new one" });
         }
         else
         {
@@ -228,11 +266,13 @@ public static class StaffEndpoints
 
         // Can only create roles below your own
         if (!IsOperator(actorRights) && actorLevel.HasValue && position >= actorLevel.Value)
-            return Results.Json(new { code = 50013, message = "You can only create roles below your own" }, statusCode: 403);
+            return Results.Json(new { code = 50013, message = "You can only manage staff roles below your own highest role" }, statusCode: 403);
 
         // Parse optional fields
         int? color = body.TryGetProperty("color", out var colorProp) && colorProp.ValueKind == JsonValueKind.Number 
             ? colorProp.GetInt32() : null;
+        if (color is < 0 or > 16777215)
+            return Results.BadRequest(new { code = 50035, message = "color must be between 0 and 16777215" });
         bool showBadge = body.TryGetProperty("show_badge", out var badgeProp) && badgeProp.ValueKind == JsonValueKind.True;
 
         var roleId = snowflakes.Next();
@@ -254,6 +294,7 @@ public static class StaffEndpoints
             rights = rights.ToString(),
             position,
             show_badge = showBadge,
+            badge = RoleBadge(rights, showBadge),
             created_at = DateTime.UtcNow
         }, statusCode: 201);
     }
@@ -278,8 +319,12 @@ public static class StaffEndpoints
             if (!long.TryParse(idProp.GetString(), out var id))
                 return Results.BadRequest(new { code = 50035, message = "Invalid role id" });
             
-            updates.Add((id, posProp.GetInt32()));
+            if (posProp.ValueKind != JsonValueKind.Number || !posProp.TryGetInt32(out var position) || position is < 1 or > 1000)
+                return Results.BadRequest(new { code = 50035, message = "position must be between 1 and 1000" });
+            updates.Add((id, position));
         }
+        if (updates.Select(entry => entry.id).Distinct().Count() != updates.Count)
+            return Results.BadRequest(new { code = 50035, message = "Each role can appear once" });
 
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
@@ -333,6 +378,7 @@ public static class StaffEndpoints
             rights = role.Rights.ToString(),
             position = role.Position,
             show_badge = role.ShowBadge,
+            badge = RoleBadge(role.Rights, role.ShowBadge),
             created_at = role.CreatedAt
         });
     }
@@ -359,11 +405,12 @@ public static class StaffEndpoints
         var roleName = role.Value.Name;
 
         // Check if actor can modify this role
+        var actorLevel = int.MaxValue;
         if (!IsOperator(actorRights))
         {
-            var actorLevel = await ActorLevel(db, tx, actorId, ct);
+            actorLevel = await ActorLevel(db, tx, actorId, ct);
             if (rolePosition >= actorLevel)
-                return Results.Json(new { code = 50013, message = "You can only modify roles below your own" }, statusCode: 403);
+                return Results.Json(new { code = 50013, message = "You can only manage staff roles below your own highest role" }, statusCode: 403);
         }
 
         var updates = new List<string>();
@@ -371,29 +418,36 @@ public static class StaffEndpoints
 
         if (body.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String)
         {
+            var nextName = nameProp.GetString()!.Trim();
+            if (nextName.Length == 0) return Results.BadRequest(new { code = 50035, message = "Give the role a name" });
+            if (nextName.Length > 64) return Results.BadRequest(new { code = 50035, message = "name must be 64 or fewer characters" });
             updates.Add("name = @name");
-            parameters.Add(("name", nameProp.GetString()!.Trim()));
+            parameters.Add(("name", nextName));
         }
         if (body.TryGetProperty("color", out var colorProp))
         {
             updates.Add("color = @color");
             parameters.Add(("color", colorProp.ValueKind == JsonValueKind.Number ? (object)colorProp.GetInt32() : DBNull.Value));
         }
-        if (body.TryGetProperty("rights", out var rightsProp))
+        if (body.TryGetProperty("rights", out _))
         {
-            long rights = 0;
-            if (rightsProp.ValueKind == JsonValueKind.String && long.TryParse(rightsProp.GetString(), out var r))
-                rights = r;
-            else if (rightsProp.ValueKind == JsonValueKind.Number)
-                rights = rightsProp.GetInt64();
-            
-            if ((rights & OperatorRight) != 0)
-                return Results.BadRequest(new { code = 50035, message = "A staff role can't include OPERATOR" });
+            long rights;
+            try { rights = ParseRoleRights(body); }
+            catch (AdminAccess.Invalid error) { return Results.BadRequest(new { code = 50035, message = error.Message }); }
             if (!IsOperator(actorRights) && (rights & ~actorRights) != 0)
                 return Results.Json(new { code = 50013, message = "You can only grant rights you hold yourself" }, statusCode: 403);
-            
+
             updates.Add("rights = @rights");
             parameters.Add(("rights", rights));
+        }
+        if (body.TryGetProperty("position", out var positionProp))
+        {
+            if (positionProp.ValueKind != JsonValueKind.Number || !positionProp.TryGetInt32(out var nextPosition) || nextPosition is < 1 or > 1000)
+                return Results.BadRequest(new { code = 50035, message = "position must be between 1 and 1000" });
+            if (nextPosition >= actorLevel)
+                return Results.Json(new { code = 50013, message = "You can only manage staff roles below your own highest role" }, statusCode: 403);
+            updates.Add("position = @position");
+            parameters.Add(("position", nextPosition));
         }
         if (body.TryGetProperty("show_badge", out var badgeProp))
         {
@@ -440,6 +494,8 @@ public static class StaffEndpoints
                 return Results.Json(new { code = 50013, message = "You can only delete roles below your own" }, statusCode: 403);
         }
 
+        // Upstream deletes the assignments first; the role row goes after.
+        await EfAdminReads.Write(db, null, ctx => ctx.StaffRoleMembers.Where(m => m.RoleId == roleId).ExecuteDeleteAsync(ct));
         await EfAdminReads.Write(db, null, ctx => ctx.StaffRoles.Where(r => r.Id == roleId).ExecuteDeleteAsync(ct));
 
         await LogStaffAction(db, actorId, "staff_role.delete", "staff", roleId.ToString(), new { role_name = roleName }, ct);

@@ -290,7 +290,8 @@ public static partial class AccountEndpoints
                 key.StartsWith("register_", StringComparison.Ordinal) || key.StartsWith("login_", StringComparison.Ordinal)
                 || key.StartsWith("limits_absoluteRate_register_", StringComparison.Ordinal) || key.StartsWith("limits_user_", StringComparison.Ordinal)
                 || key.StartsWith("defaults_user_", StringComparison.Ordinal) || key.StartsWith("security_captcha_", StringComparison.Ordinal)
-                || key is "security_ipdataApiKey" or "security_mfaBackupCodeCount" or "security_defaultRegistrationTokenExpiration" or "passwordReset_requireCaptcha";
+                || key.StartsWith("automod_login_", StringComparison.Ordinal)
+                || key is "security_ipdataApiKey" or "security_abuseIpDbApiKey" or "security_mfaBackupCodeCount" or "security_defaultRegistrationTokenExpiration" or "passwordReset_requireCaptcha";
             var rows = new Dictionary<string,JsonElement>(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, value) in entries)
                 if (value is not null && Wanted(key)) rows[key] = JsonSerializer.Deserialize<JsonElement>(value);

@@ -30,34 +30,51 @@ public static partial class AccountEndpoints
     private static async Task<IResult> ForgotPassword(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
     {
         string login = Text(body, "login", 254, true)!;
+        var started = System.Diagnostics.Stopwatch.StartNew();
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, config, ct);
         await RequireCaptcha(policy, "passwordReset_requireCaptcha", false, body, http, ct);
-        var mailer = await AccountMailer.Open(db, null, config, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        long id; string email;
-        await using (var cmd = AccountSql.Command(db, """
+        long id = 0; string email = "";
+        await using var cmd = AccountSql.Command(db, """
             SELECT id,email FROM dbo.users u WITH (UPDLOCK,HOLDLOCK) WHERE (email=@login OR phone=@login) AND email IS NOT NULL AND disabled=0 AND deleted=0
               AND NOT EXISTS(SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
-            """, tx, ("login", login), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(config, Ip(http))), ("fp", Fingerprint(http))))
+            """, tx, ("login", login), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(config, Ip(http))), ("fp", Fingerprint(http)));
+        bool found;
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
         {
-            if (!await reader.ReadAsync(ct)) return Results.NoContent();
-            id = reader.GetInt64(0); email = reader.GetString(1);
+            found = await reader.ReadAsync(ct);
+            if (found) { id = reader.GetInt64(0); email = reader.GetString(1); }
         }
-        await SendAction(db, tx, mailer, id, email, true, ct);
-        await tx.CommitAsync(ct);
-        return Results.NoContent();
+        if (found)
+        {
+            var mailer = await AccountMailer.Open(db, tx, config, ct);
+            await SendAction(db, tx, mailer, id, email, true, ct);
+            await tx.CommitAsync(ct);
+        }
+        // forgot.ts answers the same 200 {method} for a known and an unknown login (no enumeration)
+        // after a 400ms floor, so the timing does not reveal which one it was either.
+        var remaining = 400 - (int)started.ElapsedMilliseconds;
+        if (remaining > 0) await Task.Delay(remaining, ct);
+        return Results.Json(new { method = "password_reset" });
     }
 
     private static async Task<IResult> ResendVerification(HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
     {
         var me = Me(http);
-        if ((me.Rights & (1L | 1L << 49)) == 0) return Error(403, 50013, "Missing rights.");
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using var cmd = AccountSql.Command(db, "SELECT email FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND verified=0;", tx, ("id", me.UserId));
-        if (await cmd.ExecuteScalarAsync(ct) is not string email) return Error(400, 0, "No email address awaiting verification.");
+        // verify/resend.ts has no rights check (allowUnverified just means the caller may be unverified).
+        await using var cmd = AccountSql.Command(db, "SELECT email,verified FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", me.UserId));
+        string? email; bool verified;
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return Error(404, 10013, "Unknown User");
+            email = reader.IsDBNull(0) ? null : reader.GetString(0);
+            verified = reader.GetBoolean(1);
+        }
+        if (email is null) return Error(400, 0, "User does not have an email address");
+        if (verified) return Error(400, 0, "Email is already verified");
         var mailer = await AccountMailer.Open(db, tx, config, ct);
         await SendAction(db, tx, mailer, me.UserId, email, false, ct);
         await tx.CommitAsync(ct);
@@ -68,6 +85,97 @@ public static partial class AccountEndpoints
         RedeemAction(body, http, database, sessions, config, false, ct);
     private static Task<IResult> ResetPassword(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct) =>
         RedeemAction(body, http, database, sessions, config, true, ct);
+
+    // reset.ts: after the link and the new password are validated, an MFA-enabled account gets a
+    // login-style ticket (mfa.ts loginMfaResponse). The reset token is only consumed once the factor
+    // verifies; a wrong code spends the ticket but leaves the link usable.
+    private static async Task<IResult> ResetWithMfa(SqlConnection db, SqlTransaction tx, HttpContext http, SpacebarSessions sessions,
+        IConfiguration config, Policy policy, string token, long id, string password, JsonElement body, CancellationToken ct)
+    {
+        var invalid = Field("password", "INVALID_TOKEN", "The link is invalid or expired.");
+        string? email; bool mfa, webauthn, verified;
+        await using (var read = AccountSql.Command(db, """
+            SELECT email,mfa_enabled,webauthn_enabled,verified,
+              CASE WHEN JSON_VALUE(data,'$.reset_mail.hash')=@hash AND JSON_VALUE(data,'$.reset_mail.email')=email
+                AND TRY_CONVERT(bigint,JSON_VALUE(data,'$.reset_mail.expires'))>@now THEN 1 ELSE 0 END
+            FROM dbo.users WITH (UPDLOCK,HOLDLOCK)
+            WHERE id=@id AND disabled=0 AND deleted=0
+              AND NOT EXISTS(SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            """, tx, ("id", id), ("hash", TicketHash(token)), ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(config, Ip(http))), ("fp", Fingerprint(http))))
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct) || reader.GetInt32(4) != 1) throw invalid;
+            email = reader.IsDBNull(0) ? null : reader.GetString(0);
+            mfa = reader.GetBoolean(1); webauthn = reader.GetBoolean(2); verified = reader.GetBoolean(3);
+        }
+        bool needsMfa = mfa || webauthn;
+        string? ticket = Text(body, "ticket", 128);
+        string? code = Text(body, "code", 16);
+        if (needsMfa && ticket is null)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            string minted = now.ToString(CultureInfo.InvariantCulture) + "." + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(40));
+            bool totp, sms;
+            await using (var factors = AccountSql.Command(db, "SELECT CASE WHEN totp_secret IS NULL THEN 0 ELSE 1 END,JSON_VALUE(data,'$.sms_mfa_enabled') FROM dbo.users WHERE id=@id;", tx, ("id", id)))
+            await using (var reader = await factors.ExecuteReaderAsync(ct))
+            {
+                await reader.ReadAsync(ct);
+                totp = reader.GetInt32(0) == 1; sms = !reader.IsDBNull(1) && reader.GetString(1) == "true";
+            }
+            await using (var stamp = AccountSql.Command(db, "UPDATE dbo.users SET totp_last_ticket=@ticket WHERE id=@id;", tx, ("ticket", TicketHash(minted)), ("id", id)))
+                await stamp.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct); // the reset token is deliberately untouched
+            return Results.Json(new { user_id = AccountSql.Id(id), token = (string?)null, mfa = true, sms, totp, backup = true, webauthn = (object?)null, ticket = minted });
+        }
+        if (needsMfa)
+        {
+            var pieces = ticket!.Split('.');
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            bool current = pieces.Length == 2 && pieces[1].Length == 80
+                && long.TryParse(pieces[0], NumberStyles.None, CultureInfo.InvariantCulture, out long issued) && issued <= now && issued >= now - 300;
+            string? secret = null;
+            if (current)
+            {
+                await using var consume = AccountSql.Command(db, """
+                    UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret FROM dbo.users u
+                    WHERE id=@id AND totp_last_ticket=@ticket AND mfa_enabled=1 AND disabled=0 AND deleted=0;
+                    """, tx, ("id", id), ("ticket", TicketHash(ticket)));
+                secret = await consume.ExecuteScalarAsync(ct) as string;
+            }
+            if (secret is null || code is null || !await UseFactor(db, tx, id, secret, code, now, ct))
+            {
+                await tx.CommitAsync(ct); // spend the ticket, never the reset token
+                return Error(400, 60008, "Invalid two-factor code.");
+            }
+        }
+        long changed;
+        await using (var update = AccountSql.Command(db, """
+            UPDATE u SET data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.reset_mail',NULL),'$.hash',@hash),'$.valid_tokens_since',CONVERT(varchar(33),SYSUTCDATETIME(),126)+'Z'),
+              totp_last_ticket=NULL
+            OUTPUT inserted.id
+            FROM dbo.users u WHERE id=@id AND JSON_VALUE(data,'$.reset_mail.hash')=@tokenHash
+              AND TRY_CONVERT(bigint,JSON_VALUE(data,'$.reset_mail.expires'))>@now;
+            """, tx, ("hash", BCrypt.Net.BCrypt.HashPassword(password, 12)), ("tokenHash", TicketHash(token)), ("id", id), ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+            changed = await update.ExecuteScalarAsync(ct) is long row ? row : 0;
+        if (changed == 0) { await tx.CommitAsync(ct); throw invalid; }
+        await using (var kill = AccountSql.Command(db, "DELETE FROM dbo.sessions WHERE user_id=@id;", tx, ("id", id)))
+            await kill.ExecuteNonQueryAsync(ct);
+        // reset.ts sends the notice with .catch(() => {}): a missing mailer must not fail the reset.
+        try
+        {
+            var mailer = await AccountMailer.Open(db, tx, config, ct);
+            if (email is not null)
+                await mailer.Send(email, "Your Spacebar password was changed", "The password for your Spacebar account was changed. Your previous device sessions have been signed out.", ct);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested) { _ = e; }
+        bool needsLogin = !verified && policy.Get("login_requireVerification", false);
+        string? sessionToken = needsLogin ? null : await sessions.IssueAsync(db, tx, id, Ip(http), ct);
+        await tx.CommitAsync(ct);
+        // reset.ts -> revokeSessions -> revokeStaleE2eeDevices.
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, id, http.RequestServices, ct);
+        return needsLogin ? Results.Json(new { token = (string?)null, login_required = true }) : Results.Json(new { token = sessionToken });
+    }
 
     private static async Task<IResult> RedeemAction(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, bool reset, CancellationToken ct)
     {
@@ -83,6 +191,9 @@ public static partial class AccountEndpoints
         var password = reset ? Text(body, "password", 72, true) : null;
         if (password is not null) ValidatePassword(password, policy.Get("register_password_minLength", 8), "password");
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+        // reset.ts requires the same second factor as login before it changes the password, and a
+        // failed attempt must not burn the emailed token.
+        if (reset) return await ResetWithMfa(db, tx, http, sessions, config, policy, token, id, password!, body, ct);
         bool needsLogin, verified; string email;
         await using (var cmd = AccountSql.Command(db, """
             UPDATE u SET data=JSON_MODIFY(data,@path,NULL) OUTPUT inserted.email,inserted.mfa_enabled,inserted.webauthn_enabled,inserted.verified
@@ -116,6 +227,12 @@ public static partial class AccountEndpoints
         // Proving control of an email address does not satisfy a second authentication factor.
         string? sessionToken = needsLogin ? null : await sessions.IssueAsync(db, tx, id, Ip(http), ct);
         await tx.CommitAsync(ct);
+        // reset.ts -> revokeSessions -> revokeStaleE2eeDevices (email verification does not revoke).
+        if (password is not null) await E2eeEndpoints.RevokeStaleE2eeDevices(db, id, http.RequestServices, ct);
+        // verify/index.ts: an already-verified account (or one with MFA) gets {user_id} and no token;
+        // only the first successful verification issues a session.
+        if (!reset)
+            return sessionToken is null ? Results.Json(new { user_id = AccountSql.Id(id) }) : Results.Json(new { user_id = AccountSql.Id(id), token = sessionToken });
         return needsLogin ? Results.Json(new { token = (string?)null, login_required = true }) : Results.Json(new { token = sessionToken });
     }
 }

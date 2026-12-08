@@ -274,7 +274,8 @@ public static partial class GuildEndpoints
         lock (RoomGate)
         {
             var prop = room.Props[action];
-            if (prop.At + (action == "duck" ? 2000 : 5000) > now) throw new GuildError(429, 0, "This object was just used. Try again in a moment.");
+            // Upstream throws a bare HTTPError(429); lambert exposes the status as the body code.
+            if (prop.At + (action == "duck" ? 2000 : 5000) > now) throw new GuildError(429, 429, "This object was just used. Try again in a moment.");
             room.Props[action] = new Prop { Count = prop.Count + 1, At = now };
         }
         return Results.NoContent();
@@ -287,21 +288,21 @@ public static partial class GuildEndpoints
         var body = await r.Body();
         Only(body, "recipient_id", "text");
         long recipient = body.TryGetProperty("recipient_id", out var recipientValue) ? Id(recipientValue, "recipient_id") : throw GuildError.Invalid("recipient_id");
-        if (!body.TryGetProperty("text", out var textValue)) throw GuildError.Invalid("text");
-        // Upstream trims before the 1..1000 check, so a whitespace-only note is a field error.
-        string text = String(textValue, "text", 1, 1000).Trim();
+        // discord-oss checks the recipient/relationship first, then trims and length-checks the note.
+        if (recipient == r.User || !connected.Contains(recipient) || (await BlockedAmong(r, [recipient])).Contains(recipient))
+            throw new GuildError(400, 50009, "Cannot message this user.");
+        if (!body.TryGetProperty("text", out var textValue) || textValue.ValueKind != JsonValueKind.String) throw GuildError.Invalid("text");
+        string text = textValue.GetString()!.Trim();
         if (text.Length is < 1 or > 1000) throw GuildError.Invalid("text");
-        if (recipient == r.User || !connected.Contains(recipient)) throw new GuildError(400, 50009, "Cannot message this user.");
-        if ((await BlockedAmong(r, [recipient])).Contains(recipient)) throw new GuildError(400, 50009, "Cannot message this user.");
         long now = UnixNow();
         var room = RoomFor(roomId);
         lock (RoomGate)
         {
             foreach (var stale in room.LastLetter.Where(pair => pair.Value + 5000 <= now).Select(pair => pair.Key).ToArray()) room.LastLetter.Remove(stale);
-            if (room.LastLetter.ContainsKey(r.User)) throw new GuildError(429, 0, "Could not send right now. Try again in a moment.");
+            if (room.LastLetter.ContainsKey(r.User)) throw new GuildError(429, 429, "Could not send right now. Try again in a moment.");
             foreach (var stale in room.Inbox.Where(pair => pair.Value.All(letter => letter.At <= now - LetterLifetimeMs)).Select(pair => pair.Key).ToArray())
                 room.Inbox.Remove(stale);
-            if (room.Inbox.Count >= 100 && !room.Inbox.ContainsKey(recipient)) throw new GuildError(429, 0, "Could not send right now. Try again in a moment.");
+            if (room.Inbox.Count >= 100 && !room.Inbox.ContainsKey(recipient)) throw new GuildError(429, 429, "Could not send right now. Try again in a moment.");
             var inbox = room.Inbox.TryGetValue(recipient, out var existing) ? existing : [];
             inbox.Add(new Letter(Snow(r.Next()), r.User, text, now));
             if (inbox.Count > 20) inbox.RemoveAt(0);

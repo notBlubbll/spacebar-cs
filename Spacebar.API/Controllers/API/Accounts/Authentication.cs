@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Spacebar protocol: Copyright (C) Spacebar and Spacebar Contributors.
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Data;
+using System.Net.Http.Json;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,9 +24,11 @@ public static partial class AccountEndpoints
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
         bool registrationGrant = await ConsumeRegistrationGrant(db, tx, http.Request, ct);
         if (!registrationGrant && (!policy.Get("register_allowNewRegistration",true) || policy.Get("register_disabled",false)))
-            throw Field("email","REGISTRATION_DISABLED","Registration is disabled on this instance.");
+            throw Field("username","REGISTRATION_DISABLED","Registration is disabled on this instance.");
         if (!registrationGrant) await RequireCaptcha(policy, "register_requireCaptcha", true, body, http, ct);
-        if (!registrationGrant && (policy.Get("register_enableIpData",false) || policy.Get("register_enableAbuseIpDb",false))) throw Unavailable("Registration IP screening");
+        // register.ts: pride-badge shape, then the AbuseIPDB/IPData screen, before any identity fields.
+        var pride = PrideBadges(body);
+        if (!registrationGrant) await ScreenRegistrationIp(policy, Ip(http), configuration, ct);
         string username = Username(Text(body,"username",256,true)!,policy.Get("limits_user_maxUsername",32));
         bool verificationRequired = policy.Get("login_requireVerification", false) && !policy.Get("defaults_user_verified", true);
         var email = Text(body,"email",254,policy.Get("register_email_required",false) || verificationRequired);
@@ -40,10 +44,20 @@ public static partial class AccountEndpoints
             if (d > today.AddYears(-policy.Get("register_dateOfBirth_minimum",13))) throw Field("date_of_birth","DATE_OF_BIRTH_UNDERAGE","You do not meet the minimum age.");
             birth = d;
         }
-        if (!registrationGrant && (policy.Get("register_requireInvite",false) || (email is null && policy.Get("register_guestsRequireInvite",true))))
-        {
-            if (string.IsNullOrWhiteSpace(Text(body,"invite"))) throw Field("email","INVITE_ONLY","An invitation is required to register.");
-        }
+        // register.ts join-reason rules: the error is attached to join_reason when the body has that
+        // key, otherwise to username (older clients only send username).
+        var reasonField = body.TryGetProperty("join_reason", out _) ? "join_reason" : "username";
+        var joinReason = Text(body,"join_reason",4000)?.Trim() ?? "";
+        int reasonMin = policy.Get("register_joinReason_minLength",20), reasonMax = policy.Get("register_joinReason_maxLength",1000);
+        if (policy.Get("register_joinReason_required",false) && joinReason.Length < reasonMin)
+            throw Field(reasonField,"JOIN_REASON_REQUIRED", joinReason.Length > 0
+                ? $"Tell us a bit more about why you want to join. Use at least {reasonMin} characters."
+                : $"This instance asks why you want to join. Write at least {reasonMin} characters.");
+        if (joinReason.Length > reasonMax) throw Field("join_reason","BASE_TYPE_BAD_LENGTH",$"Must be {reasonMax} or fewer in length.");
+        var instanceInvite = Text(body,"instance_invite",64)?.Trim();
+        bool inviteRequired = !registrationGrant && policy.Get("register_requireInvite",false);
+        if (inviteRequired && string.IsNullOrEmpty(instanceInvite))
+            throw InstanceInviteError("INVITE_ONLY","This instance is invite-only. Open the invite link a member sent you to sign up.");
         if (!string.IsNullOrEmpty(Text(body,"invite"))) throw Unavailable("Registration with a guild invitation");
         var fp = Text(body,"fingerprint",256) ?? Fingerprint(http);
         bool multiple = registrationGrant || policy.Get("register_allowMultipleAccounts",true);
@@ -61,7 +75,7 @@ public static partial class AccountEndpoints
         {
             case 1: return Error(403,0,"Registration is unavailable.");
             case 2: throw Field("email","EMAIL_ALREADY_REGISTERED","Email is already registered.");
-            case 3: throw Field("email","TOO_MANY_REGISTRATIONS","Too many registrations. Try again later.");
+            case 3: throw Field("username","TOO_MANY_REGISTRATIONS","Too many registrations. Try again later.");
         }
         string discriminator = await NewDiscriminator(db,tx,username,policy.Get("register_incrementingDiscriminators",false),ct);
         long id = snowflakes.Next();
@@ -71,13 +85,49 @@ public static partial class AccountEndpoints
             DECLARE @now datetime2 = SYSUTCDATETIME();
             INSERT INTO dbo.users (id,username,discriminator,email,data,fingerprints,settings_index,created_at,premium_since,rights,premium,premium_type,verified,
               desktop,mobile,bot,bio,system,nsfw_allowed,mfa_enabled,webauthn_enabled,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,
-              registration_ip,registration_ip_group)
+              registration_ip,registration_ip_group,pride_badges)
             VALUES (@id,@name,@tag,@email,(SELECT @hash AS hash,CONVERT(varchar(33),@now,126)+'Z' AS valid_tokens_since FOR JSON PATH,WITHOUT_ARRAY_WRAPPER),
-              @fps,@settings,@now,CASE WHEN @premium=1 THEN @now END,@rights,@premium,@premiumType,@verified,0,0,0,N'',0,@adult,0,0,0,0,0,0,0,0,@regIp,@regGroup);
+              @fps,@settings,@now,CASE WHEN @premium=1 THEN @now END,@rights,@premium,@premiumType,@verified,0,0,0,N'',0,@adult,0,0,0,0,0,0,0,0,@regIp,@regGroup,@pride);
             """,tx,("id",id),("settings",settingsIndex),("name",username),("tag",discriminator),("email",email),("hash",hash),("fps",JsonSerializer.Serialize(fp is null ? Array.Empty<string>() : new[] { fp })),
             ("rights",long.Parse(policy.Get("register_defaultRights","875069521787904"),CultureInfo.InvariantCulture)),("premium",policy.Get("defaults_user_premium",true)),("premiumType",policy.Get("defaults_user_premiumType",2)),("verified",policy.Get("defaults_user_verified",true)),("adult",birth <= today.AddYears(-18)),
-            ("regIp",IpIdentity.Hash(configuration,Ip(http))),("regGroup",IpIdentity.HashGroup(configuration,Ip(http))));
-        await create.ExecuteNonQueryAsync(ct);
+            ("regIp",IpIdentity.Hash(configuration,Ip(http))),("regGroup",IpIdentity.HashGroup(configuration,Ip(http))),("pride", pride ?? "[]"));
+        // register.ts claims the instance invite just before creating the account and releases it if
+        // creation throws. A provided-but-unusable invite is only fatal when the instance requires one.
+        string? inviteCode = null; long? inviterId = null;
+        if (!string.IsNullOrEmpty(instanceInvite))
+        {
+            (inviteCode, inviterId) = await ClaimInstanceInvite(db, tx, instanceInvite, ct);
+            if (inviteRequired && inviteCode is null)
+                throw InstanceInviteError("INVALID_INVITE","This invite is invalid, expired or used up. Ask for a new invite link.");
+        }
+        try { await create.ExecuteNonQueryAsync(ct); }
+        catch { if (inviteCode is not null) await ReleaseInstanceInvite(db, tx, inviteCode, ct); throw; }
+        if (inviteCode is not null)
+        {
+            await using var invited = AccountSql.Command(db, """
+                MERGE dbo.instance_invite_users AS target USING (SELECT @id AS user_id) AS source ON target.user_id=source.user_id
+                WHEN MATCHED THEN UPDATE SET invite_code=@code, inviter_id=@inviter, joined_at=SYSUTCDATETIME()
+                WHEN NOT MATCHED THEN INSERT (user_id,invite_code,inviter_id,joined_at,bonus_invites) VALUES (@id,@code,@inviter,SYSUTCDATETIME(),0);
+                """, tx, ("id", id), ("code", inviteCode), ("inviter", inviterId));
+            await invited.ExecuteNonQueryAsync(ct);
+        }
+        // register.ts stores join_reason and flips join_status to pending for manual approval.
+        bool pending = !registrationGrant && policy.Get("register_requireApproval", false);
+        if (joinReason.Length > 0 || pending)
+        {
+            await using var state = AccountSql.Command(db, """
+                MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id=source.user_id
+                WHEN MATCHED THEN UPDATE SET join_reason=@reason, join_status=@status, updated_at=SYSUTCDATETIME()
+                WHEN NOT MATCHED THEN INSERT (user_id,join_reason,join_status) VALUES (@id,@reason,@status);
+                """, tx, ("id", id), ("reason", joinReason.Length > 0 ? joinReason : (object)DBNull.Value), ("status", pending ? "pending" : (object)DBNull.Value));
+            await state.ExecuteNonQueryAsync(ct);
+        }
+        if (pending)
+        {
+            // The account exists (upstream throws after saving), so commit before the field error.
+            await tx.CommitAsync(ct);
+            throw Field(reasonField,"ACCOUNT_PENDING_APPROVAL","Your account was created. A moderator needs to approve it before you can log in, so try logging in later.");
+        }
         if (email is not null && !policy.Get("defaults_user_verified",true))
         {
             var mailer = await AccountMailer.Open(db, tx, configuration, ct);
@@ -106,6 +156,125 @@ public static partial class AccountEndpoints
         return result;
     }
 
+    // ---- registration helpers (discord-oss register.ts) -----------------------------------------
+
+    // isPrideBadgeSelection checks every slug against the catalog (PrideFlagsEndpoints owns it).
+    private const int PrideBadgeCatalogSize = 85;
+    private static string? PrideBadges(JsonElement body)
+    {
+        if (!body.TryGetProperty("pride_badges", out var flags) || flags.ValueKind == JsonValueKind.Null) return null;
+        if (flags.ValueKind != JsonValueKind.Array) throw Field("pride_badges","BASE_TYPE_INVALID","Choose flags from the pride badge catalog.");
+        var list = new List<string>();
+        foreach (var item in flags.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } slug || !PrideFlagsEndpoints.IsCatalogSlug(slug))
+                throw Field("pride_badges","BASE_TYPE_INVALID","Choose flags from the pride badge catalog.");
+            list.Add(slug);
+        }
+        if (list.Count > PrideBadgeCatalogSize) throw Field("pride_badges","BASE_TYPE_INVALID","Choose flags from the pride badge catalog.");
+        return JsonSerializer.Serialize(list);
+    }
+
+    // register.ts inviteError: the same code is attached to username and instance_invite.
+    private static AccountError InstanceInviteError(string code, string message) => new(Fields(["username","instance_invite"], code, message));
+
+    private static async Task<(string? Code, long? Inviter)> ClaimInstanceInvite(SqlConnection db, SqlTransaction tx, string code, CancellationToken ct)
+    {
+        // isInviteCode: 6..32 alphanumerics (instance_invites.code is varchar(32)).
+        if (code.Length is < 6 or > 32 || !code.All(char.IsAsciiLetterOrDigit)) return (null, null);
+        await using var claim = AccountSql.Command(db, """
+            UPDATE dbo.instance_invites SET uses=uses+1 OUTPUT inserted.code, inserted.creator_id
+            WHERE code=@code AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>SYSUTCDATETIME()) AND (max_uses=0 OR uses<max_uses)
+              AND (creator_id IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.users WHERE users.id=instance_invites.creator_id AND (users.disabled=1 OR users.deleted=1)));
+            """, tx, ("code", code));
+        await using var reader = await claim.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return (null, null);
+        return (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetInt64(1));
+    }
+
+    private static async Task ReleaseInstanceInvite(SqlConnection db, SqlTransaction tx, string code, CancellationToken ct)
+    {
+        await using var release = AccountSql.Command(db, "UPDATE dbo.instance_invites SET uses=uses-1 WHERE code=@code AND uses>0;", tx, ("code", code));
+        await release.ExecuteNonQueryAsync(ct);
+    }
+
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> BlockedRegistrationIps = new(StringComparer.Ordinal);
+
+    // register.ts IP checks: a blocked address is remembered for 24 hours; a failed lookup is treated
+    // as "no opinion" (the clients return null). Only runs with a key and third-party requests on.
+    private static async Task ScreenRegistrationIp(Policy policy, string? ip, IConfiguration configuration, CancellationToken ct)
+    {
+        if (ip is null) return;
+        bool abuse = policy.Get("register_enableAbuseIpDb", false), ipdata = policy.Get("register_enableIpData", false);
+        if (!abuse && !ipdata) return;
+        if (!configuration.GetValue("Spacebar:externalRequests:thirdParty", false)) return;
+        if (BlockedRegistrationIps.TryGetValue(ip, out var until) && until > DateTimeOffset.UtcNow)
+            throw new AccountError(Error(400, 0, "Your IP is blocked from registration"));
+        string? reason = null;
+        try
+        {
+            if (abuse && policy.Get<string?>("security_abuseIpDbApiKey", null) is { Length: > 0 } abuseKey)
+                reason = await AbuseIpDbReason(abuseKey, ip, policy.Get("register_blockAbuseIpDbAboveScore", 75), ct);
+            if (reason is null && ipdata && policy.Get<string?>("security_ipdataApiKey", null) is { Length: > 0 } ipdataKey)
+                reason = await IpDataReason(ipdataKey, ip, policy, ct);
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException || e is OperationCanceledException && !ct.IsCancellationRequested) { return; }
+        if (reason is null) return;
+        BlockedRegistrationIps[ip] = DateTimeOffset.UtcNow.AddHours(24);
+        throw new AccountError(Error(400, 0, "Your IP is blocked from registration"));
+    }
+
+    private static async Task<string?> AbuseIpDbReason(string key, string ip, int threshold, CancellationToken ct)
+    {
+        using (var list = new HttpRequestMessage(HttpMethod.Get, "https://api.abuseipdb.com/api/v2/blacklist"))
+        {
+            list.Headers.TryAddWithoutValidation("Key", key); list.Headers.TryAddWithoutValidation("Accept", "application/json");
+            using var answer = await AccountProvider.SendAsync(list, ct);
+            if (answer.IsSuccessStatusCode && await answer.Content.ReadFromJsonAsync<JsonElement>(ct) is var json
+                && json.TryGetProperty("data", out var rows) && rows.ValueKind == JsonValueKind.Array)
+                foreach (var row in rows.EnumerateArray())
+                    if (row.TryGetProperty("ipAddress", out var address) && address.GetString() == ip
+                        && row.TryGetProperty("abuseConfidenceScore", out var score) && score.GetInt32() >= threshold)
+                        return $"AbuseIPDB score >= {threshold} (BLACKLIST)";
+        }
+        using (var check = new HttpRequestMessage(HttpMethod.Get, "https://api.abuseipdb.com/api/v2/check?ipAddress=" + Uri.EscapeDataString(ip)))
+        {
+            check.Headers.TryAddWithoutValidation("Key", key); check.Headers.TryAddWithoutValidation("Accept", "application/json");
+            using var answer = await AccountProvider.SendAsync(check, ct);
+            if (answer.IsSuccessStatusCode && await answer.Content.ReadFromJsonAsync<JsonElement>(ct) is var json
+                && json.TryGetProperty("data", out var data) && data.TryGetProperty("abuseConfidenceScore", out var score) && score.GetInt32() >= threshold)
+                return $"AbuseIPDB score >= {threshold} (CHECK)";
+        }
+        return null;
+    }
+
+    private static async Task<string?> IpDataReason(string key, string ip, Policy policy, CancellationToken ct)
+    {
+        var uri = new Uri("https://eu-api.ipdata.co/" + Uri.EscapeDataString(ip) + "?api-key=" + Uri.EscapeDataString(key));
+        using var answer = await AccountProvider.GetAsync(uri, ct);
+        if (!answer.IsSuccessStatusCode) return null;
+        var info = await answer.Content.ReadFromJsonAsync<JsonElement>(ct);
+        if (info.ValueKind != JsonValueKind.Object) return null;
+        if (info.TryGetProperty("threat", out var threat) && threat.ValueKind == JsonValueKind.Object)
+        {
+            var blocked = policy.Get("register_blockIpDataCoThreatTypes", Array.Empty<string>());
+            foreach (var property in threat.EnumerateObject())
+                if (property.Name.StartsWith("is_", StringComparison.Ordinal) && property.Value.ValueKind == JsonValueKind.True
+                    && blocked.Contains(property.Name[3..], StringComparer.OrdinalIgnoreCase))
+                    return $"IPData.co threat type {property.Name[3..]}";
+        }
+        if (info.TryGetProperty("asn", out var asn) && asn.ValueKind == JsonValueKind.Object)
+        {
+            string? type = asn.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            string? number = asn.TryGetProperty("asn", out var n) ? n.ValueKind == JsonValueKind.String ? n.GetString() : n.ValueKind == JsonValueKind.Number ? n.GetRawText() : null : null;
+            if (!string.IsNullOrEmpty(type) && policy.Get("register_blockAsnTypes", Array.Empty<string>()).Contains(type, StringComparer.OrdinalIgnoreCase))
+                return $"IPData.co ASN type {type} is blocked";
+            if (!string.IsNullOrEmpty(number) && policy.Get("register_blockAsns", Array.Empty<string>()).Contains(number, StringComparer.OrdinalIgnoreCase))
+                return $"IPData.co ASN {number} is blocked";
+        }
+        return null;
+    }
+
     private static async Task<string> NewDiscriminator(SqlConnection db, SqlTransaction tx, string username, bool increment, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db,"SELECT discriminator FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE username=@name;",tx,("name",username));
@@ -130,24 +299,39 @@ public static partial class AccountEndpoints
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db,configuration,ct);
         await RequireCaptcha(policy, "login_requireCaptcha", false, body, http, ct);
-        await using var lookup = AccountSql.Command(db,"SELECT id,JSON_VALUE(data,'$.hash') FROM dbo.users WHERE email=@login OR phone=@login;",null,("login",login));
+        // User.loginWhere: phone, email, or a non-bot username with its discriminator ("0" for pomelo).
+        string name = login, discriminator = "0";
+        int tagAt = login.LastIndexOf('#');
+        if (tagAt > 0 && login.Length - tagAt == 5 && login.AsSpan(tagAt + 1).ToString().All(char.IsAsciiDigit))
+        { name = login[..tagAt]; discriminator = login[(tagAt + 1)..]; }
+        await using var lookup = AccountSql.Command(db, """
+            SELECT TOP (1) id,JSON_VALUE(data,'$.hash') FROM dbo.users
+            WHERE email=@login OR phone=@login OR (bot=0 AND username=@name AND discriminator=@discriminator);
+            """,null,("login",login),("name",name),("discriminator",discriminator));
         long id = 0;
         string? hash = null;
         await using (var reader = await lookup.ExecuteReaderAsync(ct))
             if (await reader.ReadAsync(ct)) { id = reader.GetInt64(0); hash = reader.IsDBNull(1) ? null : reader.GetString(1); }
-        if (!Matches(password,hash)) return InvalidLogin();
+        var ipHash = IpIdentity.Hash(configuration, Ip(http));
+        if (id != 0) await AssertLoginNotLocked(db, id, ipHash, policy, ct);
+        if (!Matches(password,hash))
+        {
+            if (id != 0) await RecordFailedLogin(db, id, ipHash, policy, ct);
+            return InvalidLogin();
+        }
+        if (id != 0) await ClearFailedLogins(db, id, ipHash, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        bool disabled, deleted, mfa, webauthn;
+        bool disabled, deleted, mfa, webauthn, totp = false, sms = false; long rights = 0;
         int? standing = null;
         DateTime? ageUntil = null, suspendedUntil = null;
         string? join = null;
         await using (var check = AccountSql.Command(db,"""
-            SELECT u.verified,u.disabled,u.deleted,u.mfa_enabled,u.webauthn_enabled,u.account_standing,u.age_restricted_until,s.suspended_until,s.join_status
+            SELECT u.verified,u.disabled,u.deleted,u.mfa_enabled,u.webauthn_enabled,u.account_standing,u.age_restricted_until,s.suspended_until,s.join_status,
+              u.totp_secret,JSON_VALUE(u.data,'$.sms_mfa_enabled'),u.rights
             FROM dbo.users u WITH (UPDLOCK,HOLDLOCK)
             LEFT JOIN dbo.automod_user_state s ON s.user_id=u.id
-            WHERE u.id=@id AND JSON_VALUE(u.data,'$.hash') COLLATE Latin1_General_100_BIN2=@hash
-              AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
-            """,tx,("id",id),("hash",hash),("ip",Ip(http)),("ipHash",IpIdentity.Hash(configuration,Ip(http))),("fp",Fingerprint(http))))
+            WHERE u.id=@id AND JSON_VALUE(u.data,'$.hash') COLLATE Latin1_General_100_BIN2=@hash;
+            """,tx,("id",id),("hash",hash),("ip",Ip(http)),("ipHash",ipHash),("fp",Fingerprint(http))))
         await using (var reader = await check.ExecuteReaderAsync(ct))
         {
             if (!await reader.ReadAsync(ct)) return InvalidLogin();
@@ -157,7 +341,14 @@ public static partial class AccountEndpoints
             if (!reader.IsDBNull(6)) ageUntil = AccountSql.Utc(reader.GetValue(6)).UtcDateTime;
             if (!reader.IsDBNull(7)) suspendedUntil = AccountSql.Utc(reader.GetValue(7)).UtcDateTime;
             if (!reader.IsDBNull(8)) join = reader.GetString(8);
+            totp = !reader.IsDBNull(9) && !string.IsNullOrEmpty(reader.GetString(9));
+            sms = !reader.IsDBNull(10) && reader.GetString(10) == "true";
+            rights = reader.GetInt64(11);
         }
+        // login.ts checks the address ban after the password (403) and before the pending/suspended
+        // refusals, except for staff accounts.
+        if ((rights & AdminAccess.StaffRights) == 0 && await IsLoginIpBanned(db, tx, id, http, configuration, ct))
+            return Error(403, 0, "Sign-in from this network is blocked on this instance");
         // login.ts refuses pending/rejected/age/suspension with field codes before the 20011/20013 disabled path.
         var hint = AppealHint(http);
         if (SignInRefusal(join, ageUntil, suspendedUntil, hint) is { } refusal) return refusal;
@@ -172,7 +363,7 @@ public static partial class AccountEndpoints
         }
         if (webauthn)
         {
-            var challenge = await StartWebAuthn(db, tx, id, http, ct);
+            var challenge = await StartWebAuthn(db, tx, id, http, totp, sms, ct);
             await tx.CommitAsync(ct);
             return challenge;
         }
@@ -183,12 +374,102 @@ public static partial class AccountEndpoints
             await using (var ef = EfAccountReads.Bound(db, tx))
                 await EfAccountReads.SetTotpTicket(ef, id, TicketHash(ticket), ct);
             await tx.CommitAsync(ct);
-            return Results.Json(new { ticket, mfa = true, sms = false, token = (string?)null });
+            // mfa.ts loginMfaResponse: the client reads these flags to pick the challenge form.
+            return Results.Json(new {
+                user_id = AccountSql.Id(id), token = (string?)null, mfa = true, sms, totp, backup = true,
+                webauthn = (object?)null, ticket, login_instance_id = Guid.NewGuid().ToString()
+            });
         }
         string token = await sessions.IssueAsync(db,tx,id,Ip(http),ct);
         var settings = await ReadSettings(db,id,tx,ct);
         await tx.CommitAsync(ct);
-        return Results.Json(new { user_id = AccountSql.Id(id), token, settings, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
+        // login.ts returns exactly user_id, token and user_settings (no full settings object).
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
+    }
+
+    // ---- login attempt counters / lockout (discord-oss instanceAutomod.ts assertLoginNotLocked,
+    // recordFailedLogin, clearFailedLogins) -------------------------------------------------------
+    // Upstream keeps these counters in its generic RateLimit table. This port has dbo.rate_windows
+    // for exactly that shape of window (Database/0029_rate_policy.sql), so the same two keys are
+    // used: one per account+address (limit N) and one account-wide (limit N*10) that only locks an
+    // unknown address. A successful password clears the per-address key, never the account-wide one.
+    private const int LoginAccountWideFactor = 10;
+
+    private static string LoginKey(long id, string? ipHash) =>
+        ipHash is null ? $"automod-login:{id}" : $"automod-login:{id}:{ipHash}";
+
+    private static async Task<(int Hits, DateTime Expires)?> PeekLoginWindow(SqlConnection db, string key, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, "SELECT hits,expires_at FROM dbo.rate_windows WHERE [key]=@key;", null, ("key", key));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct)
+            ? (reader.GetInt32(0), DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc))
+            : null;
+    }
+
+    private static async Task HitLoginWindow(SqlConnection db, string key, string executor, int limit, int windowSeconds, CancellationToken ct)
+    {
+        // Same atomic MERGE the shared limiter uses (Operations/StoredRateWindows.cs): an expired
+        // window restarts, an over-budget one only extends its expiry, otherwise one hit is counted.
+        await using var cmd = AccountSql.Command(db, """
+            MERGE dbo.rate_windows AS target
+            USING (SELECT @key AS [key]) AS source ON target.[key] = source.[key]
+            WHEN MATCHED THEN
+                UPDATE SET
+                    hits = CASE WHEN target.expires_at <= SYSUTCDATETIME() THEN 1 WHEN target.blocked = 1 THEN target.hits ELSE target.hits + 1 END,
+                    blocked = CASE WHEN target.expires_at <= SYSUTCDATETIME() THEN 0 WHEN target.blocked = 1 THEN 1 WHEN target.hits + 1 > @limit THEN 1 ELSE 0 END,
+                    expires_at = CASE WHEN target.expires_at <= SYSUTCDATETIME() THEN DATEADD(second, @window, SYSUTCDATETIME())
+                        WHEN target.blocked = 1 THEN DATEADD(second, @window, target.expires_at) ELSE target.expires_at END
+            WHEN NOT MATCHED THEN
+                INSERT ([key], executor_id, hits, blocked, expires_at)
+                VALUES (@key, @executor, 1, 0, DATEADD(second, @window, SYSUTCDATETIME()));
+            """, null, ("key", key), ("executor", executor), ("limit", limit), ("window", windowSeconds));
+        cmd.CommandTimeout = 15;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<bool> KnownLoginAddress(SqlConnection db, long id, string? ipHash, CancellationToken ct)
+    {
+        if (ipHash is null) return false;
+        await using var cmd = AccountSql.Command(db, """
+            SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.sessions WHERE user_id=@id AND last_seen_ip=@hash)
+              OR EXISTS(SELECT 1 FROM dbo.users WHERE id=@id AND registration_ip=@hash) THEN 1 ELSE 0 END;
+            """, null, ("id", id), ("hash", ipHash));
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
+    }
+
+    private static async Task AssertLoginNotLocked(SqlConnection db, long id, string? ipHash, Policy policy, CancellationToken ct)
+    {
+        int max = policy.Get("automod_login_maxFailedAttemptsPerAccount", 10);
+        if (max <= 0) return;
+        var now = DateTime.UtcNow;
+        (int Hits, DateTime Expires)? locked = null;
+        if (await PeekLoginWindow(db, LoginKey(id, ipHash), ct) is { } perAddress && perAddress.Expires > now && perAddress.Hits >= max)
+            locked = perAddress;
+        else if (await PeekLoginWindow(db, LoginKey(id, null), ct) is { } accountWide && accountWide.Expires > now
+                 && accountWide.Hits >= max * LoginAccountWideFactor && !await KnownLoginAddress(db, id, ipHash, ct))
+            locked = accountWide;
+        if (locked is not { } row) return;
+        int minutes = Math.Max(1, (int)Math.Ceiling((row.Expires - now).TotalMinutes));
+        throw new AccountError(Fields(["login", "password"], "ACCOUNT_LOGIN_LOCKED",
+            $"Too many failed sign-ins for this account. Try again in {minutes} minute{(minutes == 1 ? "" : "s")}."));
+    }
+
+    private static async Task RecordFailedLogin(SqlConnection db, long id, string? ipHash, Policy policy, CancellationToken ct)
+    {
+        int max = policy.Get("automod_login_maxFailedAttemptsPerAccount", 10);
+        if (max <= 0) return;
+        int window = Math.Max(1, policy.Get("automod_login_lockoutMinutes", 15)) * 60;
+        var executor = AccountSql.Id(id);
+        if (ipHash is not null) await HitLoginWindow(db, LoginKey(id, ipHash), executor, max, window, ct);
+        await HitLoginWindow(db, LoginKey(id, null), executor, max * LoginAccountWideFactor, window, ct);
+    }
+
+    private static async Task ClearFailedLogins(SqlConnection db, long id, string? ipHash, CancellationToken ct)
+    {
+        if (ipHash is null) return;
+        await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.rate_windows WHERE [key]=@key;", null, ("key", LoginKey(id, ipHash)));
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     // login.ts refuse(): the same code is attached to both login and password. Dates use JS toUTCString's shape.
@@ -203,6 +484,15 @@ public static partial class AccountEndpoints
         if (suspendedUntil is { } until && until > now) return Fields(["login", "password"], "ACCOUNT_SUSPENDED",
             $"This account is suspended until {until.ToString("ddd, dd MMM yyyy HH:mm:ss 'GMT'", CultureInfo.InvariantCulture)} for breaking the rules.{hint}");
         return null;
+    }
+
+    private static async Task<bool> IsLoginIpBanned(SqlConnection db, SqlTransaction tx, long id, HttpContext http, IConfiguration configuration, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0
+              AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp)) THEN 1 ELSE 0 END;
+            """, tx, ("id", id), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(configuration, Ip(http))), ("fp", Fingerprint(http)));
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
     }
 
     private static string AppealHint(HttpContext http)
@@ -246,7 +536,8 @@ public static partial class AccountEndpoints
         var token = await sessions.IssueAsync(db,tx,id,Ip(http),ct);
         var settings = await ReadSettings(db,id,tx,ct);
         await tx.CommitAsync(ct);
-        return Results.Json(new { token, settings });
+        // mfa/#authenticator_type.ts: the completion response shares the login shape.
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
     }
 
     internal static bool ValidTotp(string? secret, string code, long unixSeconds)

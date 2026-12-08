@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Spacebar.Server.Data.Entities;
@@ -8,7 +9,7 @@ namespace Spacebar.Server;
 
 public static partial class ApplicationEndpoints
 {
-    private const string MessageFields = "id,channel_id,guild_id,webhook_id,application_id,author_id,type,content,[timestamp],edited_timestamp,tts,mention_everyone,flags,pinned_at,embeds,components,nonce,username,avatar";
+    private const string MessageFields = "id,channel_id,guild_id,webhook_id,application_id,author_id,type,content,[timestamp],edited_timestamp,tts,mention_everyone,flags,pinned_at,embeds,components,nonce,username,avatar,poll";
     private static async Task<GuildRow> HookMessageRow(Request r, long channel, long id, long hook)
     {
         // EF twin of SELECT MessageFields WHERE id=@m AND webhook_id=@h AND channel_id=@c AND (flags & 64)=0.
@@ -20,7 +21,7 @@ public static partial class ApplicationEndpoints
 
     private static async Task<GuildRow> ProjectMessage(Request r, GuildRow m, GuildRow? hook)
     {
-        ParseColumns(m, "embeds", "components");
+        ParseColumns(m, "embeds", "components", "poll");
         m["pinned"] = m["pinned_at"] != null;
         m["author"] = hook == null ? await PublicUser(r, m["author_id"]) : new { id = hook["id"], username = m["username"] ?? hook["name"], avatar = m["avatar"] ?? hook["avatar"], discriminator = "0000", bot = true, public_flags = 0 };
         m.Remove("author_id");
@@ -69,12 +70,30 @@ public static partial class ApplicationEndpoints
         return channel;
     }
 
+    private static long? RouteMessageId(Request r)
+    {
+        if (r.Http.Request.RouteValues["messageId"] is not string raw) return null;
+        if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0) throw new GuildError(404, 10008, "Unknown Message");
+        return id;
+    }
+
+    private static Followup? InteractionFollowup(Request r)
+    {
+        if (Registry == null) return null;
+        if (!r.Http.Request.RouteValues.TryGetValue("hookId", out var raw) || !long.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), out var hookId)) return null;
+        if (r.Http.Request.RouteValues["hookToken"] is not string token) return null;
+        return Registry.Find(hookId, token);
+    }
+
     private static async Task<IResult> HookMessage(Request r)
     {
+        bool hasMessage = r.Http.Request.RouteValues.ContainsKey("messageId");
+        if ((hasMessage || r.Method == "POST") && InteractionFollowup(r) is { } followup) return await InteractionHookMessage(r, followup, hasMessage);
         var hook = await AccessHook(r);
         if (hook.Int("type") != 1) throw GuildError.Denied();
+        await AssertHookOwnerActive(r, hook);
         var channel = await TargetChannel(r, hook);
-        long? message = r.OptionalId("messageId");
+        long? message = hasMessage ? RouteMessageId(r) : null;
         var existing = message == null ? null : await EfApplicationReads.HookMessageRow(r.Http, channel.Id(), message.Value, hook.Id(), r.Ct);
         if (r.Method == "GET") return await MessageResponse(r, await ProjectMessage(r, existing!, hook));
         if (r.Method == "DELETE")
@@ -128,14 +147,27 @@ public static partial class ApplicationEndpoints
         bool tts = body.TryGetProperty("tts", out var t) ? GuildInput.Bool(t, "tts") : existing?["tts"] is true;
         var maxContent = tts ? await r.Setting("limits_message_maxTTSCharacters", 160) : await r.Setting("limits_message_maxCharacters", 1048576);
         string content = body.TryGetProperty("content", out var text) ? GuildInput.String(text, "content", 0, maxContent) : (string?)existing?["content"] ?? "";
-        string ArrayField(string field, int max)
+        string ArrayValue(JsonElement value, string field, int max)
         {
-            if (!body.TryGetProperty(field, out var value)) return (string?)existing?[field] ?? "[]";
             if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > max || value.EnumerateArray().Any(el => el.ValueKind != JsonValueKind.Object)) throw GuildError.Invalid(field);
             return value.GetRawText();
         }
+        string ArrayField(string field, int max)
+        {
+            if (!body.TryGetProperty(field, out var value)) return (string?)existing?[field] ?? "[]";
+            return ArrayValue(value, field, max);
+        }
         string embeds = ArrayField("embeds", await r.Setting("limits_message_maxEmbeds", 20));
-        string components = ArrayField("components", 40);
+        // Webhook.ts applyWebhookComponents: components are accepted from application-owned
+        // webhooks only, and from other webhooks only when the caller passes with_components=true;
+        // interactive components are always refused for non-application webhooks.
+        bool hasComponents = body.TryGetProperty("components", out var componentsValue);
+        if (hasComponents && hook["application_id"] == null)
+        {
+            if (r.Http.Request.Query["with_components"].ToString() != "true") hasComponents = false;
+            else if (HasInteractiveComponents(componentsValue)) throw new GuildError(400, 50035, "Invalid form body: components (COMPONENT_INTERACTIVE_NOT_ALLOWED)");
+        }
+        string components = hasComponents ? ArrayValue(componentsValue, "components", 40) : (string?)existing?["components"] ?? "[]";
         int flags = body.TryGetProperty("flags", out var f) ? GuildInput.Number(f, "flags", 0, int.MaxValue) : existing?.Int("flags") ?? 0;
         if ((flags & ~(4 | 4096 | 32768)) != 0) throw GuildError.Invalid("flags");
         string? nonce = body.TryGetProperty("nonce", out var n) ? GuildInput.String(n, "nonce", 0, 64) : existing?["nonce"] as string;
@@ -180,6 +212,26 @@ public static partial class ApplicationEndpoints
         r.Guild.Emit(await r.Guild.Audience(guildId, channelId), create ? "MESSAGE_CREATE" : "MESSAGE_UPDATE", result);
         return !create || wait ? await MessageResponse(r,result) : Results.NoContent();
     }
+
+    // Webhook.ts interactive(): a node is interactive when it is a non-link button, a non-default
+    // menu action, any select/input/text-display type, or contains one (components/accessory/component,
+    // and an overflow menu's groups).
+    private static bool HasInteractiveNode(JsonElement node)
+    {
+        if (node.ValueKind != JsonValueKind.Object) return false;
+        int? type = node.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetInt32(out var n) ? n : null;
+        int? style = node.TryGetProperty("style", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt32(out var st) ? st : null;
+        if ((type == 2 && style is not (5 or 6)) || (type == 26 && style != 3) || type is 3 or 4 or 5 or 6 or 7 or 8) return true;
+        if (node.TryGetProperty("components", out var children) && HasInteractiveComponents(children)) return true;
+        if (node.TryGetProperty("accessory", out var accessory) && HasInteractiveNode(accessory)) return true;
+        if (node.TryGetProperty("component", out var component) && HasInteractiveNode(component)) return true;
+        return type == 25 && node.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Array &&
+            groups.EnumerateArray().Any(group => group.ValueKind == JsonValueKind.Object &&
+                group.TryGetProperty("components", out var nested) && HasInteractiveComponents(nested));
+    }
+
+    private static bool HasInteractiveComponents(JsonElement nodes) =>
+        nodes.ValueKind == JsonValueKind.Array && nodes.EnumerateArray().Any(HasInteractiveNode);
 
     private static async Task<IResult> MessageResponse(Request r, GuildRow message)
     {
@@ -287,5 +339,129 @@ public static partial class ApplicationEndpoints
             INSERT INTO dbo.message_role_mentions (message_id,role_id) SELECT @m,r.id FROM dbo.roles r JOIN OPENJSON(@roles) WITH (id bigint '$') ids ON ids.id=r.id WHERE r.guild_id=@g;
             UPDATE dbo.messages SET mention_everyone=@everyone WHERE id=@m
             """, ("m", id), ("g", guild), ("users", JsonSerializer.Serialize(users)), ("roles", JsonSerializer.Serialize(roles)), ("everyone", parse.Contains("everyone") && Regex.IsMatch(content, @"@(everyone|here)\b")));
+    }
+
+    // ---- interaction-token follow-ups and @original --------------------------------------------
+    // webhooks/#webhook_id/#webhook_token/{index,messages/#message_id}.ts resolve the token through
+    // getInteractionByToken(webhook_id, webhook_token) before falling back to a real webhook row.
+
+    private static async Task<IResult> InteractionHookMessage(Request r, Followup followup, bool hasMessage)
+    {
+        if (!hasMessage)
+        {
+            // POST /webhooks/{app}/{token}: execute a follow-up. Upstream refuses until acknowledged.
+            if (!followup.Acknowledged) throw new GuildError(404, 10015, "Unknown webhook");
+            JsonElement body;
+            if (r.Http.Request.HasFormContentType)
+            {
+                var form = await r.Http.Request.ReadFormAsync(r.Ct);
+                if (form.Files.Count > 0) throw Unsupported("Interaction follow-up attachments");
+                if (form["payload_json"].Count > 1) throw GuildError.Invalid("payload_json");
+                body = form["payload_json"].FirstOrDefault() is string json ? JsonSerializer.Deserialize<JsonElement>(json) : JsonSerializer.SerializeToElement(new { });
+            }
+            else body = await r.Body();
+            return await SaveInteractionMessage(r, followup, body, null, edit: false);
+        }
+        long? requested = r.Http.Request.RouteValues["messageId"] as string switch
+        {
+            "@original" => followup.ResponseMessageId,
+            string raw when long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 => id,
+            _ => null,
+        };
+        if (requested is not long messageId) throw new GuildError(404, 10008, "Unknown Message");
+        var existing = await InteractionMessageRow(r, followup, messageId);
+        if (r.Method == "GET") return await MessageResponse(r, await ProjectMessage(r, existing, null));
+        if (r.Method == "DELETE")
+        {
+            await using (var removed = EfApplicationReads.Bound(r.Connection, r.Transaction))
+                await removed.Messages.Where(m => m.Id == messageId).ExecuteDeleteAsync(r.Ct);
+            await RepairChannel(r, followup.Channel, 1);
+            IEnumerable<long> audience = followup.ResponseEphemeral ? [followup.User]
+                : followup.Guild is long gid ? await r.Guild.Audience(gid, followup.Channel) : await DmAudience(r, followup.Channel);
+            r.Guild.Emit(audience, "MESSAGE_DELETE", new { id = Snow(messageId), channel_id = Snow(followup.Channel), guild_id = followup.Guild is long g ? Snow(g) : null });
+            return Results.NoContent();
+        }
+        return await SaveInteractionMessage(r, followup, await r.Body(), existing, edit: true);
+    }
+
+    private static async Task<GuildRow> InteractionMessageRow(Request r, Followup followup, long id)
+    {
+        var row = (await r.Db.Rows($"""
+            SELECT {MessageFields},CASE WHEN application_id=@a AND JSON_VALUE(interaction_metadata,'$.id')=@i THEN 1 ELSE 0 END AS belongs
+            FROM dbo.messages WHERE id=@id AND channel_id=@c
+            """, ("id", id), ("c", followup.Channel), ("a", followup.App), ("i", Snow(followup.Id)))).SingleOrDefault()
+            ?? throw new GuildError(404, 10008, "Unknown Message");
+        bool belongs = row.Int("belongs") == 1;
+        row.Remove("belongs");
+        // messageBelongsToInteraction, plus the source message an UPDATE_MESSAGE interaction targets.
+        if (!belongs && followup.SourceMessageId != id) throw new GuildError(404, 10008, "Unknown Message");
+        return row;
+    }
+
+    private static async Task<IEnumerable<long>> DmAudience(Request r, long channel)
+    {
+        await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
+        return await ef.Recipients.AsNoTracking().Where(rc => rc.ChannelId == channel && !rc.Closed).Select(rc => rc.UserId).ToListAsync(r.Ct);
+    }
+
+    private static async Task<IResult> SaveInteractionMessage(Request r, Followup followup, JsonElement body, GuildRow? existing, bool edit)
+    {
+        // Webhook.ts executeWebhook: while a deferred response is loading, the first follow-up fills
+        // it in (edits @original) instead of creating another message, and clears the loading state.
+        if (!edit && followup.ResponseLoading && followup.ResponseMessageId is long pending)
+            return await SaveInteractionMessage(r, followup, body, await InteractionMessageRow(r, followup, pending), edit: true);
+        GuildInput.Only(body, "content", "tts", "embeds", "allowed_mentions", "components", "flags", "attachments", "poll");
+        if (body.TryGetProperty("attachments", out var attachments) && (attachments.ValueKind != JsonValueKind.Array || attachments.GetArrayLength() != 0))
+            throw Unsupported("Interaction follow-up attachments");
+        if (body.TryGetProperty("poll", out var poll) && poll.ValueKind != JsonValueKind.Null) throw Unsupported("Interaction follow-up polls");
+        long channel = followup.Channel, id = existing?.Id() ?? r.Next();
+        if (edit && existing!.Id("application_id") != followup.App && followup.SourceMessageId != existing.Id()) throw new GuildError(404, 10008, "Unknown Message");
+        if (!edit && await r.Setting("limits_absoluteRate_sendMessage_enabled", true))
+        {
+            int window = await r.Setting("limits_absoluteRate_sendMessage_window", 60000), limit = await r.Setting("limits_absoluteRate_sendMessage_limit", 200);
+            long count = Convert.ToInt64(await r.Db.Scalar("SELECT COUNT_BIG(*) FROM dbo.messages WHERE channel_id=@c AND [timestamp]>DATEADD(millisecond,-@window,SYSUTCDATETIME())", ("c", channel), ("window", window)));
+            if (count >= limit) throw new GuildError(429, 0, "Too many messages in this channel");
+        }
+        int flags = body.TryGetProperty("flags", out var flagValue) ? GuildInput.Number(flagValue, "flags", 0, int.MaxValue) : existing?.Int("flags") ?? 0;
+        if ((flags & ~(4 | 64 | 4096 | 32768)) != 0) throw GuildError.Invalid("flags");
+        if (edit) flags &= ~128; // clear LOADING once the deferred response is filled in
+        bool ephemeral = followup.ResponseEphemeral || (flags & 64) != 0;
+        bool tts = body.TryGetProperty("tts", out var speech) ? GuildInput.Bool(speech, "tts") : existing?["tts"] is true;
+        string content = body.TryGetProperty("content", out var text)
+            ? GuildInput.String(text, "content", 0, tts ? await r.Setting("limits_message_maxTTSCharacters", 160) : await r.Setting("limits_message_maxCharacters", 1048576))
+            : edit ? (string?)existing!["content"] ?? "" : "";
+        string ArrayField(string field, int max)
+        {
+            if (!body.TryGetProperty(field, out var value)) return (string?)existing?[field] ?? "[]";
+            if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > max || value.EnumerateArray().Any(el => el.ValueKind != JsonValueKind.Object)) throw GuildError.Invalid(field);
+            return value.GetRawText();
+        }
+        string embeds = ArrayField("embeds", await r.Setting("limits_message_maxEmbeds", 20));
+        string components = ArrayField("components", 40);
+        if (string.IsNullOrWhiteSpace(content) && JsonSerializer.Deserialize<JsonElement>(embeds).GetArrayLength() == 0 && JsonSerializer.Deserialize<JsonElement>(components).GetArrayLength() == 0)
+            throw new GuildError(400, 50006, "Cannot send an empty message");
+        var args = new (string, object?)[] { ("id", id), ("a", followup.App), ("c", channel), ("g", followup.Guild), ("text", content), ("tts", tts), ("embeds", embeds), ("components", components), ("flags", flags) };
+        if (edit)
+            await r.Db.Write("UPDATE dbo.messages SET content=@text,embeds=@embeds,components=@components,flags=@flags,tts=@tts,edited_timestamp=SYSUTCDATETIME() WHERE id=@id AND channel_id=@c", args);
+        else
+        {
+            var metadata = new { id = Snow(followup.Id), type = 0, user_id = Snow(followup.User), original_response_message_id = followup.ResponseMessageId is long original ? Snow(original) : null };
+            await r.Db.Write("""
+                INSERT INTO dbo.messages (id,channel_id,guild_id,application_id,author_id,type,content,tts,flags,embeds,components,reactions,mention_everyone,interaction_metadata)
+                VALUES (@id,@c,@g,@a,@a,20,@text,@tts,@flags,@embeds,@components,N'[]',0,@meta);
+                IF @ephemeral=0 UPDATE dbo.channels SET last_message_id=IIF(last_message_id>@id,last_message_id,@id),
+                    message_count=CASE WHEN type IN (10,11,12) THEN COALESCE(message_count,0)+1 ELSE message_count END WHERE id=@c;
+                """, [.. args, ("meta", JsonSerializer.Serialize(metadata)), ("ephemeral", ephemeral)]);
+        }
+        if (followup.Guild is long guild && (!edit || body.TryGetProperty("content", out _) || body.TryGetProperty("allowed_mentions", out _)))
+            await MessageMentions(r, id, guild, content, body);
+        var saved = (await r.Db.Rows($"SELECT {MessageFields} FROM dbo.messages WHERE id=@id", ("id", id))).Single();
+        var message = await ProjectMessage(r, saved, null);
+        IEnumerable<long> audience = ephemeral ? [followup.User]
+            : followup.Guild is long target ? await r.Guild.Audience(target, channel) : await DmAudience(r, channel);
+        r.Guild.Emit(audience, edit ? "MESSAGE_UPDATE" : "MESSAGE_CREATE", message);
+        if (edit) Registry?.Loading(followup.Id, false);
+        // Upstream returns the message body for interaction follow-ups and edits regardless of wait.
+        return await MessageResponse(r, message);
     }
 }

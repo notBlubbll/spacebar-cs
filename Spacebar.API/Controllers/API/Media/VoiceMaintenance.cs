@@ -2,6 +2,7 @@
 // Port of discord-oss 5ca66ac src/webrtc/util/AfkMover.ts and util/StreamTimeSampler.ts, both started
 // from WebrtcServer.start() (Server.ts:87-88). Each is its own hosted service with its own Add...
 // extension so Program.cs can wire them independently.
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -20,6 +21,21 @@ internal static class VoiceMaintenance
     // module-level timer feeding a badge counter; nothing durable is written, so no table exists.
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> StreamSeconds = new();
     internal const int StreamSampleSeconds = 60;
+
+    /// <summary>Personalization consent, read from the same account_preferences blob as the
+    /// game-time sampler (creditActivity only counts a user who granted it).</summary>
+    internal static bool Personalization(string? preferences)
+    {
+        if (string.IsNullOrEmpty(preferences)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(preferences);
+            return doc.RootElement.TryGetProperty("consents", out var consents)
+                && consents.TryGetProperty("personalization", out var granted)
+                && granted.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
     /// <summary>Port of streamCredits: for every stream that has the owner plus at least one other
     /// viewer connected, credit the owner with one sample's worth of watch time.</summary>
     internal static ActivityCredit[] StreamCredits(IEnumerable<VoiceSession> sockets, IReadOnlyDictionary<long, long> owners, int seconds)
@@ -96,43 +112,64 @@ internal sealed class VoiceAfkMover(IServiceProvider services, ILogger<VoiceAfkM
     }
 }
 
-/// <summary>StreamTimeSampler: every 60 s credit the owner of each watched Go Live stream with a
-/// minute of watch time while someone other than the owner is watching (StreamTimeSampler.sample).</summary>
+/// <summary>StreamTimeSampler: every tick credit the owner of each watched Go Live stream with the
+/// tick's watch time and persist it to dbo.user_activity_stats.streaming_seconds, the same per-user
+/// row the game-time sampler updates. The interval defaults to that sampler's 60 s and is
+/// overridable for contracts.</summary>
 internal sealed class VoiceStreamTimeSampler(IServiceProvider services, ILogger<VoiceStreamTimeSampler> logger) : BackgroundService
 {
+    internal static int IntervalSeconds(IServiceProvider services) =>
+        Math.Max(1, services.GetRequiredService<IConfiguration>().GetValue<int?>("Spacebar:Voice:StreamSampleIntervalSeconds") ?? VoiceMaintenance.StreamSampleSeconds);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(VoiceMaintenance.StreamSampleSeconds));
+        int interval = IntervalSeconds(services);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(interval));
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                try { await Sample(services, logger, stoppingToken); }
+                try { await Sample(services, logger, interval, stoppingToken); }
                 catch (Exception e) when (!stoppingToken.IsCancellationRequested) { logger.LogWarning(e, "Could not record stream time"); }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    internal static async Task<int> Sample(IServiceProvider services, ILogger? logger, CancellationToken ct)
+    internal static async Task<int> Sample(IServiceProvider services, ILogger? logger, int seconds, CancellationToken ct)
     {
         var sockets = VoiceMaintenance.Sessions;
         var streamIds = sockets.Select(s => s.ServerId).Distinct().ToArray();
-        if (streamIds.Length == 0 || services is null) return 0;
-        var owners = new Dictionary<long, long>();
-        using (var scope = services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>();
-            owners = (await db.VoiceStreams.Where(s => streamIds.Contains(s.Id)).Select(s => new { s.Id, s.OwnerId }).ToListAsync(ct)).ToDictionary(o => o.Id, o => o.OwnerId);
-        }
+        if (streamIds.Length == 0) return 0;
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>();
+        var owners = (await db.VoiceStreams.Where(s => streamIds.Contains(s.Id)).Select(s => new { s.Id, s.OwnerId }).ToListAsync(ct)).ToDictionary(o => o.Id, o => o.OwnerId);
+        var credits = VoiceMaintenance.StreamCredits(sockets, owners, seconds);
+        if (credits.Length == 0) return 0;
+        var userIds = credits.Select(c => c.UserId).Distinct().ToArray();
+        var consenting = new HashSet<long>();
+        foreach (var row in await db.Users.AsNoTracking().Where(u => userIds.Contains(u.Id)).Select(u => new { u.Id, u.AccountPreferences }).ToListAsync(ct))
+            if (VoiceMaintenance.Personalization(row.AccountPreferences)) consenting.Add(row.Id);
+        var existing = await db.UserActivityStats.Where(s => userIds.Contains(s.UserId)).ToDictionaryAsync(s => s.UserId, ct);
+        var now = DateTime.UtcNow;
         int credited = 0;
-        foreach (var credit in VoiceMaintenance.StreamCredits(sockets, owners, VoiceMaintenance.StreamSampleSeconds))
+        foreach (var credit in credits)
         {
-            // Upstream creditActivity feeds the activity badge tally; this port records the same
-            // seconds per stream in-process (no badge ledger exists natively yet).
+            // Keep the in-process tally (the stand-in for upstream's badge ledger) and persist the
+            // same seconds into the per-user activity row, exactly like the game-time sampler.
             VoiceMaintenance.StreamSeconds.AddOrUpdate(credit.StreamId, credit.StreamSeconds, (_, total) => total + credit.StreamSeconds);
+            if (!consenting.Contains(credit.UserId)) continue;
+            if (!existing.TryGetValue(credit.UserId, out var stats))
+            {
+                stats = new Spacebar.Server.Data.Entities.UserActivityStat { UserId = credit.UserId };
+                db.UserActivityStats.Add(stats);
+                existing[credit.UserId] = stats;
+            }
+            stats.StreamingSeconds += credit.StreamSeconds;
+            stats.UpdatedAt = now;
             credited++;
         }
+        if (credited > 0) await db.SaveChangesAsync(ct);
         return credited;
     }
 }

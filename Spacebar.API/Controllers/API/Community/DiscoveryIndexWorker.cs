@@ -155,7 +155,9 @@ public sealed class DiscoveryIndexWorker(
         if (exact != null) Add(exact, 4);
         foreach (string word in Words(guild.Name)) Add(word, 3);
         foreach (string keyword in Keywords(guild.Metadata).SelectMany(Words)) Add(keyword, 2);
-        foreach (string word in Words(Truncate(guild.Description ?? string.Empty, 1000))) Add(word, 1);
+        // discoveryTerms slices the description by UTF-16 code units (String.slice), not code points.
+        string description = guild.Description ?? string.Empty;
+        foreach (string word in Words(description.Length > 1000 ? description[..1000] : description)) Add(word, 1);
         var categories = CategoryIds(guild.PrimaryCategoryId, guild.CategoryIds)
             .Select(id => "#" + id.ToString(CultureInfo.InvariantCulture)).ToList();
         var ordered = terms.OrderByDescending(pair => pair.Value)

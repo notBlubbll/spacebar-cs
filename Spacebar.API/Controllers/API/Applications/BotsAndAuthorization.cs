@@ -85,7 +85,8 @@ public static partial class ApplicationEndpoints
         if (body.TryGetProperty("avatar", out var avatar)) fields["avatar"] = await Image(r, "avatars", bot, avatar);
         if (body.TryGetProperty("banner", out var banner)) fields["banner"] = await Image(r, "banners", bot, banner);
         await r.Db.Update("users", fields, "bot=1 AND id=@id", ("id", bot));
-        return Results.Json(await ProjectApp(r, app));
+        // bot/index.ts responds with the bot's PublicUser, not the application.
+        return Results.Json(await PublicUser(r, bot));
     }
 
     // Gateway snapshot of an application for OAUTH2_TOKEN_CREATE, same visible-field subset this

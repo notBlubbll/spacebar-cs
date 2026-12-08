@@ -25,18 +25,41 @@ public static partial class GuildEndpoints
     }
 
     private static GuildError UnknownTemplate() => new(404, 10057, "Unknown guild template");
-    private static GuildRow TemplateProjection(GuildRow row)
+    // discord-oss Template.toJSON(): no id, creator included, is_dirty is computed by the callers
+    // (withDirty canonicalizes the stored snapshot against a fresh serialization of the guild).
+    private static async Task<GuildRow> TemplateProjection(GuildRequest r, GuildRow row)
     {
-        row["serialized_source_guild"] = JsonSerializer.Deserialize<JsonElement>((string)row["snapshot"]!);
+        string snapshot = (string)row["snapshot"]!;
+        long source = row.Id("source_guild_id");
+        row["serialized_source_guild"] = JsonSerializer.Deserialize<JsonElement>(snapshot);
         row.Remove("snapshot");
+        row.Remove("id");
+        row["creator"] = row["creator_id"] is string creator
+            ? await EfAccountReads.User(r.Http, Convert.ToInt64(creator, System.Globalization.CultureInfo.InvariantCulture), false, r.Http.RequestAborted)
+            : null;
+        row["is_dirty"] = Canonical(await TemplateSnapshot(r, source)) != Canonical(snapshot);
         return row;
+    }
+
+    private static string Canonical(string json)
+    {
+        static JsonNode? Sort(JsonNode? node) => node switch
+        {
+            JsonObject obj => new JsonObject(obj.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => KeyValuePair.Create(p.Key, Sort(p.Value)))),
+            JsonArray array => new JsonArray(array.Select(Sort).ToArray()),
+            _ => node?.DeepClone(),
+        };
+        return Sort(JsonNode.Parse(json))!.ToJsonString();
     }
 
     private static async Task<IResult> ListTemplates(GuildRequest r)
     {
-        await r.Authority(r.Guild);
+        // discord-oss templates.ts: route({ permission: "MANAGE_GUILD" }).
+        await r.Authority(r.Guild, GuildPerm.Guild);
         var rows = await r.Db.Rows(TemplateFields + " WHERE source_guild_id=@g ORDER BY id", ("g", r.Guild));
-        return Results.Json(rows.Select(TemplateProjection).ToList());
+        var projected = new List<GuildRow>();
+        foreach (var row in rows) projected.Add(await TemplateProjection(r, row));
+        return Results.Json(projected);
     }
 
     private static async Task<string> TemplateSnapshot(GuildRequest r, long gid)
@@ -65,7 +88,7 @@ public static partial class GuildEndpoints
             if (HttpMethods.IsDelete(r.Http.Request.Method))
             {
                 await r.Db.Write("DELETE FROM dbo.templates" + where, key);
-                return Results.Json(TemplateProjection(old));
+                return Results.Json(await TemplateProjection(r, old));
             }
         }
         if (HttpMethods.IsPut(r.Http.Request.Method))
@@ -93,7 +116,7 @@ public static partial class GuildEndpoints
                 await r.Db.Write("UPDATE dbo.templates SET updated_at=SYSUTCDATETIME()" + where, key);
             }
         }
-        return Results.Json(TemplateProjection((await r.Db.Rows(TemplateFields + where, key)).Single()));
+        return Results.Json(await TemplateProjection(r, (await r.Db.Rows(TemplateFields + where, key)).Single()));
     }
 
     private static async Task<JsonElement> ResolveTemplate(GuildRequest r, string code)
@@ -121,7 +144,7 @@ public static partial class GuildEndpoints
             return JsonSerializer.SerializeToElement(code[9..]);
         }
         var row = (await r.Db.Rows(TemplateFields + " WHERE code=@code", ("code", code))).SingleOrDefault() ?? throw UnknownTemplate();
-        return JsonSerializer.SerializeToElement(TemplateProjection(row));
+        return JsonSerializer.SerializeToElement(await TemplateProjection(r, row));
     }
 
     private static async Task<IResult> UseTemplate(GuildRequest r)

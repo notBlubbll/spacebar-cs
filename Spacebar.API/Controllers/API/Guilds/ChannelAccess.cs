@@ -105,10 +105,11 @@ public static class ChannelAccess
                 join r in ctx.Roles.AsNoTracking() on m.GuildId equals r.GuildId
                 where m.GuildId == guildId && m.Id == userId &&
                       (r.Id == g.Id || ctx.MemberRoles.Any(mr => mr.Index == m.Index && mr.RoleId == r.Id))
-                select new { m.Index, g.OwnerId, u.Flags, m.CommunicationDisabledUntil, RoleId = r.Id, r.Permissions, r.Position }
+                select new { m.Index, g.OwnerId, u.Flags, MemberFlags = m.Flags, m.CommunicationDisabledUntil, RoleId = r.Id, r.Permissions, r.Position }
             ).ToListAsync(db.Token);
             rows = found.Select(x => EfGuildReads.Row(
                 ("member_index", (object?)x.Index), ("owner_id", (object?)x.OwnerId), ("flags", (object?)x.Flags),
+                ("member_flags", (object?)x.MemberFlags),
                 ("communication_disabled_until", (object?)x.CommunicationDisabledUntil), ("role_id", (object?)x.RoleId),
                 ("permissions", (object?)x.Permissions), ("position", (object?)x.Position))).ToList();
         }
@@ -133,7 +134,40 @@ public static class ChannelAccess
             restriction = GuildPerm.View | GuildPerm.History;
         if (!ulong.TryParse(first["flags"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out ulong flags)) return null;
         if (!owner && (flags & (1UL << 44)) != 0) restriction &= GuildPerm.View | GuildPerm.History | GuildPerm.Nick;
+        // discord-oss Permissions.AUTOMOD_QUARANTINE_MEMBER_FLAGS (128|256|1024) applies the same
+        // QUARANTINED_MASK from the member row, independently of the user-flag check above.
+        long memberFlags = Convert.ToInt64(first["member_flags"] ?? 0);
+        if (!owner && (memberFlags & (128 | 256 | 1024)) != 0) restriction &= GuildPerm.View | GuildPerm.History | GuildPerm.Nick;
         return new(owner, first.Id("member_index"), highest, roles, bits, restriction);
+    }
+
+    // discord-oss getPermission: without a member row the caller is a lurker only in a
+    // DISCOVERABLE guild, where @everyone's permissions apply masked to VIEW_CHANNEL |
+    // READ_MESSAGE_HISTORY. Channel-list callers use this instead of GuildRequest.Authority so the
+    // lurker path stays scoped to that route.
+    internal static async Task<GuildAuthority?> LurkerAsync(GuildStore db, long userId, long guildId)
+    {
+        if (await GuildAsync(db, userId, guildId) is GuildAuthority member) return member;
+        string? featuresJson;
+        int? everyonePosition;
+        string? everyonePermissions;
+        await using (var ctx = GuildEfWrites.Bound(db))
+        {
+            featuresJson = await ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId)
+                .Select(g => g.Features).FirstOrDefaultAsync(db.Token);
+            if (featuresJson == null) return null;
+            var everyone = await ctx.Roles.AsNoTracking()
+                .Where(role => role.Id == guildId && role.GuildId == guildId)
+                .Select(role => new { role.Position, role.Permissions }).FirstOrDefaultAsync(db.Token);
+            if (everyone == null) return null;
+            everyonePosition = everyone.Position;
+            everyonePermissions = everyone.Permissions;
+        }
+        var features = JsonSerializer.Deserialize<HashSet<string>>(featuresJson) ?? [];
+        if (!features.Contains("DISCOVERABLE")) return null;
+        if (!ulong.TryParse(everyonePermissions, NumberStyles.None, CultureInfo.InvariantCulture, out ulong bits)) return null;
+        if ((bits & GuildPerm.Admin) != 0) bits = GuildPerm.All;
+        return new GuildAuthority(false, -1, everyonePosition ?? 0, [guildId], bits, GuildPerm.View | GuildPerm.History);
     }
 
     internal static async Task<ulong> BitsAsync(GuildStore db, long userId, long channelId, LoopCache? memo = null)

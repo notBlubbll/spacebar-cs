@@ -39,7 +39,80 @@ public static partial class AccountEndpoints
             row = await EfAccountReads.SettingsRow(ef, id, ct);
         var values = new Dictionary<string,object?>(SettingsDefaults);
         if (row is not null) foreach (var (k, v) in SettingCells(row)) if (v is not null) values[k] = v;
+        // Pinned @me/settings.ts returns UserSettings.toLegacy(protos.userSettings): the proto document
+        // wins for every field it carries. The fields below are the ones this server also keeps in
+        // dbo.user_settings; upstream fields with no legacy column here (activity restricted guilds,
+        // passwordless, view_nsfw_commands) have no native counterpart to overwrite.
+        string? protoJson;
+        await using (var proto = AccountSql.Command(db, "SELECT user_settings FROM dbo.user_settings_protos WHERE user_id=@id;", tx, ("id", id)))
+            protoJson = await proto.ExecuteScalarAsync(ct) as string;
+        if (protoJson is not null && JsonNode.Parse(protoJson) is JsonObject document) ApplyProtoLegacy(document, values);
         return values;
+    }
+
+    private static JsonNode? At(JsonObject document, params string[] path)
+    {
+        JsonNode? node = document;
+        foreach (var part in path) node = (node as JsonObject)?[part];
+        return node;
+    }
+    private static bool? ProtoBool(JsonObject document, params string[] path) =>
+        At(document, path) is JsonValue value && bool.TryParse(value.ToString(), out var parsed) ? parsed : null;
+    private static int? ProtoInt(JsonObject document, params string[] path) =>
+        At(document, path) is JsonValue value && int.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+    private static string? ProtoString(JsonObject document, params string[] path) =>
+        At(document, path) is JsonValue value && value.TryGetValue<string>(out var parsed) ? parsed : null;
+    private static List<string>? ProtoIds(JsonObject document, params string[] path) =>
+        At(document, path) is JsonArray array ? array.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList() : null;
+
+    private static readonly string[] LegacyThemes = ["dark", "light", "darker", "midnight"];
+    private static void ApplyProtoLegacy(JsonObject document, Dictionary<string,object?> values)
+    {
+        void Set(string key, object? value) { if (value is not null) values[key] = value; }
+        Set("afk_timeout", ProtoInt(document, "voiceAndVideo", "afkTimeout", "value"));
+        Set("native_phone_integration_enabled", ProtoBool(document, "voiceAndVideo", "nativePhoneIntegrationEnabled", "value"));
+        Set("stream_notifications_enabled", ProtoBool(document, "voiceAndVideo", "streamNotificationsEnabled", "value"));
+        Set("allow_accessibility_detection", ProtoBool(document, "privacy", "allowAccessibilityDetection"));
+        Set("contact_sync_enabled", ProtoBool(document, "privacy", "contactSyncEnabled", "value"));
+        Set("default_guilds_restricted", ProtoBool(document, "privacy", "defaultGuildsRestricted"));
+        Set("detect_platform_accounts", ProtoBool(document, "privacy", "detectPlatformAccounts", "value"));
+        Set("friend_discovery_flags", ProtoInt(document, "privacy", "friendDiscoveryFlags", "value"));
+        if (ProtoInt(document, "privacy", "friendSourceFlags", "value") is int sources)
+            values["friend_source_flags"] = (sources & 14) == 14
+                ? new { all = true }
+                : (object)new { mutual_friends = (sources & 2) != 0, mutual_guilds = (sources & 4) != 0 };
+        Set("restricted_guilds", ProtoIds(document, "privacy", "restrictedGuildIds"));
+        Set("animate_emoji", ProtoBool(document, "textAndImages", "animateEmoji", "value"));
+        Set("animate_stickers", ProtoInt(document, "textAndImages", "animateStickers", "value"));
+        Set("convert_emoticons", ProtoBool(document, "textAndImages", "convertEmoticons", "value"));
+        Set("enable_tts_command", ProtoBool(document, "textAndImages", "enableTtsCommand", "value"));
+        Set("explicit_content_filter", ProtoInt(document, "textAndImages", "explicitContentFilter", "value"));
+        Set("gif_auto_play", ProtoBool(document, "textAndImages", "gifAutoPlay", "value"));
+        Set("inline_attachment_media", ProtoBool(document, "textAndImages", "inlineAttachmentMedia", "value"));
+        Set("inline_embed_media", ProtoBool(document, "textAndImages", "inlineEmbedMedia", "value"));
+        Set("message_display_compact", ProtoBool(document, "textAndImages", "messageDisplayCompact", "value"));
+        Set("render_embeds", ProtoBool(document, "textAndImages", "renderEmbeds", "value"));
+        Set("render_reactions", ProtoBool(document, "textAndImages", "renderReactions", "value"));
+        Set("view_nsfw_guilds", ProtoBool(document, "textAndImages", "viewNsfwGuilds", "value"));
+        Set("developer_mode", ProtoBool(document, "appearance", "developerMode"));
+        Set("disable_games_tab", ProtoBool(document, "gameLibrary", "disableGamesTab", "value"));
+        Set("locale", ProtoString(document, "localization", "locale", "value"));
+        Set("timezone_offset", ProtoInt(document, "localization", "timezoneOffset", "value"));
+        Set("status", ProtoString(document, "status", "status", "value"));
+        Set("show_current_game", ProtoBool(document, "status", "showCurrentGame", "value"));
+        if (ProtoInt(document, "appearance", "theme") is int theme and >= 1 and <= 4) values["theme"] = LegacyThemes[theme - 1];
+        if (At(document, "status", "customStatus") is JsonObject custom)
+        {
+            var text = custom["text"]?.ToString();
+            var emojiName = custom["emojiName"]?.ToString();
+            var expires = long.TryParse(custom["expiresAtMs"]?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var at) && at > 0
+                ? DateTimeOffset.FromUnixTimeMilliseconds(at).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) : null;
+            values["custom_status"] = text is null && emojiName is null ? null : new
+            {
+                text = string.IsNullOrEmpty(text) ? null : text, emoji_id = custom["emojiId"]?.ToString() is { Length: > 0 } id ? id : null,
+                emoji_name = string.IsNullOrEmpty(emojiName) ? null : emojiName, expires_at = expires
+            };
+        }
     }
 
     // Same per-cell conversions as AccountSql.Row over the settings projection: JSON columns become

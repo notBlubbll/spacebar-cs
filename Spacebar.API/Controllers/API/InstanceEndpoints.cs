@@ -30,13 +30,8 @@ internal static class InstanceEndpoints
                 correspondenceEmail = s.Get("CorrespondenceEmail"), correspondenceUserID = s.Get("CorrespondenceUserID"),
                 frontPage = s.Get("FrontPage"), tosPage = s.Get("TosPage") }
         });
-        app.MapGet("/api/policies/instance", (InstanceSettings s) => new
-        {
-            instanceName = s.Name, serverName = s.Get("ServerName") ?? new Uri(s.PublicOrigin).Authority,
-            instanceDescription = s.Description, frontPage = s.Get("FrontPage"), tosPage = s.Get("TosPage"),
-            correspondenceEmail = s.Get("CorrespondenceEmail"), correspondenceUserID = s.Get("CorrespondenceUserID"),
-            image = s.Get("Image"), instanceId = s.Id, autoCreateBotUsers = s.PublicSettings.GetValue("Spacebar:General:AutoCreateBotUsers", false)
-        });
+        // policies/instance/index.ts returns Config.get().general verbatim (GeneralConfiguration).
+        app.MapGet("/api/policies/instance", (InstanceSettings s) => General(s));
         app.MapGet("/api/gateway", (InstanceSettings s) => new { url = s.Gateway });
         app.MapGet("/api/gateway/bot", (InstanceSettings s) => new { url = s.Gateway, shards = 1,
             session_start_limit = new { total = 1000, remaining = 999, reset_after = 14400000, max_concurrency = 1 } });
@@ -52,7 +47,7 @@ internal static class InstanceEndpoints
             if (s.Admin is { } admin) response["admin"] = new { baseUrl = admin };
             return response;
         });
-        app.MapGet("/api/policies/instance/domains", (InstanceSettings s) => new { admin = s.Admin, api = s.Api + "/api/",
+        app.MapGet("/api/policies/instance/domains", (InstanceSettings s) => new { admin = s.Admin, api = (s.Api + "/api/").Replace("//api/", "/api/"),
             apiEndpoint = s.Api, cdn = s.Cdn, defaultApiVersion = s.DefaultVersion, gateway = s.Gateway });
         app.MapGet("/api/updates", LatestRelease);
         app.MapGet("/api/download", LatestRelease);
@@ -66,6 +61,15 @@ internal static class InstanceEndpoints
             app.MapPost(path, () => Results.NoContent()).AddEndpointFilter(RequireSession);
         app.MapGet("/api/collectibles-categories", () => Array.Empty<object>()).AddEndpointFilter(RequireSession);
     }
+
+    // src/util/config/types/GeneralConfiguration.ts, in declaration order.
+    internal static object General(InstanceSettings s) => new
+    {
+        instanceName = s.Name, serverName = s.Get("ServerName"), instanceDescription = s.Description,
+        frontPage = s.Get("FrontPage"), tosPage = s.Get("TosPage"), privacyPage = s.Get("PrivacyPage"),
+        guidelinesPage = s.Get("GuidelinesPage"), correspondenceEmail = s.Get("CorrespondenceEmail"),
+        correspondenceUserID = s.Get("CorrespondenceUserID"), image = s.Get("Image"), instanceId = s.Id
+    };
 
     internal static async ValueTask<object?> RequireSession(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
@@ -90,25 +94,36 @@ internal static class InstanceEndpoints
         catch (SqlException) { return Results.Text("Service Unavailable", statusCode: 503); }
     }
 
-    private static async Task<IResult> LatestRelease(HttpRequest request, string? platform, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> LatestRelease(HttpRequest request, SpacebarDatabase database, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(platform)) return Results.BadRequest(new { code = 50035, message = "Invalid Form Body", request = SpacebarHttp.RequestLine(request), errors = new {
-            platform = new { _errors = new[] { new { code = "BASE_TYPE_REQUIRED", message = "This field is required" } } } } });
+        // src/api/routes/updates.ts: assertMaxLength("platform", platform, 32) runs before the
+        // required check, and a repeated query parameter is an array capped at one value.
+        var values = request.Query["platform"];
+        if (values.Count > 1) return FieldError(request, "platform", "BASE_TYPE_BAD_LENGTH", "Must have 1 or fewer values.");
+        var platform = values.Count == 1 ? values[0] : null;
+        if (platform is { Length: > 32 }) return FieldError(request, "platform", "BASE_TYPE_BAD_LENGTH", "Must be 32 or fewer in length.");
+        if (string.IsNullOrEmpty(platform)) return FieldError(request, "platform", "BASE_TYPE_REQUIRED", "This field is required");
         await using var db = await database.OpenAsync(ct);
         // EF twin of SELECT TOP (1) name, pub_date, url, notes WHERE enabled=1 AND platform=@platform ORDER BY pub_date DESC, id DESC.
         await using var releases = EfProtocolReads.Bound(db);
         var row = await releases.ClientReleases.AsNoTracking().Where(r => r.Enabled && r.Platform == platform)
             .OrderByDescending(r => r.PubDate).ThenByDescending(r => r.Id)
             .Select(r => new { r.Name, r.PubDate, r.Url, r.Notes }).FirstOrDefaultAsync(ct);
-        if (row is null) return Results.NotFound(new { message = "Not found", code = 404 });
-        if (request.Path.StartsWithSegments("/api/download"))
-        {
-            if (!Uri.TryCreate(row.Url, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https"))
-                return Results.Problem("The configured client release URL is invalid.");
-            return Results.Redirect(url.AbsoluteUri);
-        }
+        // EntityNotFoundError -> ErrorHandler: UNKNOWN_ENTITY_ERRORS has no ClientRelease entry.
+        if (row is null) return Results.Json(new { code = 404, message = "ClientRelease could not be found", request = SpacebarHttp.RequestLine(request) }, statusCode: 404);
+        // download.ts redirects to the stored URL verbatim; it does not validate the scheme.
+        if (request.Path.StartsWithSegments("/api/download")) return Results.Redirect(row.Url);
         return Results.Ok(new { name = row.Name, pub_date = DateTime.SpecifyKind(row.PubDate, DateTimeKind.Utc), url = row.Url, notes = row.Notes });
     }
+
+    // FieldErrors(...) -> ErrorHandler: code 50035, "Invalid Form Body", the field map, then the request line.
+    private static IResult FieldError(HttpRequest request, string field, string code, string message) =>
+        Results.Json(new
+        {
+            code = 50035, message = "Invalid Form Body",
+            errors = new Dictionary<string, object> { [field] = new { _errors = new[] { new { code, message } } } },
+            request = SpacebarHttp.RequestLine(request)
+        }, statusCode: 400);
 
     private static async Task<IResult> InstanceStats(HttpRequest request, SpacebarSessions sessions, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
     {
@@ -118,7 +133,9 @@ internal static class InstanceEndpoints
         if (!settings.PublicSettings.GetValue("Spacebar:Security:StatsWorldReadable", true))
         {
             var rights = await EfProtocolReads.Rights(ctx, user.Value, ct);
-            if ((rights & ((1L << 48) | 1L)) == 0) return Results.Json(new { code = 50013, message = "Missing Permissions" }, statusCode: 403);
+            // stats.ts rights.hasThrow("VIEW_SERVER_STATS") throws a plain HTTPError(403).
+            if ((rights & ((1L << 48) | 1L)) == 0)
+                return Results.Json(new { code = 403, message = "You are missing the following rights VIEW_SERVER_STATS", request = SpacebarHttp.RequestLine(request) }, statusCode: 403);
         }
         var counts = await EfProtocolReads.Counts(ctx, ct);
         return Results.Ok(new { counts = new { user = counts.Users, guild = counts.Guilds, message = counts.Messages, members = counts.Members } });

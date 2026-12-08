@@ -28,7 +28,8 @@ namespace Spacebar.Server;
 
 public static partial class GuildEndpoints
 {
-    private const ulong ViewGuildInsights = 1UL << 24;
+    // discord-oss src/util/util/Permissions.ts: VIEW_GUILD_INSIGHTS is BitFlag(19).
+    private const ulong ViewGuildInsights = 1UL << 19;
     private const long DiscordEpochMs = 1420070400000L;
 
     private static readonly string[] LeaverTenureLabels = ["Under 1 day", "1 to 7 days", "7 to 30 days", "30 to 90 days", "Over 90 days"];
@@ -215,6 +216,16 @@ public static partial class GuildEndpoints
         }
         foreach (var bucket in buckets.Values)
             if (bucket.Metrics.ContainsKey("retained")) Put(bucket.Metrics, "retained_joins", "", bucket.RetainedJoins, true);
+        // Upstream: weekly/monthly buckets recompute the distinct metrics over the whole bucket range
+        // instead of maxing the per-day values.
+        if (interval is 2 or 3)
+            foreach (var bucket in buckets.Values)
+            {
+                string from = string.CompareOrdinal(bucket.Start, startDay) < 0 ? startDay : bucket.Start;
+                var distinct = await ComputeRange(db, gid, from, NextDay(bucket.End));
+                foreach (var metric in new[] { "visitors", "communicators", "voice_users", "new_communicators" })
+                    bucket.Metrics[metric] = distinct.TryGetValue(metric, out var keys) ? new Dictionary<string, double>(keys) : [];
+            }
         // Upstream orders newest first (`.sort((a, b) => (a.start < b.start ? 1 : -1))`).
         return buckets.Values.OrderByDescending(b => b.Start, StringComparer.Ordinal).ToList();
     }

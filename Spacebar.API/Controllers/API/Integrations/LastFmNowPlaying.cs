@@ -65,8 +65,13 @@ internal static class LastFmNowPlaying
         catch (JsonException) { return IntegrationEndpoints.Error(http.Request, 400, 50109, "The request body contains invalid JSON."); }
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("state", out var stateEl) || stateEl.ValueKind != JsonValueKind.String)
             return IntegrationEndpoints.FieldError(http.Request, "state", "A state is required.");
-        if (!body.TryGetProperty("friend_sync", out var sync) || sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-            return IntegrationEndpoints.FieldError(http.Request, "friend_sync", "Expected a boolean.");
+        // ConnectionCallbackSchema marks friend_sync optional; only a present value is type-checked.
+        bool friendSync=false;
+        if (body.TryGetProperty("friend_sync", out var sync))
+        {
+            if (sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return IntegrationEndpoints.FieldError(http.Request, "friend_sync", "Expected a boolean.");
+            friendSync=sync.GetBoolean();
+        }
         var grant = states.Take("lastfm", stateEl.GetString()!);
         if (grant is null || grant.ClientId != apiKey) return IntegrationEndpoints.Error(http.Request, 400, 50012, "Invalid OAuth2 state");
         var token = body.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String ? code.GetString() : null;
@@ -87,7 +92,7 @@ internal static class LastFmNowPlaying
             name = null;
         }
         if (!SafeUser(name)) return IntegrationEndpoints.Error(http.Request, 400, 0, "Last.fm: the sign in couldn't be confirmed. Try again.");
-        return await LinkAccount(http, database, snowflakes, events, grant.UserId, "lastfm", name!, name!, sync.GetBoolean(), showActivity: 1, verified: true, ct);
+        return await LinkAccount(http, database, snowflakes, events, grant.UserId, "lastfm", name!, name!, friendSync, showActivity: 1, verified: true, ct);
     }
 
     private static async Task<IResult> LinkAccount(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events,

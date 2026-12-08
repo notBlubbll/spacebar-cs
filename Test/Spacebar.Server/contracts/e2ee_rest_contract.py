@@ -538,6 +538,19 @@ def run_contract(origin, datasource):
         assert reset_state["identity_key"] == new_identity_key and reset_state["identity_key"] != alice_identity
         assert all(d["status"] == "revoked" for d in reset_state["devices"])
         assert call("GET", "/users/@me/e2ee/backup", alice) is None, "reset must clear the backup row this contract seeded"
+
+        # ------------------------------------------------------------------
+        # POST /auth/logout revokes E2EE devices whose session row is gone
+        # (revokeStaleE2eeDevices): a seeded device with no session must flip
+        # to revoked when the account's last session is logged out.
+        # ------------------------------------------------------------------
+        ivan, ivan_id, _ = register("Ivan")
+        ivan_device = "dev-ivan-" + uuid4().hex[:12]
+        seed_device(ivan_device, ivan_id)
+        call("POST", "/auth/logout", ivan, expected=204)
+        sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{ivan_device}' AND status=N'revoked') "
+            "THROW 51000, 'E2EE device was not revoked on logout', 1;")
+        checks += 1
     finally:
         for token, cid in channels.values():
             http(origin, "DELETE", "/api/v9" + f"/channels/{cid}", token)

@@ -38,6 +38,8 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -78,19 +80,19 @@ def generate_vapid_keypair():
     return public_point, b64url_encode(public_point), b64url_encode(private_bytes)
 
 
-def fake_webpush_subscription(origin_with_path):
-    """A syntactically valid (but not really ECDH-usable, since this port doesn't implement
-    RFC 8188 payload encryption -- see PushDispatcher.cs's own documented scope limitation)
-    p256dh/auth pair: any 65-byte point starting with 0x04, and 16 random bytes."""
-    point, _, _ = generate_vapid_keypair()
-    keys = {"p256dh": b64url_encode(point), "auth": b64url_encode(os.urandom(16))}
-    return json.dumps({"endpoint": origin_with_path, "keys": keys})
+def webpush_subscription(origin_with_path):
+    """A real ECDH-usable subscription. The P-256 private key and auth secret stay in the test so
+    the RFC 8188 aes128gcm body can be decrypted and asserted after delivery."""
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    point = private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    auth = os.urandom(16)
+    keys = {"p256dh": b64url_encode(point), "auth": b64url_encode(auth)}
+    return json.dumps({"endpoint": origin_with_path, "keys": keys}), private_key, auth
 
 
-def verify_vapid_push(request_record, expected_public_point, expected_public_b64):
+def verify_vapid_push(request_record, expected_public_point, expected_public_b64, client_private, auth_secret):
     """Confirms a captured PushDispatcher delivery carries a real, verifiable VAPID JWT (RFC 8292)
-    and no request body (this port's documented aes128gcm-encryption scope limitation)."""
-    assert request_record["body"] == b"", request_record["body"]
+    and an RFC 8188 aes128gcm body that decrypts to the notification payload."""
     auth = request_record["headers"].get("Authorization")
     assert auth and auth.startswith("vapid "), auth
     fields = dict(part.strip().split("=", 1) for part in auth[len("vapid "):].split(","))
@@ -110,6 +112,24 @@ def verify_vapid_push(request_record, expected_public_point, expected_public_b64
     public_key.verify(der_signature, f"{header_b64}.{payload_b64}".encode(), ec.ECDSA(hashes.SHA256()))
     assert request_record["headers"].get("TTL") == "86400"
     assert request_record["headers"].get("Urgency") == "high"
+    assert request_record["headers"].get("Content-Encoding") == "aes128gcm"
+    body = request_record["body"]
+    assert body, "expected an encrypted push payload"
+    salt, record_size, idlen = body[:16], int.from_bytes(body[16:20], "big"), body[20]
+    assert record_size == 4096 and idlen == 65, (record_size, idlen)
+    server_public = body[21:21 + idlen]
+    assert server_public[0] == 4, server_public[:1]
+    ciphertext = body[21 + idlen:]
+    client_public = client_private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    shared = client_private.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), server_public))
+    ikm = HKDF(algorithm=hashes.SHA256(), length=32, salt=auth_secret,
+               info=b"WebPush: info\x00" + client_public + server_public).derive(shared)
+    cek = HKDF(algorithm=hashes.SHA256(), length=16, salt=salt, info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
+    nonce = HKDF(algorithm=hashes.SHA256(), length=12, salt=salt, info=b"Content-Encoding: nonce\x00").derive(ikm)
+    plaintext = AESGCM(cek).decrypt(nonce, ciphertext, None)
+    assert plaintext.endswith(b"\x02"), plaintext[-4:]
+    payload = json.loads(plaintext[:-1])
+    assert payload["channel_id"] and payload["message_id"] and payload["user_id"], payload
 
 
 class _CatchAllHandler(BaseHTTPRequestHandler):
@@ -206,7 +226,7 @@ def phase_disabled(origin):
     web_push = call("GET", "/users/@me/devices/web-push", token)
     assert web_push == {"enabled": False, "public_key": None}, web_push
 
-    subscription = fake_webpush_subscription("http://127.0.0.1:1/unused")
+    subscription, _, _ = webpush_subscription("http://127.0.0.1:1/unused")
     sync_token = call("GET", "/users/@me/devices/sync-token", token)["token"]
     error = call("PUT", "/users/@me/devices/sync", token,
                  {"provider": "webpush", "token": subscription, "push_sync_tokens": [sync_token]}, expected=400)
@@ -233,7 +253,7 @@ def phase_enabled(origin, public_point, public_b64, token, user_id):
 
     with catch_all_listener() as (port, received):
         endpoint = f"http://127.0.0.1:{port}/push/{uuid4().hex}"
-        subscription = fake_webpush_subscription(endpoint)
+        subscription, client_private, auth_secret = webpush_subscription(endpoint)
 
         # Register through the real device family: GET a sync-token for self, then PUT /sync with
         # that same token -- the production path for a client to attach a push subscription to its
@@ -245,7 +265,7 @@ def phase_enabled(origin, public_point, public_b64, token, user_id):
         assert result == {"invalid_push_sync_tokens": []}, result
 
         # An invalid/garbage sync token is reported back, not silently dropped or treated as fatal.
-        second_subscription = fake_webpush_subscription(f"http://127.0.0.1:{port}/unused2")
+        second_subscription, _, _ = webpush_subscription(f"http://127.0.0.1:{port}/unused2")
         result = call("PUT", "/users/@me/devices/sync", token,
                       {"provider": "webpush", "token": second_subscription, "push_sync_tokens": ["garbage.not-a-token.value"]})
         assert result == {"invalid_push_sync_tokens": ["garbage.not-a-token.value"]}, result
@@ -264,7 +284,7 @@ def phase_enabled(origin, public_point, public_b64, token, user_id):
             time.sleep(0.5)
         assert received, "PushDispatcher did not deliver a web push for the mention within 40s"
         delivery = received[-1]
-        verify_vapid_push(delivery, public_point, public_b64)
+        payload = verify_vapid_push(delivery, public_point, public_b64, client_private, auth_secret)
         checks += 1
         print(f"PASS: VAPID-signed web push delivered for a real mention (ES256 JWT verified against the configured public key)")
 

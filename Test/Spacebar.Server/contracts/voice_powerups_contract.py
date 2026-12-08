@@ -106,6 +106,8 @@ def disposable_host(dll):
                 "Spacebar__Auth__PrivateKeyPath": str(key_path),
                 "Spacebar__register__defaultRights": "875069521787905",
                 "Spacebar__Voice__Enabled": "true",
+                # Shorten the stream-time sampler so the contract sees a tick promptly.
+                "Spacebar__Voice__StreamSampleIntervalSeconds": "2",
                 "Spacebar__Limits__Rate__Enabled": "false",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
@@ -210,6 +212,46 @@ def collect(ws, name, seconds):
         if message.get("op") == 0 and message.get("t") == name:
             found.append(message["d"])
     return found
+
+
+def voice_gateway(origin):
+    url = origin.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/voice?v=8"
+    ws = websocket.create_connection(url, timeout=40)
+    hello = json.loads(ws.recv())
+    assert hello.get("op") == 8, hello
+    return ws
+
+
+def voice_identify(ws, server_id, user_id, session_id, token):
+    ws.send(json.dumps({"op": 0, "d": {"server_id": str(server_id), "user_id": str(user_id),
+                                      "session_id": session_id, "token": token}}))
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        raw = ws.recv()
+        if isinstance(raw, (bytes, bytearray)):
+            continue
+        message = json.loads(raw)
+        if message.get("op") == 2:
+            return message["d"]
+    raise AssertionError("voice READY not received")
+
+
+def wait_voice_state(ws, channel_id, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = wait_dispatch(ws, "VOICE_STATE_UPDATE", timeout=max(0.5, deadline - time.monotonic()))
+        if str(state.get("channel_id")) == str(channel_id):
+            return state
+    raise AssertionError("no VOICE_STATE_UPDATE for the joined channel")
+
+
+def int_scalar(datasource, query):
+    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-W",
+                             "-Q", "SET NOCOUNT ON; " + query], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"sqlcmd failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
+    out = result.stdout.strip()
+    return 0 if out in ("", "NULL") else int(out)
 
 
 def contract(origin, datasource):
@@ -389,6 +431,59 @@ def contract(origin, datasource):
     ghost = call("GET", f"/guilds/{missing}/powerups", outsider)
     assert ghost == entitlements(missing, outsider_id)
     checks += 1
+
+    # --- StreamTimeSampler persists Go Live watch time to user_activity_stats ---------------
+    # Go Live needs a streaming-capable region; seed one in dbo.config (this instance only).
+    region_id = "powerups-stream-region"
+    sql(datasource, "SET NOCOUNT ON; "
+        f"DELETE dbo.config WHERE [key] LIKE 'regions[_]%'; "
+        f"INSERT dbo.config([key],[value]) VALUES "
+        f"('regions_default',CHAR(34)+'{region_id}'+CHAR(34)),"
+        f"('regions_available_0_id',CHAR(34)+'{region_id}'+CHAR(34)),"
+        f"('regions_available_0_name',CHAR(34)+'Powerups Region'+CHAR(34)),"
+        f"('regions_available_0_endpoint',CHAR(34)+'stream.powerups.invalid:443'+CHAR(34));")
+    # creditActivity only counts a user who granted personalization consent.
+    sql(datasource, "UPDATE dbo.users SET account_preferences=N'{\"consents\":{\"personalization\":true}}' "
+        f"WHERE id IN ({speaker_id},{viewer_id});")
+
+    owner_gw = gateway(origin, speaker)
+    watcher_gw = gateway(origin, viewer)
+    owner_voice = watcher_voice = None
+    try:
+        # The owner joins, starts a Go Live stream, then both sides open stream voice sessions.
+        owner_gw.send(json.dumps({"op": 4, "d": {"guild_id": gid, "channel_id": cid, "self_mute": False, "self_deaf": False}}))
+        owner_state = wait_voice_state(owner_gw, cid)
+        wait_dispatch(owner_gw, "VOICE_SERVER_UPDATE")
+        owner_gw.send(json.dumps({"op": 18, "d": {"channel_id": cid, "guild_id": gid, "type": "guild"}}))
+        created = wait_dispatch(owner_gw, "STREAM_CREATE")
+        owner_ticket = wait_dispatch(owner_gw, "STREAM_SERVER_UPDATE")
+        stream_key, stream_id = created["stream_key"], created["rtc_server_id"]
+
+        watcher_gw.send(json.dumps({"op": 4, "d": {"guild_id": gid, "channel_id": cid, "self_mute": False, "self_deaf": False}}))
+        watcher_state = wait_voice_state(watcher_gw, cid)
+        wait_dispatch(watcher_gw, "VOICE_SERVER_UPDATE")
+        watcher_gw.send(json.dumps({"op": 20, "d": {"stream_key": stream_key}}))
+        watcher_ticket = wait_dispatch(watcher_gw, "STREAM_SERVER_UPDATE")
+
+        owner_voice = voice_gateway(origin)
+        voice_identify(owner_voice, stream_id, speaker_id, owner_state["session_id"], owner_ticket["token"])
+        watcher_voice = voice_gateway(origin)
+        voice_identify(watcher_voice, stream_id, viewer_id, watcher_state["session_id"], watcher_ticket["token"])
+
+        # The sampler interval is overridden to 2 s in disposable_host.
+        deadline = time.monotonic() + 30
+        while int_scalar(datasource, f"SELECT streaming_seconds FROM dbo.user_activity_stats WHERE user_id={speaker_id}") == 0:
+            assert time.monotonic() < deadline, "streaming_seconds did not move"
+            time.sleep(0.5)
+        checks += 1
+        print("PASS: Go Live watch time persists to user_activity_stats.streaming_seconds")
+    finally:
+        for ws in (owner_voice, watcher_voice):
+            if ws is not None:
+                try: ws.close()
+                except Exception: pass
+        owner_gw.close()
+        watcher_gw.close()
 
     call("DELETE", f"/guilds/{gid}", owner, expected=204)
     print(f"PASS: {checks} voice-channel-effect and guild-powerup checks")

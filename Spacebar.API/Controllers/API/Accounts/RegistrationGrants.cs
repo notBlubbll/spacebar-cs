@@ -15,10 +15,10 @@ public static partial class AccountEndpoints
         {
             if (!http.Request.Query.TryGetValue(name, out var text)) return fallback;
             if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value < min || value > max)
-                throw Field(name, "BASE_TYPE_INVALID", $"Expected an integer from {min} to {max}.");
+                throw new AccountError(Error(400, 0, $"{name} must be between {min} and {max}"));
             return value;
         }
-        int count = Number("count", 1, 1, 100), length = Number("length", 255, 32, 512);
+        int count = Number("count", 1, 1, 1000), length = Number("length", 255, 16, 255);
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, config, ct);
         var lifetime = policy.Get("security_defaultRegistrationTokenExpiration", 604800000);

@@ -32,9 +32,8 @@ public static class IntegrationEndpoints
         UserConnectionEndpoints.Map(app);
         // client-metadata.json.ts authentication:"never". Only Bluesky publishes a document; every other name is unknown.
         app.MapGet("/api/connections/{connection_name}/client-metadata.json", ClientMetadata);
-        app.MapGet("/api/connections", async (IntegrationSettings settings, CancellationToken ct) =>
-            (await settings.ConnectionsAsync(ct)).ToDictionary(x => x.Key, x => new { enabled = x.Value.Available }))
-            .AddEndpointFilter(InstanceEndpoints.RequireSession);
+        // connections/index.ts is authentication:"optional": the map is public, but a session is attached when present.
+        app.MapGet("/api/connections", Connections).AddEndpointFilter(OptionalSession);
         app.MapGet("/api/connections/{connection_name}/authorize", AuthorizeAsync).AddEndpointFilter(InstanceEndpoints.RequireSession);
         app.MapPost("/api/connections/{connection_name}/callback", CallbackAsync);
         // discord-oss refresh.ts answers 204 under an explicit TODO and never exchanges a token.
@@ -46,6 +45,28 @@ public static class IntegrationEndpoints
                 .AddEndpointFilter(InstanceEndpoints.RequireSession);
         app.MapGet("/_spacebar/api/v1/integrations/gif", (KlipyGifs gifs, CancellationToken ct) => gifs.DiscoverAsync(ct));
         AdminInstanceIntegrations.Map(app);
+    }
+
+    private static async Task<IResult> Connections(IntegrationSettings settings, SpacebarDatabase database, CancellationToken ct)
+    {
+        var result = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var (id, options) in await settings.ConnectionsAsync(ct)) result[id] = new { enabled = options.Available };
+        // Same isAvailable as their own routes: domain has no client credentials, Last.fm needs both
+        // keys, and Bluesky needs third-party requests, an origin and bluesky_enabled not false.
+        result["domain"] = new { enabled = await settings.DomainAvailableAsync(ct) };
+        result["lastfm"] = new { enabled = (await settings.LastFmAsync(ct)).Available };
+        result["bluesky"] = new { enabled = await BlueskyLinking.AvailableAsync(settings, database, ct) };
+        return Results.Ok(result);
+    }
+
+    // route({authentication:"optional"}): resolve the caller when a token is present, never reject.
+    private static async ValueTask<object?> OptionalSession(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var http = context.HttpContext;
+        var user = await http.RequestServices.GetRequiredService<SpacebarSessions>()
+            .FindUserAsync(http.Request.Headers.Authorization.ToString(), http.RequestAborted);
+        if (user.HasValue) http.Items[ClientCompatibility.AuthenticatedUser] = user.Value;
+        return await next(context);
     }
 
     private static async Task<IResult> ClientMetadata(string connection_name, HttpContext http, IntegrationSettings settings, SpacebarDatabase database, InstanceSettings instance, CancellationToken ct)
@@ -82,8 +103,14 @@ public static class IntegrationEndpoints
         if (connection_name == "bluesky")
             return await BlueskyLinking.AuthorizeAsync(http, settings, states, database, instance, configuration, ct);
         if (connection_name == "lastfm") return await LastFmNowPlaying.AuthorizeAsync(http, settings, states, ct);
+        // Domain/index.ts has no OAuth URL: it refuses with DOMAIN_VERIFIED_THROUGH_DNS after the
+        // availability check (isConfigured is always true; third-party off forces enabled off).
+        if (connection_name == "domain")
+            return await settings.DomainAvailableAsync(ct)
+                ? FieldError(http.Request, "provider_id", "Domains are connected from the Connections settings with a DNS record or a file on the website.", "DOMAIN_VERIFIED_THROUGH_DNS")
+                : DisabledProvider(http.Request);
         if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(http.Request);
-        var options = (await settings.ConnectionsAsync(ct))[provider.Id];
+        var options = (await settings.ConnectionsAsync(ct))[provider!.Id];
         if (!options.Available) return DisabledProvider(http.Request);
         var redirect = await settings.RedirectUriAsync(provider.Id, ct);
         if (redirect is null) return FieldError(http.Request, "provider_id", "This connection has no valid frontend callback configured.");
@@ -103,9 +130,20 @@ public static class IntegrationEndpoints
             return await BlueskyLinking.CallbackAsync(http, settings, states, database, snowflakes, events, instance, configuration, ct);
         if (connection_name == "lastfm")
             return await LastFmNowPlaying.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
-        if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(request);
-        var options = (await settings.ConnectionsAsync(ct))[provider.Id];
-        if (!options.Available) return DisabledProvider(request);
+        ConnectionProvider? provider=null;
+        OAuthSettings? options=null;
+        if (connection_name == "domain")
+        {
+            // Domain/index.ts is registered, but has no OAuth flow: after the availability check the
+            // callback validates the state and then throws DOMAIN_VERIFIED_THROUGH_DNS.
+            if (!await settings.DomainAvailableAsync(ct)) return DisabledProvider(request);
+        }
+        else
+        {
+            if (!ConnectionProviders.All.TryGetValue(connection_name, out provider)) return UnknownProvider(request);
+            options = (await settings.ConnectionsAsync(ct))[provider!.Id];
+            if (!options.Available) return DisabledProvider(request);
+        }
         if (!request.HasJsonContentType()) return Results.StatusCode(415);
         const int bodyLimit = 32768;
         if (request.ContentLength > bodyLimit) return Results.StatusCode(413);
@@ -116,18 +154,25 @@ public static class IntegrationEndpoints
         catch (JsonException) { return Error(request, 400, 50109, "The request body contains invalid JSON."); }
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("state", out var state) || state.ValueKind != JsonValueKind.String)
             return FieldError(request, "state", "A state is required.");
-        if (!body.TryGetProperty("friend_sync", out var sync) || sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-            return FieldError(request, "friend_sync", "Expected a boolean.");
-        if (!body.TryGetProperty("insecure", out var insecure) || insecure.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        // getUserId(state) runs before handleCallback, so a domain callback reports an invalid state.
+        if (connection_name == "domain") return Error(request, 400, 50012, "Invalid OAuth2 state");
+        // ConnectionCallbackSchema marks both optional; only a present value is type-checked.
+        bool friendSync=false;
+        if (body.TryGetProperty("friend_sync", out var sync))
+        {
+            if (sync.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return FieldError(request, "friend_sync", "Expected a boolean.");
+            friendSync=sync.GetBoolean();
+        }
+        if (body.TryGetProperty("insecure", out var insecure) && insecure.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return FieldError(request, "insecure", "Expected a boolean.");
         if (!body.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.String || code.GetString() is not { Length: > 0 and <= 8192 } authCode)
             return FieldError(request, "code", "An authorization code is required.");
-        var grant = states.Take(provider.Id, state.GetString()!);
-        if (grant is null || grant.ClientId != options.ClientId) return Error(request, 400, 50012, "Invalid OAuth2 state");
+        var grant = states.Take(provider!.Id, state.GetString()!);
+        if (grant is null || grant.ClientId != options!.ClientId) return Error(request, 400, 50012, "Invalid OAuth2 state");
 
         using var client = clients.CreateClient(ProviderHttp.ClientName);
         ExternalConnection connection;
-        try { connection = await provider.ConnectAsync(client, grant, options.ClientSecret!, authCode, ct); }
+        try { connection = await provider!.ConnectAsync(client, grant, options.ClientSecret!, authCode, ct); }
         catch (ProviderResponseException) { return Error(request, 400, 0, "General error (such as a malformed request body, amongst other things)"); }
 
         // Serialize link creation on the local user, including concurrent callbacks on different server instances.
@@ -143,14 +188,14 @@ public static class IntegrationEndpoints
                 OUTPUT inserted.id
                 SELECT @id,@user,@external,@provider,@name,@sync,0,0,@verified,0,N'[]',0,0,@token
                 WHERE NOT EXISTS (SELECT 1 FROM dbo.connected_accounts WHERE user_id=@user AND type=@provider AND external_id=@external);
-            """, tx, ("id", id), ("user", grant.UserId), ("external", identity.Id), ("provider", provider.Id), ("name", identity.Name),
-            ("sync", sync.GetBoolean()), ("verified", identity.Verified), ("token", connection.TokenData));
+            """, tx, ("id", id), ("user", grant.UserId), ("external", identity.Id), ("provider", provider!.Id), ("name", identity.Name),
+            ("sync", friendSync), ("verified", identity.Verified), ("token", connection.TokenData));
         var inserted = await command.ExecuteScalarAsync(ct) is long;
         await tx.CommitAsync(ct);
         if (inserted)
             events.PublishToUser(grant.UserId, "USER_CONNECTIONS_UPDATE", new
             {
-                id = AccountSql.Id(id), user_id = AccountSql.Id(grant.UserId), external_id = identity.Id, type = provider.Id, name = identity.Name,
+                id = AccountSql.Id(id), user_id = AccountSql.Id(grant.UserId), external_id = identity.Id, type = provider!.Id, name = identity.Name,
                 friend_sync = sync.GetBoolean(), verified = identity.Verified, revoked = false, show_activity = 0,
                 visibility = 0, integrations = Array.Empty<string>(), metadata_visibility = 0, two_way_link = false
             });

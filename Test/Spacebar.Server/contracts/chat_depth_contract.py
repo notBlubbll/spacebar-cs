@@ -115,6 +115,8 @@ def contract(origin, datasource):
     peer, pid = register("Peer")
     guild = call("POST", "/guilds", owner, {"name": "Depth"}, expected=201)["id"]
     channel = call("POST", f"/guilds/{guild}/channels", owner, {"name": "room", "type": 0}, expected=201)["id"]
+    # GUILD_NEWS requires the guild NEWS feature (discord-oss guilds/#guild_id/channels.ts).
+    call("PATCH", f"/guilds/{guild}", owner, {"features": ["NEWS"]})
     news = call("POST", f"/guilds/{guild}/channels", owner, {"name": "news", "type": 5}, expected=201)["id"]
     # Instance bit 0 bypasses the bulk-delete cap. Drop it but keep SELF_DELETE_MESSAGES (1<<22).
     # Drop instance bit 0 (it bypasses the bulk cap) but keep send/edit/react/delete.
@@ -168,6 +170,15 @@ def contract(origin, datasource):
             {"channel_id": channel, "message_id": mid, "read_state_type": 0}]}, expected=204)
         acked = wait_for(ws, "MESSAGE_ACK")
         assert acked["channel_id"] == channel and acked["message_id"] == mid and isinstance(acked["version"], int)
+        checks += 1
+
+        # DELETE .../threads/ack clears the caller's unread state for every thread under the parent.
+        thread = call("POST", f"/channels/{channel}/threads", owner, {"name": "ack-thread", "type": 11})["id"]
+        call("POST", f"/channels/{thread}/messages", owner, {"content": "thread-unread"})
+        read_state = "SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.read_states WHERE channel_id=" + thread + " AND user_id=" + oid
+        assert int(sql_scalar(datasource, read_state)) >= 1, "thread read state was not created"
+        call("DELETE", f"/channels/{channel}/threads/ack", owner, {"version": 2, "read_state_type": 0}, expected=204)
+        assert sql_scalar(datasource, read_state) == "0", "threads/ack did not clear the thread read state"
         checks += 1
 
         doomed = call("POST", f"/channels/{channel}/messages", owner, {"content": "gone"})["id"]

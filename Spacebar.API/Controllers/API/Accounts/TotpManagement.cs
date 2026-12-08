@@ -103,8 +103,6 @@ public static partial class AccountEndpoints
         string password = Text(body, "password", 72, true)!;
         string secret = Text(body, "secret", 128, true)!;
         string code = Text(body, "code", 6, true)!;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (!ValidTotp(secret, code, now)) return Error(400, 60008, "Invalid two-factor code.");
         long id = Me(http).UserId;
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, configuration, ct);
@@ -112,11 +110,24 @@ public static partial class AccountEndpoints
         if (count is < 1 or > 100) throw new InvalidOperationException("Invalid security_mfaBackupCodeCount.");
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var check = AccountSql.Command(db, """
-            SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WITH (UPDLOCK,HOLDLOCK)
-            WHERE id=@id AND mfa_enabled=0 AND webauthn_enabled=0 AND disabled=0 AND deleted=0;
+            SELECT JSON_VALUE(data,'$.hash'),mfa_enabled,totp_secret FROM dbo.users WITH (UPDLOCK,HOLDLOCK)
+            WHERE id=@id AND webauthn_enabled=0 AND disabled=0 AND deleted=0;
             """, tx, ("id", id));
-        if (await check.ExecuteScalarAsync(ct) is not string hash) return Error(403, 60002, "Password-based account without MFA required.");
+        string? hash; bool mfaEnabled; string? existingSecret;
+        await using (var reader = await check.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return Error(403, 60002, "Password-based account without MFA required.");
+            hash = reader.IsDBNull(0) ? null : reader.GetString(0);
+            mfaEnabled = reader.GetBoolean(1);
+            existingSecret = reader.IsDBNull(2) ? null : reader.GetString(2);
+        }
+        // totp/enable.ts: already-enrolled and malformed-secret errors come before the code check.
+        if (mfaEnabled && existingSecret is not null) return Error(400, 60001, "Two factor is already enabled.");
         if (!Matches(password, hash)) throw Field("password", "INVALID_PASSWORD", "Invalid password.");
+        if (!System.Text.RegularExpressions.Regex.IsMatch(secret, "^[A-Za-z2-7]{16,64}$"))
+            return Error(400, 60005, "Invalid two-factor secret");
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!ValidTotp(secret, code, now)) return Error(400, 60008, "Invalid two-factor code.");
 
         await using var set = AccountSql.Command(db, """
             UPDATE dbo.users SET mfa_enabled=1,totp_secret=@secret,totp_last_ticket=NULL,
@@ -127,6 +138,8 @@ public static partial class AccountEndpoints
         var codes = await ReplaceCodes(db, tx, id, count, sessions, snowflakes, ct);
         string token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
         await tx.CommitAsync(ct);
+        // totp/enable.ts -> restartOtherSessions -> revokeSessions -> revokeStaleE2eeDevices.
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, id, http.RequestServices, ct);
         return Results.Json(new { token, backup_codes = codes });
     }
 
@@ -138,20 +151,29 @@ public static partial class AccountEndpoints
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var lookup = AccountSql.Command(db, """
             SELECT totp_secret FROM dbo.users WITH (UPDLOCK,HOLDLOCK)
-            WHERE id=@id AND mfa_enabled=1 AND webauthn_enabled=0 AND disabled=0 AND deleted=0;
+            WHERE id=@id AND mfa_enabled=1 AND disabled=0 AND deleted=0;
             """, tx, ("id", id));
-        var secret = await lookup.ExecuteScalarAsync(ct);
-        if (secret is null || !await UseFactor(db, tx, id, secret as string, code, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct))
+        var secret = await lookup.ExecuteScalarAsync(ct) as string;
+        if (secret is null) return Error(400, 60002, "Two factor is not enabled.");
+        // A backup code is accepted too: UseFactor tries TOTP first, then the eight-hex code.
+        if (!await UseFactor(db, tx, id, secret, code, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct))
             return Error(400, 60008, "Invalid two-factor code.");
+        int keys;
+        await using (var count = AccountSql.Command(db, "SELECT COUNT(*) FROM dbo.security_keys WHERE user_id=@id;", tx, ("id", id)))
+            keys = Convert.ToInt32(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+        // totp/disable.ts keeps MFA on when security keys remain, clears the SMS flag, expires the
+        // backup codes only when no key remains, and returns the caller's current token.
         await using var clear = AccountSql.Command(db, """
-            UPDATE dbo.users SET mfa_enabled=0,totp_secret=NULL,totp_last_ticket=NULL,
-              data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.backup_code_salt',NULL),'$.backup_code_archive',NULL),'$.backup_challenge',NULL),'$.last_totp_step',NULL),'$.legacy_disabled',CAST(1 AS bit)) WHERE id=@id;
-            UPDATE dbo.backup_codes SET expired=1 WHERE user_id=@id;
-            DELETE FROM dbo.sessions WHERE user_id=@id;
-            """, tx, ("id", id));
+            UPDATE dbo.users SET mfa_enabled=CASE WHEN @keys>0 THEN 1 ELSE 0 END,totp_secret=NULL,totp_last_ticket=NULL,
+              data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.backup_code_salt',NULL),'$.backup_code_archive',NULL),'$.backup_challenge',NULL),'$.last_totp_step',NULL),'$.legacy_disabled',CAST(1 AS bit)),'$.sms_mfa_enabled',NULL)
+            WHERE id=@id;
+            UPDATE dbo.backup_codes SET expired=1 WHERE user_id=@id AND @keys=0;
+            """, tx, ("id", id), ("keys", keys));
         await clear.ExecuteNonQueryAsync(ct);
-        string token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
         await tx.CommitAsync(ct);
-        return Results.Json(new { token });
+        return Results.Json(new { token = CurrentToken(http) });
     }
+
+    private static string CurrentToken(HttpContext http) =>
+        System.Text.RegularExpressions.Regex.Replace(http.Request.Headers.Authorization.ToString(), "^(Bot|Bearer) ", "");
 }

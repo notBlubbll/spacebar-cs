@@ -505,6 +505,10 @@ public static class AdminAutomod
             name_block = blockedTerm is null ? null : new { blocked = true, term = blockedTerm },
             scam = new { enabled = scamDomains.Length > 0, matched_domain = matchedDomain },
             ip = ipResult,
+            // InstanceAutomod.MatchesSlur: the same classification a verified report uses
+            // (hard-r/soft-a matcher, configured allow list and soft-a switch), exposed so the
+            // registration join-reason check and the contract can reuse it.
+            slur = new { matched = InstanceAutomod.MatchesSlur(text, config.AllowList ?? [], config.Slurs?.IncludeSoftA ?? false) },
         });
     }
 
@@ -846,7 +850,33 @@ public static class AdminAutomod
         return row is null ? null : new RaidRow(row.Id, row.GuildId, row.Type, row.Status, row.StartedAt, row.EndedAt, row.PausedUntil, row.AffectedUsers, row.Metadata);
     }
 
-    private static async Task<object> SerializeIncidentAsync(SqlConnection db, RaidRow incident, int sample, CancellationToken ct)
+    // The upstream RaidIncident columns added by 0047. Legacy rows have them null/zero.
+    private sealed record RaidExtra(DateTime? LastEventAt, int EventCount, int DeletedMessages, string? InviteCode, string? Details, string Actions, long? EndedBy);
+
+    private static async Task<RaidExtra?> LoadExtraAsync(SqlConnection db, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            SELECT last_event_at,event_count,deleted_messages,invite_code,details,actions,ended_by
+            FROM dbo.raid_incidents WHERE id=@id;
+            """, null, ("id", id));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        return new(reader.IsDBNull(0) ? null : reader.GetDateTime(0), reader.GetInt32(1), reader.GetInt32(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetInt64(6));
+    }
+
+    private static JsonElement? ParsedJson(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        try { using var doc = JsonDocument.Parse(text); return doc.RootElement.Clone(); }
+        catch (JsonException) { return null; }
+    }
+
+    // RaidIncident JSON: the upstream fields (kind, user_ids, last_event_at, event_count,
+    // deleted_messages, invite_code, details, actions, ended_by, live) plus the legacy native
+    // aliases (type-shaped metadata, paused_until) the existing dashboard reads.
+    private static async Task<Dictionary<string, object?>> SerializeIncidentAsync(SqlConnection db, RaidRow incident, int sample, CancellationToken ct)
     {
         var ids = JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? [];
         var longIds = ids.Select(s => long.TryParse(s, out var v) ? v : (long?)null).Where(v => v.HasValue).Select(v => v!.Value).ToList();
@@ -858,18 +888,30 @@ public static class AdminAutomod
             var g = await ctx.Guilds.Where(x => x.Id == gid).Select(x => new { x.Name, x.Icon }).FirstOrDefaultAsync(ct);
             guild = new { id = AccountSql.Id(gid), name = g?.Name, icon = g?.Icon };
         }
-        return new
+        var extra = await LoadExtraAsync(db, incident.Id, ct);
+        // raidIncidents.ts incidentLive: open and touched within the last 10 minutes.
+        var lastEventAt = extra?.LastEventAt ?? incident.StartedAt;
+        var metadata = ParsedJson(incident.Metadata);
+        return new Dictionary<string, object?>
         {
-            id = AccountSql.Id(incident.Id),
-            kind = incident.Type,
-            guild,
-            started_at = incident.StartedAt,
-            ended_at = incident.EndedAt,
-            paused_until = incident.PausedUntil,
-            live = incident.EndedAt is null,
-            user_count = longIds.Count,
-            metadata = incident.Metadata is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(incident.Metadata),
-            users = longIds.Take(sample).Select(id => summaries.GetValueOrDefault(id) ?? UserRef(id)!),
+            ["id"] = AccountSql.Id(incident.Id),
+            ["kind"] = incident.Type,
+            ["guild"] = guild,
+            ["started_at"] = incident.StartedAt,
+            ["last_event_at"] = lastEventAt,
+            ["ended_at"] = incident.EndedAt,
+            ["ended_by"] = extra?.EndedBy is long endedBy ? AccountSql.Id(endedBy) : null,
+            ["paused_until"] = incident.PausedUntil,
+            ["live"] = incident.EndedAt is null && lastEventAt > DateTime.UtcNow.AddMinutes(-10),
+            ["user_count"] = longIds.Count,
+            ["user_ids"] = ids,
+            ["event_count"] = extra?.EventCount ?? 0,
+            ["deleted_messages"] = extra?.DeletedMessages ?? 0,
+            ["invite_code"] = extra?.InviteCode,
+            ["metadata"] = metadata,
+            ["details"] = ParsedJson(extra?.Details) ?? metadata,
+            ["actions"] = ParsedJson(extra?.Actions) ?? ParsedJson("[]"),
+            ["users"] = longIds.Take(sample).Select(id => summaries.GetValueOrDefault(id) ?? UserRef(id)!),
         };
     }
 
@@ -936,7 +978,30 @@ public static class AdminAutomod
                     id = AccountSql.Id(reader.GetInt64(0)), user_id = reader.IsDBNull(1) ? null : AccountSql.Id(reader.GetInt64(1)),
                     action = reader.GetString(2), username = reader.IsDBNull(3) ? null : reader.GetString(3), created_at = reader.GetDateTime(4),
                 });
-        return Results.Json(new { incident = serialized, staff_actions = staffActions });
+        // Upstream GET answers the incident itself plus a per-account {id, user, actions} list.
+        // The native "incident" wrapper and "staff_actions" stay as extra keys for the dashboard.
+        var userIds = (JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? [])
+            .Select(s => long.TryParse(s, out var v) ? v : 0).Where(v => v != 0).ToList();
+        var counts = new Dictionary<long, int>();
+        await using (var countCmd = AccountSql.Command(db,
+            "SELECT user_id,COUNT(*) FROM dbo.instance_automod_log WHERE incident_id=@id AND user_id IS NOT NULL GROUP BY user_id;",
+            null, ("id", incidentId)))
+        await using (var reader = await countCmd.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) counts[reader.GetInt64(0)] = reader.GetInt32(1);
+        var summaries = await UserSummariesAsync(db, userIds, ct);
+        var users = userIds.Select(id => new
+        {
+            id = AccountSql.Id(id),
+            user = summaries.GetValueOrDefault(id) ?? UserRef(id),
+            actions = counts.GetValueOrDefault(id),
+        });
+        var response = new Dictionary<string, object?>(serialized)
+        {
+            ["incident"] = serialized,
+            ["staff_actions"] = staffActions,
+            ["users"] = users,
+        };
+        return Results.Json(response);
     }
 
     private static readonly string[] RaidActions = ["suspend", "disable", "ban_ip", "delete_messages"];
@@ -1044,6 +1109,22 @@ public static class AdminAutomod
                 await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), incident.Type, "ban", "admin", reason, null, null, snowflakes, ct);
         }
 
+        // RaidIncident.actions: one entry per staff response, appended (upstream action.ts).
+        var entry = new Dictionary<string, object?>
+        {
+            ["action"] = action, ["by"] = AccountSql.Id(actorId), ["at"] = DateTime.UtcNow.ToString("O"),
+            ["processed"] = targets.Count, ["skipped"] = skipped.Count,
+        };
+        if (action == "delete_messages") entry["messages_deleted"] = messagesDeleted;
+        if (action == "ban_ip") entry["ips_banned"] = ipsBanned.Count;
+        await using (var record = AccountSql.Command(db, """
+            UPDATE dbo.raid_incidents
+            SET actions = JSON_MODIFY(COALESCE(actions, N'[]'), 'append $', JSON_QUERY(@entry)),
+                deleted_messages = deleted_messages + @deleted, last_event_at = SYSUTCDATETIME()
+            WHERE id = @id;
+            """, null, ("id", incidentId), ("entry", JsonSerializer.Serialize(entry)), ("deleted", messagesDeleted)))
+            await record.ExecuteNonQueryAsync(ct);
+
         var serialized = await SerializeIncidentAsync(db, incident, 5, ct);
         return Results.Json(new
         {
@@ -1059,7 +1140,7 @@ public static class AdminAutomod
     private static string? GetUsername(Dictionary<long, object> summaries, long id) =>
         summaries.TryGetValue(id, out var summary) ? summary.GetType().GetProperty("username")?.GetValue(summary) as string : null;
 
-    private static async Task<IResult> PostRaidEnd(long incidentId, SpacebarDatabase database, RaidProtection raidProtection, CancellationToken ct)
+    private static async Task<IResult> PostRaidEnd(long incidentId, HttpContext http, SpacebarDatabase database, RaidProtection raidProtection, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
         var incident = await LoadIncidentAsync(db, incidentId, ct);
@@ -1067,7 +1148,9 @@ public static class AdminAutomod
 
         if (incident.EndedAt is null)
         {
-            await using var update = AccountSql.Command(db, "UPDATE dbo.raid_incidents SET status = N'resolved', ended_at = SYSUTCDATETIME() WHERE id = @id;", null, ("id", incidentId));
+            // ended_by is the staff member who closed it (RaidIncident.ended_by).
+            await using var update = AccountSql.Command(db, "UPDATE dbo.raid_incidents SET status = N'resolved', ended_at = SYSUTCDATETIME(), ended_by = @by, last_event_at = SYSUTCDATETIME() WHERE id = @id;", null,
+                ("id", incidentId), ("by", ClientCompatibility.UserId(http)));
             await update.ExecuteNonQueryAsync(ct);
             if (incident.GuildId is long gid)
             {

@@ -199,7 +199,8 @@ public static class WebPushDevices
         // (valid_tokens_since bump) invalidates sync tokens issued before it, exactly like session tokens.
         await using var cmd = AccountSql.Command(db, """
             SELECT 1 FROM dbo.users WHERE id=@id AND disabled=0 AND deleted=0
-              AND DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(data,'$.valid_tokens_since'))) <= @issued;
+              AND (TRY_CONVERT(datetimeoffset,JSON_VALUE(data,'$.valid_tokens_since')) IS NULL
+                   OR DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(data,'$.valid_tokens_since'))) <= @issued);
             """, null, ("id", userId), ("issued", issued));
         return await cmd.ExecuteScalarAsync(ct) != null ? userId : null;
     }

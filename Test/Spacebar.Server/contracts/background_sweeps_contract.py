@@ -84,6 +84,9 @@ def seed(datasource, directory):
         INSERT dbo.rate_limits (id, executor_id, hits, blocked, expires_at)
         VALUES (1, N'sweep', 0, 0, DATEADD(minute, -5, SYSUTCDATETIME()));
 
+        INSERT dbo.rate_windows ([key], executor_id, hits, blocked, expires_at)
+        VALUES (N'sweep:rate-window', N'sweep', 0, 0, DATEADD(minute, -5, SYSUTCDATETIME()));
+
         INSERT dbo.guilds (id, name, features, large, premium_tier, unavailable, welcome_screen,
             widget_enabled, nsfw, channel_ordering, icon)
         VALUES ({GUILD_ID}, N'Sweep Discovery Guild', N'["DISCOVERABLE"]', 0, 0, 0, N'{{}}', 0, 0, N'[]', N'{KEPT_HASH}');
@@ -102,6 +105,9 @@ def seed(datasource, directory):
 
         INSERT dbo.cloud_attachments (id, upload_filename, user_filename)
         VALUES ({CLOUD_ID}, N'{CHANNEL_ID}/1/1/sweep.bin', N'sweep.bin');
+
+        INSERT dbo.guild_insights_activity (guild_id, day, channel_id, user_id, kinds)
+        VALUES ({GUILD_ID}, CAST(DATEADD(day, -200, SYSUTCDATETIME()) AS date), {CHANNEL_ID}, {USER_ID}, 1);
     """
     # Pass the batch through -i: Windows command-line quoting mangles the JSON double quotes in -Q.
     seed_path = directory / "seed.sql"
@@ -154,6 +160,12 @@ def disposable_host(dll):
                 # Isolate the sweep assertions from request-rate budgets; RateWindows' own lazy
                 # prune is covered by the rate-limit-prune worker's legacy table assertion.
                 "Spacebar__Limits__Rate__Enabled": "false",
+                # GuildInsights.startRollups runs hourly; shorten it so the contract can see two ticks.
+                "Spacebar__Insights__RollupIntervalSeconds": "2",
+                "Spacebar__Insights__RollupInitialSeconds": "0",
+                # StatusMetrics buckets are five minutes; shorten them so an idle rotation flush is observable.
+                "Spacebar__Status__MetricsBucketSeconds": "2",
+                "Spacebar__Status__MetricsRotationSeconds": "1",
                 "Logging__LogLevel__Microsoft.EntityFrameworkCore": "Warning",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
@@ -173,7 +185,7 @@ def disposable_host(dll):
                             log.seek(0)
                             raise RuntimeError("Native host did not become ready:\n" + log.read())
                         time.sleep(0.15)
-                    yield datasource, Path(directory)
+                    yield datasource, Path(directory), origin
                 except BaseException:
                     log.seek(0)
                     print(log.read()[-5000:], file=sys.stderr)
@@ -190,7 +202,7 @@ def disposable_host(dll):
             run("sqllocaldb", "delete", instance)
 
 
-def run_contract(datasource, directory):
+def run_contract(datasource, directory, origin):
     checks = 0
 
     def check(condition, message):
@@ -212,6 +224,7 @@ def run_contract(datasource, directory):
             "purge_queue": scalar(datasource, f"SELECT COUNT(*) FROM dbo.message_purges WHERE channel_id={CHANNEL_ID}") == "0",
             "temporary_session": scalar(datasource, "SELECT COUNT(*) FROM dbo.sessions WHERE session_id=N'sweep-temporary-session'") == "0",
             "rate_limit": scalar(datasource, "SELECT COUNT(*) FROM dbo.rate_limits WHERE id=1") == "0",
+            "rate_window": scalar(datasource, "SELECT COUNT(*) FROM dbo.rate_windows WHERE [key]=N'sweep:rate-window'") == "0",
             "discovery_keyword": scalar(datasource, f"SELECT COUNT(*) FROM dbo.discovery_terms WHERE guild_id={GUILD_ID} AND term=N'sweepkeyword'") == "1",
             "discovery_exact": scalar(datasource, f"SELECT COUNT(*) FROM dbo.discovery_terms WHERE guild_id={GUILD_ID} AND term=N'=sweep discovery guild'") == "1",
             "attachment_queue": scalar(datasource, f"SELECT COUNT(*) FROM dbo.attachment_file_deletes WHERE attachment_id IN ({ATTACHMENT_ID},{HELD_ATTACHMENT_ID})") == "0",
@@ -233,10 +246,42 @@ def run_contract(datasource, directory):
     check(True, "message-purge drained a queued channel")
     check(True, "temporary-sessions pruned the expired session")
     check(True, "rate-limit-prune removed the expired legacy row")
+    check(True, "rate-limit-prune removed the expired stored window while rate limits were disabled")
     check(True, "discovery-index wrote keyword and exact terms")
     check(True, "attachment-files removed the unreferenced file and kept the held one")
     check(True, "image-files removed the unreferenced image and kept the referenced one")
     check(True, "cloud-uploads removed the expired file but kept its metadata row")
+
+    # GuildInsights.startRollups: hourly catch-up over the 120-day window and activity prune.
+    # The interval is overridden to 2 s, so a second stale row proves the job repeats.
+    def await_scalar(query, expected, message, timeout=180):
+        limit = time.monotonic() + timeout
+        while scalar(datasource, query) != expected:
+            assert time.monotonic() < limit, message
+            time.sleep(0.5)
+
+    await_scalar("SELECT COUNT(*) FROM dbo.guild_insights_rollups WHERE [day]=CAST(DATEADD(day, -1, SYSUTCDATETIME()) AS date);",
+                 "1", "insights rollup did not record the previous day")
+    check(True, "insight-rollups caught up the previous day into the rollup ledger")
+    await_scalar("SELECT COUNT(*) FROM dbo.guild_insights_activity WHERE day<CAST(DATEADD(day, -120, SYSUTCDATETIME()) AS date);",
+                 "0", "insights activity older than 120 days was not pruned")
+    check(True, "insight-rollups pruned activity older than 120 days")
+    sql(datasource, f"INSERT dbo.guild_insights_activity (guild_id, day, channel_id, user_id, kinds) "
+                    f"VALUES ({GUILD_ID}, CAST(DATEADD(day, -201, SYSUTCDATETIME()) AS date), {CHANNEL_ID + 100}, {USER_ID}, 1);")
+    await_scalar("SELECT COUNT(*) FROM dbo.guild_insights_activity WHERE day<CAST(DATEADD(day, -120, SYSUTCDATETIME()) AS date);",
+                 "0", "insights rollup did not run a second tick")
+    check(True, "insight-rollups repeated on its interval")
+
+    # statusMetrics.ts startStatusMetrics: one timed request opens a bucket, then the rotation
+    # timer must persist it with no later traffic (bucket overridden to 2 s, rotation to 1 s).
+    # Only /api routes are timed (recordApiResponseTime is mounted on the API router).
+    with urlopen(origin + "/api/v9/gateway", timeout=10) as response:
+        response.read()
+    limit = time.monotonic() + 30
+    while int(scalar(datasource, "SELECT COUNT(*) FROM dbo.api_response_metrics;")) == 0:
+        assert time.monotonic() < limit, "status metrics did not flush an idle bucket"
+        time.sleep(0.5)
+    check(True, "status-metrics flushed a closed bucket with no later traffic")
     print(f"PASS: {checks} background sweep observations")
 
 
@@ -244,8 +289,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dll", required=True)
     args = parser.parse_args()
-    with disposable_host(str(Path(args.dll).absolute())) as (datasource, directory):
-        run_contract(datasource, directory)
+    with disposable_host(str(Path(args.dll).absolute())) as (datasource, directory, origin):
+        run_contract(datasource, directory, origin)
 
 
 if __name__ == "__main__":

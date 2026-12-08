@@ -129,10 +129,10 @@ def run_contract(origin):
         cleared = call("GET", base, member)
         assert cleared["responses"] == [] and cleared["onboarding_prompts_seen"] == {}
 
-        # member-verification: GET 404s (code 10068) until a form has ever been configured.
-        unset = http(origin, "GET", mv_base, owner)
-        assert unset[0] == 404 and unset[1]["code"] == 10068, unset
-        checks += 1
+        # member-verification: an unconfigured guild answers 200 with the default document
+        # (discord-oss member-verification.ts spreads `member_verification ?? {version:null,...}`).
+        unset = call("GET", mv_base, owner)
+        assert unset == {"version": None, "form_fields": [], "description": None}, unset
         call("PATCH", mv_base, member, {"enabled": True}, expected=403)
         created = call("PATCH", mv_base, owner, {"enabled": True, "description": "Read the rules",
                        "form_fields": [{"field_type": "TERMS", "label": "I agree", "required": True}]})

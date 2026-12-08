@@ -2,6 +2,7 @@
 // Port of discord-oss 5ca66ac39edc4083cf2c20243ae1d5972e2a2577 scheduled-events routes.
 using System.Data;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -30,6 +31,9 @@ public static partial class ScheduledEventsEndpoints
         Map(app, "PATCH", EventPath + "/{eventId:long}", Patch);
         Map(app, "DELETE", EventPath + "/{eventId:long}", Delete);
         Map(app, "GET", EventPath + "/{eventId:long}/users/counts", Counts);
+        // Upstream answers a non-numeric event id with zero counts instead of a route miss.
+        Map(app, "GET", EventPath + "/{eventId}/users/counts", CountsRaw);
+        Map(app, "POST", EventPath + "/{eventId:long}/images", UploadImage);
         Map(app, "GET", EventPath + "/{eventId:long}/users", Users);
         Map(app, "PUT", EventPath + "/{eventId:long}/users/@me", PutMe);
         Map(app, "DELETE", EventPath + "/{eventId:long}/users/@me", DeleteMe);
@@ -103,9 +107,11 @@ public static partial class ScheduledEventsEndpoints
 
     private static IResult Conflict() => Results.Json(new { code = 0, message = "Conflicting scheduled event operation; retry." }, statusCode: 409);
 
-    private static async Task<GuildScheduledEvent> Visible(Request r)
+    private static Task<GuildScheduledEvent> Visible(Request r) => Visible(r, r.EventId);
+
+    private static async Task<GuildScheduledEvent> Visible(Request r, long eventId)
     {
-        var item = await r.Db.GuildScheduledEvents.SingleOrDefaultAsync(e => e.Id == r.EventId && e.GuildId == r.GuildId, r.Ct) ?? throw Unknown();
+        var item = await r.Db.GuildScheduledEvents.SingleOrDefaultAsync(e => e.Id == eventId && e.GuildId == r.GuildId, r.Ct) ?? throw Unknown();
         if (!await CanSee(r.Db, r.Guild.Db, r.User, item, r.Ct)) throw Unknown();
         return item;
     }
@@ -306,12 +312,51 @@ public static partial class ScheduledEventsEndpoints
         return Results.NoContent();
     }
 
+    // POST /guilds/:id/scheduled-events/:event_id/images: store the upload under the upstream
+    // guild-events CDN key, keep the content hash on the event and return the CDN upload shape.
+    private static async Task<IResult> UploadImage(Request r)
+    {
+        var item = await Visible(r);
+        await Manage(r, item);
+        var services = r.Http.RequestServices;
+        var policy = await CdnPolicy.Load(r.Http);
+        var (_, data) = await MediaStore.Multipart(r.Http.Request, policy.Max, r.Ct);
+        var info = MediaContent.Detect(data);
+        if (!info.Mime.StartsWith("image/", StringComparison.Ordinal)) throw Invalid("image", "Invalid image format.");
+        var before = await Serialize(r.Db, item, r.Ct, false);
+        string hash = Convert.ToHexStringLower(MD5.HashData(data));
+        var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IHostEnvironment>().ContentRootPath);
+        await store.Write($"guild-events/{item.Id}/{hash}", data, r.Ct);
+        item.Image = hash;
+        await r.Db.SaveChangesAsync(r.Ct);
+        var result = await Serialize(r.Db, item, r.Ct);
+        await r.Queue(item, "GUILD_SCHEDULED_EVENT_UPDATE", result);
+        await Audit(r, item, 101, before);
+        return Results.Json(new { id = hash, content_type = info.Mime, size = data.Length, url = policy.Endpoint(r.Http) + "/guild-events/" + Snow(item.Id) + "/" + hash });
+    }
+
+    private static async Task<IResult> CountsRaw(Request r)
+    {
+        string raw = r.Http.Request.RouteValues["eventId"] as string ?? "";
+        if (raw.Length == 0 || !raw.All(char.IsAsciiDigit))
+            return Results.Json(new { guild_scheduled_event_count = 0, guild_scheduled_event_exception_counts = new Dictionary<string, int>() });
+        if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out long eventId)) throw Unknown();
+        return await Counts(r, eventId);
+    }
+
     private static async Task Audit(Request r, GuildScheduledEvent item, int action, Dictionary<string, object?>? before = null)
     {
         var after = action == 102 ? new Dictionary<string, object?>() : await Serialize(r.Db, item, r.Ct, false);
-        string[] fields = ["name", "description", "channel_id", "privacy_level", "status", "entity_type", "entity_metadata", "image", "recurrence_rule", "scheduled_start_time", "scheduled_end_time"];
-        var changes = fields.Where(key => JsonSerializer.Serialize(before?.GetValueOrDefault(key)) != JsonSerializer.Serialize(after.GetValueOrDefault(key)))
-            .Select(key => new { key, old_value = before?.GetValueOrDefault(key), new_value = after.GetValueOrDefault(key) }).ToArray();
+        // Upstream audits "location" (entity_metadata.location), not the raw entity_metadata blob.
+        static object? Field(Dictionary<string, object?>? source, string key) =>
+            key == "location"
+                ? source?.GetValueOrDefault("entity_metadata") is JsonElement { ValueKind: JsonValueKind.Object } metadata &&
+                  metadata.TryGetProperty("location", out var location) && location.ValueKind == JsonValueKind.String
+                    ? location.GetString() : null
+                : source?.GetValueOrDefault(key);
+        string[] fields = ["name", "description", "channel_id", "privacy_level", "status", "entity_type", "location", "image", "recurrence_rule", "scheduled_start_time", "scheduled_end_time"];
+        var changes = fields.Where(key => JsonSerializer.Serialize(Field(before, key)) != JsonSerializer.Serialize(Field(after, key)))
+            .Select(key => new { key, old_value = Field(before, key), new_value = Field(after, key) }).ToArray();
         string? reason = r.Http.Request.Headers.TryGetValue("X-Audit-Log-Reason", out var header) ? Uri.UnescapeDataString(header.ToString()) : null;
         if (reason?.Length > 512) throw Invalid("X-Audit-Log-Reason", "Must be 512 or fewer characters.");
         // Existing schema constrains target_id to users/guilds; preserve resource ID in options.

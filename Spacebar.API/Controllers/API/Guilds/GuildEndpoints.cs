@@ -68,10 +68,26 @@ public static partial class GuildEndpoints
     private const string GuildFields = """
         g.id,g.name,g.owner_id,g.icon,g.banner,g.splash,g.discovery_splash,g.description,g.features,g.region,
         g.afk_channel_id,g.afk_timeout,g.verification_level,g.default_message_notifications,g.explicit_content_filter,
-        g.system_channel_id,g.system_channel_flags,g.rules_channel_id,g.public_updates_channel_id,g.preferred_locale,
+        g.system_channel_id,g.system_channel_flags,g.safety_alerts_channel_id,g.rules_channel_id,g.public_updates_channel_id,g.preferred_locale,
         g.max_members,g.max_presences,g.max_video_channel_users,g.member_count,g.large,g.mfa_level,g.premium_tier,
         g.premium_subscription_count,g.premium_progress_bar_enabled,g.nsfw_level,g.widget_channel_id,g.widget_enabled,g.welcome_screen,g.home_header
         """;
+
+    // discord-oss Guild.applyBoostPerks (@AfterLoad): a loaded guild carries the boost feature set and a
+    // premium_features summary. The tier/count defaults are persisted by Guild.createGuild, not invented here.
+    private static readonly string[] GuildPowerupFeatures = ["ENHANCED_ROLE_COLORS", "GUILD_TAGS", "GUILD_TAGS_BADGE_PACK_PETS", "GUILD_TAGS_BADGE_PACK_FLEX", "GUILD_TAGS_BADGE_PACK_PLANT", "GUILD_TAGS_BADGE_PACK_CREEPY_CRAWLIES", "GUILD_THEME"];
+    private static readonly string[] GuildBoostFeatures = ["ANIMATED_BANNER", "ANIMATED_ICON", "BANNER", "INVITE_SPLASH", "ROLE_ICONS", "VANITY_URL", "PREMIUM_TIER_3_OVERRIDE", .. GuildPowerupFeatures];
+
+    private static void ApplyBoostPerks(GuildRow guild)
+    {
+        // premium_tier/premium_subscription_count are persisted at create (Guild.createGuild seeds tier 3 /
+        // GuildBoostCount), so they are read back from the row instead of being overwritten here.
+        var features = guild.TryGetValue("features", out var raw) && raw is JsonElement element && element.ValueKind == JsonValueKind.Array
+            ? element.EnumerateArray().Select(x => x.GetString()!).ToList() : [];
+        foreach (var feature in GuildBoostFeatures) if (!features.Contains(feature)) features.Add(feature);
+        guild["features"] = JsonSerializer.SerializeToElement(features);
+        guild["premium_features"] = new { features = GuildPowerupFeatures, additional_emoji_slots = 200, additional_sticker_slots = 55, additional_sound_slots = 40 };
+    }
 
     private static async Task<GuildRow> LoadGuild(GuildRequest r, long guildId, bool related = false)
     {
@@ -86,7 +102,7 @@ public static partial class GuildEndpoints
                     x.g.Id, x.g.Name, x.g.OwnerId, x.g.Icon, x.g.Banner, x.g.Splash, x.g.DiscoverySplash,
                     x.g.Description, x.g.Features, x.g.Region, x.g.AfkChannelId, x.g.AfkTimeout,
                     x.g.VerificationLevel, x.g.DefaultMessageNotifications, x.g.ExplicitContentFilter,
-                    x.g.SystemChannelId, x.g.SystemChannelFlags, x.g.RulesChannelId, x.g.PublicUpdatesChannelId,
+                    x.g.SystemChannelId, x.g.SystemChannelFlags, x.g.SafetyAlertsChannelId, x.g.RulesChannelId, x.g.PublicUpdatesChannelId,
                     x.g.PreferredLocale, x.g.MaxMembers, x.g.MaxPresences, x.g.MaxVideoChannelUsers,
                     x.g.MemberCount, x.g.Large, x.g.MfaLevel, x.g.PremiumTier, x.g.PremiumSubscriptionCount,
                     x.g.PremiumProgressBarEnabled, x.g.NsfwLevel, x.g.WidgetChannelId, x.g.WidgetEnabled,
@@ -104,6 +120,7 @@ public static partial class GuildEndpoints
                 ("explicit_content_filter", (object?)row.ExplicitContentFilter),
                 ("system_channel_id", (object?)row.SystemChannelId),
                 ("system_channel_flags", (object?)row.SystemChannelFlags),
+                ("safety_alerts_channel_id", (object?)row.SafetyAlertsChannelId),
                 ("rules_channel_id", (object?)row.RulesChannelId),
                 ("public_updates_channel_id", (object?)row.PublicUpdatesChannelId),
                 ("preferred_locale", (object?)row.PreferredLocale), ("max_members", (object?)row.MaxMembers),
@@ -145,10 +162,19 @@ public static partial class GuildEndpoints
             foreach (var sticker in stickers) { sticker["tags"] = sticker["sticker_tags"]; sticker.Remove("sticker_tags"); }
             guild["stickers"] = stickers;
         }
+        ApplyBoostPerks(guild);
         return guild;
     }
 
-    private static async Task<IResult> GetGuild(GuildRequest r) => Results.Json(await EfGuildReads.LoadGuild(r, r.Guild, true));
+    private static async Task<IResult> GetGuild(GuildRequest r)
+    {
+        // discord-oss #guild_id/index.ts: findOneOrFail (404 when absent), then a member check (403).
+        if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", r.Guild)) == null) throw GuildError.Guild();
+        if (await ChannelAccess.GuildAsync(r.Db, r.User, r.Guild) == null) throw GuildError.NotMember();
+        // Raw projection (GuildFields) so safety_alerts_channel_id and the shared cell conversions stay in step.
+        var guild = await LoadGuild(r, r.Guild, true);
+        return Results.Json(guild);
+    }
 
     private static async Task<IResult> MyGuilds(GuildRequest r)
     {
@@ -168,7 +194,7 @@ public static partial class GuildEndpoints
                 x.g.Id, x.g.Name, x.g.OwnerId, x.g.Icon, x.g.Banner, x.g.Splash, x.g.DiscoverySplash,
                 x.g.Description, x.g.Features, x.g.Region, x.g.AfkChannelId, x.g.AfkTimeout,
                 x.g.VerificationLevel, x.g.DefaultMessageNotifications, x.g.ExplicitContentFilter,
-                x.g.SystemChannelId, x.g.SystemChannelFlags, x.g.RulesChannelId, x.g.PublicUpdatesChannelId,
+                x.g.SystemChannelId, x.g.SystemChannelFlags, x.g.SafetyAlertsChannelId, x.g.RulesChannelId, x.g.PublicUpdatesChannelId,
                 x.g.PreferredLocale, x.g.MaxMembers, x.g.MaxPresences, x.g.MaxVideoChannelUsers,
                 x.g.MemberCount, x.g.Large, x.g.MfaLevel, x.g.PremiumTier, x.g.PremiumSubscriptionCount,
                 x.g.PremiumProgressBarEnabled, x.g.NsfwLevel, x.g.WidgetChannelId, x.g.WidgetEnabled,
@@ -184,7 +210,7 @@ public static partial class GuildEndpoints
             ("verification_level", (object?)x.VerificationLevel),
             ("default_message_notifications", (object?)x.DefaultMessageNotifications),
             ("explicit_content_filter", (object?)x.ExplicitContentFilter),
-            ("system_channel_id", (object?)x.SystemChannelId), ("system_channel_flags", (object?)x.SystemChannelFlags),
+            ("system_channel_id", (object?)x.SystemChannelId), ("system_channel_flags", (object?)x.SystemChannelFlags), ("safety_alerts_channel_id", (object?)x.SafetyAlertsChannelId),
             ("rules_channel_id", (object?)x.RulesChannelId),
             ("public_updates_channel_id", (object?)x.PublicUpdatesChannelId),
             ("preferred_locale", (object?)x.PreferredLocale), ("max_members", (object?)x.MaxMembers),
@@ -201,6 +227,7 @@ public static partial class GuildEndpoints
             var auth = await r.Authority(guild.Id());
             guild["owner"] = auth.Owner;
             guild["permissions"] = auth.Bits.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            ApplyBoostPerks(guild);
             if (string.Equals(query["with_counts"], "true", StringComparison.OrdinalIgnoreCase)) guild["approximate_member_count"] = guild["member_count"];
         }
         return Results.Json(guilds);
@@ -224,9 +251,11 @@ public static partial class GuildEndpoints
     private static async Task<GuildRow> CreateGuildFrom(GuildRequest r, JsonElement body)
     {
         if (!await r.HasRight(1UL << 14)) throw GuildError.Denied();
-        Only(body, "name", "icon", "region", "channels", "roles", "system_channel_id", "rules_channel_id");
-        if (body.TryGetProperty("icon", out var icon) && icon.ValueKind != JsonValueKind.Null) throw GuildError.Invalid("icon upload");
+        Only(body, "name", "icon", "region", "channels", "roles", "system_channel_id", "rules_channel_id", "safety_alerts_channel_id");
         long gid = r.Next();
+        // discord-oss Guild.createGuild: icon: await handleFile(`/icons/${guild_id}`, body.icon).
+        string? iconHash = body.TryGetProperty("icon", out var icon) && icon.ValueKind != JsonValueKind.Null
+            ? await AccountEndpoints.SaveGuildImage(r.Http, "icons", gid, icon, r.Http.RequestAborted) : null;
         string name = body.TryGetProperty("name", out var n) ? String(n, "name", 1, 100) : "Spacebar";
         string region = body.TryGetProperty("region", out var reg) ? String(reg, "region", 1, 100) : await Setting(r, "regions_default", "spacebar");
         var configuredFeatures = r.Http.RequestServices.GetRequiredService<IConfiguration>().GetSection("Spacebar:guild:defaultFeatures");
@@ -234,13 +263,13 @@ public static partial class GuildEndpoints
             await DefaultFeatureValues(r);
         await CheckGuildLimit(r);
         await r.Db.Write("""
-            INSERT dbo.guilds (id,name,owner_id,region,member_count,presence_count,mfa_level,preferred_locale,premium_subscription_count,premium_tier,
+            INSERT dbo.guilds (id,name,icon,owner_id,region,member_count,presence_count,mfa_level,preferred_locale,premium_subscription_count,premium_tier,
               system_channel_flags,nsfw_level,verification_level,welcome_screen,channel_ordering,afk_timeout,default_message_notifications,explicit_content_filter,
               features,max_members,max_presences,max_video_channel_users,large,unavailable,widget_enabled,nsfw,premium_progress_bar_enabled,discovery_weight,discovery_excluded)
-            VALUES (@g,@n,@u,@region,0,0,0,'en-US',0,0,4,0,0,N'{"enabled":false,"description":"","welcome_channels":[]}',N'[]',@afk,@notifications,@filter,@features,@members,@presences,@video,0,0,0,0,0,0,0);
+            VALUES (@g,@n,@icon,@u,@region,0,0,0,'en-US',33,3,4,0,0,N'{"enabled":false,"description":"","welcome_channels":[]}',N'[]',@afk,@notifications,@filter,@features,@members,@presences,@video,0,0,0,0,0,0,0);
             INSERT dbo.roles(id,guild_id,name,color,colors,position,hoist,managed,mentionable,permissions,flags)
-            VALUES(@g,@g,'@everyone',0,N'{"primary_color":0}',0,0,0,0,'2251804225',0);
-            """, ("g", gid), ("n", name), ("u", r.User), ("region", region), ("features", JsonSerializer.Serialize(defaultFeatures)),
+            VALUES(@g,@g,'@everyone',0,N'{"primary_color":0}',0,0,0,0,'2248473465835073',0);
+            """, ("g", gid), ("n", name), ("icon", iconHash), ("u", r.User), ("region", region), ("features", JsonSerializer.Serialize(defaultFeatures.Concat(GuildBoostFeatures).Distinct(StringComparer.Ordinal))),
             ("afk", await Setting(r, "defaults_guild_afkTimeout", 300)), ("notifications", await Setting(r, "defaults_guild_defaultMessageNotifications", 1)),
             ("filter", await Setting(r, "defaults_guild_explicitContentFilter", 0)), ("members", await Setting(r, "limits_guild_maxMembers", 25000000)),
             ("presences", await Setting(r, "defaults_guild_maxPresences", 250000)), ("video", await Setting(r, "defaults_guild_maxVideoChannelUsers", 200)));
@@ -249,7 +278,13 @@ public static partial class GuildEndpoints
         if (body.TryGetProperty("roles", out var roles)) await CreateInitialRoles(r, gid, roles, roleAliases);
         var channels = body.TryGetProperty("channels", out var list) ? list : JsonSerializer.SerializeToElement(Array.Empty<object>());
         if (channels.ValueKind != JsonValueKind.Array || channels.GetArrayLength() > 65535) throw GuildError.Invalid("channels");
-        if (channels.GetArrayLength() == 0) channels = JsonSerializer.SerializeToElement(new[] { new { type = 0, name = "general" } });
+        // discord-oss Guild.createGuild default channels when none are supplied.
+        if (channels.GetArrayLength() == 0) channels = JsonSerializer.SerializeToElement(new object[] {
+            new { id = "00", type = 4, name = "Text Channels", position = 0 },
+            new { id = "01", type = 0, name = "general", nsfw = false, parent_id = "00", position = 1 },
+            new { id = "10", type = 4, name = "Voice Channels", position = 2 },
+            new { id = "11", type = 2, name = "General", parent_id = "10", position = 3 },
+        });
         var aliases = new Dictionary<string, long>();
         var definitions = new List<(long id, JsonObject body)>();
         foreach (var item in channels.EnumerateArray())
@@ -263,21 +298,39 @@ public static partial class GuildEndpoints
         }
         foreach (var (id, channel) in definitions.OrderBy(p => p.body["parent_id"] != null))
         {
+            // discord-oss Guild.createGuild: parent_id is ids.get(alias), so an unknown alias becomes undefined (null).
             if (channel["parent_id"] is JsonValue parent)
-                channel["parent_id"] = Snow(aliases.TryGetValue(parent.ToString(), out var mapped) ? mapped : throw GuildError.Invalid("parent_id"));
+                channel["parent_id"] = aliases.TryGetValue(parent.ToString(), out var mapped) ? Snow(mapped) : null;
             if (channel["permission_overwrites"] is JsonArray acl)
-                foreach (var entry in acl.OfType<JsonObject>())
-                    if (entry["type"]?.ToString() == "0" && entry["id"] is JsonValue role && roleAliases.TryGetValue(role.ToString(), out long mappedRole)) entry["id"] = Snow(mappedRole);
+            {
+                // ...and role overwrites are .filter(o => o.type !== 0 || roleIds.has(o.id)): unknown roles are dropped.
+                foreach (var entry in acl.OfType<JsonObject>().ToList())
+                {
+                    if (entry["type"]?.ToString() != "0") continue;
+                    if (entry["id"] is JsonValue role && roleAliases.TryGetValue(role.ToString(), out long mappedRole)) entry["id"] = Snow(mappedRole);
+                    else acl.Remove(entry);
+                }
+            }
             await InsertChannel(r, gid, id, JsonSerializer.SerializeToElement(channel), GuildPerm.All);
         }
         var links = new Dictionary<string, object?>();
-        foreach (var key in new[] { "system_channel_id", "rules_channel_id" })
+        foreach (var key in new[] { "system_channel_id", "rules_channel_id", "safety_alerts_channel_id" })
             if (body.TryGetProperty(key, out var source) && source.ValueKind != JsonValueKind.Null)
                 links[key] = aliases.TryGetValue(Alias(source), out var target) ? target : throw GuildError.Invalid(key);
+        // discord-oss Guild.createGuild: when no system channel was requested, the first text channel
+        // becomes the system channel.
+        if (!links.ContainsKey("system_channel_id"))
+        {
+            long firstText = definitions.Where(p => p.body["type"] is JsonValue type && type.TryGetValue<int>(out int t) && t == 0)
+                .Select(p => p.id).DefaultIfEmpty(0).First();
+            if (firstText != 0) links["system_channel_id"] = firstText;
+        }
         await r.Db.Update("guilds", links, "id=@g", ("g", gid));
         if (await Setting(r, "guild_autoJoin_enabled", true) && !r.Http.RequestServices.GetRequiredService<IConfiguration>().GetSection("Spacebar:guild:autoJoin:guilds").Exists())
             await r.Db.Write("IF NOT EXISTS(SELECT 1 FROM dbo.config WITH (UPDLOCK,HOLDLOCK) WHERE [key] LIKE 'guild[_]autoJoin[_]guilds[_]%') INSERT dbo.config([key],[value]) VALUES ('guild_autoJoin_guilds_0',@v)", ("v", JsonSerializer.Serialize(Snow(gid))));
-        return await JoinedGuild(r, gid);
+        var created = await JoinedGuild(r, gid);
+        ApplyBoostPerks(created);
+        return created;
     }
 
     private static string Alias(JsonElement value) => value.ValueKind is JsonValueKind.String or JsonValueKind.Number && value.ToString().Length is > 0 and < 32
@@ -290,7 +343,7 @@ public static partial class GuildEndpoints
         var fields = new Dictionary<string, object?>();
         Only(body, "name", "region", "description", "features", "afk_timeout", "verification_level", "default_message_notifications", "explicit_content_filter", "system_channel_flags",
             "premium_progress_bar_enabled", "preferred_locale", "system_channel_id", "rules_channel_id", "public_updates_channel_id", "afk_channel_id", "icon", "banner", "splash", "discovery_splash",
-            "owner_id", "home_header");
+            "owner_id", "home_header", "widget_enabled", "widget_channel_id", "nsfw_level", "mfa_level", "safety_alerts_channel_id");
         var auth = await r.Authority(gid, GuildPerm.Guild);
         // discord-oss guilds/#guild_id/index.ts: ownership transfer is owner-only and the new owner must be a
         // non-bot member. Checked up front so a later field error can't leave a half-applied transfer.
@@ -323,8 +376,11 @@ public static partial class GuildEndpoints
                     fields[p.Name] = v.ValueKind == JsonValueKind.Null ? null : await SaveHomeHeader(r, v);
                     break;
                 case "icon": case "banner": case "splash": case "discovery_splash":
-                    if (v.ValueKind != JsonValueKind.Null) throw GuildError.Invalid(p.Name + " upload");
-                    fields[p.Name] = null; break;
+                    // discord-oss #guild_id/index.ts: handleFile(`/icons|banners|splashes|discovery-splashes/${guild_id}`, body[key]),
+                    // and a null clears the column.
+                    fields[p.Name] = v.ValueKind == JsonValueKind.Null ? null : await SaveGuildAsset(r,
+                        p.Name switch { "icon" => "icons", "banner" => "banners", "splash" => "splashes", _ => "discovery-splashes" }, v);
+                    break;
                 case "features":
                     if (v.ValueKind != JsonValueKind.Array) throw GuildError.Invalid(p.Name);
                     var requested = v.EnumerateArray().Select(x => String(x, p.Name, 1, 100)).ToHashSet(StringComparer.Ordinal);
@@ -346,7 +402,7 @@ public static partial class GuildEndpoints
                     var merged = current.Where(f => !mutable.Contains(f)).Concat(requested).ToHashSet(StringComparer.Ordinal);
                     if (merged.Contains("COMMUNITY")) merged.Add("NEWS");
                     fields[p.Name] = JsonSerializer.Serialize(merged); break;
-                case "system_channel_id": case "rules_channel_id": case "public_updates_channel_id": case "afk_channel_id":
+                case "system_channel_id": case "rules_channel_id": case "public_updates_channel_id": case "afk_channel_id": case "safety_alerts_channel_id":
                     long? channel = v.ValueKind == JsonValueKind.Null ? null : Id(v, p.Name);
                     if (channel == 1 && p.Name is "rules_channel_id" or "public_updates_channel_id")
                     {
@@ -367,23 +423,51 @@ public static partial class GuildEndpoints
                     fields[p.Name] = channel; break;
                 case "description": fields[p.Name] = v.ValueKind == JsonValueKind.Null ? null : String(v, p.Name, 0, 300); break;
                 case "name": case "region": case "preferred_locale": fields[p.Name] = String(v, p.Name, 1, 100); break;
-                case "premium_progress_bar_enabled": fields[p.Name] = Bool(v, p.Name); break;
+                case "premium_progress_bar_enabled": case "widget_enabled": fields[p.Name] = Bool(v, p.Name); break;
+                case "widget_channel_id":
+                    fields[p.Name] = v.ValueKind == JsonValueKind.Null ? null : Id(v, p.Name); break;
                 default:
-                    int max = p.Name switch { "verification_level" => 4, "explicit_content_filter" => 2, "default_message_notifications" => 1, _ => int.MaxValue };
+                    int max = p.Name switch { "verification_level" => 4, "explicit_content_filter" => 2, "default_message_notifications" => 1, "nsfw_level" => 3, "mfa_level" => 1, _ => int.MaxValue };
                     fields[p.Name] = Number(v, p.Name, 0, max); break;
             }
         }
+        var before = (await r.Db.Rows("SELECT * FROM dbo.guilds WHERE id=@g", ("g", gid))).SingleOrDefault() ?? throw GuildError.Guild();
         await r.Db.Update("guilds", fields, "id=@g", ("g", gid));
+        // discord-oss #guild_id/index.ts writes a GUILD_UPDATE audit row for the changed audit keys.
+        await AuditGuildUpdate(r, gid, before, fields);
         var guild = await LoadGuild(r, gid, true);
         guild.Remove("joined_at");
         r.Emit(await r.Audience(gid), "GUILD_UPDATE", guild);
         return Results.Json(guild);
     }
 
+    private static async Task AuditGuildUpdate(GuildRequest r, long gid, GuildRow before, Dictionary<string, object?> fields)
+    {
+        var changes = new List<object>();
+        foreach (var (key, value) in fields)
+        {
+            object? oldValue = before.TryGetValue(key, out var existing) ? existing : null;
+            // Rows store ids as strings and JSON columns as JsonElement; normalize the new value to match.
+            object? newValue = value is long id ? Snow(id)
+                : key == "features" && value is string json ? JsonSerializer.Deserialize<JsonElement>(json)
+                : value;
+            if (JsonSerializer.Serialize(oldValue) == JsonSerializer.Serialize(newValue)) continue;
+            changes.Add(new { key, old_value = oldValue, new_value = newValue });
+        }
+        if (changes.Count == 0) return;
+        // target_id carries a user FK, so the guild target lives in options._target (same as GuildMfa).
+        await r.Db.Write("INSERT dbo.audit_logs(id,guild_id,user_id,action_type,changes,options,reason) VALUES(@id,@g,@u,1,@changes,@options,@reason)",
+            ("id", r.Next()), ("g", gid), ("u", r.User), ("changes", JsonSerializer.Serialize(changes)),
+            ("options", JsonSerializer.Serialize(new { _target = Snow(gid) })), ("reason", Reason(r)));
+    }
+
     private static async Task<IResult> DeleteGuild(GuildRequest r)
     {
         long gid = r.Guild;
-        if (!(await r.Authority(gid)).Owner) throw GuildError.Denied();
+        // discord-oss delete.ts: findOneOrFail (404), then a non-owner is a 401 HTTPError.
+        var owner = await r.Db.Scalar("SELECT owner_id FROM dbo.guilds WHERE id=@g", ("g", gid)) ?? throw GuildError.Guild();
+        if (Convert.ToInt64(owner, System.Globalization.CultureInfo.InvariantCulture) != r.User)
+            throw new GuildError(401, 0, "You are not the owner of this guild");
         var audience = await r.Audience(gid);
         await using var ctx = GuildEfWrites.Bound(r);
         await ctx.Guilds.Where(g => g.Id == gid).ExecuteDeleteAsync(r.Http.RequestAborted);
@@ -394,5 +478,8 @@ public static partial class GuildEndpoints
     // discord-oss handleFile(`/home-headers/${guild_id}`, dataUri): decode with the shared image
     // validator, persist under home-headers and keep the content hash on the guild row.
     private static async Task<string> SaveHomeHeader(GuildRequest r, JsonElement value) =>
-        await AccountEndpoints.SaveGuildImage(r.Http, "home-headers", r.Guild, value, r.Http.RequestAborted);
+        await SaveGuildAsset(r, "home-headers", value);
+
+    private static async Task<string> SaveGuildAsset(GuildRequest r, string category, JsonElement value) =>
+        await AccountEndpoints.SaveGuildImage(r.Http, category, r.Guild, value, r.Http.RequestAborted);
 }

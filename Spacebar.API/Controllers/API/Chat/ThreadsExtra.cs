@@ -10,6 +10,7 @@
 // Not wired from Program.cs by this agent (file-ownership boundary) -- see
 // .opencode-findings/chat-accounts-extra-implementation.md for the exact app.MapThreadsExtra() line.
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
@@ -37,6 +38,25 @@ public static partial class ChatEndpoints
         Map("GET", ThreadRoute + "/thread-members/{userId}", GetThreadMember);
         Map("PUT", ThreadRoute + "/thread-members/{userId}", r => ChangeThreadMember(r, join: true));
         Map("GET", "/api/guilds/{guildId:long}/threads/active", GuildActiveThreads);
+        Map("DELETE", ThreadRoute + "/threads/ack", AckThreads);
+    }
+
+    // DELETE .../threads/ack: the AcknowledgeDeleteSchema route (openapi.json). It has the same
+    // body and 204 as DELETE .../messages/ack (AcknowledgeDeleteSchema; read_state_type CHANNEL=0),
+    // but clears the caller's read state for every thread under this parent channel.
+    private static async Task<IResult> AckThreads(Request r)
+    {
+        var body = await r.Body();
+        if (Integer(body, "version", -1) != 2 || Integer(body, "read_state_type", -1) != 0)
+            throw Unsupported("This read state type/version");
+        var parent = await r.GetChannel();
+        // Single-statement EF DELETE over the request's own connection (same ambient scope): only
+        // the caller's own read-state rows for this parent's threads are removed.
+        await using var ef = EfChatReads.Bound(r.Db);
+        await ef.ReadStates.Where(rs => rs.UserId == r.User && ef.Channels.Any(c =>
+                c.Id == rs.ChannelId && c.ParentId == parent.Id && (c.Type == 10 || c.Type == 11 || c.Type == 12)))
+            .ExecuteDeleteAsync(r.Ct);
+        return Results.NoContent();
     }
 
     private static ChatError MissingAccess() => new(403, 50001, "Missing Access");

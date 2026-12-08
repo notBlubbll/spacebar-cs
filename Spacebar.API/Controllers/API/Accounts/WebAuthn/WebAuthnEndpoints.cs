@@ -26,7 +26,7 @@ public static partial class AccountEndpoints
     private static IResult InvalidWebAuthn() => Error(400, 60008, "Invalid or expired security key challenge.");
 
     // Called after the password, login policy and account state have been checked under the user-row lock.
-    private static async Task<IResult> StartWebAuthn(SqlConnection db, SqlTransaction tx, long id, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> StartWebAuthn(SqlConnection db, SqlTransaction tx, long id, HttpContext http, bool totp, bool sms, CancellationToken ct)
     {
         var rp = WebAuthnParty.From(http);
         using var store = new WebAuthnStore(db, tx, id, ct);
@@ -34,7 +34,11 @@ public static partial class AccountEndpoints
         var options = await rp.Handler(manager).MakeRequestOptionsAsync(AccountSql.Id(id), http);
         var webauthn = SpacebarOptions(options.RequestOptionsJson, false);
         var ticket = await SaveWebAuthnState(db, tx, id, rp, options.AssertionState, null, ct);
-        return Results.Json(new { ticket, mfa = true, sms = false, token = (string?)null, webauthn });
+        // mfa.ts loginMfaResponse: the client picks the challenge form from these flags.
+        return Results.Json(new {
+            user_id = AccountSql.Id(id), token = (string?)null, mfa = true, sms, totp, backup = true,
+            webauthn, ticket, login_instance_id = Guid.NewGuid().ToString()
+        });
     }
 
     private static async Task<string> SaveWebAuthnState(SqlConnection db, SqlTransaction tx, long id, WebAuthnParty rp,

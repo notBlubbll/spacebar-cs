@@ -8,27 +8,39 @@ internal static class InstancePolicy
 {
     public static void MapInstancePolicy(this WebApplication app)
     {
-        var config = app.Services.GetRequiredService<InstanceSettings>().PublicSettings;
         // GET /api/policies/instance/limits answers from a fresh parse of the embedded template with
         // the live dbo.config limits rows layered over configuration, so a dashboard write is visible
         // on the very next response -- no startup snapshot, no restart (Config.get() on every read,
         // src/api/routes_toplevel/policies/instance/limits.ts).
         app.MapGet("/api/policies/instance/limits", async (SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+            Results.Json(await LimitsAsync(database, configuration, ct)));
+        app.MapGet("/api/policies/instance/config", Config);
+        app.MapPost("/api/stop", Stop).AddEndpointFilter(InstanceEndpoints.RequireSession);
+    }
+
+    // config.ts is authentication:"optional": an OPERATOR session gets the whole general
+    // configuration, any other session gets an empty body, and an anonymous caller gets the
+    // public subset. The subset hardcodes dateOfBirth false (a TODO upstream) and reads every
+    // other flag from the live configuration.
+    private static async Task<IResult> Config(HttpRequest request, SpacebarSessions sessions, SpacebarDatabase database,
+        IConfiguration configuration, InstanceSettings settings, CancellationToken ct)
+    {
+        var user = await sessions.FindUserAsync(request.Headers.Authorization.ToString(), ct);
+        if (user.HasValue)
         {
-            var limits = Template();
-            var layered = await LayeredLimitsAsync(database, configuration, ct);
-            ApplyConfiguredLimits(limits, layered.GetSection("Spacebar:Limits"), tolerant: true);
-            return Results.Json(limits);
-        });
-        var limits = Template();
-        ApplyConfiguredLimits(limits, config.GetSection("Spacebar:Limits"), tolerant: false);
-        app.MapGet("/api/policies/instance/config", () => new
+            var rights = await EfProtocolReads.Rights(EfProtocolReads.Context(request.HttpContext), user.Value, ct);
+            return (rights & 1) != 0 ? Results.Json(InstanceEndpoints.General(settings)) : Results.Empty;
+        }
+
+        var config = settings.PublicSettings;
+        var limits = await LimitsAsync(database, configuration, ct);
+        return Results.Json(new
         {
             limits_user_maxGuilds = limits["user"]!["maxGuilds"], limits_user_maxBio = limits["user"]!["maxBio"],
             limits_guild_maxEmojis = limits["guild"]!["maxEmojis"], limits_guild_maxRoles = limits["guild"]!["maxRoles"],
             limits_message_maxCharacters = limits["message"]!["maxCharacters"], limits_message_maxAttachmentSize = limits["message"]!["maxAttachmentSize"],
             limits_message_maxEmbedDownloadSize = limits["message"]!["maxEmbedDownloadSize"], limits_channel_maxWebhooks = limits["channel"]!["maxWebhooks"],
-            register_dateOfBirth_required = config.GetValue("Spacebar:Register:DateOfBirth:Required", true),
+            register_dateOfBirth_required = false,
             register_password_required = config.GetValue("Spacebar:Register:Password:Required", false), register_disabled = config.GetValue("Spacebar:Register:Disabled", false),
             register_requireInvite = config.GetValue("Spacebar:Register:RequireInvite", false), register_allowNewRegistration = config.GetValue("Spacebar:Register:AllowNewRegistration", true),
             register_allowMultipleAccounts = config.GetValue("Spacebar:Register:AllowMultipleAccounts", true),
@@ -36,7 +48,14 @@ internal static class InstancePolicy
             register_email_required = config.GetValue("Spacebar:Register:Email:Required", false),
             can_recover_account = !string.IsNullOrEmpty(config["Spacebar:Email:Provider"]) && !string.IsNullOrEmpty(config["Spacebar:General:FrontPage"])
         });
-        app.MapPost("/api/stop", Stop).AddEndpointFilter(InstanceEndpoints.RequireSession);
+    }
+
+    internal static async Task<JsonObject> LimitsAsync(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
+    {
+        var limits = Template();
+        var layered = await LayeredLimitsAsync(database, configuration, ct);
+        ApplyConfiguredLimits(limits, layered.GetSection("Spacebar:Limits"), tolerant: true);
+        return limits;
     }
 
     internal static JsonObject Template()

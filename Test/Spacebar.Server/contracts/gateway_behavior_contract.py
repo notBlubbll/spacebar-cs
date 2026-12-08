@@ -15,10 +15,13 @@ import base64
 import json
 import os
 import socket as socket_module
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
+from compression import zstd
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
@@ -36,6 +39,57 @@ VIEW = "1024"
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+# Independent ETF reader/writer (the JSON-shaped subset the gateway accepts), matching the
+# project smoke test so the codec is exercised without importing server code.
+def pack(term):
+    if isinstance(term, dict):
+        return b't' + struct.pack('>I', len(term)) + b''.join(pack(k) + pack(v) for k, v in term.items())
+    if isinstance(term, str):
+        raw = term.encode()
+        return b'm' + struct.pack('>I', len(raw)) + raw
+    if term is None or isinstance(term, bool):
+        atom = {None: b'nil', True: b'true', False: b'false'}[term]
+        return b's' + bytes([len(atom)]) + atom
+    if isinstance(term, list):
+        return b'l' + struct.pack('>I', len(term)) + b''.join(map(pack, term)) + b'j'
+    return b'b' + struct.pack('>i', term)
+
+
+def unpack(data):
+    cursor = 0
+
+    def take(n):
+        nonlocal cursor
+        chunk = data[cursor:cursor + n]
+        assert len(chunk) == n
+        cursor += n
+        return chunk
+
+    def integer(n):
+        return int.from_bytes(take(n), 'big')
+
+    def value():
+        tag = take(1)
+        if tag == b't': return {value(): value() for _ in range(integer(4))}
+        if tag == b'l':
+            result = [value() for _ in range(integer(4))]
+            assert take(1) == b'j'
+            return result
+        if tag == b'm': return take(integer(4)).decode()
+        if tag == b's': return {b'true': True, b'false': False, b'nil': None}[take(integer(1))]
+        if tag == b'a': return integer(1)
+        if tag == b'b': return struct.unpack('>i', take(4))[0]
+        if tag == b'n':
+            n, sign = take(2)
+            return int.from_bytes(take(n), 'little') * (-1 if sign else 1)
+        raise AssertionError('Unknown ETF tag: ' + str(tag))
+
+    assert take(1) == b'\x83'
+    result = value()
+    assert cursor == len(data)
+    return result
 
 
 @contextmanager
@@ -241,8 +295,65 @@ def main():
             reported = {item["id"]: item for item in (info or {}).get("channels") or []}
             check(reported.get(lobby, {}).get("voice_start_time") == started["voice_start_time"], info)
             print("PASS: opcode 43 and VOICE_CHANNEL_START_TIME_UPDATE report voice_start_time")
+
+            # Op 8 with a query must return every matching member. The removed large-guild
+            # shortcut used to answer with only the caller for guilds over 75k.
+            member.send(8, {"guild_id": gid, "query": "Beh", "limit": 10})
+            chunk = None
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and chunk is None:
+                frame = member.recv(timeout=max(0.5, deadline - time.monotonic()))
+                if frame.get("t") == "GUILD_MEMBERS_CHUNK":
+                    chunk = frame["d"]
+            ids = {row["user"]["id"] for row in (chunk or {}).get("members", [])}
+            check(owner_id in ids and member_id in ids and (chunk or {}).get("chunk_count") == 1, chunk)
+            print("PASS: op 8 query returns every matching member (no large-guild shortcut)")
+
+            # Presence.ts broadcastPresence: a status change also reaches every guild the user is
+            # in, carrying guild_id, not just friends/DM peers or an explicit member-list watch.
+            owner = Socket(origin, owner_token)
+            try:
+                member.send(3, {"status": "idle", "activities": []})
+                seen = None
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and seen is None:
+                    frame = owner.recv(timeout=max(0.5, deadline - time.monotonic()))
+                    data = frame.get("d") or {}
+                    user = data.get("user") if isinstance(data, dict) else None
+                    if frame.get("t") == "PRESENCE_UPDATE" and isinstance(user, dict) and user.get("id") == member_id:
+                        seen = data
+                check(seen is not None and seen.get("guild_id") == gid and seen.get("status") == "idle", seen)
+                print("PASS: PRESENCE_UPDATE fans out to a guild co-member with guild_id")
+            finally:
+                owner.close()
         finally:
             member.close()
+
+        # Codec/compression negotiation end to end: JSON+zlib-stream, JSON+zstd-stream and ETF
+        # uncompressed. The client side does its own zlib/zstd/ETF work, then asserts READY decodes.
+        for encoding, compression in [("json", "zlib-stream"), ("json", "zstd-stream"), ("etf", "")]:
+            with connect(origin.replace("http:", "ws:") + f"/gateway?v=9&encoding={encoding}&compress={compression}",
+                         compression=None, max_size=2 ** 22) as ws:
+                inflater = zlib.decompressobj() if compression == "zlib-stream" else None
+                deflater = zlib.compressobj() if compression == "zlib-stream" else None
+
+                def translate(raw):
+                    if compression == "zlib-stream": raw = inflater.decompress(raw)
+                    elif compression == "zstd-stream": raw = zstd.decompress(raw)
+                    return unpack(raw) if encoding == "etf" else json.loads(raw)
+
+                def emit(payload):
+                    raw = b'\x83' + pack(payload) if encoding == "etf" else json.dumps(payload).encode()
+                    if compression == "zlib-stream": raw = deflater.compress(raw) + deflater.flush(zlib.Z_SYNC_FLUSH)
+                    elif compression == "zstd-stream": raw = zstd.compress(raw)
+                    ws.send(raw if (compression or encoding == "etf") else raw.decode())
+
+                check(translate(ws.recv(timeout=20))["op"] == 10, "hello")
+                emit({"op": 2, "d": {"token": member_token, "capabilities": 0, "presence": {"status": "online", "activities": []}}})
+                ready = translate(ws.recv(timeout=30))
+                check(ready.get("t") == "READY" and isinstance(ready.get("d", {}).get("session_id"), str), ready)
+                check(translate(ws.recv(timeout=20)).get("t") == "READY_SUPPLEMENTAL", "supplemental")
+                print(f"PASS: {encoding}/{compression or 'uncompressed'} transport delivers a decodable READY")
 
         limited = Socket(origin, owner_token)
         closed = None

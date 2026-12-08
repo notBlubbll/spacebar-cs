@@ -102,13 +102,22 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
         var name = Id switch
         {
             "battlenet" => user.Text("battletag", 255),
-            "discord" => user.Text("username", 240) + "#" + user.Text("discriminator", 14),
+            "discord" => DiscordAccountName(user),
             "github" => user.Text("login", 255),
             "spotify" or "twitch" => user.Text("display_name", 255),
+            "twitter" => user.Text("username", 64),
             _ => user.Text("name", 255)
         };
         var verified = Id != "reddit" || user.Field("has_verified_email").ValueKind == JsonValueKind.True;
         return new(user.Identifier("id"), name, verified);
+    }
+
+    // Discord/accountName.ts: the legacy "name#tag" only when the discriminator is present and not "0".
+    private static string DiscordAccountName(JsonElement user)
+    {
+        var username = user.Text("username", 240);
+        var discriminator = user.TryGetProperty("discriminator", out var tag) && tag.ValueKind == JsonValueKind.String ? tag.GetString() : null;
+        return string.IsNullOrEmpty(discriminator) || discriminator == "0" ? username : username + "#" + discriminator;
     }
 
     private static string EpicAccountId(JsonElement token, string accessToken)
@@ -161,9 +170,9 @@ internal static class ConnectionProviders
         new("facebook", "https://www.facebook.com/v14.0/dialog/oauth", "https://graph.facebook.com/v14.0/oauth/access_token", "https://graph.facebook.com/v14.0/me", "public_profile"),
         new("github", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", "read:user"),
         new("reddit", "https://www.reddit.com/api/v1/authorize", "https://www.reddit.com/api/v1/access_token", "https://oauth.reddit.com/api/v1/me", "identity"),
-        new("spotify", "https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1/me", "user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing"),
+        new("spotify", "https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1/me", "user-read-private user-read-playback-state user-read-currently-playing user-modify-playback-state"),
         new("twitch", "https://id.twitch.tv/oauth2/authorize", "https://id.twitch.tv/oauth2/token", "https://api.twitch.tv/helix/users", "channel_subscriptions channel_check_subscription channel:read:subscriptions"),
-        new("twitter", "https://twitter.com/i/oauth2/authorize", "https://api.twitter.com/2/oauth2/token", "https://api.twitter.com/2/users/me?user.fields=created_at%2Cdescription%2Cid%2Cname%2Cusername%2Cverified%2Clocation%2Curl", "users.read tweet.read"),
+        new("twitter", "https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me", "users.read tweet.read offline.access"),
         new("xbox", "https://login.live.com/oauth20_authorize.srf", "https://login.live.com/oauth20_token.srf", "https://xsts.auth.xboxlive.com/xsts/authorize", "Xboxlive.signin Xboxlive.offline_access"),
         new("youtube", "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/youtube/v3/channels?mine=true&part=snippet", "https://www.googleapis.com/auth/youtube.readonly")
     }.ToDictionary(provider => provider.Id, StringComparer.Ordinal);

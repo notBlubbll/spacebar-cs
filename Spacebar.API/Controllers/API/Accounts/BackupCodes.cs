@@ -11,7 +11,8 @@ namespace Spacebar.Server;
 
 public static partial class AccountEndpoints
 {
-    private sealed record BackupCodeView(string code, bool consumed);
+    // discord-oss serializeBackupCodes: {user_id, code, consumed}.
+    private sealed record BackupCodeView(string user_id, string code, bool consumed);
     private sealed record BackupEmailChallenge(string Device, string Address, string View, string Regenerate, long Expires);
 
     private static async Task<List<BackupCodeView>> ReplaceCodes(SqlConnection db, SqlTransaction tx, long id, int count, SpacebarSessions sessions, SpacebarSnowflake snowflakes, CancellationToken ct)
@@ -44,7 +45,7 @@ public static partial class AccountEndpoints
                 tx, ("row", row), ("id", id), ("verifier", BackupVerifier(code, salt)));
             await add.ExecuteNonQueryAsync(ct);
         }
-        return codes.Select(c => new BackupCodeView(c, false)).ToList();
+        return codes.Select(c => new BackupCodeView(AccountSql.Id(id), c, false)).ToList();
     }
 
     private static async Task<List<BackupCodeView>> ReadCodes(SqlConnection db, SqlTransaction tx, long id, SpacebarSessions sessions, CancellationToken ct)
@@ -80,7 +81,7 @@ public static partial class AccountEndpoints
         {
             string code = clear?.GetValueOrDefault(rowId) ?? stored;
             if (code.Length != 8 || !code.All(char.IsAsciiHexDigit)) throw RegenerateRequired();
-            list.Add(new(code, consumed));
+            list.Add(new(AccountSql.Id(id), code, consumed));
         }
         return list;
     }
@@ -103,9 +104,28 @@ public static partial class AccountEndpoints
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         var user = await LockMfaUser(db, tx, me.UserId, ct);
         if (!Matches(password, user.Hash)) throw Field("password", "INVALID_PASSWORD", "Invalid password.");
+        // codes.ts calls requireMfa after the password: an MFA-enabled caller needs a recent
+        // mfa_verified ticket (header or cookie), not just the password.
+        if (!await HasRecentMfa(db, tx, http, me.UserId, ct))
+            throw new AccountError(Error(401, 60003, "Two factor is required for this operation"));
         var codes = Flag(body, "regenerate") ? await ReplaceCodes(db, tx, me.UserId, policy.Get("security_mfaBackupCodeCount", 10), sessions, snowflakes, ct) : await ReadCodes(db, tx, me.UserId, sessions, ct);
         await tx.CommitAsync(ct);
         return Results.Json(new { backup_codes = codes });
+    }
+
+    // mfa.ts hasRecentMfa: X-Discord-MFA-Authorization, else the __Secure-recent_mfa cookie,
+    // must be a live mfa_verified ticket whose uid is the caller.
+    private static async Task<bool> HasRecentMfa(SqlConnection db, SqlTransaction tx, HttpContext http, long id, CancellationToken ct)
+    {
+        string token = http.Request.Headers["X-Discord-MFA-Authorization"].ToString();
+        if (token.Length == 0 && http.Request.Headers.Cookie.ToString() is string cookie && cookie.Length > 0)
+            foreach (var part in cookie.Split("; ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                if (part.StartsWith("__Secure-recent_mfa=", StringComparison.Ordinal))
+                    token = part["__Secure-recent_mfa=".Length..];
+        if (token.Length == 0) return false;
+        var secret = await SignedTicket.Secret(db, tx, "security_accountTicketKey", ct);
+        var claims = SignedTicket.Read(secret, "mfa_verified", token);
+        return claims is not null && claims.TryGetValue("uid", out var uid) && uid == AccountSql.Id(id);
     }
 
     private static async Task<IResult> BackupChallenge(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)

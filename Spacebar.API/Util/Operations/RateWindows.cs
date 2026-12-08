@@ -75,8 +75,10 @@ internal sealed class RateWindows : IDisposable
         var result = new Admission();
         var user = new Actor(userExecutor);
         var ip = new Actor(ipExecutor);
-        Visit(result, RateScope.Ip, ip, method, label, bot, major);
-        if (!result.Rejected) Visit(result, RateScope.Global, user, method, label, bot, major);
+        // RateLimit.ts: the ip bucket is onlyAnonymous and the global bucket onlyUsers; the
+        // error bucket is onlyIp and applies to everyone.
+        if (userExecutor == ipExecutor) Visit(result, RateScope.Ip, ip, method, label, bot, major);
+        else Visit(result, RateScope.Global, user, method, label, bot, major);
         if (!result.Rejected) Visit(result, RateScope.Error, ip, method, label, bot, major);
         if (!result.Rejected && route.HasValue)
         {
@@ -133,7 +135,7 @@ internal sealed class RateWindows : IDisposable
                 consumed++;
             }
             string name = resource ? RatePolicy.Limiter(scope) + ":" + label : RatePolicy.Limiter(scope);
-            result.Header = Header(name, limit, (int)Math.Max(0, limit - consumed), counter.Expires - now, scope is RateScope.Ip or RateScope.Global);
+            result.Header = Header(name, limit, (int)Math.Max(0, limit - consumed), counter.Expires - now, scope is RateScope.Ip or RateScope.Global or RateScope.Error);
         }
     }
 

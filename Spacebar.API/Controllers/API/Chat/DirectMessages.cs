@@ -16,7 +16,9 @@ public static partial class ChatEndpoints
         return await r.Rows($"""
             SELECT c.id,c.type,c.last_message_id,c.owner_id,c.icon,c.name,
               (SELECT {UserFields},u.[system] FROM dbo.recipients rc JOIN dbo.users u ON u.id=rc.user_id
-               WHERE rc.channel_id=c.id ORDER BY rc.id FOR JSON PATH,INCLUDE_NULL_VALUES)
+               WHERE rc.channel_id=c.id ORDER BY rc.id FOR JSON PATH,INCLUDE_NULL_VALUES),
+              (SELECT TOP(1) rc.message_request_timestamp FROM dbo.recipients rc WHERE rc.channel_id=c.id AND rc.user_id=@u),
+              (SELECT TOP(1) rc.blocked_user_warning_dismissed FROM dbo.recipients rc WHERE rc.channel_id=c.id AND rc.user_id=@u)
             FROM dbo.channels c WHERE c.guild_id IS NULL AND c.type IN (1,3) AND (@c IS NULL OR c.id=@c)
               AND (@u IS NULL OR EXISTS(SELECT 1 FROM dbo.recipients a WHERE a.channel_id=c.id AND a.user_id=@u AND a.closed=0))
             ORDER BY c.last_message_id DESC,c.id DESC
@@ -28,6 +30,15 @@ public static partial class ChatEndpoints
                 ["icon"]=Str(row,4),["name"]=Str(row,5),["origin_channel_id"]=null,["recipients"]=Node(row,6) ?? new JsonArray()
             };
             if (Str(row,3) is string owner) dto["owner_id"] = owner;
+            // discord-oss users/@me/channels.ts GET adds the viewer's message-request state per DM.
+            if (sidebarUser != null)
+            {
+                var stamp = row.IsDBNull(7) ? (DateTime?)null : row.GetDateTime(7);
+                dto["is_spam"] = false;
+                dto["is_message_request"] = stamp != null;
+                dto["is_message_request_timestamp"] = stamp == null ? null : DateTime.SpecifyKind(stamp.Value, DateTimeKind.Utc).ToString("O");
+                if (Convert.ToInt32(row.GetValue(1)) == 3) dto["blocked_user_warning_dismissed"] = !row.IsDBNull(8) && Convert.ToBoolean(row.GetValue(8));
+            }
             return dto;
         },("@c",channel),("@u",sidebarUser));
     }
@@ -46,12 +57,20 @@ public static partial class ChatEndpoints
         var body = await r.Body();
         var others = ArrayField(body,"recipients").Select(n => Snowflake(n?.ToString(),"recipients")).ToHashSet();
         if (body["recipients"] == null && body["recipient_id"] != null) others.Add(Snowflake(body["recipient_id"]!.ToString(),"recipient_id"));
+        // discord-oss users/@me/channels.ts:68: nobody can start a group with someone they blocked or
+        // who blocked them.
+        var targets = others.Where(id => id != r.User).ToList();
+        if (targets.Count > 1 && (await BlockedAmong(r, r.User, targets)).Count > 0)
+            throw new ChatError(403, 50007, "Cannot send messages to this user");
         return Results.Json(await OpenDm(r,others,Text(body,"name")));
     }
 
     private static async Task<JsonObject> OpenDm(Request r, HashSet<long> others, string? name)
     {
         others.Remove(r.User);
+        // discord-oss users/@me/channels.ts: maxGroupDmRecipients counts the creator too.
+        int maxOthers = (await ChatPolicy.Load(r)).Number("limits_channel_maxGroupDmRecipients", 25) - 1;
+        if (others.Count > maxOthers) throw Invalid($"Must be {maxOthers} or fewer in length.");
         var recipients = others.Append(r.User).Order().ToArray();
         var group = others.Count > 1;
         var ids = Ids(recipients);
@@ -103,7 +122,9 @@ public static partial class ChatEndpoints
             if (group) foreach (var u in recipients) r.NotifyUser(u,"CHANNEL_CREATE",WithoutRecipient(dto,u),ch);
             else r.NotifyUser(r.User,"CHANNEL_CREATE",dto,ch);
         }
-        return others.Count == 1 ? dto : WithoutRecipient(dto,r.User);
+        // discord-oss createDMChannel returns excludedRecipients([creator]) unless there is no
+        // other recipient at all (note-to-self keeps the full DTO).
+        return others.Count == 0 ? dto : WithoutRecipient(dto,r.User);
     }
 
     private static async Task<IResult> ChangeRecipient(Request r)
@@ -147,6 +168,10 @@ public static partial class ChatEndpoints
         if (r.Method == "PUT")
         {
             if (recipients.Contains(target)) throw new ChatError(400,50033,"User is already a recipient");
+            int limit = (await ChatPolicy.Load(r)).Number("limits_channel_maxGroupDmRecipients", 25);
+            if (recipients.Count >= limit) throw new ChatError(400, 30004, $"Maximum number of recipients reached ({limit})");
+            // discord-oss recipients.ts: adding to a group refuses a blocked pair.
+            if ((await BlockedAmong(r, r.User, [target])).Count > 0) throw new ChatError(403, 50007, "Cannot send messages to this user");
             // Single-statement EF INSERT on the same Bound connection: Recipient.Id is
             // ValueGeneratedNever, so EF emits the explicit snowflake id column.
             ef.Recipients.Add(new Recipient { Id = r.Next(), ChannelId = ch.Id, UserId = target, Closed = false });

@@ -229,16 +229,22 @@ async Task RunImageProxyCheck(FixtureHttpMessageHandler fixtureHandler, PreviewP
         string loopback = proxyApp.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
         using var loopbackClient = new HttpClient();
 
-        async Task<(byte[] Body, int Status)> InvokeProxy(string signedUrl)
+        async Task<(byte[] Body, int Status, Dictionary<string, string> Headers)> InvokeProxy(string signedUrl)
         {
             using var response = await loopbackClient.GetAsync(loopback + new Uri(signedUrl).PathAndQuery);
-            return (await response.Content.ReadAsByteArrayAsync(), (int)response.StatusCode);
+            var headers = response.Headers.Concat(response.Content.Headers)
+                .ToDictionary(h => h.Key.ToLowerInvariant(), h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase);
+            return (await response.Content.ReadAsByteArrayAsync(), (int)response.StatusCode, headers);
         }
 
         var signedUrl = policy.ImageUrl(new Uri("https://example.test/thumb.png"), 50, 50);
-        var (ok, okStatus) = await InvokeProxy(signedUrl);
+        var (ok, okStatus, okHeaders) = await InvokeProxy(signedUrl);
         if (okStatus != 200) Console.Error.WriteLine($"DIAGNOSTIC image proxy status={okStatus} body={Encoding.UTF8.GetString(ok)}");
-        Check(okStatus == 200 && ok.Length > 0, "the image proxy serves a decoded, re-encoded image for a validly signed request");
+        Check(okStatus == 200 && ok.Length > 0 && ok[0] == 0x89 && Encoding.ASCII.GetString(ok, 1, 3) == "PNG", "the image proxy serves a decoded, re-encoded PNG for a validly signed request");
+        Check(okHeaders.GetValueOrDefault("content-type", "").StartsWith("image/png", StringComparison.Ordinal), "the image proxy reports the re-encoded content type");
+        Check(okHeaders.GetValueOrDefault("cache-control", "").StartsWith("public, max-age=", StringComparison.Ordinal), "the image proxy sets a public cache control");
+        Check(okHeaders.GetValueOrDefault("x-content-type-options") == "nosniff", "the image proxy sets nosniff");
+        Check(okHeaders.GetValueOrDefault("content-security-policy", "").Contains("sandbox", StringComparison.Ordinal), "the image proxy sets the sandbox CSP");
         var tampered = signedUrl[..^1] + (signedUrl[^1] == 'a' ? 'b' : 'a');
         Check((await InvokeProxy(tampered)).Status == 403, "the image proxy rejects a request whose path does not match its signature");
         // Signed for a host never in AllowedOrigins: proves the endpoint independently re-checks the host at
@@ -282,7 +288,7 @@ static HttpResponseMessage Redirect(string location)
 async Task RealDatabaseWorkerTest()
 {
     string instance = @"(localdb)\MSSQLLocalDB";
-    string database = "PreviewsCheck_" + Guid.NewGuid().ToString("N");
+    string database = "ZircordCheck_" + Guid.NewGuid().ToString("N");
     void Sql(string db, string text)
     {
         string script = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".sql");

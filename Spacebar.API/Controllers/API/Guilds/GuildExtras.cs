@@ -65,14 +65,18 @@ public static partial class GuildEndpoints
             await r.Db.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User)) == null &&
             await r.Db.Scalar("SELECT 1 FROM dbo.invites WHERE code=@code AND guild_id=@g AND " + CommunityEndpoints.ActiveInviteSql, ("code", inviteCode), ("g", gid)) != null)
             await StartJoinRequest(r, gid);
-        if (raw == null) throw new GuildError(404, 10068, "Unknown Guild Member Verification Form");
-        var form = JsonNode.Parse(raw)!.AsObject();
+        // discord-oss member-verification.ts:30 spreads `guild.member_verification ?? {version:null,
+        // form_fields:[], description:null}`, so an unconfigured guild answers 200 with the default
+        // document (GET only 404s when the guild itself is unknown).
+        var form = raw != null ? JsonNode.Parse(raw)!.AsObject()
+            : new JsonObject { ["version"] = null, ["form_fields"] = new JsonArray(), ["description"] = null };
         if (string.Equals(query["with_guild"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
         {
-            var summary = (await r.Db.Rows("SELECT id,name,icon,splash,banner,description,verification_level,features,premium_subscription_count,member_count,presence_count FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
+            // discord-oss member-verification.ts spreads guild.toInviteGuild() (vanity_url_code has no native column).
+            var summary = (await r.Db.Rows("SELECT id,name,icon,splash,banner,description,verification_level,features,premium_subscription_count,premium_tier,nsfw,nsfw_level,member_count,presence_count FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
             var guild = new JsonObject();
-            foreach (var (key, column) in new[] { ("id", "id"), ("name", "name"), ("icon", "icon"), ("splash", "splash"), ("banner", "banner"), ("description", "description"), ("verification_level", "verification_level"), ("premium_subscription_count", "premium_subscription_count") })
-                guild[key] = summary[column] == null ? null : JsonValue.Create(summary[column]);
+            foreach (var (key, column) in new[] { ("id", "id"), ("name", "name"), ("icon", "icon"), ("splash", "splash"), ("banner", "banner"), ("description", "description"), ("verification_level", "verification_level"), ("premium_subscription_count", "premium_subscription_count"), ("premium_tier", "premium_tier"), ("nsfw", "nsfw"), ("nsfw_level", "nsfw_level") })
+                guild[key] = summary[column] == null ? null : JsonSerializer.SerializeToNode(summary[column]);
             guild["features"] = summary["features"] is JsonElement features ? JsonNode.Parse(features.GetRawText()) : null;
             guild["approximate_member_count"] = summary["member_count"] == null ? null : JsonValue.Create(summary["member_count"]);
             guild["approximate_presence_count"] = summary["presence_count"] == null ? 0 : JsonValue.Create(summary["presence_count"]);
@@ -135,7 +139,8 @@ public static partial class GuildEndpoints
             ? (d.ValueKind == JsonValueKind.Null ? null : String(d, "description", 0, 300))
             : existing?["description"]?.GetValue<string>();
 
-        var form = new JsonObject { ["version"] = DateTime.UtcNow.ToString("o"), ["form_fields"] = fields, ["description"] = description };
+        // new Date().toISOString() shape: millisecond precision, trailing Z.
+        var form = new JsonObject { ["version"] = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture), ["form_fields"] = fields, ["description"] = description };
 
         var featuresJson = (string)(await r.Db.Scalar("SELECT features FROM dbo.guilds WHERE id=@g", ("g", gid)) ?? throw GuildError.Guild());
         var features = JsonSerializer.Deserialize<HashSet<string>>(featuresJson)!;
@@ -294,10 +299,44 @@ public static partial class GuildEndpoints
             ORDER BY CASE s.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 WHEN 'testing' THEN 3 WHEN 'invisible' THEN 4 WHEN 'offline' THEN 5 ELSE 6 END,
                 s.last_seen DESC) p
         """;
+    private const int WidgetTtlSeconds = 300;
+    private static readonly Dictionary<long, (Task<GuildRow> Data, DateTime Expiry, string Settings)> WidgetCache = new();
+    private static readonly object WidgetCacheGate = new();
+
     private static async Task<IResult> WidgetJson(GuildRequest r)
     {
         long gid = r.Guild;
         var g = await PublicWidget(r, true);
+        string settings = $"{g["widget_enabled"]}:{g["widget_channel_id"]}:{g["name"]}";
+        Task<GuildRow> data;
+        DateTime expiry;
+        lock (WidgetCacheGate)
+        {
+            // discord-oss widget.json.ts: 5 minute per-guild cache, invalidated by the widget settings.
+            if (!WidgetCache.TryGetValue(gid, out var cached) || cached.Expiry <= DateTime.UtcNow || cached.Settings != settings)
+            {
+                expiry = DateTime.UtcNow.AddSeconds(WidgetTtlSeconds);
+                data = BuildWidget(r, g);
+                WidgetCache[gid] = (data, expiry, settings);
+            }
+            else { data = cached.Data; expiry = cached.Expiry; }
+        }
+        GuildRow widget;
+        try { widget = await data; }
+        catch
+        {
+            lock (WidgetCacheGate) if (WidgetCache.TryGetValue(gid, out var current) && current.Data == data) WidgetCache.Remove(gid);
+            throw;
+        }
+        // The header is the remaining TTL of the entry, not a fresh 300 seconds.
+        int remaining = Math.Max(0, (int)(expiry - DateTime.UtcNow).TotalSeconds);
+        r.Http.Response.Headers.CacheControl = $"public, max-age={remaining}, s-maxage={remaining}, immutable";
+        return Results.Json(widget);
+    }
+
+    private static async Task<GuildRow> BuildWidget(GuildRequest r, GuildRow g)
+    {
+        long gid = r.Guild;
         var widget = new GuildRow { ["id"] = Snow(gid), ["name"] = g["name"] };
         if (g["widget_channel_id"] != null && !((JsonElement)g["features"]!).EnumerateArray().Any(x => x.GetString() == "INVITES_DISABLED"))
         {
@@ -352,8 +391,7 @@ public static partial class GuildEndpoints
         widget["members"] = online;
         widget["member_count"] = await r.Db.Scalar("SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ("g", gid));
         widget["presence_count"] = g.Int("presence_count") is > 0 and var count ? count : online.Count;
-        r.Http.Response.Headers.CacheControl = "public, max-age=300, s-maxage=300, immutable";
-        return Results.Json(widget);
+        return widget;
     }
 
     private static async Task<int> OnlineCount(GuildRequest r)

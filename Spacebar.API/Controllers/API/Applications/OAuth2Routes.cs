@@ -92,7 +92,7 @@ internal static class OAuth2Routes
         }
         string picture = avatar is not null
             ? $"{settings.Cdn}/avatars/{userId}/{Uri.EscapeDataString(avatar)}.png"
-            : $"{settings.Cdn}/embed/avatars/{userId % 6}.png";
+            : $"{settings.Cdn}/embed/avatars/{((ulong)userId >> 22) % 6}.png";
         http.Response.Headers.CacheControl = "no-store";
         return Results.Json(new
         {

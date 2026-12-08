@@ -51,6 +51,10 @@ from websockets.sync.client import connect
 
 def totp(secret, step=30):
     """Same six-digit step as AccountEndpoints.ValidTotp, so enable can be called without a clock fixture."""
+    # Stay away from a step boundary: the code is generated here but checked after an HTTP round trip.
+    remaining = step - (time.time() % step)
+    if remaining < 5:
+        time.sleep(remaining + 1)
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
     cleaned = secret.rstrip("=").upper()
     buffer = 0
@@ -73,6 +77,20 @@ PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def sql(datasource, query):
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q", query)
+
+
+def sql_out(datasource, query):
+    done = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + query],
+                          check=True, capture_output=True, text=True)
+    return done.stdout.replace("\ufeff", "").strip()
+
+
+def setting(datasource, key, value):
+    sql(datasource, f"UPDATE dbo.config SET [value]=N'{value}' WHERE [key]=N'{key}'; IF @@ROWCOUNT=0 INSERT dbo.config([key],[value]) VALUES(N'{key}',N'{value}');")
 
 
 def http(origin, method, path, token=None, body=None):
@@ -154,7 +172,7 @@ def solve_pow(salt: str, difficulty: int) -> str:
         nonce += 1
 
 
-def run_phase(origin):
+def run_phase(origin, datasource):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -324,6 +342,86 @@ def run_phase(origin):
     checks += 1
     print("PASS: POST /auth/mfa/backup consumes one backup code and rejects a replay, a spent code, and a password")
 
+    # ---- password reset requires the account's MFA step, without burning the link ------------
+    reset_token = id_b + "." + (uuid4().hex + uuid4().hex)
+    reset_hash = hashlib.sha256(reset_token.encode()).hexdigest()
+    reset_expires = int(time.time()) + 1800
+    sql(datasource, f"""
+        UPDATE dbo.users SET data=JSON_MODIFY(data,'$.reset_mail',JSON_QUERY((
+          SELECT N'{reset_hash}' AS hash, N'{name_b.lower()}@example.org' AS email, {reset_expires} AS expires
+          FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)))
+        WHERE id={id_b};""")
+    new_password = "Reset!9" + uuid4().hex
+    status, reset_challenge = http(origin, "POST", "/auth/reset", body={"token": reset_token, "password": new_password})
+    assert status == 200 and reset_challenge.get("mfa") is True and reset_challenge.get("ticket") and reset_challenge.get("token") is None, reset_challenge
+    status, reset_bad = http(origin, "POST", "/auth/reset", body={"token": reset_token, "password": new_password, "ticket": reset_challenge["ticket"], "code": "000000"})
+    assert status == 400 and reset_bad["code"] == 60008, reset_bad
+    status, reset_retry = http(origin, "POST", "/auth/reset", body={"token": reset_token, "password": new_password})
+    assert status == 200 and reset_retry.get("ticket"), reset_retry  # the link survived the failed MFA
+    status, reset_done = http(origin, "POST", "/auth/reset", body={"token": reset_token, "password": new_password, "ticket": reset_retry["ticket"], "code": codes[2]})
+    assert status == 200 and reset_done.get("token"), reset_done
+    status, reset_again = http(origin, "POST", "/auth/reset", body={"token": reset_token, "password": new_password})
+    assert status == 400 and reset_again["errors"]["password"]["_errors"][0]["code"] == "INVALID_TOKEN", reset_again
+    checks += 1
+    print("PASS: POST /auth/reset with MFA returns a ticket, rejects a wrong code (60008) without burning the link, then succeeds")
+
+    # ---- instance invite claim/record + manual approval persistence ---------------------------
+    setting(datasource, "register_requireInvite", "true")
+    try:
+        name_i = "AuthInvite" + uuid4().hex[:8]
+        invite_body = {"username": name_i, "email": name_i.lower() + "@example.org",
+                       "password": "Check!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True}
+        status, needed = http(origin, "POST", "/auth/register", body=invite_body)
+        assert status == 400 and needed["errors"]["username"]["_errors"][0]["code"] == "INVITE_ONLY" \
+            and needed["errors"]["instance_invite"]["_errors"][0]["code"] == "INVITE_ONLY", needed
+        status, bad_invite = http(origin, "POST", "/auth/register", body={**invite_body, "instance_invite": "NoSuchCode123"})
+        assert status == 400 and bad_invite["errors"]["instance_invite"]["_errors"][0]["code"] == "INVALID_INVITE", bad_invite
+        invite_code = "Inv" + uuid4().hex[:10]
+        sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses) VALUES(N'{invite_code}',1,0);")
+        status, invited = http(origin, "POST", "/auth/register", body={**invite_body, "instance_invite": invite_code})
+        assert status == 200 and invited.get("token"), invited
+        invite_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{invite_code}')) FROM dbo.instance_invites WHERE code=N'{invite_code}';")
+        assert invite_state == "1|1", invite_state
+    finally:
+        setting(datasource, "register_requireInvite", "false")
+
+    setting(datasource, "register_requireApproval", "true")
+    setting(datasource, "register_joinReason_required", "true")
+    try:
+        name_p = "AuthPending" + uuid4().hex[:8]
+        pending_body = {"username": name_p, "email": name_p.lower() + "@example.org",
+                        "password": "Check!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True}
+        status, no_reason = http(origin, "POST", "/auth/register", body=pending_body)
+        assert status == 400 and no_reason["errors"]["username"]["_errors"][0]["code"] == "JOIN_REASON_REQUIRED", no_reason
+        status, pending = http(origin, "POST", "/auth/register", body={**pending_body, "join_reason": "I would like to join this instance please."})
+        assert status == 400 and pending["errors"]["join_reason"]["_errors"][0]["code"] == "ACCOUNT_PENDING_APPROVAL", pending
+        stored = sql_out(datasource, f"SELECT CONCAT(s.join_status,'|',s.join_reason) FROM dbo.automod_user_state s JOIN dbo.users u ON u.id=s.user_id WHERE u.username=N'{name_p}';")
+        assert stored == "pending|I would like to join this instance please.", stored
+    finally:
+        setting(datasource, "register_requireApproval", "false")
+        setting(datasource, "register_joinReason_required", "false")
+
+    checks += 1
+    print("PASS: instance invite is claimed and recorded, and manual approval persists join_status/join_reason")
+
+    # ---- register pride badges: catalog membership, not just shape ---------------------------
+    catalog = call("GET", "/auth/pride-badges")
+    slug = catalog["badges"][0]["slug"]
+    name_pr = "AuthPride" + uuid4().hex[:8]
+    status, pride_ok = http(origin, "POST", "/auth/register", body={
+        "username": name_pr, "email": name_pr.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+        "date_of_birth": "1990-01-01", "consent": True, "pride_badges": [slug]})
+    assert status == 200 and pride_ok.get("token"), pride_ok
+    stored_flags = call("GET", "/users/@me/pride-badges", pride_ok["token"])["flags"]
+    assert stored_flags == [slug], stored_flags
+    name_bad = "AuthPrideBad" + uuid4().hex[:8]
+    status, pride_bad = http(origin, "POST", "/auth/register", body={
+        "username": name_bad, "email": name_bad.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+        "date_of_birth": "1990-01-01", "consent": True, "pride_badges": ["not-a-real-pride-flag"]})
+    assert status == 400 and pride_bad["errors"]["pride_badges"]["_errors"][0]["code"] == "BASE_TYPE_INVALID", pride_bad
+    checks += 1
+    print("PASS: register stores a catalog pride badge and rejects an unknown slug with BASE_TYPE_INVALID")
+
     disable_result = call("POST", "/users/@me/mfa/sms/disable", new_token_c, {"password": pw_c})
     assert disable_result["token"], disable_result
     status, relogin = http(origin, "POST", "/auth/login", body={"login": name_c.lower() + "@example.org", "password": pw_c})
@@ -449,7 +547,7 @@ def main(dll):
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with server(dll, env, directory, origin):
-                run_phase(origin)
+                run_phase(origin, datasource)
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)

@@ -200,7 +200,7 @@ public static class StatusEndpoints
         var updatedAt = components.Select(c => (DateTime)c["updated_at"]!)
             .Concat(openIncidents.Select(i => (DateTime)i["updated_at"]!))
             .Concat(recentIncidents.Select(i => (DateTime)i["updated_at"]!))
-            .DefaultIfEmpty(DateTime.MinValue)
+            .DefaultIfEmpty(DateTime.UnixEpoch)
             .Max();
 
         http.Response.Headers.CacheControl = "public, max-age=30";
@@ -210,7 +210,8 @@ public static class StatusEndpoints
             {
                 id = settings.Id,
                 name = settings.Name,
-                url = settings.PublicOrigin,
+                // statusPage.ts page.url is general.frontPage.
+                url = settings.Get("FrontPage") ?? settings.PublicOrigin,
                 updated_at = updatedAt
             },
             status = new
@@ -219,9 +220,9 @@ public static class StatusEndpoints
                 description = IndicatorDescriptions.GetValueOrDefault(indicator, "Unknown")
             },
             components = RollUp(components.Select(c => WithUptime(c, uptimeIncidents)).ToList()),
-            incidents = incidents.Select(SerializeIncident),
-            scheduled_maintenances = maintenances.Select(SerializeIncident),
-            history = recentIncidents.Select(SerializeIncident)
+            incidents = incidents.Select(i => SerializeIncident(i, components)),
+            scheduled_maintenances = maintenances.Select(i => SerializeIncident(i, components)),
+            history = recentIncidents.Select(i => SerializeIncident(i, components))
         });
     }
 
@@ -273,7 +274,10 @@ public static class StatusEndpoints
         var window = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking()
             .Where(i => (i.Status == "resolved" || i.Status == "completed") && i.CreatedAt >= from && i.CreatedAt < to)
             .OrderByDescending(i => i.CreatedAt).Take(500).ToListAsync(ct));
-        var incidents = window.Select(i => SerializeIncident(IncidentRow(i))).ToList();
+        var componentRows = await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct));
+        var components = componentRows.Select(ComponentRow).ToList();
+        var incidents = window.Select(i => SerializeIncident(IncidentRow(i), components)).ToList();
 
         var older = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents
             .CountAsync(i => (i.Status == "resolved" || i.Status == "completed") && i.CreatedAt < from, ct));
@@ -344,13 +348,14 @@ public static class StatusEndpoints
             .OrderBy(c => c.Position).ThenBy(c => c.Id)
             .Select(c => new { c.Id, c.Name, c.Description, c.Status, c.Position, c.GroupId, c.UpdatedAt })
             .ToListAsync(ct));
-        var components = componentRows.Select(c => new
+        // admin/status/components/index.ts answers the bare serializeComponent array.
+        var components = componentRows.Select(c => ComponentView(new Dictionary<string, object?>
         {
-            id = c.Id, name = c.Name, description = c.Description, status = c.Status,
-            position = c.Position, group_id = c.GroupId, updated_at = c.UpdatedAt
-        }).ToList();
+            ["id"] = c.Id, ["name"] = c.Name, ["description"] = c.Description, ["status"] = c.Status,
+            ["position"] = c.Position, ["group_id"] = c.GroupId, ["updated_at"] = c.UpdatedAt
+        })).ToList();
 
-        return Results.Json(new { components });
+        return Results.Json(components);
     }
 
     /// <summary>
@@ -363,14 +368,16 @@ public static class StatusEndpoints
 
         if (!body.TryGetProperty("name", out var nameProp) || nameProp.ValueKind != JsonValueKind.String)
             return Results.BadRequest(new { code = 50035, message = "name is required" });
-        var name = nameProp.GetString()!;
+        var name = nameProp.GetString()!.Trim();
+        if (name.Length == 0)
+            return Results.BadRequest(new { code = 50035, message = "name is required" });
 
         var id = body.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
             ? idProp.GetString()!
             : snowflakes.Next().ToString();
 
         var description = body.TryGetProperty("description", out var descProp) && descProp.ValueKind == JsonValueKind.String
-            ? descProp.GetString()
+            ? (string.IsNullOrWhiteSpace(descProp.GetString()) ? null : descProp.GetString()!.Trim())
             : null;
 
         var status = "operational";
@@ -382,15 +389,19 @@ public static class StatusEndpoints
             status = s;
         }
 
-        var position = body.TryGetProperty("position", out var posProp) && posProp.ValueKind == JsonValueKind.Number
-            ? posProp.GetInt32()
-            : 0;
-
-        var groupId = body.TryGetProperty("group_id", out var groupProp) && groupProp.ValueKind == JsonValueKind.String
+        var requestedGroup = body.TryGetProperty("group_id", out var groupProp) && groupProp.ValueKind == JsonValueKind.String
             ? groupProp.GetString()
             : null;
 
         await using var db = await database.OpenAsync(ct);
+        var (groupId, groupError) = await ValidateGroup(db, null, requestedGroup, ct);
+        if (groupError is not null) return Results.BadRequest(new { code = 50035, message = groupError });
+
+        var position = body.TryGetProperty("position", out var posProp) && posProp.ValueKind == JsonValueKind.Number
+            ? posProp.GetInt32()
+            : await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+                .OrderByDescending(c => c.Position).Select(c => (int?)c.Position).FirstOrDefaultAsync(ct)) + 1 ?? 0;
+
         // updated_at is omitted so the column default (SYSUTCDATETIME()) applies, exactly like the raw INSERT.
         await EfAdminReads.Write(db, null, ctx =>
         {
@@ -440,12 +451,12 @@ public static class StatusEndpoints
         if (body.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String)
         {
             updates.Add("name = @name");
-            parameters.Add(("name", name.GetString()!));
+            parameters.Add(("name", name.GetString()!.Trim()));
         }
         if (body.TryGetProperty("description", out var desc))
         {
             updates.Add("description = @desc");
-            parameters.Add(("desc", desc.ValueKind == JsonValueKind.String ? desc.GetString() : null));
+            parameters.Add(("desc", desc.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(desc.GetString()) ? desc.GetString()!.Trim() : null));
         }
         if (body.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String)
         {
@@ -460,13 +471,15 @@ public static class StatusEndpoints
             updates.Add("position = @pos");
             parameters.Add(("pos", pos.GetInt32()));
         }
+        await using var db = await database.OpenAsync(ct);
         if (body.TryGetProperty("group_id", out var group))
         {
+            var (groupId, groupError) = await ValidateGroup(db, componentId, group.ValueKind == JsonValueKind.String ? group.GetString() : null, ct);
+            if (groupError is not null) return Results.BadRequest(new { code = 50035, message = groupError });
             updates.Add("group_id = @group");
-            parameters.Add(("group", group.ValueKind == JsonValueKind.String ? group.GetString() : null));
+            parameters.Add(("group", groupId));
         }
 
-        await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db,
             $"UPDATE dbo.status_components SET {string.Join(", ", updates)} WHERE id = @id;",
             null, parameters.ToArray());
@@ -484,9 +497,24 @@ public static class StatusEndpoints
     private static async Task<IResult> DeleteComponent(string componentId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        var affected = await EfAdminReads.Write(db, null, ctx => ctx.StatusComponents.Where(c => c.Id == componentId).ExecuteDeleteAsync(ct));
-        if (affected == 0)
+        // admin/status/components/#component_id/index.ts DELETE: take the id out of every incident,
+        // un-group its children, then delete the row.
+        if (!await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AnyAsync(c => c.Id == componentId, ct)))
             return Results.NotFound(new { code = 10050, message = "Unknown Component" });
+        var incidents = await EfAdminReads.Read(db, null, ctx =>
+            ctx.StatusIncidents.Where(i => i.ComponentIds.Contains(componentId)).ToListAsync(ct));
+        await EfAdminReads.Write(db, null, async ctx =>
+        {
+            foreach (var incident in incidents)
+            {
+                var ids = JsonSerializer.Deserialize<List<string>>(incident.ComponentIds) ?? [];
+                incident.ComponentIds = JsonSerializer.Serialize(ids.Where(id => id != componentId));
+            }
+            await ctx.StatusComponents.Where(c => c.GroupId == componentId)
+                .ExecuteUpdateAsync(set => set.SetProperty(c => c.GroupId, (string?)null), ct);
+            await ctx.StatusComponents.Where(c => c.Id == componentId).ExecuteDeleteAsync(ct);
+            return await ctx.SaveChangesAsync(ct);
+        });
 
         return Results.NoContent();
     }
@@ -494,18 +522,23 @@ public static class StatusEndpoints
     /// <summary>
     /// GET /api/admin/status/incidents - List all incidents
     /// </summary>
-    private static async Task<IResult> ListIncidents(SpacebarDatabase database, bool? open, int? limit, CancellationToken ct)
+    private static async Task<IResult> ListIncidents(SpacebarDatabase database, bool? open, int? limit, int? offset, CancellationToken ct)
     {
         var take = Math.Clamp(limit ?? 50, 1, 100);
-        
+        var skip = Math.Max(offset ?? 0, 0);
+
         await using var db = await database.OpenAsync(ct);
         // Same optional filter: open excludes resolved/completed, closed keeps only those, newest first.
         var rows = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking()
             .Where(i => open == null || (open == true ? i.Status != "resolved" && i.Status != "completed" : i.Status == "resolved" || i.Status == "completed"))
-            .OrderByDescending(i => i.CreatedAt).Take(take).ToListAsync(ct));
-        var incidents = rows.Select(i => SerializeIncident(IncidentRow(i))).ToList();
+            .OrderByDescending(i => i.CreatedAt).Skip(skip).Take(take).ToListAsync(ct));
+        var total = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.CountAsync(
+            i => open == null || (open == true ? i.Status != "resolved" && i.Status != "completed" : i.Status == "resolved" || i.Status == "completed"), ct));
+        var components = (await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct))).Select(ComponentRow).ToList();
+        var incidents = rows.Select(i => SerializeIncident(IncidentRow(i), components)).ToList();
 
-        return Results.Json(new { incidents });
+        return Results.Json(new { total, incidents });
     }
 
     /// <summary>
@@ -540,85 +573,58 @@ public static class StatusEndpoints
             status = s;
         }
 
-        var componentIds = new List<string>();
-        if (body.TryGetProperty("component_ids", out var compProp) && compProp.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in compProp.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.String)
-                    componentIds.Add(item.GetString()!);
-            }
-        }
+        // AdminStatusIncidentCreateSchema.body (the older native name "message" is still accepted).
+        var initialMessage = body.TryGetProperty("body", out var bodyProp) && bodyProp.ValueKind == JsonValueKind.String ? bodyProp.GetString()
+            : body.TryGetProperty("message", out var msgProp) && msgProp.ValueKind == JsonValueKind.String ? msgProp.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(initialMessage))
+            return Results.BadRequest(new { code = 50035, message = "body is required" });
+        initialMessage = initialMessage.Trim();
 
-        // Initial update
-        var updates = new List<object>();
-        var initialMessage = body.TryGetProperty("message", out var msgProp) && msgProp.ValueKind == JsonValueKind.String
-            ? msgProp.GetString()!
-            : "We are investigating this issue.";
-        
-        updates.Add(new
-        {
-            id = snowflakes.Next().ToString(),
-            status,
-            body = initialMessage,
-            created_at = DateTime.UtcNow.ToString("O")
-        });
+        var requestedComponents = new List<string>();
+        if (body.TryGetProperty("component_ids", out var compProp) && compProp.ValueKind == JsonValueKind.Array)
+            foreach (var item in compProp.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String) requestedComponents.Add(item.GetString()!);
 
         DateTime? scheduledFor = null, scheduledUntil = null;
-        if (impact == "maintenance")
-        {
-            if (body.TryGetProperty("scheduled_for", out var schFor) && schFor.ValueKind == JsonValueKind.String)
-                scheduledFor = DateTime.Parse(schFor.GetString()!);
-            if (body.TryGetProperty("scheduled_until", out var schUntil) && schUntil.ValueKind == JsonValueKind.String)
-                scheduledUntil = DateTime.Parse(schUntil.GetString()!);
-        }
+        if (body.TryGetProperty("scheduled_for", out var schFor) && schFor.ValueKind == JsonValueKind.String)
+            scheduledFor = DateTime.Parse(schFor.GetString()!);
+        if (body.TryGetProperty("scheduled_until", out var schUntil) && schUntil.ValueKind == JsonValueKind.String)
+            scheduledUntil = DateTime.Parse(schUntil.GetString()!);
 
+        var now = DateTime.UtcNow;
         await using var db = await database.OpenAsync(ct);
+        var components = (await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct))).Select(ComponentRow).ToList();
+        // admin/status/incidents/index.ts POST: unknown component ids are dropped, not refused.
+        var componentIds = requestedComponents.Where(id => components.Any(c => (string)c["id"]! == id)).Distinct().ToList();
+
+        var updates = new List<object>
+        {
+            new { id = snowflakes.Next().ToString(), status, body = initialMessage, created_at = now.ToString("O") }
+        };
+
         // created_at/updated_at are omitted so the column defaults (SYSUTCDATETIME()) apply, exactly like the raw INSERT.
         await EfAdminReads.Write(db, null, ctx =>
         {
             ctx.StatusIncidents.Add(new Data.Entities.StatusIncident
             {
                 Id = id, Name = name, Impact = impact, Status = status, Updates = JsonSerializer.Serialize(updates),
-                ComponentIds = JsonSerializer.Serialize(componentIds), ScheduledFor = scheduledFor, ScheduledUntil = scheduledUntil
+                ComponentIds = JsonSerializer.Serialize(componentIds), ScheduledFor = scheduledFor, ScheduledUntil = scheduledUntil,
+                ResolvedAt = ResolvedStates.Contains(status) ? now : null
             });
             return ctx.SaveChangesAsync(ct);
         });
 
-        // Update component statuses if needed
-        if (componentIds.Count > 0 && impact != "none")
-        {
-            var componentStatus = impact switch
-            {
-                "minor" => "degraded_performance",
-                "major" => "partial_outage",
-                "critical" => "major_outage",
-                "maintenance" => "under_maintenance",
-                _ => "operational"
-            };
-            
-            var idList = string.Join(",", componentIds.Select((_, i) => $"@c{i}"));
-            await using var updateCmd = db.CreateCommand();
-            updateCmd.CommandText = $"UPDATE dbo.status_components SET status = @status, updated_at = GETUTCDATE() WHERE id IN ({idList});";
-            updateCmd.Parameters.Add("@status", SqlDbType.NVarChar).Value = componentStatus;
-            for (int i = 0; i < componentIds.Count; i++)
-                updateCmd.Parameters.Add($"@c{i}", SqlDbType.NVarChar).Value = componentIds[i];
-            await updateCmd.ExecuteNonQueryAsync(ct);
-        }
+        // Scheduled maintenance leaves components alone until it actually starts.
+        var componentStatus = body.TryGetProperty("component_status", out var csProp) && csProp.ValueKind == JsonValueKind.String
+            ? csProp.GetString()
+            : impact == "maintenance" && status == "in_progress" ? "under_maintenance" : null;
+        if (componentStatus is not null && !ResolvedStates.Contains(status))
+            await SetComponentsStatus(db, componentIds, componentStatus, ct);
 
-        return Results.Json(new
-        {
-            id,
-            name,
-            impact,
-            status,
-            updates,
-            component_ids = componentIds,
-            scheduled_for = scheduledFor,
-            scheduled_until = scheduledUntil,
-            created_at = DateTime.UtcNow,
-            updated_at = DateTime.UtcNow
-        }, statusCode: 201);
+        var stored = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking().FirstAsync(i => i.Id == id, ct));
+        return Results.Json(SerializeIncident(IncidentRow(stored), components), statusCode: 201);
     }
 
     /// <summary>
@@ -631,7 +637,9 @@ public static class StatusEndpoints
         if (incident is null)
             return Results.NotFound(new { code = 10051, message = "Unknown Incident" });
 
-        return Results.Json(SerializeIncident(IncidentRow(incident)));
+        var components = (await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct))).Select(ComponentRow).ToList();
+        return Results.Json(SerializeIncident(IncidentRow(incident), components));
     }
 
     /// <summary>
@@ -692,6 +700,14 @@ public static class StatusEndpoints
         if (affected == 0)
             return Results.NotFound(new { code = 10051, message = "Unknown Incident" });
 
+        // The upstream PATCH cannot change status, but when this native extension resolves an
+        // incident it must still release the components.
+        if (body.TryGetProperty("status", out var resolvedStatus) && resolvedStatus.ValueKind == JsonValueKind.String && ResolvedStates.Contains(resolvedStatus.GetString()!))
+        {
+            var incident = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking().FirstAsync(i => i.Id == incidentId, ct));
+            await ReleaseComponents(db, incident, ct);
+        }
+
         return await GetIncident(incidentId, database, ct);
     }
 
@@ -701,9 +717,12 @@ public static class StatusEndpoints
     private static async Task<IResult> DeleteIncident(string incidentId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        var affected = await EfAdminReads.Write(db, null, ctx => ctx.StatusIncidents.Where(i => i.Id == incidentId).ExecuteDeleteAsync(ct));
-        if (affected == 0)
+        var incident = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking().FirstOrDefaultAsync(i => i.Id == incidentId, ct));
+        if (incident is null)
             return Results.NotFound(new { code = 10051, message = "Unknown Incident" });
+        await EfAdminReads.Write(db, null, ctx => ctx.StatusIncidents.Where(i => i.Id == incidentId).ExecuteDeleteAsync(ct));
+        // admin/status/incidents/#incident_id/index.ts DELETE releases the affected components.
+        await ReleaseComponents(db, incident, ct);
 
         return Results.NoContent();
     }
@@ -730,33 +749,74 @@ public static class StatusEndpoints
         }
 
         await using var db = await database.OpenAsync(ct);
-        
-        // Get current updates
-        var updatesJson = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking()
-            .Where(i => i.Id == incidentId).Select(i => i.Updates).FirstOrDefaultAsync(ct));
-        if (updatesJson is null)
+        var incident = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.FirstOrDefaultAsync(i => i.Id == incidentId, ct));
+        if (incident is null)
             return Results.NotFound(new { code = 10051, message = "Unknown Incident" });
 
-        var updates = JsonSerializer.Deserialize<List<Dictionary<string, object>>>(updatesJson) ?? [];
-        var newUpdate = new Dictionary<string, object>
+        // admin/status/incidents/#incident_id/updates.ts: append to the timeline, move the incident to
+        // the posted status, stamp/clear resolved_at on the transition, and release components.
+        var wasResolved = ResolvedStates.Contains(incident.Status);
+        var now = DateTime.UtcNow;
+        var updates = JsonSerializer.Deserialize<List<Dictionary<string, object>>>(incident.Updates) ?? [];
+        updates.Add(new Dictionary<string, object>
         {
             ["id"] = snowflakes.Next().ToString(),
             ["status"] = status,
-            ["body"] = message,
-            ["created_at"] = DateTime.UtcNow.ToString("O")
-        };
-        updates.Insert(0, newUpdate);
+            ["body"] = message.Trim(),
+            ["created_at"] = now.ToString("O")
+        });
+        incident.Updates = JsonSerializer.Serialize(updates);
+        incident.Status = status;
+        incident.UpdatedAt = now;
+        var isResolved = ResolvedStates.Contains(status);
+        if (isResolved && !wasResolved) incident.ResolvedAt = now;
+        if (!isResolved) incident.ResolvedAt = null;
+        await EfAdminReads.Write(db, null, ctx => ctx.SaveChangesAsync(ct));
 
-        // Update incident
-        var resolvedAt = ResolvedStates.Contains(status) ? ", resolved_at = GETUTCDATE()" : "";
-        await using var updateCmd = AccountSql.Command(db, $"""
-            UPDATE dbo.status_incidents 
-            SET updates = @updates, status = @status, updated_at = GETUTCDATE() {resolvedAt}
-            WHERE id = @id;
-            """, null, ("updates", JsonSerializer.Serialize(updates)), ("status", status), ("id", incidentId));
-        await updateCmd.ExecuteNonQueryAsync(ct);
+        if (isResolved) await ReleaseComponents(db, incident, ct);
+        else if (incident.Impact == "maintenance" && status == "in_progress")
+            await SetComponentsStatus(db, JsonSerializer.Deserialize<List<string>>(incident.ComponentIds) ?? [], "under_maintenance", ct);
 
-        return Results.Json(newUpdate, statusCode: 201);
+        var components = (await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct))).Select(ComponentRow).ToList();
+        return Results.Json(SerializeIncident(IncidentRow(incident), components));
+    }
+
+    // statusPage.ts validateComponentGroup. Returns the accepted group id, or an error message.
+    private static async Task<(string? GroupId, string? Error)> ValidateGroup(System.Data.Common.DbConnection db, string? componentId, string? groupId, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(groupId)) return (null, null);
+        if (groupId == componentId) return (null, "A component can't be its own group");
+        var group = await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AsNoTracking()
+            .Where(c => c.Id == groupId).Select(c => new { c.Id, c.GroupId }).FirstOrDefaultAsync(ct));
+        if (group is null) return (null, "That group doesn't exist");
+        if (group.GroupId is not null) return (null, "Groups can't be nested: that component is already in a group");
+        if (componentId is not null && await EfAdminReads.Read(db, null, ctx => ctx.StatusComponents.AnyAsync(c => c.GroupId == componentId, ct)))
+            return (null, "This component is a group. Move its components out before putting it in another group");
+        return (group.Id, null);
+    }
+
+    // statusPage.ts setComponentsStatus.
+    private static async Task SetComponentsStatus(System.Data.Common.DbConnection db, IReadOnlyList<string> ids, string status, CancellationToken ct)
+    {
+        if (ids.Count == 0) return;
+        var idList = ids.ToList();
+        var now = DateTime.UtcNow;
+        await EfAdminReads.Write(db, null, ctx => ctx.StatusComponents.Where(c => idList.Contains(c.Id))
+            .ExecuteUpdateAsync(set => set.SetProperty(c => c.Status, status).SetProperty(c => c.UpdatedAt, now), ct));
+    }
+
+    // statusPage.ts releaseComponents: once an incident closes, put its components back to operational
+    // unless another open incident still covers them.
+    private static async Task ReleaseComponents(System.Data.Common.DbConnection db, Data.Entities.StatusIncident incident, CancellationToken ct)
+    {
+        var ids = JsonSerializer.Deserialize<List<string>>(incident.ComponentIds) ?? [];
+        if (ids.Count == 0) return;
+        var openRows = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking()
+            .Where(i => i.Status != "resolved" && i.Status != "completed" && i.Id != incident.Id)
+            .Select(i => i.ComponentIds).ToListAsync(ct));
+        var busy = new HashSet<string>(openRows.SelectMany(json => JsonSerializer.Deserialize<List<string>>(json) ?? []));
+        await SetComponentsStatus(db, ids.Where(id => !busy.Contains(id)).ToList(), "operational", ct);
     }
 
     // Same cell set and key order as the reader projection: updates and component_ids deserialize, null timestamps stay null.
@@ -784,19 +844,47 @@ public static class StatusEndpoints
         ["resolved_at"] = reader.IsDBNull(10) ? null : reader.GetDateTime(10)
     };
 
-    private static object SerializeIncident(Dictionary<string, object?> incident) => new
+    // statusPage.ts serializeIncident: the affected components as full component objects and the
+    // timeline newest update first (the status page reads incident_updates[0] as the latest).
+    private static object SerializeIncident(Dictionary<string, object?> incident, IReadOnlyList<Dictionary<string, object?>> components)
     {
-        id = incident["id"],
-        name = incident["name"],
-        impact = incident["impact"],
-        status = incident["status"],
-        incident_updates = incident["updates"],
-        component_ids = incident["component_ids"],
-        scheduled_for = incident["scheduled_for"],
-        scheduled_until = incident["scheduled_until"],
-        created_at = incident["created_at"],
-        updated_at = incident["updated_at"],
-        resolved_at = incident["resolved_at"]
+        var ids = incident["component_ids"] as string[] ?? [];
+        return new
+        {
+            id = incident["id"],
+            name = incident["name"],
+            status = incident["status"],
+            impact = incident["impact"],
+            created_at = incident["created_at"],
+            updated_at = incident["updated_at"],
+            resolved_at = incident["resolved_at"],
+            scheduled_for = incident["scheduled_for"],
+            scheduled_until = incident["scheduled_until"],
+            components = components.Where(c => ids.Contains((string)c["id"]!)).Select(ComponentView).ToArray(),
+            incident_updates = SortedUpdates(incident["updates"])
+        };
+    }
+
+    private static object ComponentView(Dictionary<string, object?> component) => new
+    {
+        id = component["id"], name = component["name"], description = component["description"],
+        status = component["status"], position = component["position"], group_id = component["group_id"],
+        updated_at = component["updated_at"]
+    };
+
+    private static object? SortedUpdates(object? updates)
+    {
+        if (updates is not JsonElement { ValueKind: JsonValueKind.Array } array) return updates;
+        return array.EnumerateArray()
+            .OrderByDescending(update => update.TryGetProperty("created_at", out var at) ? at.GetString() ?? "" : "")
+            .Select(update => JsonSerializer.Deserialize<object>(update.GetRawText()))
+            .ToArray();
+    }
+
+    private static Dictionary<string, object?> ComponentRow(Data.Entities.StatusComponent c) => new()
+    {
+        ["id"] = c.Id, ["name"] = c.Name, ["description"] = c.Description, ["status"] = c.Status,
+        ["position"] = c.Position, ["group_id"] = c.GroupId, ["updated_at"] = c.UpdatedAt
     };
 
     private const long StatusDayMs = 24L * 60 * 60 * 1000;

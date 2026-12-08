@@ -13,7 +13,7 @@ public static partial class ChatEndpoints
 {
     private const ulong View = 1UL << 10, Send = 1UL << 11, Tts = 1UL << 12, Manage = 1UL << 13,
         History = 1UL << 16, MentionEveryone = 1UL << 17, ExternalEmoji = 1UL << 18,
-        ManageRoles = 1UL << 28, ThreadSend = 1UL << 38, Pin = 1UL << 51;
+        ManageRoles = 1UL << 28, ThreadSend = 1UL << 38;
     private const long RightManage = 1L << 3, RightReact = 1L << 21, RightDelete = 1L << 22,
         RightEdit = 1L << 23, RightSend = 1L << 25, RightBackdate = 1L << 42;
     private const long Epoch = 1420070400000;

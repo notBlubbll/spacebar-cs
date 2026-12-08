@@ -254,33 +254,79 @@ var rows = await r.Db.Rows("""
     }
 }
 
-/// <summary>Daily rollup: aggregates joins, messages and moderations per guild at midnight UTC.</summary>
+/// <summary>Rollup of guild insights: every 60 minutes (discord-oss GuildInsights.startRollups,
+/// ROLLUP_EVERY), catching up any of the last 120 days that is not yet in the rollup ledger and
+/// pruning activity older than 120 days. The first pass runs 15 s after start, like upstream.
+/// Spacebar:Insights:RollupIntervalSeconds / RollupInitialSeconds are native test overrides.</summary>
 public sealed class GuildInsightsRollupService : BackgroundService
 {
     private const long Epoch = 1420070400000;
+    private const int MaxRangeDays = 120;
+    private const int ActivityKeepDays = 120;
     private readonly SpacebarDatabase database;
+    private readonly IConfiguration configuration;
     private readonly ILogger<GuildInsightsRollupService> logger;
+    private int gate;
 
-    public GuildInsightsRollupService(SpacebarDatabase database, ILogger<GuildInsightsRollupService> logger)
+    public GuildInsightsRollupService(SpacebarDatabase database, IConfiguration configuration, ILogger<GuildInsightsRollupService> logger)
     {
         this.database = database;
+        this.configuration = configuration;
         this.logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Sleep to the next midnight UTC, then roll up the completed day.
-        while (!stoppingToken.IsCancellationRequested)
+        var interval = TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Insights:RollupIntervalSeconds") ?? 3600));
+        var initial = TimeSpan.FromSeconds(Math.Max(0, configuration.GetValue<double?>("Spacebar:Insights:RollupInitialSeconds") ?? 15));
+        using var timer = new PeriodicTimer(interval);
+        try
         {
-            try
+            if (initial > TimeSpan.Zero) await Task.Delay(initial, stoppingToken);
+            do
             {
-                DateTime now = DateTime.UtcNow;
-                await Task.Delay(now.Date.AddDays(1) - now, stoppingToken);
-                await RollupAsync(now.Date, stoppingToken);
+                try { await RollupPendingAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception e) { logger.LogWarning(e, "Guild insights rollup failed"); }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception e) { logger.LogWarning(e, "Guild insights rollup failed"); }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
         }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    /// <summary>GuildInsights.rollupPending: one run at a time, catch up the 120-day window, then
+    /// prune the activity journal. Days already in dbo.guild_insights_rollups are skipped.</summary>
+    internal async Task<int> RollupPendingAsync(CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref gate, 1) == 1) return 0;
+        try
+        {
+            DateTime today = DateTime.UtcNow.Date;
+            DateTime first = today.AddDays(-MaxRangeDays);
+            var done = new HashSet<DateTime>();
+            await using (var db = await database.OpenAsync(ct))
+            {
+                await using var days = AccountSql.Command(db, "SELECT DISTINCT [day] FROM dbo.guild_insights_rollups WHERE [day]>=@first", null, ("first", first));
+                await using var reader = await days.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) done.Add(reader.GetDateTime(0).Date);
+            }
+            int rolled = 0;
+            for (DateTime day = first; day < today; day = day.AddDays(1))
+            {
+                if (ct.IsCancellationRequested) break;
+                if (done.Contains(day)) continue;
+                await RollupAsync(day, ct);
+                rolled++;
+            }
+            await using (var db = await database.OpenAsync(ct))
+            {
+                await using var prune = AccountSql.Command(db, "DELETE FROM dbo.guild_insights_activity WHERE [day]<@cutoff", null, ("cutoff", today.AddDays(-ActivityKeepDays)));
+                await prune.ExecuteNonQueryAsync(ct);
+            }
+            if (rolled > 0) logger.LogInformation("Rolled up {Count} guild insights day(s)", rolled);
+            return rolled;
+        }
+        finally { Interlocked.Exchange(ref gate, 0); }
     }
 
     internal async Task RollupAsync(DateTime day, CancellationToken ct)

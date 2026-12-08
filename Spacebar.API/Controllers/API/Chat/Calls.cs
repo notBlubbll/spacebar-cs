@@ -27,7 +27,7 @@ public static partial class ChatEndpoints
     // limits.channel.maxGroupDmRecipients -- the latter is read through ChatPolicy's own fixed
     // whitelist in Chat/ChatPolicy.cs, which this slice may not extend, so it is a local constant here).
     private const int RingTimeoutSeconds = 60;
-    private const int MaxRingRecipients = 25;
+    private const int DefaultMaxRingRecipients = 25; // limits.channel.maxGroupDmRecipients default
     private const ulong SetVoiceChannelStatus = 1UL << 48; // Permissions.ts SET_VOICE_CHANNEL_STATUS
     private const string DefaultCallRegion = "spacebar";
 
@@ -66,13 +66,16 @@ public static partial class ChatEndpoints
         return channel;
     }
 
-    private static List<long>? RingRecipients(JsonObject body)
+    private static List<long>? RingRecipients(JsonObject body, int limit)
     {
         if (body["recipients"] is not JsonArray array) return null;
         var ids = array.Select(x => Snowflake(x?.ToString(), "recipients")).Distinct().ToList();
-        if (ids.Count > MaxRingRecipients) throw Invalid($"Must be {MaxRingRecipients} or fewer in length.");
+        if (ids.Count > limit) throw Invalid($"Must be {limit} or fewer in length.");
         return ids;
     }
+
+    private static async Task<int> MaxRingRecipients(Request r) =>
+        (await ChatPolicy.Load(r)).Number("limits_channel_maxGroupDmRecipients", DefaultMaxRingRecipients);
 
     // dbo.private_calls.ringing is a JSON object of {user_id: ring-timeout-utc}; expired entries are
     // dropped lazily on every touch (ParseRinging) AND actively at the timeout (RingTimers, below),
@@ -254,7 +257,7 @@ public static partial class ChatEndpoints
     {
         var ch = await GetCallChannel(r);
         var body = await r.Body();
-        await Ring(r, ch.Id, r.User, RingRecipients(body));
+        await Ring(r, ch.Id, r.User, RingRecipients(body, await MaxRingRecipients(r)));
         return Results.NoContent();
     }
 
@@ -262,7 +265,7 @@ public static partial class ChatEndpoints
     {
         var ch = await GetCallChannel(r);
         var body = await r.Body();
-        await StopRinging(r, ch.Id, RingRecipients(body) ?? [r.User]);
+        await StopRinging(r, ch.Id, RingRecipients(body, await MaxRingRecipients(r)) ?? [r.User]);
         return Results.NoContent();
     }
 

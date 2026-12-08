@@ -172,6 +172,17 @@ def run_contract(origin, datasource):
     channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "general", "type": 0}, expected=201)
     cid = channel["id"]
     try:
+        # Non-members hit the permission gate before any id lookup: 403 MISSING_ACCESS (50001),
+        # not 404, for every member-scoped route (Route.ts permission middleware).
+        for method, path, body in (
+            ("GET", f"/guilds/{gid}/members", None),
+            ("GET", f"/guilds/{gid}/members/{member_id}", None),
+            ("PATCH", f"/guilds/{gid}/members/{member_id}", {"nick": "nope"}),
+            ("DELETE", f"/guilds/{gid}/members/{member_id}", None),
+            ("PATCH", f"/guilds/{gid}/members/@me", {"nick": "nope"}),
+        ):
+            denied = call(method, path, outsider, body, expected=403)
+            assert denied["code"] == 50001, (method, path, denied)
         # ---- part 5: guild PATCH ownership transfer + home_header -----------------------------------
         patched = call("PATCH", f"/guilds/{gid}", owner, {"home_header": "data:image/png;base64," + PNG_1X1_B64})
         assert patched["home_header"] and len(patched["home_header"]) == 32, patched["home_header"]
@@ -204,6 +215,8 @@ def run_contract(origin, datasource):
         # ---- part 5: role PATCH icon replace ---------------------------------------------------------
         # Upstream roles POST answers res.json(role) (200), unlike guild/channel/emoji creation (201).
         role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Iconic"}, expected=200)
+        denied = call("PATCH", f"/guilds/{gid}/roles/{role['id']}/members", outsider, {"member_ids": [member_id]}, expected=403)
+        assert denied["code"] == 50001, denied
         icon = call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": "data:image/png;base64," + PNG_1X1_B64})
         assert icon["icon"] and len(icon["icon"]) == 32, icon["icon"]
         assert call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": None})["icon"] is None
@@ -303,8 +316,10 @@ def run_contract(origin, datasource):
             checks += 1
         call("GET", f"/guilds/{gid}/widget.png?style=nope", expected=400)
         # widget.json: only members with a real online-like presence are listed, with that status.
-        sql(datasource, f"INSERT dbo.sessions(user_id,session_id,activities,client_info,status,client_status) VALUES "
-                        f"({owner_id},N'gd-online',N'[]',N'{{}}',N'idle',N'{{}}'),({member_id},N'gd-off',N'[]',N'{{}}',N'invisible',N'{{}}');")
+        # last_seen is stamped so the 15s presence sweep (which expires rows with a null/stale last_seen)
+        # cannot turn these fixtures offline between the INSERT and the widget request.
+        sql(datasource, f"INSERT dbo.sessions(user_id,session_id,activities,client_info,status,client_status,last_seen) VALUES "
+                        f"({owner_id},N'gd-online',N'[]',N'{{}}',N'idle',N'{{}}',SYSUTCDATETIME()),({member_id},N'gd-off',N'[]',N'{{}}',N'invisible',N'{{}}',SYSUTCDATETIME());")
         widget = call("GET", f"/guilds/{gid}/widget.json")
         assert [m["id"] for m in widget["members"]] == [owner_id] and widget["members"][0]["status"] == "idle", widget["members"]
         assert widget["members"][0]["avatar"] is None and "/embed/avatars/" in widget["members"][0]["avatar_url"], widget["members"][0]
@@ -319,7 +334,7 @@ def run_contract(origin, datasource):
         reports = ["overview", "engagement/overview", "engagement/base", "engagement/text-channels", "engagement/voice-channels",
                    "growth-activation/overview", "growth-activation/joins", "growth-activation/leavers", "growth-activation/joins-by-source",
                    "growth-activation/joins-by-invite-link", "growth-activation/activation", "growth-activation/retention", "growth-activation/membership"]
-        sql(datasource, f"UPDATE dbo.roles SET permissions=N'16777216' WHERE guild_id={gid} AND id={gid};")
+        sql(datasource, f"UPDATE dbo.roles SET permissions=N'524288' WHERE guild_id={gid} AND id={gid};")
         joined_today = call("GET", f"/guilds/{gid}/analytics/growth-activation/joins", owner)
         assert joined_today and joined_today[0]["joins"] >= 1, joined_today
         for report in reports:
@@ -428,6 +443,23 @@ def run_contract(origin, datasource):
         # sticker-packs/index.ts uses route() with the default required authentication.
         packs = call("GET", "/sticker-packs", owner)
         assert isinstance(packs["sticker_packs"], list), packs
+
+        # ---- part 5: user-facing ban CRUD (bans.ts) --------------------------------------------------
+        call("PUT", f"/guilds/{gid}/bans/{stranger_id}", owner, {"delete_message_seconds": 0, "reason": "contract"}, expected=204)
+        ban_list = call("GET", f"/guilds/{gid}/bans", owner)
+        assert any(b["user"]["id"] == stranger_id and b["reason"] == "contract" for b in ban_list), ban_list
+        one_ban = call("GET", f"/guilds/{gid}/bans/{stranger_id}", owner)
+        assert one_ban["user"]["id"] == stranger_id, one_ban
+        call("GET", f"/guilds/{gid}/bans/999999999999999999", owner, expected=404)
+        call("GET", f"/guilds/{gid}/bans", stranger, expected=403)
+        call("GET", f"/guilds/{gid}/bans?limit=1001", owner, expected=400)
+        call("GET", f"/guilds/{gid}/bans?after={stranger_id}", owner)
+        call("GET", f"/guilds/{gid}/bans?before={stranger_id}", owner)
+        call("PUT", f"/guilds/{gid}/bans/{owner_id}", owner, {}, expected=403)  # owner cannot ban self
+        call("PUT", f"/guilds/{gid}/bans/{stranger_id}", owner, {}, expected=204)  # already banned: no-op
+        call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=204)
+        call("GET", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
+        call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
         print(f"PASS: {checks} guild depth HTTP checks (widget PNG/JSON/shield, integrations, 13 analytics "
               "reports, guild/member/role/channel/theme/verification/invite/template/discovery round-trips)")
     finally:

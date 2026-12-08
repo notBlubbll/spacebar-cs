@@ -57,13 +57,28 @@ public static partial class CommunityEndpoints
         await r.GuildPermission(r.Guild,Ban);
         string? query = search ? r.Query("query") : null;
         if (search && (string.IsNullOrWhiteSpace(query) || query.Length > 32)) throw Invalid("query must contain 1–32 characters");
-        int limit = search ? r.QueryInt("limit",10,1,10) : r.QueryInt("limit",int.MaxValue,1,int.MaxValue);
+        // discord-oss bans.ts: list default/max 1000; search default/max 10.
+        int limit = search ? r.QueryInt("limit",10,1,10) : r.QueryInt("limit",1000,1,1000);
+        static bool Snowflake(string? value) => value is { Length: > 0 and <= 20 } && value.All(char.IsAsciiDigit);
+        string? after = null, before = null;
+        if (!single && !search)
+        {
+            // Cursors are silently ignored unless they are plain snowflakes; before is only used without after.
+            after = Snowflake(r.Query("after")) ? r.Query("after") : null;
+            before = after == null && Snowflake(r.Query("before")) ? r.Query("before") : null;
+        }
         var rows = await r.Rows("""
             SELECT TOP (@limit) b.reason,(SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user]
             FROM dbo.bans b JOIN dbo.users u ON u.id=b.user_id WHERE b.guild_id=@g AND (b.executor_id IS NULL OR b.executor_id<>b.user_id)
-            AND (@id IS NULL OR b.user_id=@id) AND (@q IS NULL OR CHARINDEX(@q,u.username)>0) ORDER BY b.user_id
-            """,("g",r.Guild),("id",single ? r.Key("user_id") : (long?)null),("q",query),("limit",limit));
+            AND (@id IS NULL OR b.user_id=@id) AND (@q IS NULL OR CHARINDEX(@q,u.username)>0)
+            AND (@after IS NULL OR b.user_id>@after) AND (@before IS NULL OR b.user_id<@before)
+            ORDER BY CASE WHEN @before IS NULL THEN b.user_id END ASC,CASE WHEN @before IS NOT NULL THEN b.user_id END DESC
+            """,
+            ("g",r.Guild),("id",single ? r.Key("user_id") : (long?)null),("q",query),("limit",limit),
+            ("after",after == null ? (long?)null : long.Parse(after, CultureInfo.InvariantCulture)),
+            ("before",before == null ? (long?)null : long.Parse(before, CultureInfo.InvariantCulture)));
         if (single) return Results.Json(rows.FirstOrDefault() ?? throw Missing(10026,"Ban"));
+        if (before != null) rows.Reverse();  // before-only pages are read DESC then flipped back to ASC
         return Results.Json(rows);
     }
 
@@ -73,6 +88,9 @@ public static partial class CommunityEndpoints
     {
         var body = await r.Body(!bulk);
         string? reason = Text(body,"reason",512);
+        // discord-oss auditLogReason: the header wins over the body reason (and is URL-decoded).
+        if (r.Http.Request.Headers.TryGetValue("X-Audit-Log-Reason", out var headerReason))
+            reason = Uri.UnescapeDataString(headerReason.ToString());
         int days = Number(body,"delete_message_days",0,0,7);
         int seconds = days == 0 ? Number(body,"delete_message_seconds",0,0,604800) : days*86400;
         await r.Begin();
@@ -84,11 +102,19 @@ public static partial class CommunityEndpoints
         await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
         var failed = new List<string>();
         var banned = new List<BannedUser>();
+        var deleted = new List<(long Channel,string[] Ids)>();
         foreach (string value in ids)
         {
             long target = ParseId(value,"user_id");
             var targetRole = await ChannelAccess.GuildAsync(store,target,r.Guild);
-            if (targetRole?.Owner == true || (target != r.User && !me.Owner && targetRole != null && targetRole.Highest >= me.Highest))
+            // discord-oss bans.ts: banning yourself as owner is 403, banning the owner is 400.
+            if (targetRole?.Owner == true)
+            {
+                if (target == r.User) throw Forbidden();
+                if (!bulk) throw new Failure(400,0,"You can't ban the owner");
+                failed.Add(value); continue;
+            }
+            if (target != r.User && !me.Owner && targetRole != null && targetRole.Highest >= me.Highest)
             {
                 if (!bulk) throw Forbidden();
                 failed.Add(value); continue;
@@ -101,11 +127,36 @@ public static partial class CommunityEndpoints
             ctx.Bans.Add(new Data.Entities.Ban { Id = r.Next(), GuildId = r.Guild, UserId = target, ExecutorId = r.User, Reason = reason });
             await ctx.SaveChangesAsync(r.Ct);
             bool removed = await RemoveCommunityMember(r,target);
-            if (target != r.User) await r.Audit(r.Guild,target,22,reason);
+            if (removed) await r.Execute("""
+                DELETE dbo.voice_states WHERE guild_id=@guild AND user_id=@u;
+                UPDATE dbo.users SET primary_guild=NULL WHERE id=@u AND JSON_VALUE(primary_guild,'$.identity_guild_id')=@g
+                """,("u",target),("g",Id(r.Guild)),("guild",r.Guild));
+            // deleteRecentMessages: purge the target's messages in the window, then announce one bulk delete per channel.
+            if (seconds != 0)
+            {
+                var rows = await r.Rows("""
+                    SELECT m.id,m.channel_id FROM dbo.messages m WHERE m.guild_id=@g AND m.[timestamp]>DATEADD(second,-@secs,SYSUTCDATETIME())
+                    AND m.author_id=@u AND m.channel_id IS NOT NULL
+                    """,("g",r.Guild),("secs",seconds),("u",target));
+                foreach(var group in rows.GroupBy(x=>ParseId((string)x["channel_id"]!,"channel_id")))
+                {
+                    var messageIds=group.Select(x=>(string)x["id"]!).ToArray();
+                    await r.Execute("""
+                        DELETE dbo.messages WHERE guild_id=@g AND channel_id=@c AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids));
+                        UPDATE dbo.channels SET last_message_id=(SELECT MAX(id) FROM dbo.messages WHERE channel_id=@c AND (flags & 64)=0),
+                           message_count=CASE WHEN type NOT IN(10,11,12) THEN message_count WHEN message_count>@n THEN message_count-@n ELSE 0 END WHERE id=@c
+                        """,("g",r.Guild),("c",group.Key),("ids",JsonSerializer.Serialize(messageIds)),("n",messageIds.Length));
+                    deleted.Add((group.Key,messageIds));
+                }
+            }
+            if (target != r.User) await r.Audit(r.Guild,target,22,reason,
+                options: seconds == 0 ? null : new { delete_member_days = Math.Round(seconds/86400d, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture) });
             banned.Add(new(target,user,removed));
         }
         if (bulk && banned.Count == 0) throw new Failure(400,500000,"Failed to ban users");
         await r.Commit();
+        foreach (var (channel,messages) in deleted)
+            await r.Publish(r.Guild,"MESSAGE_DELETE_BULK",new { guild_id=Id(r.Guild), channel_id=Id(channel), ids=messages },(long)GuildPerm.View,channel);
         foreach (var ban in banned)
         {
             if (ban.Removed) await MemberRemovalEvent(r,ban.Id,ban.User);

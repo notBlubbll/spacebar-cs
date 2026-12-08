@@ -10,6 +10,7 @@ public static partial class ApplicationEndpoints
     {
         var hook = await AccessHook(r);
         if (hook.Int("type") != 1) throw GuildError.Denied();
+        await AssertHookOwnerActive(r, hook);
         var channel = await TargetChannel(r, hook);
         var header = r.Http.Request.Headers["X-GitHub-Event"];
         string? kind = header.Count == 1 ? header[0] : null;

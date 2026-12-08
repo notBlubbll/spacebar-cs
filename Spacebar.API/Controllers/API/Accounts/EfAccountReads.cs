@@ -22,7 +22,7 @@ internal static class EfAccountReads
     // Copies of the raw layers' JSON-column lists (those helper layers stay untouched):
     // string columns holding JSON deserialize into JsonElements.
     private static readonly HashSet<string> UserJsonFields = new(StringComparer.Ordinal) {
-        "theme_colors", "badge_ids", "avatar_decoration_data", "display_name_styles", "collectibles", "primary_guild", "pride_badges"
+        "theme_colors", "badge_ids", "avatar_decoration_data", "display_name_styles", "typing_indicator_style", "collectibles", "primary_guild", "pride_badges"
     };
     private static readonly HashSet<string> SessionJsonFields = new(StringComparer.Ordinal) { "activities", "client_status", "last_seen_location_info" };
     private static readonly HashSet<string> RelationshipJsonFields = new(StringComparer.Ordinal) { "avatar_decoration_data" };
@@ -77,9 +77,9 @@ internal static class EfAccountReads
             .Where(u => u.Id == id)
             .Select(u => new
             {
-                u.Id, u.Username, u.Discriminator, u.PublicFlags, u.Avatar, u.AccentColor,
+                u.Id, u.Username, u.Discriminator, GlobalName = EF.Functions.JsonValue(u.Data, "$.global_name"), u.PublicFlags, u.Avatar, u.AccentColor,
                 u.Banner, u.Bio, u.Bot, u.PremiumSince, u.PremiumType, u.ThemeColors, u.Pronouns,
-                u.BadgeIds, u.AvatarDecorationData, u.DisplayNameStyles, u.Collectibles,
+                u.BadgeIds, u.AvatarDecorationData, u.DisplayNameStyles, u.TypingIndicatorStyle, u.Collectibles,
                 u.PrimaryGuild, u.PrideBadges, u.Flags, u.MfaEnabled, u.Email, u.Phone,
                 u.Verified, u.NsfwAllowed, u.Premium, u.PurchasedFlags, u.PremiumUsageFlags, u.Disabled
             })
@@ -87,12 +87,13 @@ internal static class EfAccountReads
         if (row is null) return null;
         var cells = new List<(string key, object? value)> {
             ("id", (object?)row.Id), ("username", (object?)row.Username), ("discriminator", (object?)row.Discriminator),
-            ("public_flags", (object?)row.PublicFlags), ("avatar", (object?)row.Avatar), ("accent_color", (object?)row.AccentColor),
+            ("global_name", (object?)row.GlobalName), ("public_flags", (object?)row.PublicFlags), ("avatar", (object?)row.Avatar), ("accent_color", (object?)row.AccentColor),
             ("banner", (object?)row.Banner), ("bio", (object?)row.Bio), ("bot", (object?)row.Bot),
             ("premium_since", (object?)row.PremiumSince), ("premium_type", (object?)row.PremiumType),
             ("theme_colors", (object?)row.ThemeColors), ("pronouns", (object?)row.Pronouns),
             ("badge_ids", (object?)row.BadgeIds), ("avatar_decoration_data", (object?)row.AvatarDecorationData),
-            ("display_name_styles", (object?)row.DisplayNameStyles), ("collectibles", (object?)row.Collectibles),
+            ("display_name_styles", (object?)row.DisplayNameStyles), ("typing_indicator_style", (object?)row.TypingIndicatorStyle),
+            ("collectibles", (object?)row.Collectibles),
             ("primary_guild", (object?)row.PrimaryGuild), ("pride_badges", (object?)row.PrideBadges)
         };
         if (self) cells.AddRange(new (string key, object? value)[] {

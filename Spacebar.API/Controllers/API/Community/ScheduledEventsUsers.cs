@@ -17,6 +17,20 @@ public static partial class ScheduledEventsEndpoints
 
     private static long? Cursor(Request r, string key) => r.Query(key) is string value ? GuildInput.Id(value, key) : null;
 
+    private static JsonElement? JsonColumn(string? value) =>
+        string.IsNullOrEmpty(value) ? null : JsonSerializer.Deserialize<JsonElement>(value);
+
+    // Upstream: Number(body.response ?? 1) === 0 ? 0 : 1 -- any other value coerces to interested.
+    private static int RsvpResponse(JsonElement body)
+    {
+        if (!body.TryGetProperty("response", out var value) || value.ValueKind == JsonValueKind.Null) return 1;
+        double number;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out number)) return number == 0 ? 0 : 1;
+        if (value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number))
+            return number == 0 ? 0 : 1;
+        return 1;
+    }
+
     private static async Task<IResult> Users(Request r)
     {
         var item = await Visible(r);
@@ -42,12 +56,18 @@ public static partial class ScheduledEventsEndpoints
                 if (member != null)
                 {
                     var roles = await r.Db.MemberRoles.Where(m => m.Index == member.Index).Select(m => m.RoleId).ToListAsync(r.Ct);
-                    data["member"] = new
+                    data["member"] = new Dictionary<string, object?>
                     {
-                        nick = member.Nick, roles = roles.Select(Snow).ToArray(), joined_at = Utc(member.JoinedAt),
-                        premium_since = member.PremiumSince, deaf = member.Deaf, mute = member.Mute,
-                        pending = member.Pending, avatar = member.Avatar, banner = member.Banner,
-                        communication_disabled_until = member.CommunicationDisabledUntil is DateTime until ? Utc(until) : (DateTime?)null
+                        ["id"] = Snow(member.Id), ["guild_id"] = Snow(member.GuildId),
+                        ["nick"] = member.Nick, ["roles"] = roles.Select(Snow).ToArray(),
+                        ["joined_at"] = Utc(member.JoinedAt), ["premium_since"] = member.PremiumSince,
+                        ["deaf"] = member.Deaf, ["mute"] = member.Mute, ["pending"] = member.Pending,
+                        ["avatar"] = member.Avatar, ["banner"] = member.Banner, ["bio"] = member.Bio,
+                        ["theme_colors"] = JsonColumn(member.ThemeColors), ["pronouns"] = member.Pronouns,
+                        ["communication_disabled_until"] = member.CommunicationDisabledUntil is DateTime until ? Utc(until) : (DateTime?)null,
+                        ["flags"] = member.Flags, ["avatar_decoration_data"] = JsonColumn(member.AvatarDecorationData),
+                        ["display_name_styles"] = JsonColumn(member.DisplayNameStyles), ["collectibles"] = JsonColumn(member.Collectibles),
+                        ["user"] = publicUsers.TryGetValue(Snow(member.Id), out var memberUser) ? memberUser : null
                     };
                 }
             }
@@ -63,7 +83,7 @@ public static partial class ScheduledEventsEndpoints
         long? exception = r.ExceptionId;
         RequireException(item, exception);
         var body = await r.Body(true);
-        int response = body.TryGetProperty("response", out var responseValue) ? GuildInput.Number(responseValue, "response", 0, 1) : 1;
+        int response = RsvpResponse(body);
         var user = await r.Db.GuildScheduledEventUsers.SingleOrDefaultAsync(u => u.GuildId == item.GuildId && u.GuildScheduledEventId == item.Id && u.UserId == r.User && u.GuildScheduledEventExceptionId == exception, r.Ct);
         if (user == null)
         {
@@ -99,9 +119,11 @@ public static partial class ScheduledEventsEndpoints
         r.Http.Request.Query.Where(q => q.Key == name || q.Key == name + "[]").SelectMany(q => q.Value)
             .Where(v => v != null).SelectMany(v => v!.Split(',', StringSplitOptions.RemoveEmptyEntries)).Take(max);
 
-    private static async Task<IResult> Counts(Request r)
+    private static Task<IResult> Counts(Request r) => Counts(r, r.EventId);
+
+    private static async Task<IResult> Counts(Request r, long eventId)
     {
-        var item = await Visible(r);
+        var item = await Visible(r, eventId);
         var ids = QueryIds(r, "guild_scheduled_event_exception_ids", 10).Select(s => GuildInput.Id(s, "guild_scheduled_event_exception_ids")).Distinct().ToArray();
         foreach (long id in ids) RequireException(item, id);
         var baseUsers = await r.Db.GuildScheduledEventUsers.Where(u => u.GuildScheduledEventId == item.Id && u.GuildId == item.GuildId && u.GuildScheduledEventExceptionId == null && u.Response == 1).Select(u => u.UserId).ToListAsync(r.Ct);

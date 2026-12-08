@@ -11,11 +11,8 @@
 // without modifying either of those files.
 //
 // Known simplifications vs. upstream (documented, not silently dropped):
-//  - PUT /onboarding does not emit GUILD_UPDATE when guild.features change (GUILD_ONBOARDING /
-//    GUILD_ONBOARDING_EVER_ENABLED / GUILD_ONBOARDING_HAS_PROMPTS are still persisted correctly);
-//    a full guild re-serialization helper lives in the private, non-reusable
-//    GuildEndpoints.LoadGuild in Guilds/GuildEndpoints.cs. Same simplification SpaceHome.cs
-//    documents for the identical reason.
+//  - PUT /onboarding emits GUILD_UPDATE with a bounded guild projection (dbo.guilds scalar
+//    fields incl. features) rather than upstream's full guild entity with roles/emojis/stickers.
 //  - Field-level validation errors return a single GuildError.Invalid(field) 400 (code 50035)
 //    instead of upstream's aggregated multi-field FieldErrors shape; every other handler in this
 //    port already does this (see GuildStore.cs/GuildError).
@@ -115,15 +112,15 @@ public static class OnboardingEndpoints
         if (o.TryGetProperty("channel_ids", out var cids))
         {
             if (cids.ValueKind != JsonValueKind.Array || cids.GetArrayLength() > 50) throw GuildError.Invalid("option.channel_ids");
-            foreach (var c in cids.EnumerateArray()) channelIds.Add(Snow(Id(c, "channel_ids")));
+            foreach (var c in cids.EnumerateArray()) channelIds.Add(Snow(TextId(c, "channel_ids")));
         }
         var roleIds = new JsonArray();
         if (o.TryGetProperty("role_ids", out var rids))
         {
             if (rids.ValueKind != JsonValueKind.Array || rids.GetArrayLength() > 50) throw GuildError.Invalid("option.role_ids");
-            foreach (var rid in rids.EnumerateArray()) roleIds.Add(Snow(Id(rid, "role_ids")));
+            foreach (var rid in rids.EnumerateArray()) roleIds.Add(Snow(TextId(rid, "role_ids")));
         }
-        string? emojiId = o.TryGetProperty("emoji_id", out var eid) && eid.ValueKind != JsonValueKind.Null ? Snow(Id(eid, "emoji_id")) : null;
+        string? emojiId = o.TryGetProperty("emoji_id", out var eid) && eid.ValueKind != JsonValueKind.Null ? Snow(TextId(eid, "emoji_id")) : null;
         string? emojiName = o.TryGetProperty("emoji_name", out var en) && en.ValueKind != JsonValueKind.Null ? String(en, "emoji_name", 1, 32) : null;
         bool? emojiAnimated = o.TryGetProperty("emoji_animated", out var ea) && ea.ValueKind != JsonValueKind.Null ? Bool(ea, "emoji_animated") : null;
         JsonNode? emoji = o.TryGetProperty("emoji", out var emEl) && emEl.ValueKind == JsonValueKind.Object ? JsonNode.Parse(emEl.GetRawText())
@@ -194,29 +191,35 @@ public static class OnboardingEndpoints
         var body = await r.Body();
         Only(body, "guild_id", "prompts", "default_channel_ids", "enabled", "mode", "below_requirements", "responses", "onboarding_prompts_seen", "onboarding_responses_seen");
 
+        Data.Entities.GuildOnboarding? existingRow;
+        await using (var ctx = GuildEfWrites.Bound(r))
+            existingRow = await ctx.GuildOnboardings.AsNoTracking().FirstOrDefaultAsync(g => g.GuildId == gid, r.Http.RequestAborted);
+        var existingPrompts = existingRow != null ? JsonNode.Parse(existingRow.Prompts)!.AsArray() : [];
+        var existingChannels = existingRow != null ? JsonNode.Parse(existingRow.DefaultChannelIds)!.AsArray() : [];
+
+        // Upstream merges the body over the stored onboarding object: a field omitted from the
+        // request keeps its current value instead of being reset to the schema default.
         var channelIds = new JsonArray();
         if (body.TryGetProperty("default_channel_ids", out var channels))
         {
             if (channels.ValueKind != JsonValueKind.Array || channels.GetArrayLength() > 500) throw GuildError.Invalid("default_channel_ids");
-            foreach (var c in channels.EnumerateArray()) channelIds.Add(Snow(Id(c, "default_channel_ids")));
+            foreach (var c in channels.EnumerateArray()) channelIds.Add(Snow(TextId(c, "default_channel_ids")));
         }
+        else foreach (var channel in existingChannels) channelIds.Add(channel!.DeepClone());
         var prompts = new JsonArray();
         if (body.TryGetProperty("prompts", out var promptList))
         {
             if (promptList.ValueKind != JsonValueKind.Array || promptList.GetArrayLength() > 15) throw GuildError.Invalid("prompts");
             foreach (var p in promptList.EnumerateArray()) prompts.Add(NormalizePrompt(r, p));
         }
-        bool enabled = body.TryGetProperty("enabled", out var e) && Bool(e, "enabled");
-        int mode = body.TryGetProperty("mode", out var m) ? Number(m, "mode", 0, 1) : 0;
+        else foreach (var prompt in existingPrompts) prompts.Add(prompt!.DeepClone());
+        bool enabled = body.TryGetProperty("enabled", out var e) ? Bool(e, "enabled") : existingRow != null && existingRow.Enabled;
+        int mode = body.TryGetProperty("mode", out var m) ? Number(m, "mode", 0, 1) : existingRow?.Mode ?? 0;
 
         var referencedChannels = channelIds.Select(c => long.Parse((string)c!)).Concat(OptionChannelIds(prompts)).Distinct().ToArray();
         if (referencedChannels.Length > 0 && (await ExistingChannelIds(r, gid, referencedChannels)).Count != referencedChannels.Length)
             throw GuildError.Channel();
 
-        Data.Entities.GuildOnboarding? existingRow;
-        await using (var ctx = GuildEfWrites.Bound(r))
-            existingRow = await ctx.GuildOnboardings.AsNoTracking().FirstOrDefaultAsync(g => g.GuildId == gid, r.Http.RequestAborted);
-        var existingPrompts = existingRow != null ? JsonNode.Parse(existingRow.Prompts)!.AsArray() : [];
         var existingRoles = GrantedRoles(existingPrompts);
         var newRoles = GrantedRoles(prompts);
         var changedRoles = existingRoles.Union(newRoles).Where(id => existingRoles.Contains(id) != newRoles.Contains(id)).ToArray();
@@ -248,22 +251,16 @@ public static class OnboardingEndpoints
             featuresJson = await ctx.Guilds.AsNoTracking().Where(g => g.Id == gid).Select(g => (string?)g.Features).FirstOrDefaultAsync(r.Http.RequestAborted);
         if (featuresJson == null) throw GuildError.Guild();
         var features = JsonSerializer.Deserialize<HashSet<string>>(featuresJson)!;
+        var originalFeatures = new HashSet<string>(features);
         if (enabled) { features.Add("GUILD_ONBOARDING"); features.Add("GUILD_ONBOARDING_EVER_ENABLED"); } else features.Remove("GUILD_ONBOARDING");
         if (prompts.Count > 0) features.Add("GUILD_ONBOARDING_HAS_PROMPTS"); else features.Remove("GUILD_ONBOARDING_HAS_PROMPTS");
+        bool featuresChanged = features.Count != originalFeatures.Count || features.Any(f => !originalFeatures.Contains(f));
         string featuresStored = JsonSerializer.Serialize(features);
         await using (var ctx = GuildEfWrites.Bound(r))
             await ctx.Guilds.Where(g => g.Id == gid).ExecuteUpdateAsync(s => s.SetProperty(g => g.Features, featuresStored), r.Http.RequestAborted);
-
-        var oldState = new Dictionary<string, object?>
-        {
-            ["prompts"] = existingPrompts.ToJsonString(), ["default_channel_ids"] = existingRow != null ? existingRow.DefaultChannelIds : "[]",
-            ["enabled"] = existingRow != null && existingRow.Enabled, ["mode"] = existingRow?.Mode ?? 0,
-        };
-        var newState = new Dictionary<string, object?>
-        {
-            ["prompts"] = prompts.ToJsonString(), ["default_channel_ids"] = channelIds.ToJsonString(), ["enabled"] = enabled, ["mode"] = mode,
-        };
-        await Audit(r, gid, existingRow == null, oldState, newState);
+        // Upstream guild.save() emits GUILD_UPDATE whenever the feature set changed. Keep the
+        // payload bounded (single guilds query) instead of the full related-guild projection.
+        if (featuresChanged) r.Emit(await r.Audience(gid), "GUILD_UPDATE", await GuildUpdatePayload(r, gid));
 
         return Results.Json(new JsonObject
         {
@@ -272,17 +269,27 @@ public static class OnboardingEndpoints
         });
     }
 
-    private static async Task Audit(GuildRequest r, long gid, bool created, Dictionary<string, object?> before, Dictionary<string, object?> after)
+    // Upstream Guild.emitUpdate serializes the guild entity (no channels/members). This bounded
+    // projection keeps the scalar guild fields, including features, in one query.
+    private static async Task<GuildRow> GuildUpdatePayload(GuildRequest r, long gid)
     {
-        var changes = after.Keys.Where(key => !Equals(before.GetValueOrDefault(key), after[key]))
-            .Select(key => new { key, old_value = before.GetValueOrDefault(key), new_value = after[key] }).ToArray();
-        string? reason = r.Http.Request.Headers.TryGetValue("X-Audit-Log-Reason", out var header) ? Uri.UnescapeDataString(header.ToString()) : null;
-        if (reason?.Length > 512) throw Invalid("X-Audit-Log-Reason", "Must be 512 or fewer characters.");
-        await r.Db.Write("""
-            INSERT dbo.audit_logs (id,guild_id,user_id,target_id,action_type,changes,options,reason)
-            VALUES (@id,@g,@u,NULL,@action,@changes,@options,@reason)
-            """, ("id", r.Next()), ("g", gid), ("u", r.User), ("action", created ? 166 : 167),
-            ("changes", JsonSerializer.Serialize(changes)), ("options", JsonSerializer.Serialize(new { _target = Snow(gid) })), ("reason", reason));
+        var rows = await r.Db.Rows("""
+            SELECT id,name,icon,banner,splash,discovery_splash,description,features,owner_id,region,
+                   afk_channel_id,afk_timeout,verification_level,default_message_notifications,
+                   explicit_content_filter,system_channel_id,system_channel_flags,rules_channel_id,
+                   public_updates_channel_id,preferred_locale,max_members,max_presences,
+                   max_video_channel_users,member_count,large,mfa_level,premium_tier,
+                   premium_subscription_count,premium_progress_bar_enabled,nsfw_level,
+                   widget_channel_id,widget_enabled
+            FROM dbo.guilds WHERE id=@g
+            """, ("g", gid));
+        return rows.SingleOrDefault() ?? throw GuildError.Guild();
+    }
+
+    private static long TextId(JsonElement value, string field)
+    {
+        if (value.ValueKind != JsonValueKind.String || value.GetString() is not string text || text.Length > 20) throw GuildError.Invalid(field);
+        return Id(value, field);
     }
 
     private static GuildError Invalid(string field, string message) => new(400, 50035, $"Invalid form body: {field}: {message}");
