@@ -20,6 +20,11 @@ Work in progress. This is a snapshot of the port work — not production-ready.
 | Operations | Complete (rate limits, metrics) |
 | Pion SFU | Signaling adapter complete and wired; Tier 1 (IPC/signaling, join, offer/answer, publish, subscribe, moderate, Go Live rooms, reconnect) verified against the real Go SFU. End-to-end media remains unverified. |
 
+`Complete` means the route and behavior surface is implemented and contract-covered. External,
+deployment and hardware caveats (live provider credentials, libdave/MLS interop, Go SFU media,
+real Discord client interop) are tracked in
+[`docs/parity/unverified-register.md`](docs/parity/unverified-register.md).
+
 ## Build
 
 Requires .NET 11.0 SDK and SQL Server (dev/prod) or LocalDB (tests).
