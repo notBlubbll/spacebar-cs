@@ -46,8 +46,47 @@ public static partial class AccountEndpoints
         string? protoJson;
         await using (var proto = AccountSql.Command(db, "SELECT user_settings FROM dbo.user_settings_protos WHERE user_id=@id;", tx, ("id", id)))
             protoJson = await proto.ExecuteScalarAsync(ct) as string;
-        if (protoJson is not null && JsonNode.Parse(protoJson) is JsonObject document) ApplyProtoLegacy(document, values);
+        var document = protoJson is not null ? JsonNode.Parse(protoJson) as JsonObject : null;
+        if (document is not null) ApplyProtoLegacy(document, values);
+        ApplyLegacyOnly(document, values);
         return values;
+    }
+
+    // Fields UserSettings.toLegacy returns that have no legacy column in dbo.user_settings
+    // (src/database/entities/UserSettings.ts:118). They come only from the proto document, with the
+    // upstream defaults when it is absent. guildFolders overrides the stored folder columns.
+    private static void ApplyLegacyOnly(JsonObject? document, Dictionary<string,object?> values)
+    {
+        List<string>? Ids(string section, string field) =>
+            document is not null && At(document, section, field) is JsonArray array
+                ? array.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList() : null;
+        bool? Flag(string section, string field)
+        {
+            var node = document is null ? null : At(document, section, field);
+            if (node is JsonObject wrapper) node = wrapper["value"];
+            return node is JsonValue value && bool.TryParse(value.ToString(), out var parsed) ? parsed : null;
+        }
+        long? WrappedLong(JsonNode? node) => node is JsonObject wrapper ? wrapper["value"]?.ToString() is string w && long.TryParse(w, out var l) ? l : null
+            : long.TryParse(node?.ToString(), out var direct) ? direct : null;
+        int? WrappedInt(JsonNode? node) => node is JsonObject wrapper ? wrapper["value"]?.ToString() is string w && int.TryParse(w, out var i) ? i : null
+            : int.TryParse(node?.ToString(), out var direct) ? direct : null;
+
+        values["activity_restricted_guild_ids"] = Ids("privacy", "activityRestrictedGuildIds") ?? [];
+        values["activity_joining_restricted_guild_ids"] = Ids("privacy", "activityJoiningRestrictedGuildIds") ?? [];
+        values["allow_activity_party_privacy_friends"] = Flag("privacy", "allowActivityPartyPrivacyFriends") ?? true;
+        values["allow_activity_party_privacy_voice_channel"] = Flag("privacy", "allowActivityPartyPrivacyVoiceChannel") ?? true;
+        values["passwordless"] = Flag("privacy", "passwordless") ?? true;
+        values["view_nsfw_commands"] = Flag("textAndImages", "viewNsfwCommands") ?? false;
+        if (document is not null && At(document, "guildFolders", "guildPositions") is JsonArray positions)
+            values["guild_positions"] = positions.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToArray();
+        if (document is not null && At(document, "guildFolders", "folders") is JsonArray folders)
+            values["guild_folders"] = folders.OfType<JsonObject>().Select(folder => new Dictionary<string, object?>
+            {
+                ["guild_ids"] = (folder["guildIds"] as JsonArray ?? []).Select(x => x?.ToString() ?? "").ToArray(),
+                ["id"] = WrappedLong(folder["id"]),
+                ["name"] = folder["name"]?.ToString(),
+                ["color"] = WrappedInt(folder["color"]),
+            }).ToArray();
     }
 
     private static JsonNode? At(JsonObject document, params string[] path)

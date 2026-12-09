@@ -336,6 +336,24 @@ public static partial class GuildEndpoints
         return await AckByGuildUser(r, gid, r.User);
     }
 
+    // discord-oss requests/index.ts: Number.parseInt(String(limit ?? "100"), 10) || 100, clamped 1..100.
+    // Reimplement JS parseInt's leading-whitespace/sign/digit-prefix behavior (not int.TryParse's
+    // whole-string rule) so "5abc" is 5, "abc"/"0" fall back to 100, and "-3" clamps to 1.
+    private static int JoinRequestLimit(string? raw)
+    {
+        string text = (raw ?? "100").TrimStart();
+        int index = 0, sign = 1;
+        if (index < text.Length && text[index] is '+' or '-') { if (text[index] == '-') sign = -1; index++; }
+        int start = index;
+        while (index < text.Length && char.IsAsciiDigit(text[index])) index++;
+        if (index == start) return 100;
+        long value = long.TryParse(text[start..index], NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) ? parsed * sign : (sign < 0 ? long.MinValue : long.MaxValue);
+        return value == 0 ? 100 : (int)Math.Clamp(value, 1, 100);
+    }
+
+    private static bool IsSnowflake(string? value) =>
+        value is { Length: >= 1 and <= 20 } && value.All(char.IsAsciiDigit);
+
     private static async Task<IResult> ListRequests(GuildRequest r)
     {
         long gid = r.Guild;
@@ -343,13 +361,15 @@ public static partial class GuildEndpoints
         var query = r.Http.Request.Query;
         string status = query.ContainsKey("status") ? query["status"].ToString() : "SUBMITTED";
         if (status is not ("SUBMITTED" or "REJECTED" or "APPROVED")) throw GuildError.Invalid("status");
-        int limit = 100;
-        if (query.ContainsKey("limit") && (!int.TryParse(query["limit"].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out limit) || limit is < 1 or > 100))
-            throw GuildError.Invalid("limit");
+        int limit = JoinRequestLimit(query.ContainsKey("limit") ? query["limit"].ToString() : null);
+        string? before = query.ContainsKey("before") ? query["before"].ToString() : null;
+        string? after = query.ContainsKey("after") ? query["after"].ToString() : null;
         var args = new List<(string, object?)> { ("g", gid), ("status", status), ("limit", limit) };
         string filter = "guild_id=@g AND application_status=@status", order = "ORDER BY id DESC";
-        if (query.ContainsKey("before")) { args.Add(("before", Id(query["before"].ToString(), "before"))); filter += " AND id<@before"; }
-        if (query.ContainsKey("after")) { args.Add(("after", Id(query["after"].ToString(), "after"))); filter += " AND id>@after"; order = "ORDER BY id ASC"; }
+        // Upstream only applies a filter for a snowflake, but the order still flips on any truthy after.
+        if (IsSnowflake(before)) { args.Add(("before", long.Parse(before!, CultureInfo.InvariantCulture))); filter += " AND id<@before"; }
+        if (IsSnowflake(after)) { args.Add(("after", long.Parse(after!, CultureInfo.InvariantCulture))); filter += " AND id>@after"; }
+        if (!string.IsNullOrEmpty(after)) order = "ORDER BY id ASC";
         var rows = await r.Db.Rows(JoinRequestFields + $" WHERE {filter} {order} OFFSET 0 ROWS FETCH NEXT @limit ROWS ONLY", args.ToArray());
         long total;
         await using (var ctx = GuildEfWrites.Bound(r))

@@ -35,10 +35,8 @@ internal static class EfMediaReads
     // VoiceEndpoint.Regions guild VIP probe (was SELECT g.features FROM dbo.guilds g
     // JOIN dbo.members m ON m.guild_id=g.id AND m.id=@user WHERE g.id=@guild). Null
     // result keeps the handler's NotFound mapping identical to the raw scalar.
-    internal static async Task<string?> GuildFeatures(SpacebarDbContext ctx, CancellationToken ct, long guildId, long userId) =>
-        await ctx.Members.Where(m => m.GuildId == guildId && m.Id == userId)
-            .Join(ctx.Guilds.Where(g => g.Id == guildId), m => m.GuildId, g => (long?)g.Id, (m, g) => g.Features)
-            .FirstOrDefaultAsync(ct);
+    internal static async Task<string?> GuildFeatures(SpacebarDbContext ctx, CancellationToken ct, long guildId) =>
+        await ctx.Guilds.Where(g => g.Id == guildId).Select(g => g.Features).FirstOrDefaultAsync(ct);
 
     // VoiceEndpoint.Regions region config (was SELECT [key],[value] FROM dbo.config
     // WHERE [key] LIKE N'regions[_]%'); [_] stays a literal-underscore character class

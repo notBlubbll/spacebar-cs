@@ -1097,12 +1097,37 @@ public static class E2eeEndpoints
 
         urls = urls.Distinct().Take(5).ToList();
 
-        var embeds = new Dictionary<string, object[]>();
-
-        // For now, return empty embeds - full implementation would use the preview service
-        foreach (var url in urls)
+        // embeds.ts getOrUpdateEmbedCache is cache-first: every URL with a cache row gets a key
+        // (even an empty card array), and only uncached URLs are generated. generateEmbedSingle
+        // returns null when external requests are off, so a miss stays keyless.
+        var embeds = new Dictionary<string, object>();
+        var previews = http.RequestServices.GetService<MessagePreviewService>();
+        if (urls.Count > 0 && previews?.Policy is { } policy)
         {
-            embeds[url] = Array.Empty<object>();
+            var cache = new PreviewCache(policy, http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+            var generator = policy.Enabled && previews.Http is { } transport ? new PreviewGenerator(policy, transport) : null;
+            await using var db = await OpenDb(http);
+            foreach (var url in urls)
+            {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) continue;
+                var (stored, fresh) = await cache.Read(db, uri, http.RequestAborted);
+                if (fresh)
+                {
+                    embeds[url] = stored.Select(node => cache.Rehydrate(uri, node)).OfType<JsonObject>().ToList();
+                    continue;
+                }
+                if (generator == null) continue;
+                try
+                {
+                    if (await generator.Generate(uri, http.RequestAborted) is JsonObject card)
+                    {
+                        await cache.Write(db, uri, card, http.RequestAborted);
+                        embeds[url] = new List<JsonObject> { card };
+                    }
+                }
+                catch (Exception ex) when (ex is PreviewFailure or HttpRequestException
+                    || ex is OperationCanceledException && !http.RequestAborted.IsCancellationRequested) { }
+            }
         }
 
         return Results.Json(new { embeds });

@@ -29,16 +29,14 @@ public static partial class GuildEndpoints
         var theme = row["theme"] is JsonElement stored && stored.ValueKind == JsonValueKind.Object
             ? JsonNode.Parse(stored.GetRawText())!.AsObject() : null;
         // GuildStore.Rows hands numeric columns through as CLR doubles, not JsonNodes.
+        // discord-oss theme.ts returns exactly these four keys; the fork's legacy
+        // theme_colors/theme_gradient_angle/theme_base_mix columns stay storage-only.
         return new JsonObject
         {
-            ["guild_id"] = Snow(gid),
             ["theme"] = theme?.DeepClone(),
             ["preset_id"] = theme?["preset_id"]?.DeepClone(),
             ["custom_user_theme_settings"] = theme?["custom_user_theme_settings"]?.DeepClone(),
             ["enabled"] = theme?["enabled"]?.DeepClone() ?? false,
-            ["theme_colors"] = row["theme_colors"] is JsonElement colors ? JsonNode.Parse(colors.GetRawText()) : null,
-            ["theme_gradient_angle"] = row["theme_gradient_angle"] is double degrees ? JsonValue.Create(degrees) : null,
-            ["theme_base_mix"] = (string?)row["theme_base_mix"],
         };
     }
 
@@ -46,8 +44,15 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         bool patch = HttpMethods.IsPatch(r.Http.Request.Method);
-        await r.Authority(gid, patch ? GuildPerm.Guild : 0);
-        if (!patch) return Results.Json(await LoadTheme(r, gid));
+        if (!patch)
+        {
+            // discord-oss theme.ts GET loads the guild first (UNKNOWN_GUILD) and only then checks
+            // the caller's membership (MISSING_ACCESS).
+            if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", gid)) == null) throw GuildError.Guild();
+            await r.Authority(gid);
+            return Results.Json(await LoadTheme(r, gid));
+        }
+        await r.Authority(gid, GuildPerm.Guild);
         var body = await r.Body();
         var fields = new Dictionary<string, object?>();
         // discord-oss theme.ts (GuildThemeModifySchema): the upstream contract is one JSON object,

@@ -319,6 +319,24 @@ def run_contract(origin, datasource):
     stored_proto = json.loads(sql(datasource, f"SELECT user_settings FROM dbo.user_settings_protos WHERE user_id = {reporter_id};"))
     assert stored_proto["localization"]["locale"] == "en-GB" and stored_proto["status"]["status"] == "idle", stored_proto
 
+    # UserSettings.toLegacy fields that have no legacy column (discord-oss
+    # src/database/entities/UserSettings.ts:118): defaults with no proto ...
+    legacy = call("GET", "/users/@me/settings", reporter)
+    assert legacy["activity_restricted_guild_ids"] == [] and legacy["activity_joining_restricted_guild_ids"] == [], legacy
+    assert legacy["allow_activity_party_privacy_friends"] is True and legacy["allow_activity_party_privacy_voice_channel"] is True, legacy
+    assert legacy["passwordless"] is True and legacy["view_nsfw_commands"] is False, legacy
+    # ... and proto-backed values, including wrapper-encoded scalars and guild folders.
+    sql(datasource, f"""UPDATE dbo.user_settings_protos SET user_settings=N'{{"privacy":{{"activityRestrictedGuildIds":["111"],"passwordless":{{"value":false}}}},
+        "textAndImages":{{"viewNsfwCommands":{{"value":true}}}},
+        "guildFolders":{{"folders":[{{"guildIds":["222"],"id":{{"value":"7"}},"name":"F","color":{{"value":"42"}}}}]}}}}'
+        WHERE user_id = {reporter_id};""")
+    legacy = call("GET", "/users/@me/settings", reporter)
+    assert legacy["activity_restricted_guild_ids"] == ["111"], legacy
+    assert legacy["passwordless"] is False and legacy["view_nsfw_commands"] is True, legacy
+    assert legacy["guild_folders"] == [{"guild_ids": ["222"], "id": 7, "name": "F", "color": 42}], legacy
+    checks += 1
+    print("PASS: GET /users/@me/settings toLegacy carries the proto-only fields and guild folders")
+
     # ---------------------------------------------------------------- 7. aliases
     # Friend invites: /users/@me/invites behaves exactly like the native /users/@me/friend-invites.
     native = call("POST", "/users/@me/friend-invites", reporter, expected=201)
@@ -348,6 +366,24 @@ def run_contract(origin, datasource):
 
     # ---------------------------------------------------------------- 8. MFA step-up
     call("POST", "/mfa/finish", reporter, {"ticket": "not-a-ticket", "mfa_type": "totp", "data": "123456"}, expected=400)
+
+    # ---------------------------------------------------------------- 9. new-account quarantine
+    # discord-oss quarantine.ts / Quarantine.ts: links, files, embeds, too many mentions and too
+    # many new DMs are refused while the account is young. Disabled by default upstream, so the
+    # settings row is enabled explicitly here.
+    sql(datasource, """IF EXISTS(SELECT 1 FROM dbo.instance_automod_config WHERE id=1)
+        UPDATE dbo.instance_automod_config SET settings=JSON_MODIFY(settings,'$.quarantine',JSON_QUERY('{"enabled":true,"hours":24,"maxDms":0}')) WHERE id=1;
+        ELSE INSERT dbo.instance_automod_config(id,settings) VALUES(1,N'{"quarantine":{"enabled":true,"hours":24,"maxDms":0}}');""")
+    quarantine_token, quarantine_id = register("Quarantine")
+    status, refused_dm = http(origin, "POST", "/users/@me/channels", quarantine_token, {"recipients": [reporter_id]})
+    assert status == 429 and refused_dm["code"] == 40003, (status, refused_dm)
+    quarantine_guild = call("POST", "/guilds", quarantine_token, {"name": "Quarantine-" + uuid4().hex[:6]}, expected=201)
+    quarantine_channel = call("POST", f"/guilds/{quarantine_guild['id']}/channels", quarantine_token, {"name": "q", "type": 0}, expected=201)
+    refused_link = call("POST", f"/channels/{quarantine_channel['id']}/messages", quarantine_token, {"content": "https://example.com"}, expected=400)
+    assert refused_link["code"] == 200000 and "first 24 hours" in refused_link["message"], refused_link
+    call("POST", f"/channels/{quarantine_channel['id']}/messages", quarantine_token, {"content": "hello"}, expected=200)
+    checks += 1
+    print("PASS: new-account quarantine refuses a new DM (40003) and a link (200000) but allows plain text")
 
     print(f"PASS: {checks} user-safety HTTP checks (report intake + admin queue, standing/appeal, consent, "
           "friend-request privacy + DM, empty note, settings announcement, aliases)")

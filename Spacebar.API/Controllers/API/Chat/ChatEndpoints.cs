@@ -39,6 +39,11 @@ public static partial class ChatEndpoints
         Map("GET", "/api/guilds/{guildId}/messages/search", SearchMessages);
         Map("GET", "/api/users/@me/channels", ListDms);
         Map("POST", "/api/users/@me/channels", CreateDm);
+        // The literal @me routes are the message-request/close surface (discord-oss
+        // recipients.ts:35 PUT and :59 DELETE). They are registered explicitly because a
+        // {userId} template is a different method+path pair; both map to the same handler.
+        Map("PUT", channel + "/recipients/@me", ChangeRecipient);
+        Map("DELETE", channel + "/recipients/@me", ChangeRecipient);
         Map("PUT", channel + "/recipients/{userId}", ChangeRecipient);
         Map("DELETE", channel + "/recipients/{userId}", ChangeRecipient);
         Map("POST", channel + "/purge", DeleteMessages);

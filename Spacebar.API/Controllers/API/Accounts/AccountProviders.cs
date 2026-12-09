@@ -42,7 +42,13 @@ public static partial class AccountEndpoints
 
     private static async Task<IResult> LocationMetadata(HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
     {
-        var result = new Dictionary<string,object?> { ["consent_required"] = false, ["promotional_email_opt_in"] = new { required = true, pre_checked = false } };
+        // discord-oss location-metadata.ts always answers the full shape, defaulting the country
+        // to US when no lookup ran or returned nothing.
+        var result = new Dictionary<string,object?> {
+            ["consent_required"] = false,
+            ["country_code"] = "US",
+            ["promotional_email_opt_in"] = new { required = false, pre_checked = false }
+        };
         var ip = http.Connection.RemoteIpAddress;
         if (ip is null || IPAddress.IsLoopback(ip)) return Results.Json(result);
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();

@@ -392,7 +392,10 @@ public static partial class AccountEndpoints
             await CheckEmailChangeToken(db,tx,me.UserId,body,(string)changes["email"]!,ct);
             await using var email=AccountSql.Command(db,"SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE email=@email AND id<>@id;",tx,("email",changes["email"]),("id",me.UserId));
             if (await email.ExecuteScalarAsync(ct) is not null) throw Field("email","EMAIL_ALREADY_REGISTERED","Email is already registered.");
-            changes["verified"]=policy.Get("defaults_user_verified",true);
+            // discord-oss users/@me/index.ts:146 always marks an account unverified when the email
+            // changes, even if the old address was verified; the mailed token only authorises the
+            // change, it does not prove the new address. The verification email follows below.
+            changes["verified"]=false;
         }
         if (changes.ContainsKey("username") || changes.ContainsKey("discriminator"))
         {

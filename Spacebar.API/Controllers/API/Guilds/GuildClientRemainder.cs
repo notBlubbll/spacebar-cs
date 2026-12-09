@@ -246,6 +246,8 @@ public static partial class GuildEndpoints
 
     // ---- members search (guilds/#guild_id/members-search.ts) ----------------------------------------------
 
+    private sealed record MemberSource(string? Invite, int JoinSource, double? DmUntil);
+
     private static bool InRange(double value, JsonElement? range)
     {
         if (range is not { ValueKind: JsonValueKind.Object } r) return true;
@@ -258,7 +260,14 @@ public static partial class GuildEndpoints
         query.TryGetProperty("usernames", out var names) && names.TryGetProperty("or_query", out var list) && list.ValueKind == JsonValueKind.Array
             ? list.EnumerateArray().Select(x => (x.GetString() ?? "").ToLowerInvariant()).ToList() : [];
 
-    private static List<string> NamesOf(GuildRow m) => new[] { m["nick"] as string, m["user"] is JsonElement user && user.TryGetProperty("username", out var un) ? un.GetString() : null }
+    // discord-oss members-search.ts:59 names() = [nick, user.username, user.global_name]. The shared
+    // MemberSelect projection carries no global_name, so the caller supplies it per member id.
+    private static List<string> NamesOf(GuildRow m, IReadOnlyDictionary<long, string?> globalNames) => new[]
+        {
+            m["nick"] as string,
+            m["user"] is JsonElement user && user.TryGetProperty("username", out var un) ? un.GetString() : null,
+            globalNames.GetValueOrDefault(m.Id())
+        }
         .Where(v => v != null).Select(v => v!.ToLowerInvariant()).ToList();
 
     private static async Task<IResult> MembersSearch(GuildRequest r)
@@ -272,6 +281,14 @@ public static partial class GuildEndpoints
         var orQuery = body.TryGetProperty("or_query", out var oq) && oq.ValueKind == JsonValueKind.Object ? oq : JsonSerializer.SerializeToElement(new { });
         var andQuery = body.TryGetProperty("and_query", out var aq) && aq.ValueKind == JsonValueKind.Object ? aq : JsonSerializer.SerializeToElement(new { });
         var members = await r.Db.Rows(MemberSelect + " ORDER BY m.id", ("g", gid), ("limit", int.MaxValue));
+        var globalNames = (await r.Db.Rows("SELECT id,JSON_VALUE(data,'$.global_name') AS global_name FROM dbo.users WHERE id IN (SELECT id FROM dbo.members WHERE guild_id=@g)", ("g", gid)))
+            .ToDictionary(x => x.Id("id"), x => x["global_name"] as string);
+        // Source/incident filters (0063 columns). Upstream reads these off the Member relation.
+        var memberSources = (await r.Db.Rows("SELECT id,source_invite_code,join_source_type,unusual_dm_activity_until FROM dbo.members WHERE guild_id=@g", ("g", gid)))
+            .ToDictionary(x => x.Id("id"), x => new MemberSource(
+                x["source_invite_code"] as string,
+                x["join_source_type"] is null ? 0 : Convert.ToInt32(x["join_source_type"], CultureInfo.InvariantCulture),
+                x["unusual_dm_activity_until"] is DateTime until ? new DateTimeOffset(until).ToUnixTimeMilliseconds() : null));
         // dbo.members is keyed by [index]; resolve each member's roles through that key.
         var held = new Dictionary<long, HashSet<long>>();
         foreach (var row in await r.Db.Rows("SELECT mr.[index],r.id FROM dbo.member_roles mr JOIN dbo.roles r ON r.id=mr.role_id WHERE r.guild_id=@g", ("g", gid)))
@@ -288,16 +305,17 @@ public static partial class GuildEndpoints
         {
             var checks = new List<bool>();
             var prefixes = NamePrefixes(orQuery);
-            if (prefixes.Count > 0) { var names = NamesOf(m); checks.Add(prefixes.Any(p => names.Any(n => n.StartsWith(p, StringComparison.Ordinal)))); }
+            if (prefixes.Count > 0) { var names = NamesOf(m, globalNames); checks.Add(prefixes.Any(p => names.Any(n => n.StartsWith(p, StringComparison.Ordinal)))); }
             if (orQuery.TryGetProperty("user_id", out var userIds) && userIds.TryGetProperty("or_query", out var idQueries))
                 checks.Add(idQueries.EnumerateArray().Select(x => x.ToString()).Contains(Snow(m.Id())));
             if (orQuery.TryGetProperty("role_ids", out var roleIds) && roleIds.TryGetProperty("or_query", out var anyRole))
                 checks.Add(RolesOf(m).Overlaps(anyRole.EnumerateArray().Select(x => Id(x, "role_ids")).ToHashSet()));
             if (orQuery.TryGetProperty("safety_signals", out var signals))
             {
-                // discord-oss members-search.ts signals(): unusual_account_activity is hardcoded false and
-                // there is no unusual_dm_activity_until column, so a requested dm timestamp never matches.
-                if (signals.TryGetProperty("unusual_dm_activity_until", out _)) checks.Add(false);
+                // discord-oss members-search.ts signals(): unusual_account_activity is hardcoded false.
+                if (signals.TryGetProperty("unusual_dm_activity_until", out var dmUntil))
+                    checks.Add(memberSources.TryGetValue(m.Id(), out var src) && src.DmUntil is double at &&
+                        InRange(at, dmUntil.TryGetProperty("range", out var dmRange) ? dmRange : null));
                 if (signals.TryGetProperty("communication_disabled_until", out var timeout))
                     checks.Add(DisabledUntil(m) is double until && InRange(until, timeout.TryGetProperty("range", out var range) ? range : null));
                 if (signals.TryGetProperty("automod_quarantined_username", out _)) checks.Add((Convert.ToInt32(m["flags"]) & 128) != 0);
@@ -309,7 +327,7 @@ public static partial class GuildEndpoints
         bool AndMatch(GuildRow m)
         {
             var prefixes = NamePrefixes(andQuery);
-            if (prefixes.Count > 0 && !prefixes.Any(p => NamesOf(m).Any(n => n.StartsWith(p, StringComparison.Ordinal)))) return false;
+            if (prefixes.Count > 0 && !prefixes.Any(p => NamesOf(m, globalNames).Any(n => n.StartsWith(p, StringComparison.Ordinal)))) return false;
             if (andQuery.TryGetProperty("user_id", out var userIds))
             {
                 if (userIds.TryGetProperty("or_query", out var idQueries) && !idQueries.EnumerateArray().Select(x => x.ToString()).Contains(Snow(m.Id()))) return false;
@@ -325,12 +343,14 @@ public static partial class GuildEndpoints
             if (andQuery.TryGetProperty("guild_joined_at", out var joinedAt) && joinedAt.TryGetProperty("range", out var joinedRange) && !InRange(joined, joinedRange)) return false;
             if (andQuery.TryGetProperty("is_pending", out var pending) && pending.ValueKind is JsonValueKind.True or JsonValueKind.False && Convert.ToBoolean(m["pending"]) != pending.GetBoolean()) return false;
             if (andQuery.TryGetProperty("source_invite_code", out var source) && source.TryGetProperty("or_query", out var codes) &&
-                !codes.EnumerateArray().Any(x => x.ToString() == "")) return false; // supplemental members carry no source invite
+                !codes.EnumerateArray().Any(x => x.ToString() == (memberSources.GetValueOrDefault(m.Id())?.Invite ?? ""))) return false;
             if (andQuery.TryGetProperty("join_source_type", out var joinSource) && joinSource.TryGetProperty("or_query", out var joinTypes) &&
-                !joinTypes.EnumerateArray().Any(x => double.TryParse(x.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value == 0)) return false;
+                !joinTypes.EnumerateArray().Any(x => double.TryParse(x.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) &&
+                    value == (memberSources.GetValueOrDefault(m.Id())?.JoinSource ?? 0))) return false;
             if (andQuery.TryGetProperty("safety_signals", out var signals))
             {
-                if (signals.TryGetProperty("unusual_dm_activity_until", out _)) return false; // no column; upstream needs a non-null timestamp
+                if (signals.TryGetProperty("unusual_dm_activity_until", out var dmUntil))
+                    if (memberSources.GetValueOrDefault(m.Id())?.DmUntil is not double at || !InRange(at, dmUntil.TryGetProperty("range", out var dmRange) ? dmRange : null)) return false;
                 if (signals.TryGetProperty("communication_disabled_until", out var timeout))
                     if (DisabledUntil(m) is not double until || !InRange(until, timeout.TryGetProperty("range", out var range) ? range : null)) return false;
                 if (signals.TryGetProperty("automod_quarantined_username", out var quarantined) && quarantined.ValueKind == JsonValueKind.True && (Convert.ToInt32(m["flags"]) & 128) == 0) return false;
@@ -367,7 +387,9 @@ public static partial class GuildEndpoints
             memberNode["roles"] = new JsonArray([.. RolesOf(m).Where(role => role != gid).Select(role => JsonValue.Create(Snow(role)))]);
             items.Add(new JsonObject {
                 ["member"] = memberNode,
-                ["source_invite_code"] = (string?)null, ["join_source_type"] = 0, ["inviter_id"] = (string?)null, ["integration_type"] = (string?)null,
+                ["source_invite_code"] = memberSources.GetValueOrDefault(m.Id())?.Invite,
+                ["join_source_type"] = memberSources.GetValueOrDefault(m.Id())?.JoinSource ?? 0,
+                ["inviter_id"] = (string?)null, ["integration_type"] = (string?)null,
             });
         }
         return Results.Json(new { guild_id = Snow(gid), members = items, page_result_count = items.Count, total_result_count = sorted.Count });

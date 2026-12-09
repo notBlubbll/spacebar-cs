@@ -35,6 +35,8 @@ def disposable_host(dll):
     instance = "ZircordCheck" + __import__("uuid").uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-depth-") as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service token.
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -194,7 +196,12 @@ def contract(origin, datasource):
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.messages WHERE id IN ({kept},{also})") == "0"
         checks += 1
         dm = call("POST", "/users/@me/channels", owner, {"recipients": [pid]})["id"]
+        # A DM created around a system message carries HAS_ONLY_SYSTEM_MESSAGES (1<<23); the first
+        # user message clears it (discord-oss markDirectMessageStarted).
+        sql(datasource, f"UPDATE dbo.channels SET flags=(flags|8388608) WHERE id={dm}")
         dm_msg = call("POST", f"/channels/{dm}/messages", owner, {"content": "dm"})["id"]
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT CASE WHEN flags & 8388608 = 0 THEN 1 ELSE 0 END FROM dbo.channels WHERE id={dm}") == "1"
+        checks += 1
         assert call("POST", f"/channels/{dm}/messages/bulk-delete", owner, {"messages": [dm_msg, dm_msg]}, expected=400)["code"] == 50035
         checks += 1
         call("PUT", f"/channels/{dm}/recipients/@me", peer, {"consent_status": 1}, expected=204)
@@ -213,6 +220,15 @@ def contract(origin, datasource):
         checks += 1
         call("DELETE", f"/channels/{dm}/recipients/@me", peer, expected=204)
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT closed FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
+        checks += 1
+
+        # preload-messages keeps an ephemeral row only for the requester (discord-oss
+        # preload-messages.ts flags&64 OR interaction_metadata.user_id = requester).
+        sql(datasource, f"""INSERT dbo.messages(id,channel_id,guild_id,author_id,content,[timestamp],flags,interaction_metadata,reactions,embeds,tts,mention_everyone,type)
+          VALUES (990000000000000001,{channel},{guild},{pid},'eph-other',DATEADD(second,5,SYSUTCDATETIME()),64,JSON_MODIFY(N'{{}}','$.user_id',N'{pid}'),N'[]',N'[]',0,0,0),
+                 (990000000000000002,{channel},{guild},{pid},'eph-mine',DATEADD(second,4,SYSUTCDATETIME()),64,JSON_MODIFY(N'{{}}','$.user_id',N'{oid}'),N'[]',N'[]',0,0,0);""")
+        preloaded = call("POST", "/channels/preload-messages", owner, {"channels": [channel]})
+        assert [m["id"] for m in preloaded] == ["990000000000000002"], preloaded
         checks += 1
 
         # Crosspost delete blanks the copy and sets SOURCE_MESSAGE_DELETED (bit 3).

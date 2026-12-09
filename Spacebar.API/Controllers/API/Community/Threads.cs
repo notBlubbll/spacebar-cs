@@ -46,8 +46,10 @@ public static partial class ChatEndpoints
     private static async Task<Channel> ThreadParent(Request r, bool forumOnly = false)
     {
         var ch = await r.GetChannel();
-        if (ch.Guild is null || ch.Type is not (0 or 5 or 15 or 16) || forumOnly && ch.Type is not (15 or 16))
+        if (ch.Guild is null || ch.Type is not (0 or 5 or 15 or 16))
             throw Invalid("Invalid thread parent channel type");
+        // tags.ts getForum: DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE (50024).
+        if (forumOnly && ch.Type is not (15 or 16)) throw new ChatError(400, 50024, "Cannot execute action on this channel type");
         return ch;
     }
 

@@ -26,8 +26,10 @@ public static class ExternalMediaRoutes
         var klipy = new ExternalMediaProxy(policy, false);
         app.Lifetime.ApplicationStopped.Register(external.Dispose);
         app.Lifetime.ApplicationStopped.Register(klipy.Dispose);
-        app.MapGet("/external/{hash}/{*path}", (Func<HttpContext, Task<IResult>>)(http => external.Handle(http)));
-        app.MapGet("/klipy/{*path}", (Func<HttpContext, Task<IResult>>)(http => klipy.Handle(http)));
+        // Express answers HEAD for an app.get route; MapGet in ASP.NET does not, so both
+        // proxies are mapped explicitly for GET and HEAD.
+        app.MapMethods("/external/{hash}/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => external.Handle(http)));
+        app.MapMethods("/klipy/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => klipy.Handle(http)));
     }
 }
 
@@ -143,13 +145,15 @@ internal sealed class ExternalMediaProxy : IDisposable
         {
             if (external) Interlocked.Decrement(ref externalActive); else Interlocked.Decrement(ref klipyActive);
             http.Response.Headers.RetryAfter = "1";
-            return Results.Text("Media proxy is busy", statusCode: 503);
+            // ExternalProxy.ts:10 says "Media proxy is busy"; KlipyProxy.ts:13 says "Media capacity is busy".
+            return Results.Text(external ? "Media proxy is busy" : "Media capacity is busy", statusCode: 503);
         }
-        try { return await Fetch(http, target, range); }
+        bool head = HttpMethods.IsHead(http.Request.Method);
+        try { return await Fetch(http, target, range, head); }
         finally { if (external) Interlocked.Decrement(ref externalActive); else Interlocked.Decrement(ref klipyActive); }
     }
 
-    private async Task<IResult> Fetch(HttpContext http, Uri target, string range)
+    private async Task<IResult> Fetch(HttpContext http, Uri target, string range, bool head)
     {
         var ct = http.RequestAborted;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -160,7 +164,7 @@ internal sealed class ExternalMediaProxy : IDisposable
             foreach (var host in external ? new[] { target.IdnHost } : KlipyHosts)
             {
                 var uri = external ? target : new Uri("https://" + host + target.PathAndQuery);
-                using var request = new HttpRequestMessage(HttpMethod.Get, uri) { Version = HttpVersion.Version11, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+                using var request = new HttpRequestMessage(head ? HttpMethod.Head : HttpMethod.Get, uri) { Version = HttpVersion.Version11, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
                 request.Headers.UserAgent.ParseAdd("Mozilla/5.0 (Spacebar)");
                 request.Headers.Accept.ParseAdd("image/*,video/*,audio/*");
                 if (range.Length > 0) request.Headers.TryAddWithoutValidation("range", range);
@@ -172,6 +176,24 @@ internal sealed class ExternalMediaProxy : IDisposable
                 if (!(external ? ProxiedMedia : KlipyMedia).IsMatch(mime)) return Results.Text("Unsupported media type", statusCode: 415);
                 int max = external ? ExternalMaxSize : KlipyMaxSize;
                 if (response.Content.Headers.ContentLength > max) return Results.Text("Media response too large", statusCode: 413);
+                if (head)
+                {
+                    // KlipyProxy.ts:61: HEAD forwards the headers and sends no body.
+                    http.Response.StatusCode = status;
+                    http.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? mime;
+                    foreach (var header in PassThrough)
+                    {
+                        string? value = header switch {
+                            "Content-Type" => response.Content.Headers.ContentType?.ToString(),
+                            "Content-Length" => response.Content.Headers.ContentLength?.ToString(CultureInfo.InvariantCulture),
+                            _ => response.Headers.TryGetValues(header, out var top) ? top.FirstOrDefault() : response.Content.Headers.TryGetValues(header, out var content) ? content.FirstOrDefault() : null };
+                        if (value != null) http.Response.Headers[header] = value;
+                    }
+                    http.Response.Headers.CacheControl = $"public, max-age={policy.CacheSeconds}";
+                    http.Response.Headers.AccessControlAllowOrigin = "*";
+                    http.Response.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+                    return Results.Empty;
+                }
                 await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
                 var body = await MediaStore.ReadBounded(stream, max, deadline.Token);
                 http.Response.StatusCode = status;

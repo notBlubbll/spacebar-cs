@@ -76,7 +76,9 @@ public static partial class CommunityEndpoints
         if (QueryTooLong(r, "query", 100) is { } error) return error;
         var pageSize = ClampPage(r.Query("page_size"), 20, 50);
         var page = ClampPage(r.Query("page"), 1, int.MaxValue);
-        var (applications, total) = await ListDirectoryApplications(r, r.Query("query") ?? "", (page - 1) * pageSize, pageSize);
+        // page is unbounded upstream (a JS number); keep the offset 64-bit so a huge page is an
+        // empty page instead of an int overflow that reaches SQL as a negative OFFSET.
+        var (applications, total) = await ListDirectoryApplications(r, r.Query("query") ?? "", ((long)page - 1) * pageSize, pageSize);
         return Results.Json(new
         {
             results = applications.Select(data => new { type = 1, data }).ToArray(),
@@ -175,7 +177,7 @@ public static partial class CommunityEndpoints
         OR EXISTS (SELECT 1 FROM dbo.embedded_activities e WHERE e.application_id=a.id AND e.on_shelf=1)
         """;
 
-    private static async Task<(List<Dictionary<string, object?>> Applications, int Total)> ListDirectoryApplications(Request r, string query, int skip, int take)
+    private static async Task<(List<Dictionary<string, object?>> Applications, int Total)> ListDirectoryApplications(Request r, string query, long skip, int take)
     {
         var like = string.IsNullOrEmpty(query) ? null : "%" + query.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
         var total = Convert.ToInt32(await r.Scalar($"""

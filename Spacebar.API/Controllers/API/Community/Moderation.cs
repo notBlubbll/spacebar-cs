@@ -200,28 +200,39 @@ public static partial class CommunityEndpoints
     {
         int days = r.QueryInt("days",7,1,30);
         var roles = (r.Query("include_roles") ?? "").Split(',',StringSplitOptions.RemoveEmptyEntries).Select(v=>Id(ParseId(v,"include_roles"))).ToArray();
+        bool computePruneCount = true;
         if (apply)
         {
             var body = await r.Body(true);
             days = Number(body,"days",days,1,30);
             if (body.TryGetProperty("include_roles",out _)) roles = IdArray(body,"include_roles",250);
+            computePruneCount = !(body.TryGetProperty("compute_prune_count",out var compute) && compute.ValueKind==JsonValueKind.False);
             await r.Begin();
             await r.Right(33);
         }
         await r.GuildPermission(r.Guild,Kick);
         var auth = (await ChannelAccess.GuildAsync(new GuildStore(r.Db,r.Tx,r.Ct),r.User,r.Guild))!;
         long cutoff = (DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds()-1420070400000L) << 22;
+        // discord-oss prune.ts inactiveMembers(): only members that joined before the cutoff, whose
+        // every non-@everyone role is in include_roles, and below the caller's highest role. The
+        // caller is excluded implicitly (their own highest role is never < highest); keep the
+        // explicit m.id<>@u guard since @u's role max can tie @highest.
+        var cutoffDate = DateTime.UtcNow.AddDays(-days);
         var targets = await r.Rows($"""
             SELECT {PublicUserFields} FROM dbo.members m JOIN dbo.users u ON u.id=m.id JOIN dbo.guilds g ON g.id=m.guild_id
-            WHERE g.id=@g AND m.id<>g.owner_id AND m.id<>@u AND (m.last_message_id IS NULL OR m.last_message_id<@cutoff)
-              AND (@all=1 OR EXISTS(SELECT 1 FROM dbo.member_roles mr JOIN OPENJSON(@roles) j ON TRY_CONVERT(bigint,j.value)=mr.role_id WHERE mr.[index]=m.[index]))
+            WHERE g.id=@g AND m.id<>g.owner_id AND m.id<>@u AND m.joined_at<@date
+              AND (m.last_message_id IS NULL OR m.last_message_id<@cutoff)
+              AND (@all=1 OR NOT EXISTS(SELECT 1 FROM dbo.member_roles mr JOIN dbo.roles ro ON ro.id=mr.role_id
+                    WHERE mr.[index]=m.[index] AND ro.id<>g.id
+                      AND NOT EXISTS(SELECT 1 FROM OPENJSON(@roles) j WHERE TRY_CONVERT(bigint,j.value)=mr.role_id)))
               AND (@owner=1 OR COALESCE((SELECT MAX(ro.position) FROM dbo.member_roles mr JOIN dbo.roles ro ON ro.id=mr.role_id WHERE mr.[index]=m.[index]),0)<@highest)
-            """,("g",r.Guild),("u",r.User),("roles",JsonSerializer.Serialize(roles)),("all",roles.Length==0),("owner",auth.Owner),("highest",auth.Highest),("cutoff",cutoff));
+            """,("g",r.Guild),("u",r.User),("roles",JsonSerializer.Serialize(roles)),("all",roles.Length==0),("owner",auth.Owner),("highest",auth.Highest),("cutoff",cutoff),("date",cutoffDate));
         if (!apply) return Results.Json(new { pruned=targets.Count });
         foreach (var user in targets) await RemoveCommunityMember(r,ParseId(user["id"] as string,"id"));
         await r.Audit(r.Guild,null,21,options:new { delete_member_days=days.ToString(),members_removed=targets.Count.ToString() });
         await r.Commit();
         foreach (var user in targets) await MemberRemovalEvent(r,ParseId(user["id"] as string,"id"),user);
-        return Results.Json(new { purged=targets.Count });
+        // discord-oss prune.ts POST: { pruned } or { pruned: null } when compute_prune_count=false.
+        return Results.Json(new { pruned=computePruneCount ? (int?)targets.Count : null });
     }
 }

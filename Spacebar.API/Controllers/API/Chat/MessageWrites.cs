@@ -154,7 +154,9 @@ public static partial class ChatEndpoints
         var embeds = Embeds(r,body);
         var stickers = StickerIds(body);
         bool greeting = r.Http.Request.Path.Value?.EndsWith("/greet",StringComparison.OrdinalIgnoreCase) == true;
-        if (greeting && (stickers.Count != 1 || body["message_reference"] == null)) throw Invalid("A greeting requires one sticker and a message reference");
+        // discord-oss greet.ts:21: exactly one sticker. The reference is optional; without one
+        // only a DM is valid (checked below).
+        if (greeting && stickers.Count != 1) throw Invalid("Must include exactly one sticker.");
         var requestedReference = body["message_reference"] as JsonObject;
         bool forward = requestedReference != null && Integer(requestedReference,"type") == 1;
         var flags = Flags(body,forwarding:forward);
@@ -198,6 +200,8 @@ public static partial class ChatEndpoints
                 flags |= HasSnapshot;
             }
         }
+        // greet.ts:56: no reference is only allowed in a DM.
+        else if (greeting && !ch.Dm) throw new ChatError(400,50024,"Cannot execute action on this channel type");
         if (!backfill && r.Policy.Flag("limits_absoluteRate_sendMessage_enabled",true) && !await r.HasRight(1L<<9))
         {
             // Upstream counts this author's messages in this channel inside the window, not every
@@ -209,6 +213,8 @@ public static partial class ChatEndpoints
         bool attachments = ArrayField(body,"attachments").Count > 0 || r.Uploads.Count > 0;
         if (attachments) await r.Require(ch,1UL<<15);
         ValidateContent(r,content,embeds.Count != 0 || stickers.Count != 0 || attachments || poll != null || components.Count != 0 || forward);
+        // discord-oss messages/index.ts:381 enforceQuarantine before spam/automod.
+        await EnforceQuarantineMessage(r,content,ArrayField(body,"attachments").Count + r.Uploads.Count,embeds.Count);
 
         // Automod enforcement: evaluate message against guild rules before commit
         if (ch.Guild != null && !backfill)
@@ -224,6 +230,7 @@ public static partial class ChatEndpoints
                         var events = r.Services.GetRequiredService<SpacebarEvents>();
                         var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
                         await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, automodResult.Triggered, r.Ct);
+                        await RecordMentionRaid(r, ch, automodResult.Triggered);
                     }
                     throw new ChatError(400, AutomodBlockedCode, automodResult.CustomMessage ?? "Message blocked by AutoMod");
                 }
@@ -233,6 +240,7 @@ public static partial class ChatEndpoints
                     var events = r.Services.GetRequiredService<SpacebarEvents>();
                     var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
                     await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, automodResult.Triggered, r.Ct);
+                    await RecordMentionRaid(r, ch, automodResult.Triggered);
                 }
             }
         }
@@ -249,7 +257,8 @@ public static partial class ChatEndpoints
             ("@type",parent == null || forward ? 0 : 19),("@flags",flags),("@reference",reference?.ToJsonString()),("@parent",parent),("@poll",poll?.ToJsonString()),
             ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()),("@encrypted",envelope));
         if (ch.IsThread) await JoinThread(r,ch);
-        if (ch.Dm) await ReopenDms(r,ch);
+        if (ch.Dm) { await ReopenDms(r,ch); await MarkDirectMessageStarted(r,ch); }
+        if (ch.Type == 1) await RecordDmSent(r,ch);
         if (stickers.Count > 0) await SetStickers(r,id,stickers);
         if (attachments) await AttachFiles(r,ch,id,body,null);
         if (embeds.Count > 0 || components.Count > 0) await BindMedia(r,ch,id,embeds,components);
@@ -268,6 +277,27 @@ public static partial class ChatEndpoints
         if (content.Length != 0) await r.PreparePreview(ch,id,r.User,content);
         return Results.Json(await ForViewer(r,saved,r.User));
     }
+    // discord-oss messages/index.ts:435 recordGuildMemberDm(dmViaGuilds, sender, recipient):
+    // one DM send feeds every mutual guild's raid window (never once per recipient).
+    private static async Task RecordDmSent(Request r, Channel ch)
+    {
+        object? value = await r.Scalar("SELECT TOP(1) user_id FROM dbo.recipients WHERE channel_id=@c AND user_id<>@u ORDER BY id",
+            ("@c",ch.Id),("@u",r.User));
+        if (value is null) return;
+        long other = Convert.ToInt64(value, CultureInfo.InvariantCulture);
+        var guilds = await r.Rows("SELECT a.guild_id FROM dbo.members a JOIN dbo.members b ON b.guild_id=a.guild_id WHERE a.id=@u AND b.id=@o",
+            row => row.GetInt64(0), ("@u",r.User),("@o",other));
+        if (guilds.Count == 0) return;
+        var raids = r.Http.RequestServices.GetRequiredService<RaidProtection>();
+        foreach (long guild in guilds) await raids.OnDmSentAsync(guild, r.User, other, r.Db, r.Ct);
+    }
+
+    private static async Task RecordMentionRaid(Request r, Channel ch, AutomodTriggered? triggered)
+    {
+        if (triggered is null || triggered.TriggerType != 5 || ch.Guild is not long guild) return;
+        await r.Http.RequestServices.GetRequiredService<RaidProtection>().OnMentionSpamAsync(guild, r.User, r.Db, r.Ct);
+    }
+
     private static async Task JoinThread(Request r, Channel ch)
     {
         var count = await r.Execute("""
@@ -415,6 +445,7 @@ public static partial class ChatEndpoints
                         var events = r.Services.GetRequiredService<SpacebarEvents>();
                         var snowflake = r.Services.GetRequiredService<SpacebarSnowflake>();
                         await AutomodEnforcer.ExecuteActionsAsync(r.Db, events, snowflake, automodResult.Triggered, r.Ct);
+                        await RecordMentionRaid(r, ch, automodResult.Triggered);
                     }
                     throw new ChatError(400, AutomodBlockedCode, automodResult.CustomMessage ?? "Message blocked by AutoMod");
                 }

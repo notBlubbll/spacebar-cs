@@ -75,7 +75,8 @@ public static partial class CommunityEndpoints
 
     private static async Task<IResult> DiscoveryRequirements(Request r)
     {
-        await r.GuildPermission(r.Guild,0);
+        // discord-oss discovery-requirements.ts uses route({}) -- authentication only, no guild
+        // permission or membership probe -- and returns the document straight from the path id.
         // Upstream permits discovery regardless of age, membership count or engagement.
         return Results.Json(new { guild_id=Id(r.Guild),safe_environment=true,healthy=true,health_score_pending=false,size=true,nsfw_properties=new {},
             @protected=true,sufficient=true,sufficient_without_grace_period=true,valid_rules_channel=true,retention_healthy=true,engagement_healthy=true,age=true,

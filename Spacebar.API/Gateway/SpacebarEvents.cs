@@ -65,6 +65,8 @@ public sealed class SpacebarEvents
         internal long Intents;
         // Identify's large_threshold, restored by Resume.ts:44 so a later op 8 filters the same way.
         internal int Threshold = 250;
+        // guild id -> this socket's member-list subscription (ranges, list key and per-socket views).
+        internal Dictionary<long, MemberListSubscription> MemberLists { get; } = [];
         internal HashSet<(long Guild, long User)> PresenceWatches { get; } = [];
         internal Channel<Dispatch> Queue { get; } = Channel.CreateBounded<Dispatch>(new BoundedChannelOptions(256) { SingleReader = true });
         internal volatile bool Overflow;

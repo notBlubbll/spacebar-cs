@@ -186,6 +186,15 @@ public sealed class RaidProtection
 
         if (raidUsers is not null)
         {
+            // discord-oss safety.ts recordGuildMemberDm: the sender's member row gets a 24h
+            // unusual_dm_activity_until before the incident is flagged.
+            await using (var flag = db.CreateCommand())
+            {
+                flag.CommandText = "UPDATE dbo.members SET unusual_dm_activity_until=DATEADD(day,1,SYSUTCDATETIME()) WHERE guild_id=@g AND id=@u;";
+                flag.Parameters.AddWithValue("@g", guildId);
+                flag.Parameters.AddWithValue("@u", senderUserId);
+                await flag.ExecuteNonQueryAsync(ct);
+            }
             // Awaited for the same shared-connection reason as the join raid.
             await LogRaidIncidentAsync(db, guildId, TypeDmRaid, raidUsers, raidReason!, raidUntil, ct);
 
@@ -204,6 +213,44 @@ public sealed class RaidProtection
         }
 
         return new RaidCheckResult(false, false, null);
+    }
+
+    /// <summary>
+    /// Track mention spam and raise a mention raid. discord-oss safety.ts recordMentionSpam:
+    /// distinct accounts in the window, then AUTO_MODERATION_MENTION_RAID_DETECTION.
+    /// </summary>
+    public async Task<bool> OnMentionSpamAsync(long guildId, long userId, SqlConnection db, CancellationToken ct)
+    {
+        await EnsureConfigAsync(db, ct);
+        if (_config.MentionRaidThreshold <= 0) return false;
+        var now = DateTime.UtcNow;
+        var state = _guildStates.GetOrAdd(guildId, _ => new GuildRaidState());
+        bool raised = false; List<long> users = []; DateTime until = default;
+        lock (state)
+        {
+            if (state.MentionRaidUntil.HasValue && now < state.MentionRaidUntil.Value) return true;
+            var cutoff = now.AddSeconds(-_config.MentionWindowSeconds);
+            state.RecentMentions.RemoveAll(m => m.Time < cutoff);
+            state.RecentMentions.Add((userId, now));
+            users = state.RecentMentions.Select(m => m.UserId).Distinct().ToList();
+            if (users.Count >= _config.MentionRaidThreshold)
+            {
+                state.MentionRaidUntil = now.AddMinutes(60);
+                until = state.MentionRaidUntil.Value;
+                state.RecentMentions.Clear();
+                raised = true;
+            }
+        }
+        if (!raised) return false;
+        await LogRaidIncidentAsync(db, guildId, TypeMentionRaid, users, $"{users.Count} accounts sent mention spam", until, ct);
+        _events.PublishToGuild(guildId, "AUTO_MODERATION_MENTION_RAID_DETECTION", new
+        {
+            guild_id = guildId.ToString(),
+            decision_id = _snowflakes.Next().ToString(),
+            suspicious_mention_activity_until = until.ToString("O"),
+        });
+        _logger.LogWarning("Mention raid detected in guild {GuildId}: {Count} accounts", guildId, users.Count);
+        return true;
     }
 
     /// <summary>
@@ -405,6 +452,8 @@ public sealed class RaidProtection
         public List<(long UserId, DateTime Time, bool IsNew)> RecentJoins { get; } = new();
         public List<(string Invite, DateTime Time)> RecentInvites { get; } = new();
         public List<(long UserId, DateTime Time)> RecentDms { get; } = new();
+        public List<(long UserId, DateTime Time)> RecentMentions { get; } = new();
+        public DateTime? MentionRaidUntil { get; set; }
         public DateTime LastActivity { get; set; } = DateTime.UtcNow;
     }
 

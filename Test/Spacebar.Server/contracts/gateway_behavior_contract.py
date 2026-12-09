@@ -404,6 +404,80 @@ def main():
                 check(translate(ws.recv(timeout=20)).get("t") == "READY_SUPPLEMENTAL", "supplemental")
                 print(f"PASS: {encoding}/{compression or 'uncompressed'} transport delivers a decodable READY")
 
+        # ---- stateful member lists: op 14 subscribe, diffs on member changes, INVALIDATE on resync ----
+        extra1_token, extra1_id = register(origin, "Extra1")
+        extra2_token, extra2_id = register(origin, "Extra2")
+        call(origin, "PUT", f"/guilds/{gid}/members/@me", extra1_token)
+        call(origin, "PUT", f"/guilds/{gid}/members/@me", extra2_token)
+        second = call(origin, "POST", f"/guilds/{gid}/channels", owner_token, {"name": "chat2", "type": 0}, expected=201)["id"]
+        # A different overwrite window gives the second channel its own list id (LazyRequest.getListId),
+        # so the socket holds two distinct views and the first one can be invalidated.
+        call(origin, "PATCH", f"/channels/{second}", owner_token, {"permission_overwrites": [
+            {"id": member_id, "type": 1, "allow": "0", "deny": VIEW},
+        ]})
+        lister = Socket(origin, owner_token)
+        try:
+            def list_update(seconds=20):
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline:
+                    frame = lister.recv(timeout=max(0.5, deadline - time.monotonic()))
+                    if frame.get("t") == "GUILD_MEMBER_LIST_UPDATE":
+                        return frame["d"]
+                raise AssertionError("no GUILD_MEMBER_LIST_UPDATE")
+            lister.send(14, {"guild_id": gid, "channels": {text: [[0, 99]]}})
+            first = list_update()
+            sync = first["ops"][0]
+            check(sync["op"] == "SYNC" and sync["range"] == [0, 99], first["ops"])
+            positions = {}
+            for offset, item in enumerate(sync["items"]):
+                if "member" in item:
+                    positions[item["member"]["id"]] = sync["range"][0] + offset
+            check(owner_id in positions and member_id in positions and extra1_id in positions, positions)
+            check(first["id"] == "everyone" and isinstance(first["groups"], list), first)
+            print("PASS: op 14 returns a SYNC window with group and member entries")
+
+            call(origin, "PATCH", f"/guilds/{gid}/members/{member_id}", owner_token, {"nick": "Renamed-" + uuid4().hex[:5]})
+            update = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and update is None:
+                for op in list_update()["ops"]:
+                    item = op.get("item") or {}
+                    if op["op"] == "UPDATE" and (item.get("member") or {}).get("id") == member_id:
+                        update = op
+            check(update is not None and update["index"] == positions[member_id], update)
+            print("PASS: a member rename produces UPDATE at the member's index")
+
+            call(origin, "DELETE", f"/guilds/{gid}/members/{extra1_id}", owner_token, expected=204)
+            deleted = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and deleted is None:
+                for op in list_update()["ops"]:
+                    if op["op"] == "DELETE" and op["index"] == positions[extra1_id]:
+                        deleted = op
+            check(deleted is not None, deleted)
+            print("PASS: a member leave produces DELETE at the member's index")
+
+            extra3_token, extra3_id = register(origin, "Extra3")
+            call(origin, "PUT", f"/guilds/{gid}/members/@me", extra3_token)
+            inserted = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and inserted is None:
+                for op in list_update()["ops"]:
+                    item = op.get("item") or {}
+                    if op["op"] == "INSERT" and (item.get("member") or {}).get("id") == extra3_id:
+                        inserted = op
+            check(inserted is not None and isinstance(inserted["index"], int), inserted)
+            print("PASS: a member join produces INSERT with the new member id")
+
+            lister.send(14, {"guild_id": gid, "channels": {second: [[0, 99]]}})
+            check(list_update()["ops"][0]["op"] == "SYNC", "second channel sync")
+            lister.send(14, {"guild_id": gid, "channels": {text: [[0, 99]]}})
+            resync = list_update()
+            check(any(op["op"] == "INVALIDATE" for op in resync["ops"]), resync["ops"])
+            print("PASS: switching lists and coming back INVALIDATEs the stale held rows")
+        finally:
+            lister.close()
+
         limited = Socket(origin, owner_token)
         closed = None
         try:

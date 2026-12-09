@@ -53,7 +53,9 @@ internal sealed partial class VoiceEndpoint
         bool vip = true;
         if (guild != null)
         {
-            if (await EfMediaReads.GuildFeatures(ef, ct, guild.Value, user.Value) is not string features) return Results.NotFound();
+            // discord-oss regions.ts only does Guild.findOneOrFail: no membership gate, and
+            // VIP_REGIONS comes from the guild row itself.
+            if (await EfMediaReads.GuildFeatures(ef, ct, guild.Value) is not string features) return Results.NotFound();
             vip = (JsonSerializer.Deserialize<string[]>(features) ?? []).Contains("VIP_REGIONS");
         }
         var entries = new SortedDictionary<int, Dictionary<string,string>>();

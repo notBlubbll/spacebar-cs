@@ -53,7 +53,7 @@ public static partial class GuildEndpoints
         FROM dbo.members m JOIN dbo.users u ON u.id=m.id WHERE m.guild_id=@g
         """;
 
-    private static async Task<GuildRow> MemberRow(GuildRequest r, long gid, long member) =>
+    internal static async Task<GuildRow> MemberRow(GuildRequest r, long gid, long member) =>
         (await r.Db.Rows(MemberSelect + " AND m.id=@u", ("g", gid), ("u", member), ("limit", 1))).FirstOrDefault() ?? throw GuildError.Member();
 
     private static int QueryLimit(GuildRequest r, int max)
@@ -109,13 +109,13 @@ public static partial class GuildEndpoints
     private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null)
     {
         await r.Db.Write("""
-            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings)
+            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings,source_invite_code,join_source_type)
               SELECT @u,id,SYSUTCDATETIME(),0,0,0,N'',0,
                 JSON_MODIFY(N'{"guild_id":null,"mute_config":null,"mute_scheduled_events":false,"flags":0,"hide_muted_channels":false,"notify_highlights":0,"channel_overrides":{},"message_notifications":1,"mobile_push":true,"muted":false,"suppress_everyone":false,"suppress_roles":false,"version":0}',
-                   '$.message_notifications',COALESCE(default_message_notifications,1)) FROM dbo.guilds WHERE id=@g;
+                   '$.message_notifications',COALESCE(default_message_notifications,1)),@invite,@source FROM dbo.guilds WHERE id=@g;
             INSERT dbo.member_roles([index],role_id) SELECT [index],@g FROM dbo.members WHERE guild_id=@g AND id=@u;
             UPDATE dbo.guilds SET member_count=COALESCE(member_count,0)+1 WHERE id=@g
-            """, ("g", gid), ("u", r.User));
+            """, ("g", gid), ("u", r.User), ("invite", inviteCode), ("source", joinSource));
         // discord-oss Member.addToGuild ends with GuildInsights.recordJoin(guild_id, source).
         await RecordInsightJoin(r.Db, gid, inviteCode, joinSource);
         // discord-oss safety.ts recordGuildJoin runs on the member-join path (join/DM raid
@@ -168,7 +168,8 @@ public static partial class GuildEndpoints
         if (banned) throw new GuildError(403, 40007, "The user is banned from this guild");
         if (full) throw new GuildError(403, 30019, "Maximum number of guild members reached");
         await CheckGuildLimit(r);
-        await AddMember(r, gid);
+        // discord-oss members/#member_id/index.ts:93 records join_source_type 1 for a @me join.
+        await AddMember(r, gid, null, 1);
         return Results.Json(await JoinedGuild(r, gid));
     }
 

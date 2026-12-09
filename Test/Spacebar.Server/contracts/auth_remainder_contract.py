@@ -343,6 +343,21 @@ def run_phase(origin, datasource):
     checks += 1
     print("PASS: POST /auth/mfa/backup consumes one backup code and rejects a replay, a spent code, and a password")
 
+    # ---- generic POST /auth/mfa/:authenticator_type catch-all --------------------------------
+    # The concrete types keep their own routes; any other type (including "password") must
+    # validate the ticket first, then always fail with MFA_INVALID_CODE.
+    status, generic_challenge = http(origin, "POST", "/auth/login", body={"login": name_b.lower() + "@example.org", "password": pw_b})
+    assert status == 200 and generic_challenge.get("ticket"), generic_challenge
+    generic_ticket = generic_challenge["ticket"]
+    bad_ticket = expect_error("POST", "/auth/mfa/not-a-method", body={"ticket": "garbage", "code": "123456"})
+    assert bad_ticket["code"] == 60006, bad_ticket
+    unknown_type = expect_error("POST", "/auth/mfa/not-a-method", body={"ticket": generic_ticket, "code": "123456"})
+    assert unknown_type["code"] == 60008, unknown_type
+    password_type = expect_error("POST", "/auth/mfa/password", body={"ticket": generic_ticket, "code": "x"})
+    assert password_type["code"] == 60008, password_type
+    checks += 1
+    print("PASS: POST /auth/mfa/{type} catch-all (bad ticket 60006; unknown and password types 60008)")
+
     # ---- password reset requires the account's MFA step, without burning the link ------------
     reset_token = id_b + "." + (uuid4().hex + uuid4().hex)
     reset_hash = hashlib.sha256(reset_token.encode()).hexdigest()

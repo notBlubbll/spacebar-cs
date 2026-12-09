@@ -271,8 +271,8 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild, id = r.Id("roleId");
         await r.Authority(gid);
-        await RoleRow(r, gid, id);
-        // @g<>@id drops the @everyone role (its id is the guild id) to an empty list, matching the raw predicate.
+        // discord-oss member-ids.ts never loads the role: an unknown role id simply matches no
+        // member_roles rows and answers []. @g==@id (the @everyone role) short-circuits to [].
         if (gid == id) return Results.Json(Array.Empty<string>());
         await using var ctx = GuildEfWrites.Bound(r);
         var members = await ctx.Members.AsNoTracking().Where(m => m.GuildId == gid)

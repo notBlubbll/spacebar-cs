@@ -280,7 +280,8 @@ public static partial class AccountEndpoints
     [GeneratedRegex(@"^\+[1-9]\d{6,14}$")]
     private static partial Regex PhoneShape();
 
-    private static string RedactPhone(string phone) => phone.Length <= 2 ? new string('*', phone.Length) : new string('*', phone.Length - 2) + phone[^2..];
+    // mfa.ts redactPhone: keep the leading + and the last four digits.
+    private static string RedactPhone(string phone) => "+" + new string('*', Math.Max(phone.Length - 5, 0)) + (phone.Length > 4 ? phone[^4..] : phone);
 
     private static async Task SendSms(IConfiguration configuration, string phone, string code, CancellationToken ct)
     {
@@ -316,20 +317,22 @@ public static partial class AccountEndpoints
     private static async Task<IResult> SendLoginSms(JsonElement body, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
         var ticket = Text(body, "ticket", 128, true)!;
-        var invalid = Error(400, 60008, "Invalid two-factor ticket.");
-        if (!CurrentSmsTicket(ticket)) return invalid;
+        var invalidTicket = Error(400, 60006, "Invalid two-factor auth ticket");
+        if (!CurrentSmsTicket(ticket)) return invalidTicket;
         await using var db = await database.OpenAsync(ct);
-        long id; string? phone;
+        long id; string? phone; bool mfaEnabled, smsEnabled;
         await using (var lookup = AccountSql.Command(db, """
-            SELECT id,phone FROM dbo.users
-            WHERE totp_last_ticket=@hash AND mfa_enabled=1 AND disabled=0 AND deleted=0 AND JSON_VALUE(data,'$.sms_mfa_enabled')=N'true';
+            SELECT id,phone,mfa_enabled,CASE WHEN JSON_VALUE(data,'$.sms_mfa_enabled')=N'true' THEN 1 ELSE 0 END
+            FROM dbo.users WHERE totp_last_ticket=@hash AND disabled=0 AND deleted=0;
             """, null, ("hash", TicketHash(ticket))))
         await using (var reader = await lookup.ExecuteReaderAsync(ct))
         {
-            if (!await reader.ReadAsync(ct)) return invalid;
+            if (!await reader.ReadAsync(ct)) return invalidTicket;
             id = reader.GetInt64(0); phone = reader.IsDBNull(1) ? null : reader.GetString(1);
+            mfaEnabled = reader.GetBoolean(2); smsEnabled = reader.GetInt32(3) == 1;
         }
-        if (phone is null) return Error(400, 60002, "SMS authentication is not enabled.");
+        // mfa/sms/send.ts: smsPhone() is null unless a phone is set, MFA is on and the SMS flag is set.
+        if (!mfaEnabled || !smsEnabled || phone is null) return Error(400, 60002, "SMS authentication is not enabled.");
         var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
         var payload = JsonSerializer.Serialize(new { hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(ticket + code))), expires = DateTimeOffset.UtcNow.AddMinutes(5) });
         await using var save = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.sms_login_code',JSON_QUERY(@payload)) WHERE id=@id;", null, ("id", id), ("payload", payload));
@@ -580,13 +583,14 @@ public static partial class AccountEndpoints
         try
         {
             await using var cmd = AccountSql.Command(db, """
-                SELECT i.staff,u.username FROM dbo.instance_invites i LEFT JOIN dbo.users u ON u.id=i.creator_id
-                WHERE i.code=@code AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>SYSUTCDATETIME()) AND (i.max_uses=0 OR i.uses<i.max_uses);
+                SELECT i.staff,u.username,JSON_VALUE(u.data,'$.global_name') FROM dbo.instance_invites i LEFT JOIN dbo.users u ON u.id=i.creator_id
+                WHERE i.code=@code AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>SYSUTCDATETIME()) AND (i.max_uses=0 OR i.uses<i.max_uses)
+                  AND (i.creator_id IS NULL OR (u.disabled=0 AND u.deleted=0));
                 """, null, ("code", trimmed));
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct)) return Results.Json(new { invite_only = inviteOnly, code = trimmed, valid = false, inviter = (object?)null });
             bool staff = reader.GetBoolean(0);
-            object? inviter = staff || reader.IsDBNull(1) ? null : new { username = reader.GetString(1), global_name = (string?)null };
+            object? inviter = staff || reader.IsDBNull(1) ? null : new { username = reader.GetString(1), global_name = reader.IsDBNull(2) ? null : reader.GetString(2) };
             return Results.Json(new { invite_only = inviteOnly, code = trimmed, valid = true, inviter });
         }
         catch (SqlException e) when (e.Number == 208)

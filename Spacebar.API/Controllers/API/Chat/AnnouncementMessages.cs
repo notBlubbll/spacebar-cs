@@ -11,7 +11,8 @@ public static partial class ChatEndpoints
     private static async Task<IResult> FollowAnnouncements(Request r)
     {
         var source = await r.GetChannel();
-        if (source.Type != 5 || source.Guild == null) throw Invalid("Only announcement channels can be followed");
+        // followers.ts: CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE when the source is not a GUILD_NEWS channel.
+        if (source.Type != 5 || source.Guild == null) throw new ChatError(400, 50024, "Cannot execute action on this channel type");
         var body = await r.Body();
         var dest = await r.GetChannel(Snowflake(body["webhook_channel_id"]?.ToString(),"webhook_channel_id"));
         if (dest.Guild == null || dest.Id == source.Id || dest.Type is not (0 or 5)) throw Invalid("Invalid follower destination");

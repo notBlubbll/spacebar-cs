@@ -546,19 +546,39 @@ public static class SpaceHomeEndpoints
         return Results.Json(SerializeHomeItem(action));
     }
 
+    private const int StartedHomeActions = 1 << 5;
+    private const int CompletedHomeActions = 1 << 6;
+
     private static async Task<IResult> PostNewMemberAction(GuildRequest r)
     {
         long gid = r.Guild, channelId = r.Id("channelId");
         await r.Authority(gid);
+        var ct = r.Http.RequestAborted;
         var ctx = Context(r);
-        var home = await HomeRowOrNull(ctx, gid, r.Http.RequestAborted);
-        var actionChannels = (home != null ? Actions(home) : []).Select(a => a.ChannelId).ToHashSet(StringComparer.Ordinal);
-        if (!actionChannels.Contains(GuildInput.Snow(channelId))) throw GuildError.Channel();
-        bool already = await ctx.GuildMemberHomeActions.AnyAsync(x => x.GuildId == gid && x.UserId == r.User && x.ChannelId == channelId, r.Http.RequestAborted);
+        var home = await HomeRowOrNull(ctx, gid, ct);
+        var actions = (home != null ? Actions(home) : []).Select(a => a.ChannelId).ToList();
+        string channel = GuildInput.Snow(channelId);
+        if (!actions.Contains(channel)) throw GuildError.Channel();
+        var member = await ctx.Members.FirstOrDefaultAsync(m => m.GuildId == gid && m.Id == r.User, ct) ?? throw GuildError.Member();
+        var completed = (await ctx.GuildMemberHomeActions.Where(x => x.GuildId == gid && x.UserId == r.User)
+                .Select(x => x.ChannelId).ToListAsync(ct))
+            .Select(GuildInput.Snow).Where(actions.Contains).Append(channel).Distinct().ToList();
+        // discord-oss new-member-action/#channel_id.ts: STARTED_HOME_ACTIONS (1<<5) always,
+        // COMPLETED_HOME_ACTIONS (1<<6) once every configured action is acknowledged.
+        int flags = member.Flags | StartedHomeActions | (actions.All(completed.Contains) ? CompletedHomeActions : 0);
+        bool already = await ctx.GuildMemberHomeActions.AnyAsync(x => x.GuildId == gid && x.UserId == r.User && x.ChannelId == channelId, ct);
+        if (already && flags == member.Flags) return Results.NoContent();
         if (!already)
-        {
             ctx.GuildMemberHomeActions.Add(new GuildMemberHomeAction { GuildId = gid, UserId = r.User, ChannelId = channelId, CompletedAt = DateTime.UtcNow });
-            await ctx.SaveChangesAsync(r.Http.RequestAborted);
+        bool changed = flags != member.Flags;
+        member.Flags = flags;
+        await ctx.SaveChangesAsync(ct);
+        if (changed)
+        {
+            var row = await GuildEndpoints.MemberRow(r, gid, r.User);
+            if (row["roles"] is JsonElement roles && roles.ValueKind == JsonValueKind.Array)
+                row["roles"] = roles.EnumerateArray().Select(x => x.GetString()!).Where(x => x != GuildInput.Snow(gid)).ToArray();
+            r.Emit(await r.Audience(gid), "GUILD_MEMBER_UPDATE", row);
         }
         return Results.NoContent();
     }
@@ -631,6 +651,29 @@ public static class SpaceHomeEndpoints
         row.LockdownDurationHours = invitesUntil != null || dmsUntil != null ? lockdownHours : null;
         await ctx.SaveChangesAsync(r.Http.RequestAborted);
 
+        // discord-oss incident-actions.ts: Guild.emitUpdate, then a GUILD_INCIDENT_ALERT_MODE_*
+        // system message in safetyChannelId(guild) whenever a pause is active or one just ended.
+        r.Emit(await r.Audience(gid), "GUILD_UPDATE", new
+        {
+            id = GuildInput.Snow(gid),
+            incidents_data = new
+            {
+                invites_disabled_until = invitesUntil,
+                dms_disabled_until = dmsUntil,
+                dm_spam_detected_at = row.DmSpamDetectedAt,
+                raid_detected_at = row.RaidDetectedAt,
+                lockdown_duration_hours = row.LockdownDurationHours
+            }
+        });
+        DateTime? until = invitesUntil == null ? dmsUntil : dmsUntil == null ? invitesUntil : (invitesUntil > dmsUntil ? invitesUntil : dmsUntil);
+        var safetyChannel = await r.Db.Scalar("""
+            SELECT COALESCE(g.safety_alerts_channel_id,g.public_updates_channel_id) FROM dbo.guilds g
+            JOIN dbo.channels c ON c.id=COALESCE(g.safety_alerts_channel_id,g.public_updates_channel_id) AND c.guild_id=g.id
+            WHERE g.id=@g
+            """, ("g", gid));
+        if (safetyChannel is long alertChannel && (until != null || wasInvitesLocked || wasDmsLocked))
+            await PostIncidentSystemMessage(r, gid, alertChannel, until);
+
         // Surgical interaction with Security/RaidProtection (documented in the file header): clearing
         // a manual pause here also clears any automatic raid-triggered pause, via RaidProtection's
         // existing public instance methods. Security/RaidProtection.cs itself is not modified.
@@ -645,6 +688,34 @@ public static class SpaceHomeEndpoints
             dm_spam_detected_at = row.DmSpamDetectedAt?.ToString("O"),
             raid_detected_at = row.RaidDetectedAt?.ToString("O"),
             lockdown_duration_hours = row.LockdownDurationHours
+        });
+    }
+
+    // MessageType.GUILD_INCIDENT_ALERT_MODE_ENABLED=36 / DISABLED=37 (discord-oss
+    // schemas/api/messages/Message.ts); the content is the pause expiry (or empty on clear).
+    private static async Task PostIncidentSystemMessage(GuildRequest r, long gid, long channel, DateTime? until)
+    {
+        long id = r.Next();
+        DateTime timestamp = DateTime.UtcNow;
+        int type = until != null ? 36 : 37;
+        string content = until?.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) ?? "";
+        await r.Db.Write("""
+            INSERT dbo.messages(id,channel_id,guild_id,author_id,type,content,[timestamp],embeds,reactions,mention_everyone,tts)
+            VALUES(@id,@c,@g,@u,@t,@content,@ts,N'[]',N'[]',0,0);
+            UPDATE dbo.channels SET last_message_id=@id WHERE id=@c AND (last_message_id IS NULL OR last_message_id<@id)
+            """, ("id", id), ("c", channel), ("g", gid), ("u", r.User), ("t", type), ("content", content), ("ts", timestamp));
+        var authorJson = await r.Db.Scalar("""
+            SELECT (SELECT CONVERT(varchar(20),id) id,username,discriminator,avatar,public_flags,bot
+              FROM dbo.users WHERE id=@u FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER)
+            """, ("u", r.User));
+        object author = authorJson is string json ? JsonSerializer.Deserialize<JsonElement>(json) : new { id = GuildInput.Snow(r.User) };
+        r.Emit(await r.Audience(gid, channel), "MESSAGE_CREATE", new
+        {
+            id = GuildInput.Snow(id), channel_id = GuildInput.Snow(channel), guild_id = GuildInput.Snow(gid),
+            author, type, content, timestamp = timestamp.ToString("O"), embeds = Array.Empty<object>(),
+            attachments = Array.Empty<object>(), mentions = Array.Empty<object>(), mention_roles = Array.Empty<object>(),
+            mention_everyone = false, tts = false, pinned = false, flags = 0,
+            components = Array.Empty<object>(), reactions = Array.Empty<object>()
         });
     }
 }

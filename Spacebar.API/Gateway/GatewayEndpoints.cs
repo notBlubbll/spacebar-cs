@@ -178,6 +178,16 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         }
         long seq = sequence++;
         await Send(new { op = 0, t = name, s = seq, d = data });
+        // listener.ts: member-list-affecting guild events mark every list of that guild stale;
+        // the debounced refresh delivers the diff ops to each subscriber.
+        if (name is "PRESENCE_UPDATE" or "GUILD_MEMBER_ADD" or "GUILD_MEMBER_UPDATE" or "GUILD_MEMBER_REMOVE"
+            or "GUILD_ROLE_CREATE" or "GUILD_ROLE_UPDATE" or "GUILD_ROLE_DELETE" or "CHANNEL_UPDATE")
+        {
+            bool members = name != "PRESENCE_UPDATE";
+            long? guild = ReplicationEnvelope.Snow(JsonSerializer.SerializeToElement(data), "guild_id");
+            if (guild is long id) GatewayMemberLists.MarkStale(id, members);
+            else foreach (long subscribed in sub?.MemberLists.Keys ?? Enumerable.Empty<long>()) GatewayMemberLists.MarkStale(subscribed, members);
+        }
         if (resumeState != null)
         {
             var element = JsonSerializer.SerializeToElement(data);
@@ -375,10 +385,11 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                     bool resumable = !terminalClose && me != null && !stopping.IsCancellationRequested &&
                         socket.CloseStatus is not ((WebSocketCloseStatus)1000) and not ((WebSocketCloseStatus)1001);
                     var closedState = events.CloseResume(resumeState, this, resumable, cleanup!);
-                    if (closedState.Owned && !closedState.Detached) await cleanup!(closedState.LastLocal);
+                    if (closedState.Owned && !closedState.Detached) { DropMemberLists(); await cleanup!(closedState.LastLocal); }
                 }
                 else
                 {
+                    DropMemberLists();
                     bool lastLocal = sub != null && events.Unsubscribe(sub);
                     if (cleanup != null) await cleanup(lastLocal);
                 }
@@ -418,7 +429,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         switch (op)
         {
             case 3: await Presence(state, data); break;
-            case 8: case 12: case 14: case 36: case 37: case 43:
+            case 8: case 12: case 14: case 15: case 36: case 37: case 43:
                 await state.HandleGuildOp(op, data, threshold, Dispatch, events, sub!, isBot, intents); break;
             case 4: case 18: case 19: case 20:
                 await state.HandleVoice(op, data, events); break;
@@ -506,6 +517,17 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             events.PublishExcept(me.UserId, "SESSIONS_REPLACE", snapshot.Sessions, sub);
             await new GatewayState(db, null, http, me, ct).DistributePresence(events, sub);
         }
+    }
+
+    private void DropMemberLists()
+    {
+        if (sub == null) return;
+        foreach (var memberList in sub.MemberLists.Values)
+        {
+            GatewayMemberLists.UnbindQueue(memberList);
+            GatewayMemberLists.Drop(memberList);
+        }
+        sub.MemberLists.Clear();
     }
 
     private Func<bool, Task> CreateCleanup(DateTime closed, SpacebarSessions.Identity identity, GatewayDeviceLocks.Lease? lease)

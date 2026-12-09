@@ -351,16 +351,8 @@ public static partial class ApplicationEndpoints
         {
             // POST /webhooks/{app}/{token}: execute a follow-up. Upstream refuses until acknowledged.
             if (!followup.Acknowledged) throw new GuildError(404, 10015, "Unknown webhook");
-            JsonElement body;
-            if (r.Http.Request.HasFormContentType)
-            {
-                var form = await r.Http.Request.ReadFormAsync(r.Ct);
-                if (form.Files.Count > 0) throw Unsupported("Interaction follow-up attachments");
-                if (form["payload_json"].Count > 1) throw GuildError.Invalid("payload_json");
-                body = form["payload_json"].FirstOrDefault() is string json ? JsonSerializer.Deserialize<JsonElement>(json) : JsonSerializer.SerializeToElement(new { });
-            }
-            else body = await r.Body();
-            return await SaveInteractionMessage(r, followup, body, null, edit: false);
+            var (body, uploads) = await InteractionBody(r);
+            return await SaveInteractionMessage(r, followup, body, null, uploads, edit: false);
         }
         long? requested = r.Http.Request.RouteValues["messageId"] as string switch
         {
@@ -381,7 +373,20 @@ public static partial class ApplicationEndpoints
             r.Guild.Emit(audience, "MESSAGE_DELETE", new { id = Snow(messageId), channel_id = Snow(followup.Channel), guild_id = followup.Guild is long g ? Snow(g) : null });
             return Results.NoContent();
         }
-        return await SaveInteractionMessage(r, followup, await r.Body(), existing, edit: true);
+        var (edited, files) = await InteractionBody(r);
+        return await SaveInteractionMessage(r, followup, edited, existing, files, edit: true);
+    }
+
+    // Follow-up and @original routes accept JSON or multipart/form-data (payload_json + files[n]),
+    // exactly like the callback route.
+    private static async Task<(JsonElement Body, IFormFileCollection? Uploads)> InteractionBody(Request r)
+    {
+        if (!r.Http.Request.HasFormContentType) return (await r.Body(), null);
+        var form = await r.Http.Request.ReadFormAsync(r.Ct);
+        if (form["payload_json"].Count > 1) throw GuildError.Invalid("payload_json");
+        var body = form["payload_json"].FirstOrDefault() is string json
+            ? JsonSerializer.Deserialize<JsonElement>(json) : JsonSerializer.SerializeToElement(new { });
+        return (body, form.Files);
     }
 
     private static async Task<GuildRow> InteractionMessageRow(Request r, Followup followup, long id)
@@ -404,16 +409,16 @@ public static partial class ApplicationEndpoints
         return await ef.Recipients.AsNoTracking().Where(rc => rc.ChannelId == channel && !rc.Closed).Select(rc => rc.UserId).ToListAsync(r.Ct);
     }
 
-    private static async Task<IResult> SaveInteractionMessage(Request r, Followup followup, JsonElement body, GuildRow? existing, bool edit)
+    private static async Task<IResult> SaveInteractionMessage(Request r, Followup followup, JsonElement body, GuildRow? existing, IFormFileCollection? uploads, bool edit)
     {
         // Webhook.ts executeWebhook: while a deferred response is loading, the first follow-up fills
         // it in (edits @original) instead of creating another message, and clears the loading state.
+        // A poll may fill a deferred response, but (like the callback path) never a plain edit.
+        int previousFlags = existing?.Int("flags") ?? 0;
+        bool loading = edit && (previousFlags & 128) != 0;
         if (!edit && followup.ResponseLoading && followup.ResponseMessageId is long pending)
-            return await SaveInteractionMessage(r, followup, body, await InteractionMessageRow(r, followup, pending), edit: true);
+            return await SaveInteractionMessage(r, followup, body, await InteractionMessageRow(r, followup, pending), uploads, edit: true);
         GuildInput.Only(body, "content", "tts", "embeds", "allowed_mentions", "components", "flags", "attachments", "poll");
-        if (body.TryGetProperty("attachments", out var attachments) && (attachments.ValueKind != JsonValueKind.Array || attachments.GetArrayLength() != 0))
-            throw Unsupported("Interaction follow-up attachments");
-        if (body.TryGetProperty("poll", out var poll) && poll.ValueKind != JsonValueKind.Null) throw Unsupported("Interaction follow-up polls");
         long channel = followup.Channel, id = existing?.Id() ?? r.Next();
         if (edit && existing!.Id("application_id") != followup.App && followup.SourceMessageId != existing.Id()) throw new GuildError(404, 10008, "Unknown Message");
         if (!edit && await r.Setting("limits_absoluteRate_sendMessage_enabled", true))
@@ -422,9 +427,9 @@ public static partial class ApplicationEndpoints
             long count = Convert.ToInt64(await r.Db.Scalar("SELECT COUNT_BIG(*) FROM dbo.messages WHERE channel_id=@c AND [timestamp]>DATEADD(millisecond,-@window,SYSUTCDATETIME())", ("c", channel), ("window", window)));
             if (count >= limit) throw new GuildError(429, 0, "Too many messages in this channel");
         }
-        int flags = body.TryGetProperty("flags", out var flagValue) ? GuildInput.Number(flagValue, "flags", 0, int.MaxValue) : existing?.Int("flags") ?? 0;
-        if ((flags & ~(4 | 64 | 4096 | 32768)) != 0) throw GuildError.Invalid("flags");
+        int flags = body.TryGetProperty("flags", out var flagValue) ? GuildInput.Number(flagValue, "flags", 0, int.MaxValue) : previousFlags;
         if (edit) flags &= ~128; // clear LOADING once the deferred response is filled in
+        if ((flags & ~(4 | 64 | 4096 | 32768)) != 0) throw GuildError.Invalid("flags");
         bool ephemeral = followup.ResponseEphemeral || (flags & 64) != 0;
         bool tts = body.TryGetProperty("tts", out var speech) ? GuildInput.Bool(speech, "tts") : existing?["tts"] is true;
         string content = body.TryGetProperty("content", out var text)
@@ -438,20 +443,41 @@ public static partial class ApplicationEndpoints
         }
         string embeds = ArrayField("embeds", await r.Setting("limits_message_maxEmbeds", 20));
         string components = ArrayField("components", 40);
-        if (string.IsNullOrWhiteSpace(content) && JsonSerializer.Deserialize<JsonElement>(embeds).GetArrayLength() == 0 && JsonSerializer.Deserialize<JsonElement>(components).GetArrayLength() == 0)
+        JsonElement? pollSpec = body.TryGetProperty("poll", out var pollValue) && pollValue.ValueKind != JsonValueKind.Null ? pollValue : null;
+        if (pollSpec is JsonElement pollInput && ((edit && !loading) || pollInput.ValueKind != JsonValueKind.Object)) throw GuildError.Invalid("poll");
+        string? pollJson = pollSpec is JsonElement pollDefinition ? BuildPoll(pollDefinition) : null;
+        await using var existingFiles = EfApplicationReads.Bound(r.Connection, r.Transaction);
+        var oldFiles = (await existingFiles.Attachments.AsNoTracking().Where(a => a.MessageId == id).Select(a => new { a.Id, a.Filename }).ToListAsync(r.Ct))
+            .Select(a => EfGuildReads.Row(("id", (object?)a.Id), ("filename", (object?)a.Filename))).ToList();
+        var (uploaded, kept) = await InteractionAttachments(r, id, channel, oldFiles, body, uploads);
+        if (string.IsNullOrWhiteSpace(content) && JsonSerializer.Deserialize<JsonElement>(embeds).GetArrayLength() == 0 && JsonSerializer.Deserialize<JsonElement>(components).GetArrayLength() == 0
+            && pollJson == null && uploaded.Count == 0 && kept == 0)
             throw new GuildError(400, 50006, "Cannot send an empty message");
-        var args = new (string, object?)[] { ("id", id), ("a", followup.App), ("c", channel), ("g", followup.Guild), ("text", content), ("tts", tts), ("embeds", embeds), ("components", components), ("flags", flags) };
+        var args = new (string, object?)[] { ("id", id), ("a", followup.App), ("c", channel), ("g", followup.Guild), ("text", content), ("tts", tts), ("embeds", embeds), ("components", components), ("flags", flags), ("poll", pollJson) };
         if (edit)
-            await r.Db.Write("UPDATE dbo.messages SET content=@text,embeds=@embeds,components=@components,flags=@flags,tts=@tts,edited_timestamp=SYSUTCDATETIME() WHERE id=@id AND channel_id=@c", args);
+            await r.Db.Write("UPDATE dbo.messages SET content=@text,embeds=@embeds,components=@components,flags=@flags,tts=@tts,poll=COALESCE(@poll,poll),edited_timestamp=SYSUTCDATETIME() WHERE id=@id AND channel_id=@c", args);
         else
         {
             var metadata = new { id = Snow(followup.Id), type = 0, user_id = Snow(followup.User), original_response_message_id = followup.ResponseMessageId is long original ? Snow(original) : null };
             await r.Db.Write("""
-                INSERT INTO dbo.messages (id,channel_id,guild_id,application_id,author_id,type,content,tts,flags,embeds,components,reactions,mention_everyone,interaction_metadata)
-                VALUES (@id,@c,@g,@a,@a,20,@text,@tts,@flags,@embeds,@components,N'[]',0,@meta);
+                INSERT INTO dbo.messages (id,channel_id,guild_id,application_id,author_id,type,content,tts,flags,embeds,components,reactions,mention_everyone,interaction_metadata,poll)
+                VALUES (@id,@c,@g,@a,@a,20,@text,@tts,@flags,@embeds,@components,N'[]',0,@meta,@poll);
                 IF @ephemeral=0 UPDATE dbo.channels SET last_message_id=IIF(last_message_id>@id,last_message_id,@id),
                     message_count=CASE WHEN type IN (10,11,12) THEN COALESCE(message_count,0)+1 ELSE message_count END WHERE id=@c;
                 """, [.. args, ("meta", JsonSerializer.Serialize(metadata)), ("ephemeral", ephemeral)]);
+        }
+        // Store uploaded files exactly like the callback's initial response: attachment rows first,
+        // then bytes queued for the media store (published before commit by Run).
+        foreach (var file in uploaded)
+        {
+            await using var stored = EfApplicationReads.Bound(r.Connection, r.Transaction);
+            stored.Attachments.Add(new Attachment
+            {
+                Id = file.Id, MessageId = id, ChannelId = channel, Filename = file.Name, Size = file.Bytes.Length,
+                ContentType = file.Info.Mime, Width = file.Info.Width, Height = file.Info.Height, Description = file.Description,
+            });
+            await stored.SaveChangesAsync(r.Ct);
+            r.Files.Add(($"attachments/{channel}/{file.Id}/{file.Name}", file.Info.StripMetadata(file.Bytes)));
         }
         if (followup.Guild is long guild && (!edit || body.TryGetProperty("content", out _) || body.TryGetProperty("allowed_mentions", out _)))
             await MessageMentions(r, id, guild, content, body);
@@ -463,5 +489,55 @@ public static partial class ApplicationEndpoints
         if (edit) Registry?.Loading(followup.Id, false);
         // Upstream returns the message body for interaction follow-ups and edits regardless of wait.
         return await MessageResponse(r, message);
+    }
+
+    // Follow-up @original edit semantics for attachments (Message.ts processMessageOptionAttachments):
+    // an omitted list keeps every existing row; a present list keeps exactly the referenced rows
+    // (upload indices or existing attachment ids, with description edits) and `[]` clears them all.
+    // New files come from the same UploadedAttachments parser the callback uses.
+    private static async Task<(List<CallbackFile> Uploaded, int Kept)> InteractionAttachments(
+        Request r, long message, long channel, List<GuildRow> old, JsonElement body, IFormFileCollection? uploads)
+    {
+        bool hasSpec = body.TryGetProperty("attachments", out var spec) && spec.ValueKind != JsonValueKind.Null;
+        if (hasSpec && (spec.ValueKind != JsonValueKind.Array || spec.GetArrayLength() > 10)) throw GuildError.Invalid("attachments");
+        var uploaded = await UploadedAttachments(r, channel, uploads, hasSpec ? spec : null);
+        var uploadIndices = new HashSet<int>();
+        foreach (var upload in uploads ?? Enumerable.Empty<IFormFile>())
+        {
+            var match = Regex.Match(upload.Name, @"^files\[(\d{1,2})\]$", RegexOptions.CultureInvariant);
+            int index = upload.Name == "file" ? 0 : match.Success ? int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : -1;
+            if (index >= 0) uploadIndices.Add(index);
+        }
+        var oldById = old.ToDictionary(a => a.Id());
+        var kept = new HashSet<long>();
+        if (hasSpec)
+        {
+            foreach (var entry in spec.EnumerateArray())
+            {
+                GuildInput.Only(entry, "id", "filename", "description");
+                if (!entry.TryGetProperty("id", out var keyValue)) throw GuildError.Invalid("attachment.id");
+                string key = keyValue.ToString();
+                if (int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out int index) && uploadIndices.Contains(index)) continue;
+                if (!long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out long existingId) || !oldById.ContainsKey(existingId))
+                    throw GuildError.Invalid("Unknown attachment");
+                if (!kept.Add(existingId)) throw GuildError.Invalid("attachment.id");
+                if (entry.TryGetProperty("description", out var description))
+                {
+                    string? value = description.ValueKind == JsonValueKind.Null ? null : GuildInput.String(description, "description", 0, 1024);
+                    await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
+                    await ef.Attachments.Where(a => a.Id == existingId && a.MessageId == message)
+                        .ExecuteUpdateAsync(s => s.SetProperty(a => a.Description, value), r.Ct);
+                }
+            }
+        }
+        else kept.UnionWith(oldById.Keys);
+        foreach (var file in oldById.Values.Where(a => !kept.Contains(a.Id())))
+        {
+            await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
+            await ef.Attachments.Where(a => a.Id == file.Id() && a.MessageId == message).ExecuteDeleteAsync(r.Ct);
+            if (MediaStore.Safe((string?)file["filename"])) r.DeletedFiles.Add($"attachments/{channel}/{file.Id()}/{file["filename"]}");
+        }
+        if (kept.Count + uploaded.Count > await r.Setting("limits_message_maxAttachments", 15)) throw GuildError.Invalid("Too many attachments");
+        return (uploaded, kept.Count);
     }
 }

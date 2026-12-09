@@ -15,16 +15,21 @@ public static partial class ChatEndpoints
         if (requested.Count > maxPreload) throw new ChatError(400,400,$"Cannot preload more than {maxPreload} channels at once.");
         var channels = requested.Select(n => Snowflake(n?.ToString(),"channels")).Distinct().ToArray();
         var ids = new List<long>();
-        // One context for the page: each probe is the raw TOP(1) visible-message read, newest first.
-        await using (var ef = EfChatReads.Bound(r.Db))
+        // discord-oss preload-messages.ts: newest message per channel, but an ephemeral row
+        // (flags bit 6) is kept only when interaction_metadata.user_id is the requester.
         foreach (var ch in channels)
         {
             if (!await r.CanRead(ch)) continue;
-            var last = await ef.Messages.Where(m => m.ChannelId == ch && (m.Flags & 64) == 0)
-                .OrderByDescending(m => m.Timestamp).ThenByDescending(m => m.Id).Select(m => (long?)m.Id).FirstOrDefaultAsync(r.Ct);
-            if (last != null) ids.Add(last.Value);
+            var last = await r.Scalar("""
+                SELECT TOP(1) m.id FROM dbo.messages m WHERE m.channel_id=@c
+                  AND ((m.flags & 64)<>64 OR JSON_VALUE(m.interaction_metadata,'$.user_id')=@requester)
+                ORDER BY m.[timestamp] DESC, m.id DESC
+                """, ("@c", ch), ("@requester", Id(r.User)));
+            if (last is not null) ids.Add(Convert.ToInt64(last, System.Globalization.CultureInfo.InvariantCulture));
         }
-        var messages = await ForViewer(r,await LoadMessages(r,ids,channels,false));
+        // The selected ephemeral row is the requester's own; LoadMessages normally hides
+        // ephemeral history, so the preload read opts in after the channel-level check above.
+        var messages = await ForViewer(r,await LoadMessages(r,ids,channels,false,includeEphemeral:true));
         foreach (var message in messages) message.Remove("reactions");
         return Results.Json(messages);
     }

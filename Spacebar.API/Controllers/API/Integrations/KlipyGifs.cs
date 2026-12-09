@@ -26,19 +26,28 @@ internal sealed class KlipyGifs(IntegrationSettings settings, IHttpClientFactory
     internal async Task<IResult> ResultsAsync(string operation, HttpRequest request, CancellationToken ct)
     {
         string? Param(string name) => request.Query.TryGetValue(name, out var values) ? values.ToString() : null;
+        // src/api/util/utility/inputCaps.ts GIF_QUERY_LIMITS: q 200, locale 16, media_format 32, provider 32.
         var search = Param("q");
-        if (operation == "search" && (string.IsNullOrWhiteSpace(search) || search.Length > 512))
-            return IntegrationEndpoints.FieldError(request, "q", "Expected a search query between 1 and 512 characters.");
-        var locale = Param("locale") ?? "en";
-        if (locale.Length is 0 or > 35 || !locale.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
-            return IntegrationEndpoints.FieldError(request, "locale", "Invalid locale.");
+        if (operation == "search" && search is null)
+            return IntegrationEndpoints.FieldError(request, "q", "This field is required.", "BASE_TYPE_REQUIRED");
+        foreach (var (field, max) in new[] { ("q", 200), ("locale", 16), ("media_format", 32), ("provider", 32) })
+            if (Param(field) is { Length: > 0 } text && text.Length > max)
+                return IntegrationEndpoints.FieldError(request, field, $"Must be {max} or fewer in length.", "BASE_TYPE_BAD_LENGTH");
         if (Param("media_format") is { } format && !MediaFormats.Contains(format, StringComparer.Ordinal))
             return IntegrationEndpoints.FieldError(request, "media_format", "Unknown GIF media format.", "BASE_TYPE_CHOICES");
-        var limit = int.MaxValue;
-        if (Param("limit") is { } count && !int.TryParse(count, NumberStyles.None, CultureInfo.InvariantCulture, out limit))
-            return IntegrationEndpoints.FieldError(request, "limit", "Expected a non-negative integer.");
+        // GifRequest.gifLimit: floor(Number(value)), then 1..50 (a zero or non-number is the maximum).
+        var limit = 50;
+        if (Param("limit") is { } count)
+        {
+            if (!double.TryParse(count, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed))
+                return IntegrationEndpoints.FieldError(request, "limit", "Expected a number.");
+            limit = (int)Math.Clamp((int)Math.Floor(parsed) is var floored && floored != 0 ? floored : 50, 1, 50);
+        }
+        var locale = Param("locale") ?? "en";
         if ((Param("provider") ?? "klipy") is not ("klipy" or "tenor") || await settings.KlipyKeyAsync(ct) is not { } key)
-            return IntegrationEndpoints.Error(request, 500, 500, "Unknown GIF provider, or it is not enabled.");
+            return operation == "search"
+                ? Results.Json(new { message = "This GIF provider is not configured. Ask the instance administrator to enable it." }, statusCode: 503)
+                : Results.Json(new { message = "This GIF provider is not configured." }, statusCode: 503);
 
         using var client = clients.CreateClient(ProviderHttp.ClientName);
         try
@@ -52,11 +61,14 @@ internal sealed class KlipyGifs(IntegrationSettings settings, IHttpClientFactory
             if (operation == "trending-gifs") return Results.Ok((await gifs).Take(limit));
             var categories = CachedCategoriesAsync(client, key, locale, ct);
             await Task.WhenAll(gifs, categories);
-            return Results.Ok(new { categories = await categories, gifs = (await gifs).Take(limit) });
+            // trending.ts has no limit query parameter: the provider applies its own cap.
+            return Results.Ok(new { categories = await categories, gifs = await gifs });
         }
         catch (ProviderResponseException)
         {
-            return IntegrationEndpoints.Error(request, 500, 500, "GIF provider request failed.");
+            return operation == "search"
+                ? Results.Json(new { message = "The GIF provider could not complete the search. Try again or choose another provider." }, statusCode: 502)
+                : Results.Json(new { message = "The GIF provider is temporarily unavailable." }, statusCode: 502);
         }
     }
 

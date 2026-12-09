@@ -224,17 +224,35 @@ def run_contract(origin, datasource):
         assert eve_id in after_leave["users"], "sharesE2eeContext must still allow a former DM co-member"
 
         # ------------------------------------------------------------------
-        # POST /e2ee/embeds — encrypt-safe embed resolution (stub shape:
-        # empty embed arrays, but a real contract on filtering/capacity).
+        # POST /e2ee/embeds — cache-first embed resolution: a seeded cache row
+        # yields a rehydrated key (even an empty card array), a miss stays
+        # keyless, duplicates and invalid/oversized URLs drop, and only the
+        # first five distinct URLs are considered.
         # ------------------------------------------------------------------
+        for cache_id, cache_url, cache_title in ((910000000000000001, "https://example.org/a", "A"), (910000000000000002, "https://example.org/b", "B")):
+            sql(datasource, f"INSERT dbo.embed_cache(id,url,embeds,created_at) VALUES ({cache_id},'{cache_url}',"
+                f"(SELECT '{cache_url}' AS url,'link' AS type,'{cache_title}' AS title FOR JSON PATH),SYSUTCDATETIME())")
+        oversized = "https://example.org/" + "x" * 2050
         embeds = call("POST", "/e2ee/embeds", alice, {"urls": [
-            "https://example.org/a", "not-a-url", "https://example.org/a",
-            "https://example.org/b", "https://example.org/c", "https://example.org/d",
-            "https://example.org/e", "https://example.org/f",
+            "https://example.org/a", "not-a-url", "https://example.org/a", oversized,
+            "https://example.org/b", "https://example.invalid/c", "https://example.invalid/d",
+            "https://example.invalid/e", "https://example.invalid/f",
         ]})["embeds"]
-        assert len(embeds) == 5, embeds
-        assert all(value == [] for value in embeds.values())
-        assert "not-a-url" not in embeds
+        assert set(embeds) == {"https://example.org/a", "https://example.org/b"}, embeds
+        # With previews off, PreviewPolicy.Target refuses the stored card and Rehydrate drops it,
+        # but the cache-first key is still emitted with an array (never a miss).
+        assert isinstance(embeds["https://example.org/a"], list), embeds
+        assert isinstance(embeds["https://example.org/b"], list), embeds
+        assert "not-a-url" not in embeds and oversized not in embeds
+
+        for n in range(1, 7):
+            cache_url = f"https://example.org/cap{n}"
+            sql(datasource, f"INSERT dbo.embed_cache(id,url,embeds,created_at) VALUES ({910000000000000010 + n},'{cache_url}',"
+                f"(SELECT '{cache_url}' AS url,'link' AS type,'{n}' AS title FOR JSON PATH),SYSUTCDATETIME())")
+        capped = call("POST", "/e2ee/embeds", alice, {"urls": [f"https://example.org/cap{n}" for n in range(1, 7)]})["embeds"]
+        assert list(capped) == [f"https://example.org/cap{n}" for n in range(1, 6)], capped
+        assert call("POST", "/e2ee/embeds", alice, {"urls": ["https://nocache.invalid/x"]})["embeds"] == {}
+        assert call("POST", "/e2ee/embeds", alice, {})["embeds"] == {}
 
         # ------------------------------------------------------------------
         # POST /e2ee/soundmoji — soundmoji id resolution

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Spacebar.Server;
@@ -50,17 +51,40 @@ public static partial class ChatEndpoints
         var body = await r.Body();
         if (r.Uploads.Count != 0 || body["thread_ids"] is not JsonArray requested || requested.Count > 100) throw Invalid("Invalid thread_ids");
         var ids = requested.Select(v => Snowflake(v?.ToString(), "thread_ids")).Distinct().ToArray();
-        var visible = await r.Rows("SELECT c.id,c.owner_id FROM dbo.channels c WHERE " + VisibleChildThread + " AND c.id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
-            row => (Id: row.GetInt64(0), Owner: Long(row, 1)), ("@ids", Ids(ids)), ("@c", parent.Id), ("@g", parent.Guild), ("@u", r.User), ("@manager", await r.Has(parent, GuildPerm.Threads)));
+        // Same visibility gate as every other thread read in this file (private threads stay scoped).
+        var visible = await r.Rows("SELECT c.id,c.owner_id,c.last_message_id FROM dbo.channels c WHERE " + VisibleChildThread + " AND c.id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
+            row => (Id: row.GetInt64(0), Owner: Long(row, 1), Last: Long(row, 2)), ("@ids", Ids(ids)), ("@c", parent.Id), ("@g", parent.Guild), ("@u", r.User), ("@manager", await r.Has(parent, GuildPerm.Threads)));
         var threadIds = visible.Select(t => t.Id).ToArray();
-        var messages = (await LoadMessages(r, threadIds, threadIds)).Where(m => Equals(m["id"]?.ToString(), m["channel_id"]?.ToString())).ToDictionary(m => m["id"]!.ToString());
+        // post-data.ts loads the thread starters and then the distinct last_message_ids separately and
+        // folds them into one id->message map in that order (a last message wins on an id clash).
+        var lastIds = visible.Select(t => t.Last).Where(id => id.HasValue && !threadIds.Contains(id.Value)).Select(id => id!.Value).Distinct().ToArray();
+        var firsts = (await LoadMessages(r, threadIds, threadIds)).Where(m => Equals(m["id"]?.ToString(), m["channel_id"]?.ToString())).ToList();
+        var lasts = lastIds.Length == 0 ? [] : (await LoadMessages(r, lastIds, threadIds)).ToList();
+        var messages = new Dictionary<string, JsonObject>();
+        foreach (var message in firsts.Concat(lasts)) messages[message["id"]!.ToString()] = message;
         var owners = await GuildEndpoints.ThreadMemberRows(r.ThreadGuild, parent.Guild!.Value, visible.Where(t => t.Owner.HasValue).Select(t => t.Owner!.Value));
         var threads = new Dictionary<string, object>();
-        foreach (var (id, owner) in visible)
+        foreach (var (id, owner, lastId) in visible)
         {
             messages.TryGetValue(Id(id), out var first);
-            threads[Id(id)] = new { owner = owner is long u ? owners.GetValueOrDefault(u) : null, first_message = first == null ? null : await ForViewer(r, first, r.User) };
+            var last = lastId is long lastSnowflake ? messages.GetValueOrDefault(Id(lastSnowflake)) : null;
+            var ownerRow = owner is long u ? owners.GetValueOrDefault(u) : null;
+            threads[Id(id)] = new
+            {
+                owner = ownerRow == null ? null : PublicThreadOwner(ownerRow, parent.Guild.Value),
+                first_message = first == null ? null : await ForViewer(r, first, r.User),
+                most_recent_message = last == null || Equals(last["id"]?.ToString(), Id(id)) ? null : await ForViewer(r, last, r.User)
+            };
         }
         return Results.Json(new { threads });
+    }
+
+    // post-data.ts owner projection: toPublicMember() with the @everyone role removed from roles.
+    private static GuildRow PublicThreadOwner(GuildRow owner, long guild)
+    {
+        if (owner["roles"] is JsonElement roles && roles.ValueKind == JsonValueKind.Array)
+            owner["roles"] = JsonSerializer.SerializeToElement(roles.EnumerateArray()
+                .Select(role => role.GetString()).Where(role => role != null && role != Id(guild)).ToArray());
+        return owner;
     }
 }

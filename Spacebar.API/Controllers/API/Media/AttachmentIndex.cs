@@ -19,16 +19,26 @@ internal static class AttachmentIndex
     {
         var ct = ctx.RequestAborted;
         var user = await sessions.FindUserAsync(ctx.Request.Headers.Authorization,ct);
-        if (user == null) return Results.Unauthorized();
+        // route() default authentication: the upstream route never accepts an anonymous caller.
+        if (user == null) return SpacebarHttp.Unauthenticated(ctx.Request);
         MediaStore.Limit(ctx.Request, 65536);
-        string[]? urls;
+        string[] urls;
         try
         {
             using var doc = JsonDocument.Parse(await MediaStore.ReadBounded(ctx.Request.Body,65536,ct));
-            urls = doc.RootElement.GetProperty("attachment_urls").Deserialize<string[]>();
+            // RefreshUrlsRequestSchema: attachment_urls is required, <=50 entries, each <=2048 chars.
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("attachment_urls", out var list) || list.ValueKind != JsonValueKind.Array)
+                return InvalidRefreshBody(ctx);
+            var parsed = new List<string>();
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } text || text.Length > 2048) return InvalidRefreshBody(ctx);
+                parsed.Add(text);
+            }
+            if (parsed.Count > 50) return InvalidRefreshBody(ctx);
+            urls = parsed.ToArray();
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { return Results.BadRequest(); }
-        if (urls == null || urls.Length > 100) return Results.BadRequest();
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return InvalidRefreshBody(ctx); }
         var policy = await CdnPolicy.Load(ctx,forSigning:true);
         var cdn = new Uri(policy.Endpoint(ctx));
         var prefix = cdn.AbsolutePath.TrimEnd('/') + "/attachments/";
@@ -37,7 +47,7 @@ internal static class AttachmentIndex
         var checkedChannels = new HashSet<long>();
         foreach (var url in urls)
         {
-            if (!Uri.TryCreate(url,UriKind.Absolute,out var uri) || uri.Scheme != cdn.Scheme || uri.Authority != cdn.Authority || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || !uri.AbsolutePath.StartsWith(prefix,StringComparison.Ordinal)) return Results.BadRequest();
+            if (!Uri.TryCreate(url,UriKind.Absolute,out var uri) || uri.Scheme != cdn.Scheme || uri.Authority != cdn.Authority || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || !uri.AbsolutePath.StartsWith(prefix,StringComparison.Ordinal)) return InvalidRefreshBody(ctx);
             var p = uri.AbsolutePath[prefix.Length..].Split('/');
             if (p.Length != 3 || !MediaStore.Id(p[0]) || !MediaStore.Id(p[1]) || !MediaStore.Safe(p[2])) return Results.BadRequest();
             long channel = long.Parse(p[0]), id = long.Parse(p[1]);
@@ -48,6 +58,9 @@ internal static class AttachmentIndex
         }
         return Results.Ok(new { refreshed_urls = result });
     }
+
+    private static IResult InvalidRefreshBody(HttpContext ctx) =>
+        Results.BadRequest(new { code = 50035, message = "Invalid Form Body", request = SpacebarHttp.RequestLine(ctx.Request) });
 
     private static async Task<IResult> List(HttpContext ctx,long channel,SpacebarSessions sessions,SpacebarDatabase database)
     {

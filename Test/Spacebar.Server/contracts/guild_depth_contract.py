@@ -192,6 +192,7 @@ def run_contract(origin, datasource):
         # user token), so the owner seats the target through a guild invite instead.
         invite = call("POST", f"/channels/{cid}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
         call("POST", "/invites/" + invite["code"], member, expected=200)
+        member_invite = invite["code"]
         call("PATCH", f"/guilds/{gid}", member, {"owner_id": owner_id}, expected=403)
         call("PATCH", f"/guilds/{gid}", owner, {"owner_id": outsider_id}, expected=404)
         transferred = call("PATCH", f"/guilds/{gid}", owner, {"owner_id": member_id})
@@ -242,7 +243,9 @@ def run_contract(origin, datasource):
         assert theme["custom_user_theme_settings"]["colors"] == ["#aabbcc"] and theme["custom_user_theme_settings"]["gradient_angle"] == 45, theme
         assert call("GET", f"/guilds/{gid}/theme", member)["preset_id"] == 7
         aliased = call("PATCH", f"/guilds/{gid}/theme", owner, {"theme_colors": ["#112233"], "theme_gradient_angle": 90})
-        assert aliased["custom_user_theme_settings"]["colors"] == ["#112233"] and aliased["theme_colors"] == ["#112233"], aliased
+        # discord-oss theme.ts returns only {theme,preset_id,custom_user_theme_settings,enabled};
+        # the fork's legacy theme_colors alias is storage-only and must not leak into the response.
+        assert aliased["custom_user_theme_settings"]["colors"] == ["#112233"] and "theme_colors" not in aliased, aliased
         call("PATCH", f"/guilds/{gid}/theme", member, {"enabled": False}, expected=403)
 
         # ---- part 5: member-verification join-request transitions ----------------------------------
@@ -368,7 +371,19 @@ def run_contract(origin, datasource):
         call("POST", f"/guilds/{gid}/members-search", member, {"limit": 5}, expected=403)
         search = call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 5, "and_query": {"usernames": {"or_query": ["GDMEMBER"]}}})
         assert search["total_result_count"] == 1 and search["members"][0]["member"]["user"]["id"] == member_id, search
-        assert search["members"][0]["member"]["roles"] == [] and search["members"][0]["join_source_type"] == 0, search["members"][0]
+        assert search["members"][0]["member"]["roles"] == [] and search["members"][0]["join_source_type"] == 5, search["members"][0]
+        assert search["members"][0]["source_invite_code"] == member_invite, search["members"][0]
+        # The 0063 columns drive the source/incident filters exactly like members-search.ts:91,63.
+        sql(datasource, f"UPDATE dbo.members SET source_invite_code=N'FILTERCODE', join_source_type=5, unusual_dm_activity_until=DATEADD(hour,1,SYSUTCDATETIME()) WHERE guild_id={gid} AND id={member_id};")
+        def member_ids(query):
+            result = call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 100, **query})
+            return [m["member"]["user"]["id"] for m in result["members"]]
+        assert member_ids({"and_query": {"source_invite_code": {"or_query": ["FILTERCODE"]}}}) == [member_id]
+        assert member_ids({"and_query": {"source_invite_code": {"or_query": ["OTHER"]}}}) == []
+        assert member_id in member_ids({"and_query": {"join_source_type": {"or_query": [5]}}})
+        now_ms = int(time.time() * 1000)
+        assert member_id in member_ids({"and_query": {"safety_signals": {"unusual_dm_activity_until": {"range": {"gte": now_ms, "lte": now_ms + 7_200_000}}}}})
+        assert member_id not in member_ids({"and_query": {"safety_signals": {"unusual_dm_activity_until": {"range": {"gte": now_ms + 7_200_000}}}}})
         role_query = call("POST", f"/guilds/{gid}/members-search", owner, {"or_query": {"role_ids": {"or_query": [role["id"]]}}})
         assert role_query["total_result_count"] == 0, role_query
         assert call("POST", f"/guilds/{gid}/members-search", owner, {"limit": 1001})["total_result_count"] >= 1  # clamped to 1000
@@ -471,6 +486,8 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-guilddepth-") as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service token.
+        run("icacls", directory, "/inheritance:e")
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

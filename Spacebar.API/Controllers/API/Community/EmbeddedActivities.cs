@@ -27,7 +27,8 @@ public static partial class ApplicationEndpoints
     {
         // Native tester invitations are previews only: there is no accepted tester grant to consult.
         var rows = await r.Db.Rows("""
-            SELECT e.application_id,e.config,e.shelf_rank FROM dbo.embedded_activities e
+            SELECT e.application_id,e.config,e.shelf_rank,a.assets application_assets,e.assets activity_assets
+            FROM dbo.embedded_activities e
             JOIN dbo.applications a ON a.id=e.application_id
             WHERE (a.flags & @embedded)<>0 AND (e.on_shelf=1 OR a.owner_id=@u)
             ORDER BY e.on_shelf DESC,e.shelf_rank,e.application_id
@@ -60,9 +61,23 @@ public static partial class ApplicationEndpoints
             projection["embedded_surfaces"] = new[] { 0 };
             applications.Add(projection);
             activities.Add(config);
-            assets[Snow(id)] = []; // Migration 0021 has no per-application assets.
+            // discord-oss withAssets(): application assets first, then the activity's own assets.
+            assets[Snow(id)] = AssetList(row["application_assets"]).Concat(AssetList(row["activity_assets"])).ToArray();
         }
         return Results.Json(new { activities, applications, assets });
+    }
+
+    private static IEnumerable<object> AssetList(object? raw)
+    {
+        if (raw is not string json || json.Length == 0) return [];
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Array
+                ? document.RootElement.EnumerateArray().Select(asset => (object)asset.Clone()).ToArray()
+                : [];
+        }
+        catch (JsonException) { return []; }
     }
 
     // discord-oss src/api/routes/guilds/#guild_id/embedded-applications.ts + src/api/activities/appChannels.ts:

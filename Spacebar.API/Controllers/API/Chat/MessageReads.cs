@@ -23,7 +23,7 @@ public static partial class ChatEndpoints
 
     // Relationship loads use one query for the whole page. JSON-query only public columns;
     // email, credentials, rights and the private user data document never enter a response.
-    private static async Task<List<JsonObject>> LoadMessages(Request r, IReadOnlyCollection<long> ids, IReadOnlyCollection<long> channels, bool replies = true)
+    private static async Task<List<JsonObject>> LoadMessages(Request r, IReadOnlyCollection<long> ids, IReadOnlyCollection<long> channels, bool replies = true, bool includeEphemeral = false)
     {
         if (ids.Count == 0) return [];
         var messages = await r.Rows($"""
@@ -57,7 +57,7 @@ public static partial class ChatEndpoints
                     JSON_VALUE(m.interaction_metadata,'$.user.id'),JSON_VALUE(m.interaction,'$.user.id'))) FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER),
                ch.parent_id,ch.type,m.encrypted
             FROM OPENJSON(@ids) page JOIN dbo.messages m ON m.id=CONVERT(bigint,page.value) JOIN dbo.channels ch ON ch.id=m.channel_id
-            WHERE {VisibleMessage} AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
+            WHERE (@includeEphemeral=1 OR {VisibleMessage}) AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
             ORDER BY CONVERT(int,page.[key])
             """, row =>
         {
@@ -112,7 +112,7 @@ public static partial class ChatEndpoints
             // does not rewrite a stored envelope, matching discord-oss Message.toJSON.
             if (Node(row,36) is {} encrypted) m["encrypted"] = encrypted;
             return m;
-        }, ("@ids",Ids(ids)),("@channels",Ids(channels)));
+        }, ("@ids",Ids(ids)),("@channels",Ids(channels)),("@includeEphemeral",includeEphemeral));
         if (!replies) return messages;
         var wanted = messages.Where(m => Integer(m,"type") is 19 or 21 or 23 && m["message_reference"]?["message_id"] != null).ToList();
         var replyIds = wanted.Select(m => long.TryParse(m["message_reference"]!["message_id"]!.ToString(), out var id) ? id : 0)

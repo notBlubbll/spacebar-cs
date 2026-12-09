@@ -218,6 +218,19 @@ internal sealed partial class GatewayState
         if (op == 8 && guildValue.ValueKind == JsonValueKind.Array && guildValue.GetArrayLength() > 0) guildValue = guildValue[0];
         long guild = GatewayInput.Id(guildValue.ToString());
         if (!await CanViewGuild(guild)) return;
+        if (op == 15)
+        {
+            // Legacy range request: either a LazyRequest-shaped body or {channel_id, ranges}.
+            if (GatewayInput.Property(data, "channels").ValueKind != JsonValueKind.Undefined) { await Lazy(guild, data, send, events, sub); return; }
+            var channelValue = GatewayInput.Property(data, "channel_id");
+            var rangesValue = GatewayInput.Property(data, "ranges");
+            if (channelValue.ValueKind == JsonValueKind.String && rangesValue.ValueKind == JsonValueKind.Array)
+            {
+                var body = JsonSerializer.SerializeToElement(new { channels = new Dictionary<string, JsonElement> { [channelValue.GetString()!] = rangesValue } });
+                await Lazy(guild, body, send, events, sub);
+            }
+            return;
+        }
         if (op == 8) { await RequestMembers(guild, data, threshold, send, sub!, isBot, intents); return; }
         if (op == 14) { await Lazy(guild, data, send, events, sub); return; }
         if (op == 36)
@@ -342,60 +355,11 @@ private async Task RequestMembers(long guild, JsonElement data, int threshold, F
             long id = GatewayInput.Id(channel.Name);
             if (!await EfGatewayReads.ChannelInGuild(EfGatewayReads.Context(http), ct, id, guild) ||
                 (await ChannelAccess.BitsAsync(store, User, id) & GuildPerm.View) == 0) return;
-            if (channel.Value.ValueKind != JsonValueKind.Array || channel.Value.GetArrayLength() > 32) throw GatewayInput.Invalid();
-            var ops = new List<object>(); var groups = new Dictionary<string,int>();
-            foreach (var range in channel.Value.EnumerateArray())
-            {
-                if (range.ValueKind != JsonValueKind.Array || range.GetArrayLength() != 2 || !range[0].TryGetInt32(out int start) || !range[1].TryGetInt32(out int end) || start < 0 || end < start || end - start >= 1000) throw GatewayInput.Invalid();
-                var members = await Members(guild, null, null, start, end - start + 1, sorted: true);
-                var items = new List<object>();
-                foreach (var grouped in members.GroupBy(m => m.Group))
-                {
-                    var group = new { id = grouped.Key, count = grouped.Count() };
-                    groups[group.id] = groups.GetValueOrDefault(group.id) + group.count;
-                    items.Add(new { group });
-                    foreach (var m in grouped)
-                    {
-                        events.Watch(sub, guild, GatewayInput.Id(m.Member["id"]!.ToString()));
-                        m.Member["presence"] = m.Presence; items.Add(new { member = m.Member });
-                    }
-                }
-                ops.Add(new { op = "SYNC", items, range = new[] { start, end } });
-            }
-            var counts = (await store.Rows("""
-                SELECT COUNT(*) members,COUNT(online.id) online FROM dbo.members m OUTER APPLY (SELECT TOP(1) s.user_id id FROM dbo.sessions s
-                WHERE s.user_id=m.id AND s.is_admin_session=0 AND s.status IN ('online','dnd','idle')) online WHERE m.guild_id=@g
-                """, ("g", guild))).Single();
-            var overwrites = await EfGatewayReads.ChannelOverwrites(EfGatewayReads.Context(http), ct, id) as string;
-            await send("GUILD_MEMBER_LIST_UPDATE", new { guild_id = AccountSql.Id(guild), id = ListId(overwrites), member_count = counts["members"], online_count = counts["online"],
-                ops, groups = groups.Select(g => new { id = g.Key, count = g.Value }) });
+            if (events.GuildStoreFactory is not { } factory) return;
+            var ranges = GatewayMemberLists.NormalizeRanges(channel.Value);
+            if (!sub.MemberLists.TryGetValue(guild, out var memberList))
+                sub.MemberLists[guild] = memberList = new MemberListSubscription();
+            await GatewayMemberLists.Subscribe(memberList, guild, id, ranges, send, factory, sub.Queue.Writer, ct);
         }
-    }
-
-    private static string ListId(string? overwrites)
-    {
-        // MurmurHash3 x86_32, seed 0, as in LazyRequest.ts (keys contain only ASCII).
-        if (overwrites == null) return "everyone";
-        var acl = JsonSerializer.Deserialize<GuildOverwrite[]>(overwrites) ?? [];
-        var keys = new List<string>();
-        foreach (var item in acl)
-        {
-            if ((ulong.Parse(item.Allow, CultureInfo.InvariantCulture) & GuildPerm.View) != 0) keys.Add("allow:" + item.Id);
-            else if ((ulong.Parse(item.Deny, CultureInfo.InvariantCulture) & GuildPerm.View) != 0) keys.Add("deny:" + item.Id);
-        }
-        if (keys.Count == 0) return "everyone";
-        var text = System.Text.Encoding.ASCII.GetBytes(string.Join(',', keys.Order(StringComparer.Ordinal)));
-        uint hash = 0;
-        static uint Mix(uint k) => System.Numerics.BitOperations.RotateLeft(k * 0xcc9e2d51u, 15) * 0x1b873593u;
-        int n = 0;
-        for (; n + 4 <= text.Length; n += 4)
-        {
-            hash ^= Mix(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(text.AsSpan(n)));
-            hash = System.Numerics.BitOperations.RotateLeft(hash, 13) * 5 + 0xe6546b64u;
-        }
-        uint tail = 0;
-        for (int i = n; i < text.Length; i++) tail |= (uint)text[i] << ((i-n)*8);
-        hash ^= Mix(tail); hash ^= (uint)text.Length; hash ^= hash >> 16; hash *= 0x85ebca6bu; hash ^= hash >> 13; hash *= 0xc2b2ae35u; hash ^= hash >> 16;
-        return hash.ToString(CultureInfo.InvariantCulture);
     }
 }

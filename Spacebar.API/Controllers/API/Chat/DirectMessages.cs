@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Spacebar.Server.Data;
 using Spacebar.Server.Data.Entities;
 
@@ -62,7 +63,66 @@ public static partial class ChatEndpoints
         var targets = others.Where(id => id != r.User).ToList();
         if (targets.Count > 1 && (await BlockedAmong(r, r.User, targets)).Count > 0)
             throw new ChatError(403, 50007, "Cannot send messages to this user");
+        await CheckDmCreation(r, targets);
         return Results.Json(await OpenDm(r,others,Text(body,"name")));
+    }
+
+    // discord-oss users/@me/channels.ts:68-94. A paused-DM incident on a shared guild refuses a
+    // non-friend DM unless the caller moderates that guild, then spamGuard.checkContactSpam and
+    // quarantine.enforceQuarantineDm run for a new conversation. The native raid state lives in
+    // dbo.guild_raid_state.dms_paused_until (guilds.incidents_data does not exist here).
+    private static async Task CheckDmCreation(Request r, IReadOnlyList<long> targets)
+    {
+        if (targets.Count == 0) return;
+        bool bot; DateTime createdAt;
+        await using (var ef = EfChatReads.Bound(r.Db))
+        {
+            var account = await ef.Users.AsNoTracking().Where(u => u.Id == r.User)
+                .Select(u => new { u.Bot, u.CreatedAt }).SingleAsync(r.Ct);
+            bot = account.Bot; createdAt = account.CreatedAt;
+        }
+        if (bot) return;
+        var automod = r.Http.RequestServices.GetRequiredService<InstanceAutomod>();
+        if (targets.Count == 1)
+        {
+            long other = targets[0];
+            bool friends = await r.Scalar("SELECT 1 FROM dbo.relationships WHERE from_id=@u AND to_id=@o AND type=1", ("@u", r.User), ("@o", other)) is not null;
+            bool existing = await r.Scalar("""
+                SELECT 1 FROM dbo.recipients a JOIN dbo.recipients b ON a.channel_id=b.channel_id
+                JOIN dbo.channels c ON c.id=a.channel_id WHERE a.user_id=@u AND b.user_id=@o AND c.type=1
+                """, ("@u", r.User), ("@o", other)) is not null;
+            if (!friends && !existing)
+            {
+                var paused = await r.Rows("""
+                    SELECT g.id FROM dbo.guilds g
+                    JOIN dbo.members a ON a.guild_id=g.id AND a.id=@u
+                    JOIN dbo.members b ON b.guild_id=g.id AND b.id=@o
+                    JOIN dbo.guild_raid_state s ON s.guild_id=g.id
+                    WHERE s.dms_paused_until IS NOT NULL AND s.dms_paused_until > SYSUTCDATETIME()
+                    """, row => row.GetInt64(0), ("@u", r.User), ("@o", other));
+                foreach (long gid in paused)
+                {
+                    var authority = await ChannelAccess.GuildAsync(new GuildStore(r.Db, null, r.Ct), r.User, gid);
+                    // KICK_MEMBERS (1), BAN_MEMBERS (2), MODERATE_MEMBERS (40), MANAGE_GUILD (5).
+                    if (authority is null || (authority.Bits & (GuildPerm.Kick | (1UL << 2) | (1UL << 40) | GuildPerm.Guild)) == 0)
+                        throw new ChatError(403, 0, "Direct messages between members of this server are paused.");
+                }
+                await CheckDmSpam(r, automod, other, createdAt);
+                await EnforceQuarantineDm(r);
+            }
+        }
+        else
+        {
+            foreach (long target in targets) await CheckDmSpam(r, automod, target, createdAt);
+            await EnforceQuarantineDm(r);
+        }
+    }
+
+    private static async Task CheckDmSpam(Request r, InstanceAutomod automod, long target, DateTime createdAt)
+    {
+        var result = await automod.CheckDmAsync(r.User, target, false, null, createdAt, r.Db, r.Ct);
+        if (result is null || result.Action == InstanceAutomod.ActionLog) return;
+        throw new ChatError(429, 40003, "You are opening direct messages too fast. This instance's spam protection stopped this one.");
     }
 
     private static async Task<JsonObject> OpenDm(Request r, HashSet<long> others, string? name)
@@ -132,7 +192,8 @@ public static partial class ChatEndpoints
         var ch = await r.GetChannel();
         if (!ch.Dm) throw Denied();
         // recipients.ts PUT/DELETE /@me is message-request consent, not a snowflake user id.
-        if (r.Route("userId") == "@me")
+        // The literal route does not bind {userId}, so the path is checked too.
+        if (r.Route("userId") == "@me" || (r.Http.Request.Path.Value?.TrimEnd('/').EndsWith("/recipients/@me", StringComparison.Ordinal) ?? false))
         {
             if (r.Method == "DELETE" && ch.Type == 3) return await ChangeRecipient(r, ch, r.User);
             return await MessageRequestConsent(r, ch);
@@ -178,6 +239,8 @@ public static partial class ChatEndpoints
             await ef.SaveChangesAsync(r.Ct);
             r.NotifyUser(target,"CHANNEL_CREATE",WithoutRecipient((await Dms(r,ch.Id,null)).Single(),target),ch);
             r.Notify(ch,"CHANNEL_RECIPIENT_ADD",new { channel_id=Id(ch.Id), user=who });
+            // discord-oss recipients.ts:140 RECIPIENT_ADD system message.
+            await DmSystemMessage(r,ch,1,"",[target]);
         }
         else
         {
@@ -198,9 +261,42 @@ public static partial class ChatEndpoints
                     foreach (var u in recipients) r.NotifyUser(u,"CHANNEL_UPDATE",WithoutRecipient(after,u),ch);
                 }
                 r.Notify(ch,"CHANNEL_RECIPIENT_REMOVE",new { channel_id=Id(ch.Id),user=who });
+                // discord-oss Channel.ts:500 RECIPIENT_REMOVE system message (not when the channel is gone).
+                await DmSystemMessage(r,ch,2,"",[target]);
             }
         }
         return Results.NoContent();
+    }
+
+    // discord-oss DirectMessage.ts markDirectMessageStarted: a 1:1 DM created around a
+    // system message carries HAS_ONLY_SYSTEM_MESSAGES (1 << 23); the first user message clears
+    // it and re-emits the private channel to every recipient.
+    private static async Task MarkDirectMessageStarted(Request r, Channel ch)
+    {
+        if (ch.Type != 1) return;
+        const long flag = 1L << 23;
+        int changed = await r.Execute("UPDATE dbo.channels SET flags = flags & ~@flag WHERE id=@id AND (flags & @flag) <> 0",
+            ("@flag", flag), ("@id", ch.Id));
+        if (changed == 0) return;
+        await using var ef = EfChatReads.Bound(r.Db);
+        var recipients = await ef.Recipients.Where(rc => rc.ChannelId == ch.Id).Select(rc => rc.UserId).ToListAsync(r.Ct);
+        var dto = (await Dms(r, ch.Id, null)).Single();
+        foreach (long u in recipients) r.NotifyUser(u, "CHANNEL_UPDATE", WithoutRecipient(dto, u), ch);
+    }
+
+    // Channel.sendSystemMessage for a DM/group DM: insert the system row, advance
+    // last_message_id and dispatch MESSAGE_CREATE to the recipients.
+    private static async Task DmSystemMessage(Request r, Channel ch, int type, string content, long[] mentions)
+    {
+        long id = r.Next();
+        await r.Execute("""
+            INSERT dbo.messages(id,channel_id,guild_id,author_id,type,content,embeds,reactions,tts,mention_everyone)
+            VALUES(@id,@c,NULL,@u,@type,@content,N'[]',N'[]',0,0);
+            UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@id THEN last_message_id ELSE @id END WHERE id=@c;
+            """, ("@id",id), ("@c",ch.Id), ("@u",r.User), ("@type",type), ("@content",content));
+        foreach (long mention in mentions)
+            await r.Execute("INSERT dbo.message_user_mentions(message_id,user_id) VALUES(@m,@u)", ("@m",id), ("@u",mention));
+        r.Notify(ch,"MESSAGE_CREATE",await OneMessage(r,ch.Id,id),true);
     }
 
     // discord-oss recipients.ts PUT/DELETE /@me. Group leave reuses ChangeRecipient; a DM close

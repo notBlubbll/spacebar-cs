@@ -14,8 +14,11 @@ helpers from gateway_behavior_contract) to observe INTERACTION_CREATE tokens.
 """
 import argparse
 import json
+import struct
 import threading
 import time
+import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -76,8 +79,17 @@ def next_of(sock, name, timeout=20):
     raise AssertionError("no " + name)
 
 
-def multipart(origin, path, payload, files, token=None):
-    """POST payload_json plus files[n] as multipart/form-data (the callback upload shape)."""
+def png(width, height, rgb):
+    """A valid flat-colour RGB PNG (no third-party image dependency)."""
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    def chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def multipart(origin, path, payload, files, token=None, method="POST"):
+    """payload_json plus files[n] as multipart/form-data (the callback/follow-up upload shape)."""
     boundary = "----spacebar" + uuid4().hex
     chunks = [f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n'.encode()]
     for index, (filename, content, content_type) in enumerate(files):
@@ -88,7 +100,7 @@ def multipart(origin, path, payload, files, token=None):
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
     if token:
         headers["Authorization"] = token
-    request = Request(origin + "/api/v9" + path, data=b"".join(chunks), method="POST", headers=headers)
+    request = Request(origin + "/api/v9" + path, data=b"".join(chunks), method=method, headers=headers)
     try:
         response = urlopen(request, timeout=30)
     except HTTPError as error:
@@ -173,6 +185,59 @@ def main(dll):
         poll = poll_response["resource"]["message"]["poll"]
         check(poll["question"]["text"] == "Favorite?" and len(poll["answers"]) == 2, poll)
         check(poll["results"]["is_finalized"] is False and poll["expiry"], poll)
+
+        # --- follow-up attachments, @original edits and polls ---------------------------
+        # A deferred (type 5) response is filled in by the first multipart follow-up, which edits
+        # @original instead of creating another message.
+        invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+        deferred = next_of(bot, "INTERACTION_CREATE")
+        call(origin, "POST", f"/interactions/{deferred['id']}/{deferred['token']}/callback?with_response=true", None, {"type": 5})
+        hook = f"/webhooks/{app_id}/{deferred['token']}"
+        image = png(64, 48, (10, 120, 200))
+        status, filled = multipart(origin, hook,
+                                   {"attachments": [{"id": "0", "filename": "shot.png", "description": "a png"}]},
+                                   [("shot.png", image, "image/png")])
+        check(status == 200, (status, filled))
+        original, uploaded = filled["id"], filled["attachments"][0]
+        check(uploaded["filename"] == "shot.png" and uploaded["size"] == len(image), uploaded)
+        check(uploaded["content_type"] == "image/png" and uploaded["id"] and uploaded["url"].endswith("/shot.png"), uploaded)
+        check(uploaded.get("description") == "a png", uploaded)
+        status, fetched = http(origin, "GET", hook + "/messages/@original")
+        check(status == 200 and fetched["id"] == original and fetched["attachments"][0]["id"] == uploaded["id"], (status, fetched))
+        status, by_id = http(origin, "GET", hook + "/messages/" + original)
+        check(status == 200 and by_id["attachments"][0]["id"] == uploaded["id"], (status, by_id))
+
+        # A later follow-up is a new message: replace its attachment, then clear with [].
+        status, second = multipart(origin, hook, {"content": "second", "attachments": [{"id": "0"}]},
+                                   [("first.png", png(8, 8, (1, 2, 3)), "image/png")])
+        check(status == 200 and len(second["attachments"]) == 1, (status, second))
+        second_id = second["id"]
+        status, replaced = multipart(origin, hook + f"/messages/{second_id}",
+                                     {"attachments": [{"id": "0", "filename": "second.png"}]},
+                                     [("replacement.png", png(9, 9, (4, 5, 6)), "image/png")], method="PATCH")
+        check(status == 200 and len(replaced["attachments"]) == 1, (status, replaced))
+        check(replaced["attachments"][0]["filename"] == "second.png" and replaced["attachments"][0]["id"] != second["attachments"][0]["id"], replaced)
+        status, cleared = http(origin, "PATCH", hook + f"/messages/{second_id}", body={"attachments": []})
+        check(status == 200 and cleared["attachments"] == [], (status, cleared))
+
+        # A reference to a file that was neither uploaded nor already attached is a 50035 field error.
+        status, bad = http(origin, "PATCH", hook + f"/messages/{second_id}", body={"attachments": [{"id": "999"}]})
+        check(status == 400 and bad["code"] == 50035, (status, bad))
+
+        # Poll follow-up: stored in dbo.messages.poll, projected, and votable.
+        status, polled = http(origin, "POST", hook, body={"poll": {
+            "question": {"text": "Pick one"}, "answers": [{"poll_media": {"text": "A"}}, {"poll_media": {"text": "B"}}],
+            "duration": 48, "allow_multiselect": False}})
+        check(status == 200, (status, polled))
+        poll = polled["poll"]
+        check([a["answer_id"] for a in poll["answers"]] == [1, 2], poll)
+        check(poll["question"]["text"] == "Pick one" and poll["allow_multiselect"] is False, poll)
+        expiry = datetime.fromisoformat(poll["expiry"].replace("Z", "+00:00"))
+        check(abs((expiry - datetime.now(timezone.utc)).total_seconds() - 48 * 3600) < 120, poll["expiry"])
+        call(origin, "PUT", f"/channels/{channel}/polls/{polled['id']}/answers/@me", owner_token, {"answer_ids": [1]})
+        status, after_vote = http(origin, "GET", hook + f"/messages/{polled['id']}")
+        counts = after_vote["poll"]["results"]["answer_counts"]
+        check(status == 200 and any(int(c["id"]) == 1 and c["count"] == 1 for c in counts), (status, after_vote.get("poll")))
 
         # --- modal create (9) and submit (5) --------------------------------------------
         def open_modal(label):

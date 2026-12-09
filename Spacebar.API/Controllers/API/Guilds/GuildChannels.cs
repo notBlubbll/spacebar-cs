@@ -740,10 +740,12 @@ public static partial class GuildEndpoints
         if (channel["guild_id"] == null || channel.Int("type") is 10 or 11 or 12) throw GuildError.Channel();
         long gid = channel.Id("guild_id");
         var old = await StoredAcl(r, id);
+        var existing = old.FirstOrDefault(x => x.Id == Snow(target));
         var acl = old.Where(x => x.Id != Snow(target)).ToList();
+        GuildOverwrite? entry = null;
         if (HttpMethods.IsPut(r.Http.Request.Method))
         {
-            var entry = GuildOverwrite.Parse(await r.Body(), Snow(target));
+            entry = GuildOverwrite.Parse(await r.Body(), Snow(target));
             await ValidateAclTarget(r, gid, entry);
             acl.Add(entry);
         }
@@ -756,7 +758,35 @@ public static partial class GuildEndpoints
         }
         await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before);
         if (channel.Int("type") == 4) await SyncCategoryChildren(r, gid, id, old);
+        await AuditOverwrite(r, gid, id, target, existing, entry);
         return Results.NoContent();
+    }
+
+    // permissions.ts AuditLog.log: CREATE 13 / UPDATE 14 / DELETE 15, target_id = channel id,
+    // options {id, type}. AuditLog.diff keys are id/type/allow/deny on create+delete, allow/deny on update.
+    private static async Task AuditOverwrite(GuildRequest r, long gid, long channel, long target, GuildOverwrite? before, GuildOverwrite? after)
+    {
+        int action = before == null ? 13 : after == null ? 15 : 14;
+        string[] keys = action == 14 ? ["allow", "deny"] : ["id", "type", "allow", "deny"];
+        var changes = new List<Dictionary<string, object?>>();
+        foreach (string key in keys)
+        {
+            object? oldValue = key switch { "id" => before?.Id, "type" => before?.Type, "allow" => before?.Allow, "deny" => before?.Deny, _ => null };
+            object? newValue = key switch { "id" => after?.Id, "type" => after?.Type, "allow" => after?.Allow, "deny" => after?.Deny, _ => null };
+            if (JsonSerializer.Serialize(oldValue) == JsonSerializer.Serialize(newValue)) continue;
+            var change = new Dictionary<string, object?> { ["key"] = key };
+            // AuditLog.diff emits old_value/new_value only when defined; JSON.stringify drops undefined.
+            if (oldValue != null) change["old_value"] = oldValue;
+            if (newValue != null) change["new_value"] = newValue;
+            changes.Add(change);
+        }
+        if (changes.Count == 0) return;
+        var options = new Dictionary<string, object?> { ["id"] = Snow(target), ["type"] = (before ?? after)!.Type.ToString(CultureInfo.InvariantCulture) };
+        await r.Db.Write("""
+            INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason)
+            VALUES(@id,@g,@u,@target,@action,@changes,@options,@reason)
+            """, ("id", r.Next()), ("g", gid), ("u", r.User), ("target", channel), ("action", action),
+            ("changes", JsonSerializer.Serialize(changes)), ("options", JsonSerializer.Serialize(options)), ("reason", Reason(r)));
     }
 
     // discord-oss normalizeDefaultReaction: an emoji_id wins, otherwise emoji_name, otherwise null.
