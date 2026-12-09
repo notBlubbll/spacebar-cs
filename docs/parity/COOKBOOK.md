@@ -534,3 +534,53 @@ never delete a row; update its status and add a note when something changes.
 - New trap -> append one line to section 8.
 - New diff mode or allowlist -> update section 4 and `scripts/route_diff.py` together.
 - Area closed -> update its findings file, contract count and registry rows.
+---
+
+## 10. Native event broker (replaces RabbitMQ)
+
+`Spacebar.Broker` is an in-repo ASP.NET Core app (BCL only, no NuGet packages) that fans
+gateway events between API host processes over binary WebSocket frames. The gateway used
+RabbitMQ only as a non-durable fanout bus; the broker provides the same semantics with no
+external service or Erlang runtime. Protocol, security and deployment details:
+`Spacebar.Broker/README.md`.
+
+### Run
+
+```powershell
+# One broker for every API host on this machine (loopback only by default).
+dotnet run --project Spacebar.Broker -- --urls http://127.0.0.1:8787
+
+# Point the hosts at it.
+$env:EventTransmission__Mode = "native"          # or native-legacy for per-id + 5 s TTL
+$env:EventTransmission__BrokerUrl = "ws://127.0.0.1:8787/events"
+$env:EventTransmission__Token = "<shared secret>" # only if the broker has one
+dotnet run --project Spacebar.API
+```
+
+A single-host deployment needs no broker at all: leave `EventTransmission:Mode` unset (or
+`inprocess`) and delivery stays in-process. When exposing the broker beyond loopback, set
+`Spacebar:Broker:Token` or `SPACEBAR_BROKER_TOKEN` on the broker and the same value as
+`EventTransmission:Token` on every host. Never log or commit the token.
+
+### Test
+
+```powershell
+dotnet build Spacebar.sln --artifacts-path $env:TEMP\opencode\artifacts\broker
+
+python Test/Spacebar.Server/contracts/native_broker_contract.py `
+  --dll  $env:TEMP\opencode\artifacts\broker\bin\Spacebar.API\debug\Spacebar.Server.dll `
+  --broker-dll $env:TEMP\opencode\artifacts\broker\bin\Spacebar.Broker\debug\Spacebar.Broker.dll
+
+# The Unix/in-process gateway paths stay covered by:
+python Test/Spacebar.Server/contracts/gateway_delivery_contract.py `
+  --dll $env:TEMP\opencode\artifacts\broker\bin\Spacebar.API\debug\Spacebar.Server.dll
+```
+
+The native contract starts the broker on a random loopback port with a token, runs two API
+hosts on one disposable `ZircordCheck*` catalog, and asserts cross-host `MESSAGE_CREATE`
+fan-out, token/loopback authorization, legacy topic isolation and TTL expiry, and delivery
+resumption after a broker restart. The two-host smoke can also run against the broker:
+
+```powershell
+python Gateway/tests/replication_smoke.py <Spacebar.Server.dll> native <Spacebar.Broker.dll>
+```

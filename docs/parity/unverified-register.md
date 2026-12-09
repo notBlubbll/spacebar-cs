@@ -3,7 +3,7 @@
 ## Summary
 
 - Total unique items: **140** (from 212 raw mentions).
-- Status counts: **open 0**, **closed 105**, **stale 18**, **blocked 17**.
+- Status counts: **open 0**, **closed 106**, **stale 18**, **blocked 16**.
 
 ### Open items
 
@@ -74,7 +74,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | ACC-11 | accounts | generic callback returns a field error when `code` is absent; upstream providers throw | verify-relationships.md:80 | discord-oss connections callback | closed | `connections_linking_contract.py` PASS: 42 | callback error path covered |
 | ACC-12 | accounts | presence fan-out for the accept path is a payload subset | verify-relationships.md:82 | discord-oss presence | closed | `friend_invite_contract.py` PASS: 11 | presence fan-out covered |
 | GW-01 | gateway | compression (`zlib-stream`, `zstd-stream`) and ETF/binary JSON not re-run | verify-gateway.md:69 | discord-oss gateway codecs | closed | `gateway_behavior_contract.py` PASS: 78 (Round 5 compression/ETF) | json/zlib-stream, json/zstd-stream and etf asserted |
-| GW-02 | gateway | RabbitMQ transport (`RabbitEventLink`, `LegacyRabbitEventLink`) | verify-gateway.md:70, verify-gateway.md:125, verify-gateway.md:170, verify-gateway.md:210 | discord-oss gateway event transport | blocked | only the Unix transport is exercised by the delivery contract | no RabbitMQ broker in this environment; deployment-only |
+| GW-02 | gateway | native broker transport (replaces RabbitMQ `RabbitEventLink`/`LegacyRabbitEventLink`) | verify-gateway.md:70, verify-gateway.md:125, verify-gateway.md:170, verify-gateway.md:210 | discord-oss gateway event transport | closed | `native_broker_contract.py` PASS: 8 | RabbitMQ replaced by the in-repo `Spacebar.Broker` (no external broker install); cross-host fan-out, auth, legacy topics/TTL and restart asserted |
 | GW-03 | gateway | cross-host device locks (SQL application locks) | verify-gateway.md:71, verify-gateway.md:125, verify-gateway.md:170, verify-gateway.md:210 | discord-oss device locks | closed | `gateway_delivery_contract.py` PASS: 9 | two hosts on one DB; closing one socket leaves the other online |
 | GW-04 | gateway | bot intent filtering end to end, incl. 4014 privileged-intent rejection and GUILD_CREATE filtering | verify-gateway.md:72, verify-gateway.md:123, verify-gateway.md:168, verify-gateway.md:210 | discord-oss `src/gateway` intents | closed | `gateway_behavior_contract.py` PASS: 78 (bot fixture, 4014) | GUILD_CREATE member/presence/voice intent filtering asserted |
 | GW-05 | gateway | sharding (4011) and invalid-intent (4013) close codes | verify-gateway.md:73 | discord-oss gateway close codes | stale | reference never emits them either (unused in `src/gateway`); only 4014 added | not a gap |
