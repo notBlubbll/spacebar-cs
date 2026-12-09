@@ -50,12 +50,16 @@ public static class IntegrationEndpoints
     private static async Task<IResult> Connections(IntegrationSettings settings, SpacebarDatabase database, CancellationToken ct)
     {
         var result = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (var (id, options) in await settings.ConnectionsAsync(ct)) result[id] = new { enabled = options.Available };
+        var connections = await settings.ConnectionsAsync(ct);
+        foreach (var (id, options) in connections) result[id] = new { enabled = options.Available };
+        // Bungie.isConfigured also requires an API key.
+        result["bungie"] = new { enabled = connections["bungie"].Available && !string.IsNullOrWhiteSpace(connections["bungie"].ApiKey) };
         // Same isAvailable as their own routes: domain has no client credentials, Last.fm needs both
         // keys, and Bluesky needs third-party requests, an origin and bluesky_enabled not false.
         result["domain"] = new { enabled = await settings.DomainAvailableAsync(ct) };
         result["lastfm"] = new { enabled = (await settings.LastFmAsync(ct)).Available };
         result["bluesky"] = new { enabled = await BlueskyLinking.AvailableAsync(settings, database, ct) };
+        result["steam"] = new { enabled = await SteamLinking.AvailableAsync(settings, ct) };
         return Results.Ok(result);
     }
 
@@ -103,6 +107,7 @@ public static class IntegrationEndpoints
         if (connection_name == "bluesky")
             return await BlueskyLinking.AuthorizeAsync(http, settings, states, database, instance, configuration, ct);
         if (connection_name == "lastfm") return await LastFmNowPlaying.AuthorizeAsync(http, settings, states, ct);
+        if (connection_name == "steam") return await SteamLinking.AuthorizeAsync(http, settings, states, ct);
         // Domain/index.ts has no OAuth URL: it refuses with DOMAIN_VERIFIED_THROUGH_DNS after the
         // availability check (isConfigured is always true; third-party off forces enabled off).
         if (connection_name == "domain")
@@ -112,10 +117,12 @@ public static class IntegrationEndpoints
         if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(http.Request);
         var options = (await settings.ConnectionsAsync(ct))[provider!.Id];
         if (!options.Available) return DisabledProvider(http.Request);
+        // Bungie isConfigured() also requires its API key (Bungie/index.ts).
+        if (provider.NeedsApiKey && string.IsNullOrWhiteSpace(options.ApiKey)) return DisabledProvider(http.Request);
         var redirect = await settings.RedirectUriAsync(provider.Id, ct);
         if (redirect is null) return FieldError(http.Request, "provider_id", "This connection has no valid frontend callback configured.");
         var verifier = provider.Id == "twitter" ? WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)) : null;
-        var grant = new ConnectionGrant(ClientCompatibility.UserId(http), options.ClientId!, redirect, verifier);
+        var grant = new ConnectionGrant(ClientCompatibility.UserId(http), options.ClientId!, redirect, verifier, provider.NeedsApiKey ? options.ApiKey : null);
         var state = states.Issue(provider.Id, grant);
         if (state is null) return Error(http.Request, 429, 0, "Too many pending connection requests.");
         http.Response.Headers.CacheControl = "no-store";
@@ -130,6 +137,8 @@ public static class IntegrationEndpoints
             return await BlueskyLinking.CallbackAsync(http, settings, states, database, snowflakes, events, instance, configuration, ct);
         if (connection_name == "lastfm")
             return await LastFmNowPlaying.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
+        if (connection_name == "steam")
+            return await SteamLinking.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
         ConnectionProvider? provider=null;
         OAuthSettings? options=null;
         if (connection_name == "domain")

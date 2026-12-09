@@ -80,12 +80,13 @@ def run(*args, **kwargs):
 
 
 def sql(datasource, query):
-    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q", query)
+    # stdin avoids Windows argv quoting stripping the double quotes inside JSON literals.
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", input=query, text=True)
 
 
 def sql_out(datasource, query):
-    done = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + query],
-                          check=True, capture_output=True, text=True)
+    done = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-h", "-1", "-W"],
+                          input="SET NOCOUNT ON; " + query, check=True, capture_output=True, text=True)
     return done.stdout.replace("\ufeff", "").strip()
 
 
@@ -421,6 +422,32 @@ def run_phase(origin, datasource):
     assert status == 400 and pride_bad["errors"]["pride_badges"]["_errors"][0]["code"] == "BASE_TYPE_INVALID", pride_bad
     checks += 1
     print("PASS: register stores a catalog pride badge and rejects an unknown slug with BASE_TYPE_INVALID")
+
+    # ---- register join reason: automod classification with the configured allow list --------
+    def automod_allow(entries):
+        payload = json.dumps(entries)
+        sql(datasource, f"""
+            IF EXISTS(SELECT 1 FROM dbo.instance_automod_config WHERE id=1)
+                UPDATE dbo.instance_automod_config SET settings=JSON_MODIFY(COALESCE(settings,'{{}}'),'$.allowList',JSON_QUERY(N'{payload}')) WHERE id=1;
+            ELSE INSERT dbo.instance_automod_config(id,settings) VALUES(1,N'{{"allowList":{payload}}}');""")
+
+    def register_reason(reason):
+        label = "AuthReason" + uuid4().hex[:8]
+        return http(origin, "POST", "/auth/register", body={
+            "username": label, "email": label.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True, "join_reason": reason})
+
+    automod_allow([])
+    status, slurred = register_reason("n1gg3r")
+    assert status == 400 and slurred["errors"]["join_reason"]["_errors"][0]["code"] == "JOIN_REASON_NOT_ALLOWED", slurred
+    status, benign = register_reason("I would like to join this lovely community.")
+    assert status == 200 and benign.get("token"), benign
+    automod_allow(["n1gg3r"])
+    status, allow_listed = register_reason("n1gg3r")
+    assert status == 200 and allow_listed.get("token"), allow_listed
+    automod_allow([])
+    checks += 1
+    print("PASS: register blocks a slurred join reason, accepts a benign one, and honours automod.allowList")
 
     disable_result = call("POST", "/users/@me/mfa/sms/disable", new_token_c, {"password": pw_c})
     assert disable_result["token"], disable_result

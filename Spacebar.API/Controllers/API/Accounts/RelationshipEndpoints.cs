@@ -271,11 +271,11 @@ public static partial class AccountEndpoints
             await SendFriendAcceptedMessage(db,gateway,channel,self,target,acceptedNote,snowflakes,ct);
             await AnnounceFriendDm(db,gateway,channel,self,target,ct);
         }
-        // relationships.ts refreshes both users' presence once they are friends.
+        // relationships.ts refreshes both users' presence once they are friends (two targeted events).
         if (becameFriends)
         {
-            await BroadcastPresence(db,gateway,self,ct);
-            await BroadcastPresence(db,gateway,target,ct);
+            await PublishPresenceTo(db,gateway,self,target,ct);
+            await PublishPresenceTo(db,gateway,target,self,ct);
         }
         return Results.NoContent();
     }
@@ -418,12 +418,46 @@ public static partial class AccountEndpoints
         foreach (long viewer in new[] { accepter, requester }) gateway.PublishToUser(viewer,"MESSAGE_CREATE",dto);
     }
 
+    // Targeted twin of UserSettings.BroadcastPresence: same public presence row, delivered only to the
+    // viewer relationships.ts / friendInvites.ts name (getUserPresence + one PRESENCE_UPDATE each).
+    private static async Task PublishPresenceTo(SqlConnection db,SpacebarEvents gateway,long subject,long viewer,CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db,$"""
+            SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags,u.accent_color,u.banner,u.bio,u.bot,
+              u.premium_since,u.premium_type,u.theme_colors,u.pronouns,u.badge_ids,u.avatar_decoration_data,u.display_name_styles,u.collectibles,u.primary_guild,
+              s.status,s.activities,s.client_status
+            FROM dbo.users u OUTER APPLY (SELECT TOP (1) x.status,x.activities,x.client_status FROM dbo.sessions x
+              WHERE x.user_id=u.id AND x.is_admin_session=0
+              ORDER BY CASE x.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 WHEN 'invisible' THEN 3 WHEN 'offline' THEN 4 ELSE 5 END
+                + 2*(SELECT COUNT(*) FROM OPENJSON(x.activities)),x.last_seen DESC,x.session_id) s
+            WHERE u.id=@u;
+            """,null,("u",subject));
+        Dictionary<string,object?> row;
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return;
+            row = AccountSql.Row(reader,"theme_colors","badge_ids","avatar_decoration_data","display_name_styles","collectibles","primary_guild","activities","client_status");
+        }
+        string status = row["status"] as string switch { "online" => "online", "idle" => "idle", "dnd" => "dnd", _ => "offline" };
+        var presence = new Dictionary<string,object?> {
+            ["user"] = new Dictionary<string,object?> {
+                ["id"]=row["id"], ["username"]=row["username"], ["discriminator"]=row["discriminator"], ["avatar"]=row["avatar"],
+                ["public_flags"]=row["public_flags"], ["accent_color"]=row["accent_color"], ["banner"]=row["banner"], ["bio"]=row["bio"], ["bot"]=row["bot"],
+                ["premium_since"]=row["premium_since"], ["premium_type"]=row["premium_type"], ["theme_colors"]=row["theme_colors"], ["pronouns"]=row["pronouns"],
+                ["badge_ids"]=row["badge_ids"], ["avatar_decoration_data"]=row["avatar_decoration_data"], ["display_name_styles"]=row["display_name_styles"],
+                ["collectibles"]=row["collectibles"], ["primary_guild"]=row["primary_guild"] },
+            ["status"] = status,
+            ["activities"] = status == "offline" ? new JsonArray() : row["activities"] ?? new JsonArray(),
+            ["client_status"] = status == "offline" ? new JsonObject() : row["client_status"] ?? new JsonObject() };
+        gateway.PublishPresence(subject,presence,new HashSet<long> { viewer },null);
+    }
+
     // friendInvites.ts accept side effects, reused by NetworkInvites: presence to both, then the shared DM
     // with its FRIEND_REQUEST_ACCEPTED message and CHANNEL_CREATE. Runs on its own transaction.
     internal static async Task OpenFriendDirectMessageAfterAccept(SqlConnection db,SpacebarEvents gateway,SpacebarSnowflake snowflakes,long accepter,long requester,CancellationToken ct)
     {
-        await BroadcastPresence(db,gateway,accepter,ct);
-        await BroadcastPresence(db,gateway,requester,ct);
+        await PublishPresenceTo(db,gateway,accepter,requester,ct);
+        await PublishPresenceTo(db,gateway,requester,accepter,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
         var channel=await OpenFriendDm(db,tx,snowflakes,accepter,requester,ct);
         await tx.CommitAsync(ct);

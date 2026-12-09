@@ -62,6 +62,32 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         }).ToArray();
     }
 
+    // Identify.ts:803,868: active join requests for the user, shaped like GuildJoinRequest.toJSON("self").
+    private async Task<object[]> JoinRequests()
+    {
+        var rows = await Rows("""
+            SELECT id,guild_id,user_id,application_status,form_responses,created_at,actioned_at,last_seen,rejection_reason,interview_channel_id
+            FROM dbo.join_requests
+            WHERE user_id=@u AND (application_status IN ('STARTED','SUBMITTED','REJECTED') OR (application_status='APPROVED' AND last_seen IS NULL))
+            ORDER BY created_at DESC
+            """, ["form_responses"], ("u", User));
+        const long snowflakeEpoch = 1420070400000L;
+        return rows.Select(row => {
+            // The wire actioned_at is a snowflake derived from the timestamp, not the stored value.
+            // Rows() serialises the UTC DateTimeOffset to a JSON string, so parse it back.
+            DateTimeOffset? actionedAt = row["actioned_at"] is { } stamp &&
+                DateTimeOffset.TryParse(stamp.ToString(), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
+            string? actioned = actionedAt is DateTimeOffset at
+                ? ((at.ToUnixTimeMilliseconds() - snowflakeEpoch) << 22).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+            return (object)new {
+                id = row["id"], join_request_id = row["id"], created_at = row["created_at"], application_status = row["application_status"],
+                guild_id = row["guild_id"], user_id = row["user_id"], last_seen = row["last_seen"], rejection_reason = row["rejection_reason"],
+                interview_channel_id = row["interview_channel_id"], actioned_at = actioned, form_responses = row["form_responses"]
+            };
+        }).ToArray();
+    }
+
     internal sealed record Snapshot(object Ready, object Supplemental, List<object> BotGuilds, object[] Sessions);
 
     internal async Task<Snapshot> Ready(bool clientStateV2, string url, string? gatewaySession = null)
@@ -69,6 +95,24 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var user = await AccountEndpoints.GatewayUser(db, User, true, tx, ct);
         user["rights"] = identity.Rights.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var settings = (Dictionary<string, object?>)user["settings"]!;
+        // Identify.ts:790-820 account-derived READY fields, read through the account module without
+        // editing its handlers (GatewayAccountAccess.cs).
+        var accountPreferences = await AccountEndpoints.GatewayAccountPreferences(db: db, tx: tx, id: User, ct: ct);
+        List<(long Id, string Type, string Name, bool Verified, string? Metadata)> connectedAccounts;
+        await using (var ef = EfGatewayReads.Bound(db, tx))
+            connectedAccounts = await EfAccountReads.ConnectedAccounts(ef, User, ct);
+        var authenticatorTypes = await AccountEndpoints.GatewayAuthenticatorTypes(db: db, tx: tx, id: User, ct: ct);
+        bool requireVerification = await AccountEndpoints.GatewayRequireVerification(db, http.RequestServices.GetRequiredService<IConfiguration>(), ct);
+        bool personalization = accountPreferences.TryGetValue("consents", out var consents) && consents.ValueKind == JsonValueKind.Object &&
+            consents.TryGetProperty("personalization", out var granted) && granted.ValueKind == JsonValueKind.True;
+        long notificationFlags = accountPreferences.TryGetValue("notification_flags", out var flagValue) && flagValue.ValueKind == JsonValueKind.Number
+            ? flagValue.GetInt64() : 0;
+        var connected = connectedAccounts.Select(account => (object)new Dictionary<string, object?> {
+            ["id"] = AccountSql.Id(account.Id), ["user_id"] = AccountSql.Id(User), ["type"] = account.Type, ["name"] = account.Name,
+            ["verified"] = account.Verified,
+            ["metadata_"] = account.Metadata is string metadata ? JsonSerializer.Deserialize<JsonElement>(metadata) : null
+        }).ToArray();
+        var joinRequests = await JoinRequests();
         var relatedUsers = new Dictionary<string, JsonNode?>();
         // The relationship and peer rows embed a FOR JSON public-user document, which stays raw.
         var relationships = await Rows($"""
@@ -104,6 +148,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var guildSettings = new List<object>();
         var guilds = new List<object>();
         var mergedMembers = new List<object>();
+        var supplementalMergedMembers = new List<object>();
         var mergedPresenceGuilds = new List<object>();
         var supplementalGuilds = new List<object>();
         var botGuilds = new List<object>();
@@ -127,18 +172,30 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             self["guild"] = new System.Text.Json.Nodes.JsonObject { ["id"] = id };
             self.Remove("settings");
             mergedMembers.Add(new[] { self });
-            var preferences = membership["settings"]?.DeepClone().AsObject() ?? new();
-            preferences["guild_id"] = id;
-            var overrides = new JsonArray();
-            if (preferences["channel_overrides"] is JsonObject channelOverrides)
-            foreach (var entry in channelOverrides)
+            // Member.ts userGuildSettingsEntry: only members whose stored settings have a version
+            // are listed, merged over DefaultUserGuildSettings, with the guild's default message
+            // level filling in "3" (all messages) and channel_overrides as a list.
+            var preferences = membership["settings"]?.DeepClone().AsObject() ?? new JsonObject();
+            int storedVersion = preferences["version"] is JsonValue versionValue && versionValue.TryGetValue<int>(out var version) ? version : 0;
+            if (storedVersion > 0)
             {
-                if (entry.Value?.DeepClone() is not JsonObject value) continue;
-                value["channel_id"] = entry.Key;
-                overrides.Add(value);
+                var entry = new JsonObject {
+                    ["channel_overrides"] = null, ["message_notifications"] = 3, ["flags"] = 0, ["hide_muted_channels"] = false,
+                    ["mobile_push"] = true, ["mute_config"] = null, ["mute_scheduled_events"] = false, ["muted"] = false,
+                    ["notify_highlights"] = 0, ["suppress_everyone"] = false, ["suppress_roles"] = false, ["version"] = 453
+                };
+                foreach (var (key, value) in preferences) entry[key] = value?.DeepClone();
+                entry["guild_id"] = id;
+                if (entry["message_notifications"] is JsonValue level && level.TryGetValue<int>(out int messages) && messages == 3)
+                    entry["message_notifications"] = guild["default_message_notifications"] is { } defaultLevel
+                        ? JsonSerializer.SerializeToNode(defaultLevel) : JsonValue.Create(1);
+                var overrides = new JsonArray();
+                if (entry["channel_overrides"] is JsonObject channelOverrides)
+                    foreach (var item in channelOverrides)
+                        if (item.Value?.DeepClone() is JsonObject value) { value["channel_id"] = item.Key; overrides.Add(value); }
+                entry["channel_overrides"] = overrides;
+                guildSettings.Add(entry);
             }
-            preferences["channel_overrides"] = overrides;
-            guildSettings.Add(preferences);
 
             // Identify.ts guild loop: experiments are attached before the client-state-v2 property copy,
             // so both the flat guild and properties carry them. A guild with nothing assigned omits the key.
@@ -162,6 +219,21 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
                 entry.Remove("user");
                 return (object)entry;
             }).ToArray());
+            if (!bot)
+            {
+                // Identify.ts:1036 supplemental merged members are the same online members,
+                // projected as public member fields plus user_id (the user relation is separate).
+                var presenceIds = guildPresences.Select(item =>
+                    long.Parse(item["user"]!["id"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+                List<MemberInfo> listed = presenceIds.Length == 0 ? new() : await Members(gid, presenceIds, null, 0, presenceIds.Length);
+                supplementalMergedMembers.Add(listed.Select(member => {
+                    var entry = member.Member;
+                    entry["user_id"] = entry["id"]?.DeepClone();
+                    entry.Remove("user");
+                    return (object)entry;
+                }).ToArray());
+            }
+            else supplementalMergedMembers.Add(Empty);
             guild["guild_scheduled_events"] = Empty;
             guild["presences"] = clientStateV2 ? Empty : guildPresences;
             if (bot)
@@ -196,16 +268,19 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ["user_guild_settings"] = new { entries = guildSettings, partial = false, version = 0 },
             ["private_channels"] = privateChannels, ["presences"] = clientStateV2 ? (object)Empty : friends, ["session_id"] = identity.DeviceId,
             ["country_code"] = CountryCode(settings["locale"]), ["users"] = relatedUsers.Values, ["merged_members"] = mergedMembers,
-            ["sessions"] = sessions, ["resume_gateway_url"] = url, ["consents"] = new { personalization = new { consented = false } },
+            ["sessions"] = sessions, ["resume_gateway_url"] = url, ["consents"] = new { personalization = new { consented = personalization } },
+            ["auth"] = new { authenticator_types = authenticatorTypes },
             // Identify.ts: experiments is getUserExperiments, apex_experiments is getApexExperiments.
             // Top-level guild_experiments stays empty on both sides; per-guild experiments ride the guild.
             ["experiments"] = AdminUsersAndConfig.UserExperiments(User),
             ["apex_experiments"] = await AdminUsersAndConfig.ApexExperiments(db, tx, User, ct),
-            ["guild_join_requests"] = Empty, ["connected_accounts"] = Empty, ["guild_experiments"] = Empty,
+            ["guild_join_requests"] = joinRequests, ["connected_accounts"] = connected, ["guild_experiments"] = Empty,
             ["geo_ordered_rtc_regions"] = Empty, ["api_code_version"] = 1, ["friend_suggestion_count"] = 0, ["analytics_token"] = "",
-            ["tutorial"] = null, ["session_type"] = "normal", ["notification_settings"] = new { flags = 0 }, ["game_relationships"] = Empty,
+            ["tutorial"] = null, ["session_type"] = "normal", ["notification_settings"] = new { flags = notificationFlags }, ["game_relationships"] = Empty,
             ["auth_session_id_hash"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity.DeviceId)))
         };
+        // RequiredAction.ts: only an unverified human gets the key; the reference omits it otherwise.
+        if (requireVerification && !bot && user["verified"] is not true) ready["required_action"] = "REQUIRE_VERIFIED_EMAIL";
         var app = await EfGatewayReads.Application(EfGatewayReads.Context(http), ct, User);
         if (app != null) ready["application"] = app;
         string? stored;
@@ -217,8 +292,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ready["user_settings_proto"] = preloaded.Base64;
             ready["user_settings_proto_json"] = preloaded.Json;
         }
-        var emptyPerGuild = guilds.Select(_ => Empty).ToArray();
-        return new(ready, new { guilds = supplementalGuilds, merged_members = emptyPerGuild, merged_presences = new { friends = friendEntries, guilds = mergedPresenceGuilds },
+        return new(ready, new { guilds = supplementalGuilds, merged_members = supplementalMergedMembers, merged_presences = new { friends = friendEntries, guilds = mergedPresenceGuilds },
             lazy_private_channels = Empty, disclose = Empty, game_invites = Empty }, botGuilds, sessions);
     }
 }

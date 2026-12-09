@@ -46,6 +46,11 @@ def fetch(url):
         return response.status, response.read(), dict(response.headers)
 
 
+def raw_get(origin, path):
+    with urlopen(origin + path, timeout=20) as response:
+        return response.status, response.headers.get("Content-Type", "").split(";")[0], response.read()
+
+
 def upload(origin, path, token, data, content_type="image/png", filename="event.png"):
     boundary = "----Zircord" + uuid4().hex
     body = (f"--{boundary}\r\n"
@@ -87,6 +92,13 @@ def run_contract(origin, capacity=False, sweep=False):
     guild = call("POST", "/guilds", owner, {"name": "ScheduledEvents-" + uuid4().hex[:8]}, expected=201)
     gid = guild["id"]
     call("PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
+    # Upstream's default @everyone role includes CREATE_EVENTS (discord-oss
+    # src/database/entities/Guild.ts:553). Clear the event bits so the "viewer" below is
+    # genuinely a non-manager and the 403 asserts the scheduled-events gate itself.
+    everyone = next(role for role in call("GET", f"/guilds/{gid}/roles", owner) if role["id"] == gid)
+    event_bits = (1 << 33) | (1 << 44)
+    if int(everyone["permissions"]) & event_bits:
+        call("PATCH", f"/guilds/{gid}/roles/{gid}", owner, {"permissions": str(int(everyone["permissions"]) & ~event_bits)})
     call("PUT", f"/guilds/{gid}/members/@me", creator)
     call("PUT", f"/guilds/{gid}/members/@me", viewer)
     base = f"/guilds/{gid}/scheduled-events"
@@ -152,9 +164,26 @@ def run_contract(origin, capacity=False, sweep=False):
         checks += 1
         assert call("GET", path, viewer)["image"] == uploaded["id"]
         assert next(e for e in call("GET", base, viewer) if e["id"] == event_id)["image"] == uploaded["id"]
+        status, content_type, served = raw_get(origin, f"/cdn/guild-events/{event_id}/{uploaded['id']}")
+        assert status == 200 and content_type == "image/png" and served.startswith(b"\x89PNG"), (status, content_type, len(served))
+        checks += 1
+
+        # The JSON data-URI form of the same upload (upstream handleFile) stores the hash and
+        # replaces/deletes the previous file through the media store.
+        data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+        patched = call("PATCH", path, creator, {"image": data_uri})
+        assert isinstance(patched["image"], str) and patched["image"], patched
+        assert call("GET", path, viewer)["image"] == patched["image"]
+        status, content_type, served = raw_get(origin, f"/cdn/guild-events/{event_id}/{patched['image']}")
+        assert status == 200 and content_type == "image/png" and served.startswith(b"\x89PNG"), (status, content_type, len(served))
+        checks += 1
+        cleared = call("PATCH", path, creator, {"image": None})
+        assert cleared["image"] is None, cleared
+        call("PATCH", path, creator, {"image": "data:text/plain;base64,bm90IGFuIGltYWdl"}, 400)
 
         owner_event = call("POST", base, owner, external(name="Owner event"))
         call("PATCH", base + "/" + owner_event["id"], creator, {"name": "Cannot manage another creator"}, 403)
+        call("DELETE", base + "/" + owner_event["id"], creator, expected=403)
         call("DELETE", base + "/" + owner_event["id"], owner, expected=204)
         call("PATCH", path, owner, {"name": "Owner can moderate"})
 

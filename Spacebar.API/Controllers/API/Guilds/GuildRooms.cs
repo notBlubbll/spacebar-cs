@@ -39,8 +39,8 @@ public static partial class GuildEndpoints
     private static void MapRooms(WebApplication app)
     {
         Map(app, "GET", GuildPath + "/rooms/{roomId:long}", RoomSnapshot);
-        Map(app, "POST", GuildPath + "/rooms/{roomId:long}/connect", RoomConnectUser);
-        Map(app, "POST", GuildPath + "/rooms/{roomId:long}/update", RoomUpdate);
+        Map(app, "POST", GuildPath + "/rooms/{roomId:long}/connect", RoomRoute(RoomConnectUser));
+        Map(app, "POST", GuildPath + "/rooms/{roomId:long}/update", RoomRoute(RoomUpdate));
         Map(app, "GET", GuildPath + "/rooms/{roomId:long}/interactions", RoomInteractions);
         Map(app, "POST", GuildPath + "/rooms/{roomId:long}/interactions", RoomInteract);
         Map(app, "POST", GuildPath + "/rooms/{roomId:long}/letters", RoomLetter);
@@ -135,13 +135,38 @@ public static partial class GuildEndpoints
         return node;
     }
 
+    // discord-oss rooms/#room_id/index.ts readPosition/readSeat throw FieldErrors, whose body is
+    // nested under errors.<field>._errors rather than GuildError's flat message.
+    private sealed class RoomFieldException(string field, string message) : Exception(message)
+    {
+        internal string Field { get; } = field;
+    }
+
+    private static IResult RoomFieldError(GuildRequest r, RoomFieldException error) => Results.Json(new
+    {
+        code = 50035,
+        message = "Invalid Form Body",
+        errors = new Dictionary<string, object>
+        {
+            [error.Field] = new { _errors = new[] { new { code = "BASE_TYPE_CHOICES", message = error.Message } } }
+        },
+        _ajvErrors = Array.Empty<object>(),
+        request = SpacebarHttp.RequestLine(r.Http.Request)
+    }, statusCode: 400);
+
+    private static Func<GuildRequest, Task<IResult>> RoomRoute(Func<GuildRequest, Task<IResult>> handler) => async r =>
+    {
+        try { return await handler(r); }
+        catch (RoomFieldException error) { return RoomFieldError(r, error); }
+    };
+
     private static (double X, double Y)? ReadPosition(JsonElement body, string field)
     {
         if (!body.TryGetProperty(field, out var value)) return null;
         if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("x", out var x) || !value.TryGetProperty("y", out var y) ||
             x.ValueKind != JsonValueKind.Number || y.ValueKind != JsonValueKind.Number ||
             !x.TryGetDouble(out double dx) || !y.TryGetDouble(out double dy) || dx < 0 || dx > 100 || dy < 0 || dy > 100)
-            throw GuildError.Invalid(field);
+            throw new RoomFieldException(field, "Choose a position within the room.");
         return (dx, dy);
     }
 
@@ -149,7 +174,7 @@ public static partial class GuildEndpoints
     {
         if (!body.TryGetProperty(field, out var value)) return null;
         if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out int seat) || seat < 0 || seat > 22)
-            throw GuildError.Invalid(field);
+            throw new RoomFieldException(field, "Choose a seat in the room.");
         return seat;
     }
 

@@ -11,14 +11,16 @@ namespace Spacebar.Server;
 internal sealed record ExternalIdentity(string Id, string Name, bool Verified = true);
 internal sealed record ExternalConnection(ExternalIdentity Identity, string? TokenData);
 
-internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string TokenUrl, string ProfileUrl, string Scope)
+internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string TokenUrl, string ProfileUrl, string Scope,
+    string NameField = "name", bool OpenId = false, bool NeedsApiKey = false,
+    bool AuthorizeScope = true, bool AuthorizeRedirect = true,
+    bool TokenRedirect = true, bool TokenClientId = true, bool BasicTokenAuth = false)
 {
     internal string AuthorizationUrl(string state, ConnectionGrant grant)
     {
-        var query = new Dictionary<string, string?>
-        {
-            ["client_id"] = grant.ClientId, ["redirect_uri"] = grant.RedirectUri, ["scope"] = Scope, ["state"] = state
-        };
+        var query = new Dictionary<string, string?> { ["client_id"] = grant.ClientId, ["state"] = state };
+        if (AuthorizeRedirect) query["redirect_uri"] = grant.RedirectUri;
+        if (AuthorizeScope) query["scope"] = Scope;
         if (Id != "github") query.Add("response_type", "code");
         switch (Id)
         {
@@ -36,10 +38,11 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
     internal async Task<ExternalConnection> ConnectAsync(HttpClient client, ConnectionGrant grant, string secret, string code, CancellationToken ct)
     {
         using var request = TokenRequest(grant, secret, code);
+        if (NeedsApiKey) request.Headers.TryAddWithoutValidation("X-API-Key", grant.Extra ?? "");
         var token = await ProviderHttp.ReadAsync(client, request, ct);
         var accessToken = token.Text("access_token");
         if (accessToken.Any(c => c is < '!' or > '~')) throw new ProviderResponseException();
-        var identity = Id == "xbox" ? await XboxIdentityAsync(client, accessToken, ct) : await IdentityAsync(client, grant.ClientId, accessToken, token, ct);
+        var identity = Id == "xbox" ? await XboxIdentityAsync(client, accessToken, ct) : await IdentityAsync(client, grant.ClientId, accessToken, token, grant.Extra, ct);
 
         string? tokenData = null;
         if (Id is "spotify" or "twitch" or "twitter" or "xbox" or "youtube")
@@ -63,18 +66,18 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
         var form = new Dictionary<string, string> { ["code"] = code };
         var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl);
         if (Id != "github") form.Add("grant_type", "authorization_code");
-        if (Id != "epicgames") form.Add("redirect_uri", grant.RedirectUri);
-        if (Id is "epicgames" or "reddit" or "spotify" or "twitter" or "xbox")
+        if (TokenRedirect) form.Add("redirect_uri", grant.RedirectUri);
+        if (BasicTokenAuth)
             request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(grant.ClientId + ":" + secret)));
         else form.Add("client_secret", secret);
-        if (Id is not ("epicgames" or "reddit" or "spotify")) form.Add("client_id", grant.ClientId);
+        if (TokenClientId) form.Add("client_id", grant.ClientId);
         if (Id == "twitter") form.Add("code_verifier", grant.Verifier!);
         if (Id == "xbox") form.Add("scope", Scope);
         request.Content = new FormUrlEncodedContent(form);
         return request;
     }
 
-    private async Task<ExternalIdentity> IdentityAsync(HttpClient client, string clientId, string accessToken, JsonElement token, CancellationToken ct)
+    private async Task<ExternalIdentity> IdentityAsync(HttpClient client, string clientId, string accessToken, JsonElement token, string? apiKey, CancellationToken ct)
     {
         var url = ProfileUrl;
         string? accountId = null;
@@ -86,6 +89,7 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         if (Id == "twitch") request.Headers.Add("Client-Id", clientId);
+        if (NeedsApiKey) request.Headers.TryAddWithoutValidation("X-API-Key", apiKey ?? "");
         var user = await ProviderHttp.ReadAsync(client, request, ct);
         switch (Id)
         {
@@ -96,20 +100,55 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
             case "youtube":
                 user = user.Field("items").FirstItem();
                 return new(user.Identifier("id"), user.Field("snippet").Text("title", 255));
+            case "bungie":
+            {
+                // Bungie/index.ts: ErrorCode must be 1 and the token membership must match the user.
+                var error = user.TryGetProperty("ErrorCode", out var code) && code.ValueKind == JsonValueKind.Number ? code.GetInt32() : 0;
+                var netUser = user.TryGetProperty("Response", out var response) && response.ValueKind == JsonValueKind.Object
+                    ? response.Field("bungieNetUser") : throw new ProviderResponseException();
+                if (error != 1) throw new ProviderResponseException();
+                var external = netUser.Identifier("membershipId");
+                var membership = token.TryGetProperty("membership_id", out var raw)
+                    ? raw.ValueKind == JsonValueKind.String ? raw.GetString() : raw.ToString() : null;
+                if (external != membership) throw new ProviderResponseException();
+                var display = BungieDisplayName(netUser);
+                return new(external, display.Length > 100 ? display[..100] : display);
+            }
             case "twitch": user = user.Field("data").FirstItem(); break;
             case "twitter": user = user.Field("data"); break;
         }
-        var name = Id switch
+        if (Id == "roblox")
+        {
+            // Roblox/index.ts: sub must be numeric; preferred_username, then nickname, then name.
+            var sub = user.Identifier("sub");
+            if (!sub.All(char.IsAsciiDigit)) throw new ProviderResponseException();
+            var name = Optional(user, "preferred_username") ?? Optional(user, "nickname") ?? Optional(user, "name") ?? sub;
+            return new(sub, name.Length > 100 ? name[..100] : name, true);
+        }
+        var displayName = Id switch
         {
             "battlenet" => user.Text("battletag", 255),
             "discord" => DiscordAccountName(user),
             "github" => user.Text("login", 255),
             "spotify" or "twitch" => user.Text("display_name", 255),
             "twitter" => user.Text("username", 64),
-            _ => user.Text("name", 255)
+            _ => user.Text(NameField, 255)
         };
         var verified = Id != "reddit" || user.Field("has_verified_email").ValueKind == JsonValueKind.True;
-        return new(user.Identifier("id"), name, verified);
+        return new(user.Identifier("id"), displayName, verified);
+    }
+
+    private static string? Optional(JsonElement obj, string property) =>
+        obj.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text ? text : null;
+
+    // Bungie/index.ts bungieDisplayName: global name#0000, else uniqueName, displayName, membershipId.
+    private static string BungieDisplayName(JsonElement user)
+    {
+        var cached = Optional(user, "cachedBungieGlobalDisplayName");
+        if (cached is not null && user.TryGetProperty("cachedBungieGlobalDisplayNameCode", out var code)
+            && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out var number))
+            return cached + "#" + number.ToString("D4", System.Globalization.CultureInfo.InvariantCulture);
+        return Optional(user, "uniqueName") ?? Optional(user, "displayName") ?? user.Identifier("membershipId");
     }
 
     // Discord/accountName.ts: the legacy "name#tag" only when the discriminator is present and not "0".
@@ -165,15 +204,28 @@ internal static class ConnectionProviders
     internal static readonly IReadOnlyDictionary<string, ConnectionProvider> All = new ConnectionProvider[]
     {
         new("battlenet", "https://oauth.battle.net/authorize", "https://oauth.battle.net/token", "https://us.battle.net/oauth/userinfo", ""),
+        // Bungie: no redirect_uri or scope on authorize; Basic token auth plus X-API-Key.
+        new("bungie", "https://www.bungie.net/en/OAuth/Authorize", "https://www.bungie.net/Platform/App/OAuth/token/", "https://www.bungie.net/Platform/User/GetMembershipsForCurrentUser/", "",
+            NeedsApiKey: true, AuthorizeScope: false, AuthorizeRedirect: false, TokenRedirect: false, TokenClientId: false, BasicTokenAuth: true),
         new("discord", "https://discord.com/api/oauth2/authorize", "https://discord.com/api/oauth2/token", "https://discord.com/api/users/@me", "identify"),
-        new("epicgames", "https://www.epicgames.com/id/authorize", "https://api.epicgames.dev/epic/oauth/v1/token", "https://api.epicgames.dev/epic/id/v1/accounts", "basic profile"),
+        new("epicgames", "https://www.epicgames.com/id/authorize", "https://api.epicgames.dev/epic/oauth/v1/token", "https://api.epicgames.dev/epic/id/v1/accounts", "basic profile",
+            TokenRedirect: false, TokenClientId: false, BasicTokenAuth: true),
         new("facebook", "https://www.facebook.com/v14.0/dialog/oauth", "https://graph.facebook.com/v14.0/oauth/access_token", "https://graph.facebook.com/v14.0/me", "public_profile"),
         new("github", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", "read:user"),
-        new("reddit", "https://www.reddit.com/api/v1/authorize", "https://www.reddit.com/api/v1/access_token", "https://oauth.reddit.com/api/v1/me", "identity"),
-        new("spotify", "https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1/me", "user-read-private user-read-playback-state user-read-currently-playing user-modify-playback-state"),
+        new("reddit", "https://www.reddit.com/api/v1/authorize", "https://www.reddit.com/api/v1/access_token", "https://oauth.reddit.com/api/v1/me", "identity",
+            TokenClientId: false, BasicTokenAuth: true),
+        new("roblox", "https://apis.roblox.com/oauth/v1/authorize", "https://apis.roblox.com/oauth/v1/token", "https://apis.roblox.com/oauth/v1/userinfo", "openid profile",
+            TokenRedirect: false),
+        new("spotify", "https://accounts.spotify.com/authorize", "https://accounts.spotify.com/api/token", "https://api.spotify.com/v1/me", "user-read-private user-read-playback-state user-read-currently-playing user-modify-playback-state",
+            TokenClientId: false, BasicTokenAuth: true),
+        // Steam is OpenID, handled by SteamLinking; the entry only feeds the provider lists.
+        new("steam", "https://steamcommunity.com/openid/login", "https://steamcommunity.com/openid/login", "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/", "",
+            NameField: "personaname", OpenId: true),
         new("twitch", "https://id.twitch.tv/oauth2/authorize", "https://id.twitch.tv/oauth2/token", "https://api.twitch.tv/helix/users", "channel_subscriptions channel_check_subscription channel:read:subscriptions"),
-        new("twitter", "https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me", "users.read tweet.read offline.access"),
-        new("xbox", "https://login.live.com/oauth20_authorize.srf", "https://login.live.com/oauth20_token.srf", "https://xsts.auth.xboxlive.com/xsts/authorize", "Xboxlive.signin Xboxlive.offline_access"),
+        new("twitter", "https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me", "users.read tweet.read offline.access",
+            BasicTokenAuth: true),
+        new("xbox", "https://login.live.com/oauth20_authorize.srf", "https://login.live.com/oauth20_token.srf", "https://xsts.auth.xboxlive.com/xsts/authorize", "Xboxlive.signin Xboxlive.offline_access",
+            BasicTokenAuth: true),
         new("youtube", "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/youtube/v3/channels?mine=true&part=snippet", "https://www.googleapis.com/auth/youtube.readonly")
     }.ToDictionary(provider => provider.Id, StringComparer.Ordinal);
 }

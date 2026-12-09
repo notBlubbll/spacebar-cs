@@ -22,6 +22,7 @@ import tempfile
 import time
 import zlib
 from compression import zstd
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
@@ -208,6 +209,7 @@ class Socket:
         self.ready = ready["d"]
         supplemental = json.loads(self.ws.recv(timeout=20))
         assert supplemental.get("t") == "READY_SUPPLEMENTAL", supplemental
+        self.supplemental = supplemental["d"]
         self.ws.send(json.dumps({"op": 1, "d": {}}))
         ack = json.loads(self.ws.recv(timeout=20))
         assert ack["op"] == 11, ack
@@ -220,6 +222,15 @@ class Socket:
 
     def close(self):
         self.ws.close()
+
+
+def wait_for(sock, name, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = sock.recv(timeout=max(0.5, deadline - time.monotonic()))
+        if frame.get("t") == name:
+            return frame["d"]
+    raise AssertionError("no " + name)
 
 
 def statuses(sock, guild_id):
@@ -276,6 +287,22 @@ def main():
             check(isinstance(assigned, list) and assigned and member.ready.get("guild_experiments") == [], guild_row.get("experiments"))
             print("PASS: READY carries user experiments, apex experiments and per-guild experiments")
 
+            # Account-derived READY fields: shapes are asserted, not values.
+            for field in ("auth", "consents", "notification_settings", "connected_accounts", "guild_join_requests", "user_guild_settings"):
+                check(field in member.ready, (field, sorted(member.ready)))
+            check(isinstance(member.ready["auth"].get("authenticator_types"), list), member.ready["auth"])
+            check(isinstance(member.ready["notification_settings"].get("flags"), int), member.ready["notification_settings"])
+            personalization = (member.ready["consents"] or {}).get("personalization") or {}
+            check(isinstance(personalization.get("consented"), bool), member.ready["consents"])
+            check(isinstance(member.ready["connected_accounts"], list), member.ready["connected_accounts"])
+            check(isinstance(member.ready["guild_join_requests"], list), member.ready["guild_join_requests"])
+            check("required_action" not in member.ready or isinstance(member.ready["required_action"], str), member.ready.get("required_action"))
+            entries = member.ready["user_guild_settings"]["entries"]
+            check(isinstance(entries, list) and all(isinstance(e, dict) and e.get("version", 0) > 0 for e in entries), entries)
+            merged = member.supplemental.get("merged_members")
+            check(isinstance(merged, list) and len(merged) == len(member.ready["guilds"]), merged)
+            print("PASS: READY carries the account-derived fields and supplemental merged_members per guild")
+
             member.send(4, {"guild_id": gid, "channel_id": lobby, "self_mute": False, "self_deaf": False})
             started = None
             deadline = time.monotonic() + 10
@@ -324,6 +351,28 @@ def main():
                         seen = data
                 check(seen is not None and seen.get("guild_id") == gid and seen.get("status") == "idle", seen)
                 print("PASS: PRESENCE_UPDATE fans out to a guild co-member with guild_id")
+
+                # GUILD_SCHEDULED_EVENT_* dispatch payloads: create/edit/delete through the API,
+                # decoded from the socket.
+                start = datetime.now(timezone.utc) + timedelta(days=1)
+                stamp = start.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                end_stamp = (start + timedelta(hours=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                event = call(origin, "POST", f"/guilds/{gid}/scheduled-events", owner_token, {
+                    "name": "Gateway event", "entity_type": 3, "privacy_level": 2,
+                    "scheduled_start_time": stamp, "scheduled_end_time": end_stamp,
+                    "entity_metadata": {"location": "Gateway venue"}}, expected=200)
+                created = wait_for(owner, "GUILD_SCHEDULED_EVENT_CREATE")
+                check(created["id"] == event["id"] and created["guild_id"] == gid and created["creator_id"] == owner_id
+                      and created["status"] == 1 and created["entity_type"] == 3
+                      and created["entity_metadata"] == {"location": "Gateway venue"}
+                      and created["image"] is None and created["guild_scheduled_event_exceptions"] == [], created)
+                call(origin, "PATCH", f"/guilds/{gid}/scheduled-events/{event['id']}", owner_token, {"name": "Gateway edited"})
+                updated = wait_for(owner, "GUILD_SCHEDULED_EVENT_UPDATE")
+                check(updated["id"] == event["id"] and updated["name"] == "Gateway edited" and updated["guild_id"] == gid, updated)
+                call(origin, "DELETE", f"/guilds/{gid}/scheduled-events/{event['id']}", owner_token, expected=204)
+                deleted = wait_for(owner, "GUILD_SCHEDULED_EVENT_DELETE")
+                check(deleted["id"] == event["id"] and deleted["guild_id"] == gid, deleted)
+                print("PASS: GUILD_SCHEDULED_EVENT_CREATE/UPDATE/DELETE payloads")
             finally:
                 owner.close()
         finally:

@@ -45,7 +45,13 @@ internal readonly record struct MediaContent(string Mime, int? Width = null, int
         }
         // WebM is EBML with a "webm" DocType; Matroska shares the magic but is not accepted for uploads.
         if (b.Length >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 && b[..Math.Min(b.Length, 64)].IndexOf("webm"u8) >= 0) return new("video/webm");
-        if (b.Length >= 12 && b.Slice(4, 4).SequenceEqual("ftyp"u8)) return new("video/mp4");
+        // ISO-BMFF: AVIF/AVIS share the ftyp box with MP4, so the major brand decides the type.
+        if (b.Length >= 12 && b.Slice(4, 4).SequenceEqual("ftyp"u8))
+        {
+            bool avif = b.Slice(8, 4).SequenceEqual("avif"u8), avis = b.Slice(8, 4).SequenceEqual("avis"u8);
+            if (avif || avis) return new("image/avif", Animated: avis);
+            return new("video/mp4");
+        }
         if (b.StartsWith("OggS"u8)) return new("audio/ogg");
         if (b.StartsWith("%PDF-"u8)) return new("application/pdf");
         return new("application/octet-stream");

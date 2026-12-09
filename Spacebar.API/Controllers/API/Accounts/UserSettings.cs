@@ -69,37 +69,37 @@ public static partial class AccountEndpoints
     private static void ApplyProtoLegacy(JsonObject document, Dictionary<string,object?> values)
     {
         void Set(string key, object? value) { if (value is not null) values[key] = value; }
-        Set("afk_timeout", ProtoInt(document, "voiceAndVideo", "afkTimeout", "value"));
-        Set("native_phone_integration_enabled", ProtoBool(document, "voiceAndVideo", "nativePhoneIntegrationEnabled", "value"));
-        Set("stream_notifications_enabled", ProtoBool(document, "voiceAndVideo", "streamNotificationsEnabled", "value"));
+        Set("afk_timeout", ProtoInt(document, "voiceAndVideo", "afkTimeout"));
+        Set("native_phone_integration_enabled", ProtoBool(document, "voiceAndVideo", "nativePhoneIntegrationEnabled"));
+        Set("stream_notifications_enabled", ProtoBool(document, "voiceAndVideo", "streamNotificationsEnabled"));
         Set("allow_accessibility_detection", ProtoBool(document, "privacy", "allowAccessibilityDetection"));
-        Set("contact_sync_enabled", ProtoBool(document, "privacy", "contactSyncEnabled", "value"));
+        Set("contact_sync_enabled", ProtoBool(document, "privacy", "contactSyncEnabled"));
         Set("default_guilds_restricted", ProtoBool(document, "privacy", "defaultGuildsRestricted"));
-        Set("detect_platform_accounts", ProtoBool(document, "privacy", "detectPlatformAccounts", "value"));
-        Set("friend_discovery_flags", ProtoInt(document, "privacy", "friendDiscoveryFlags", "value"));
-        if (ProtoInt(document, "privacy", "friendSourceFlags", "value") is int sources)
+        Set("detect_platform_accounts", ProtoBool(document, "privacy", "detectPlatformAccounts"));
+        Set("friend_discovery_flags", ProtoInt(document, "privacy", "friendDiscoveryFlags"));
+        if (ProtoInt(document, "privacy", "friendSourceFlags") is int sources)
             values["friend_source_flags"] = (sources & 14) == 14
                 ? new { all = true }
                 : (object)new { mutual_friends = (sources & 2) != 0, mutual_guilds = (sources & 4) != 0 };
         Set("restricted_guilds", ProtoIds(document, "privacy", "restrictedGuildIds"));
-        Set("animate_emoji", ProtoBool(document, "textAndImages", "animateEmoji", "value"));
-        Set("animate_stickers", ProtoInt(document, "textAndImages", "animateStickers", "value"));
-        Set("convert_emoticons", ProtoBool(document, "textAndImages", "convertEmoticons", "value"));
-        Set("enable_tts_command", ProtoBool(document, "textAndImages", "enableTtsCommand", "value"));
-        Set("explicit_content_filter", ProtoInt(document, "textAndImages", "explicitContentFilter", "value"));
-        Set("gif_auto_play", ProtoBool(document, "textAndImages", "gifAutoPlay", "value"));
-        Set("inline_attachment_media", ProtoBool(document, "textAndImages", "inlineAttachmentMedia", "value"));
-        Set("inline_embed_media", ProtoBool(document, "textAndImages", "inlineEmbedMedia", "value"));
-        Set("message_display_compact", ProtoBool(document, "textAndImages", "messageDisplayCompact", "value"));
-        Set("render_embeds", ProtoBool(document, "textAndImages", "renderEmbeds", "value"));
-        Set("render_reactions", ProtoBool(document, "textAndImages", "renderReactions", "value"));
-        Set("view_nsfw_guilds", ProtoBool(document, "textAndImages", "viewNsfwGuilds", "value"));
+        Set("animate_emoji", ProtoBool(document, "textAndImages", "animateEmoji"));
+        Set("animate_stickers", ProtoInt(document, "textAndImages", "animateStickers"));
+        Set("convert_emoticons", ProtoBool(document, "textAndImages", "convertEmoticons"));
+        Set("enable_tts_command", ProtoBool(document, "textAndImages", "enableTtsCommand"));
+        Set("explicit_content_filter", ProtoInt(document, "textAndImages", "explicitContentFilter"));
+        Set("gif_auto_play", ProtoBool(document, "textAndImages", "gifAutoPlay"));
+        Set("inline_attachment_media", ProtoBool(document, "textAndImages", "inlineAttachmentMedia"));
+        Set("inline_embed_media", ProtoBool(document, "textAndImages", "inlineEmbedMedia"));
+        Set("message_display_compact", ProtoBool(document, "textAndImages", "messageDisplayCompact"));
+        Set("render_embeds", ProtoBool(document, "textAndImages", "renderEmbeds"));
+        Set("render_reactions", ProtoBool(document, "textAndImages", "renderReactions"));
+        Set("view_nsfw_guilds", ProtoBool(document, "textAndImages", "viewNsfwGuilds"));
         Set("developer_mode", ProtoBool(document, "appearance", "developerMode"));
-        Set("disable_games_tab", ProtoBool(document, "gameLibrary", "disableGamesTab", "value"));
-        Set("locale", ProtoString(document, "localization", "locale", "value"));
-        Set("timezone_offset", ProtoInt(document, "localization", "timezoneOffset", "value"));
-        Set("status", ProtoString(document, "status", "status", "value"));
-        Set("show_current_game", ProtoBool(document, "status", "showCurrentGame", "value"));
+        Set("disable_games_tab", ProtoBool(document, "gameLibrary", "disableGamesTab"));
+        Set("locale", ProtoString(document, "localization", "locale"));
+        Set("timezone_offset", ProtoInt(document, "localization", "timezoneOffset"));
+        Set("status", ProtoString(document, "status", "status"));
+        Set("show_current_game", ProtoBool(document, "status", "showCurrentGame"));
         if (ProtoInt(document, "appearance", "theme") is int theme and >= 1 and <= 4) values["theme"] = LegacyThemes[theme - 1];
         if (At(document, "status", "customStatus") is JsonObject custom)
         {

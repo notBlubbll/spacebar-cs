@@ -102,6 +102,8 @@ public static partial class AccountEndpoints
         catch (SqlException ex) when (ex.Number == 547) { return Error(409, 0, "Other resources still reference this account. No changes were committed."); }
 
         await tx.CommitAsync(ct);
+        // delete.ts -> revokeSessions -> revokeStaleE2eeDevices (self and managed deletion).
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, target, http.RequestServices, ct);
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         foreach (var (recipient, name, data) in notices) events.PublishToUser(recipient, name, data);
         var removed = new { user_id = AccountSql.Id(target) };

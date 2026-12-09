@@ -412,6 +412,8 @@ public static partial class AccountEndpoints
             await EfAccountReads.DeleteSessions(ef, me.UserId, ct);
         var token = await sessions.IssueAsync(db, tx, me.UserId, Ip(http), ct);
         await tx.CommitAsync(ct);
+        // The native SMS enable rotates sessions, so the stale E2EE devices are revoked like TOTP enable.
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, me.UserId, http.RequestServices, ct);
         return Results.Json(new { token });
     }
 
@@ -434,6 +436,8 @@ public static partial class AccountEndpoints
         await clear.ExecuteNonQueryAsync(ct);
         var token = await sessions.IssueAsync(db, tx, me.UserId, Ip(http), ct);
         await tx.CommitAsync(ct);
+        // Same session rotation as enable, so E2EE devices tied to the deleted sessions are revoked.
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, me.UserId, http.RequestServices, ct);
         return Results.Json(new { token });
     }
 

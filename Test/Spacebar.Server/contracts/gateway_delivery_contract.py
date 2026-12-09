@@ -221,12 +221,35 @@ def barrier(target_user, tag):
 class Socket:
     def __init__(self, ws):
         self.ws = ws
+        # A real client heartbeats every 30s; this contract can hold a socket open for
+        # longer than the gateway's 45s heartbeat timeout, so keep it alive transparently.
+        self.last_beat = time.monotonic()
+        self.pending_ack = False
+        self.beating = True
 
     def send(self, op, data):
         self.ws.send(json.dumps({"op": op, "d": data}))
 
+    def _beat(self):
+        if not self.beating or time.monotonic() - self.last_beat <= 20:
+            return
+        try:
+            self.ws.send(json.dumps({"op": 1, "d": {}}))
+        except Exception:
+            self.beating = False
+            return
+        self.last_beat = time.monotonic()
+        self.pending_ack = True
+
     def recv(self, timeout=25):
-        return json.loads(self.ws.recv(timeout=timeout))
+        self._beat()
+        while True:
+            frame = json.loads(self.ws.recv(timeout=timeout))
+            if self.pending_ack and frame.get("op") == 11:
+                self.pending_ack = False
+                self._beat()
+                continue
+            return frame
 
     def identify(self, token):
         assert self.recv()["op"] == 10
@@ -252,6 +275,7 @@ class Socket:
 
     def expect_close(self, code, seconds=20):
         """Read frames until the session-control frame (op 9), then require the close code."""
+        self.beating = False
         deadline = time.monotonic() + seconds
         control = False
         while time.monotonic() < deadline:

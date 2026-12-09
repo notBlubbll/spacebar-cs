@@ -227,8 +227,11 @@ def voice_identify(ws, server_id, user_id, session_id, token):
                                       "session_id": session_id, "token": token}}))
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        raw = ws.recv()
-        if isinstance(raw, (bytes, bytearray)):
+        opcode, raw = ws.recv_data()
+        if opcode == 8:  # close
+            code = int.from_bytes(raw[:2], "big") if len(raw) >= 2 else None
+            raise AssertionError(f"voice socket closed before READY: {code} {raw[2:].decode('utf-8', 'replace')}")
+        if opcode == 2:  # binary
             continue
         message = json.loads(raw)
         if message.get("op") == 2:
@@ -236,13 +239,14 @@ def voice_identify(ws, server_id, user_id, session_id, token):
     raise AssertionError("voice READY not received")
 
 
-def wait_voice_state(ws, channel_id, timeout=10):
+def wait_voice_state(ws, channel_id, user_id, timeout=10):
+    # The whole guild audience sees every member's voice state, so match the user too.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = wait_dispatch(ws, "VOICE_STATE_UPDATE", timeout=max(0.5, deadline - time.monotonic()))
-        if str(state.get("channel_id")) == str(channel_id):
+        if str(state.get("channel_id")) == str(channel_id) and str(state.get("user_id")) == str(user_id):
             return state
-    raise AssertionError("no VOICE_STATE_UPDATE for the joined channel")
+    raise AssertionError("no VOICE_STATE_UPDATE for the joined channel and user")
 
 
 def int_scalar(datasource, query):
@@ -443,16 +447,17 @@ def contract(origin, datasource):
         f"('regions_available_0_name',CHAR(34)+'Powerups Region'+CHAR(34)),"
         f"('regions_available_0_endpoint',CHAR(34)+'stream.powerups.invalid:443'+CHAR(34));")
     # creditActivity only counts a user who granted personalization consent.
-    sql(datasource, "UPDATE dbo.users SET account_preferences=N'{\"consents\":{\"personalization\":true}}' "
-        f"WHERE id IN ({speaker_id},{viewer_id});")
+    sql(datasource, "UPDATE dbo.users SET account_preferences="
+        "N'{'+CHAR(34)+'consents'+CHAR(34)+':{'+CHAR(34)+'personalization'+CHAR(34)+':true}}' "
+        f"WHERE id IN ({speaker_id},{_owner_id});")
 
     owner_gw = gateway(origin, speaker)
-    watcher_gw = gateway(origin, viewer)
+    watcher_gw = gateway(origin, owner)
     owner_voice = watcher_voice = None
     try:
         # The owner joins, starts a Go Live stream, then both sides open stream voice sessions.
         owner_gw.send(json.dumps({"op": 4, "d": {"guild_id": gid, "channel_id": cid, "self_mute": False, "self_deaf": False}}))
-        owner_state = wait_voice_state(owner_gw, cid)
+        owner_state = wait_voice_state(owner_gw, cid, speaker_id)
         wait_dispatch(owner_gw, "VOICE_SERVER_UPDATE")
         owner_gw.send(json.dumps({"op": 18, "d": {"channel_id": cid, "guild_id": gid, "type": "guild"}}))
         created = wait_dispatch(owner_gw, "STREAM_CREATE")
@@ -460,7 +465,7 @@ def contract(origin, datasource):
         stream_key, stream_id = created["stream_key"], created["rtc_server_id"]
 
         watcher_gw.send(json.dumps({"op": 4, "d": {"guild_id": gid, "channel_id": cid, "self_mute": False, "self_deaf": False}}))
-        watcher_state = wait_voice_state(watcher_gw, cid)
+        watcher_state = wait_voice_state(watcher_gw, cid, _owner_id)
         wait_dispatch(watcher_gw, "VOICE_SERVER_UPDATE")
         watcher_gw.send(json.dumps({"op": 20, "d": {"stream_key": stream_key}}))
         watcher_ticket = wait_dispatch(watcher_gw, "STREAM_SERVER_UPDATE")
@@ -468,7 +473,7 @@ def contract(origin, datasource):
         owner_voice = voice_gateway(origin)
         voice_identify(owner_voice, stream_id, speaker_id, owner_state["session_id"], owner_ticket["token"])
         watcher_voice = voice_gateway(origin)
-        voice_identify(watcher_voice, stream_id, viewer_id, watcher_state["session_id"], watcher_ticket["token"])
+        voice_identify(watcher_voice, stream_id, _owner_id, watcher_state["session_id"], watcher_ticket["token"])
 
         # The sampler interval is overridden to 2 s in disposable_host.
         deadline = time.monotonic() + 30

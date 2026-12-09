@@ -66,35 +66,34 @@ public static partial class GuildEndpoints
         return row;
     }
 
-    private static async Task<IResult> ListGuildChannels(GuildRequest r)
+    // GUILD_CREATE / template hydration / gateway projections partition channels and threads, so
+    // this helper keeps threads and filters only by VIEW_CHANNEL.
+    private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid)
     {
-        // Upstream getPermission admits members and DISCOVERABLE-guild lurkers; everyone else is
-        // rejected. The list itself stays filtered to channels the caller can VIEW.
-        var authority = await ChannelAccess.LurkerAsync(r.Db, r.User, r.Guild);
-        if (authority == null) throw GuildError.NotMember();
-        return Results.Json(await VisibleChannels(r, r.Guild, authority));
-    }
-
-    private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid, GuildAuthority? authority = null)
-    {
-        // discord-oss guilds/#guild_id/channels.ts lists only non-thread channels (threads are
-        // fetched per parent); the visibility filter below is this port's own.
-        var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g AND c.type NOT IN (10,11,12) ORDER BY position,c.id", ("g", gid));
+        var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g ORDER BY position,c.id", ("g", gid));
         var visible = new List<GuildRow>(channels.Count);
-        // dbo.channels rows are distinct per channel, but the (user,guild) authority repeats for
-        // every channel of the same guild: one GuildAsync serves the whole sweep.
         var memo = new ChannelAccess.LoopCache();
-        if (authority != null) memo.Authorities[(r.User, gid)] = authority;
         foreach (var channel in channels)
             if ((await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id(), memo) & GuildPerm.View) != 0)
             {
-                // ChannelRow exposes application_id only for GUILD_APP channels; the column rides
-                // along ChannelSelect for the join, so strip it here to keep the list projection
-                // identical to the single-channel GET (and to the pre-app-channel shape).
                 if (channel.Int("type") != 21) channel.Remove("application_id");
                 visible.Add(channel);
             }
         return visible;
+    }
+
+    private static async Task<IResult> ListGuildChannels(GuildRequest r)
+    {
+        // discord-oss guilds/#guild_id/channels.ts:20-37 calls getPermission (members and
+        // DISCOVERABLE-guild lurkers; a non-member of a private guild is an EntityNotFound(Member)
+        // -> 404 UNKNOWN_MEMBER) and then returns EVERY non-thread channel, with no per-channel
+        // VIEW_CHANNEL filter. ChannelRow gives the same toJSON projection as the single GET
+        // (permission_overwrites decoded, parent_id as a snowflake string, forum tags attached).
+        if (await ChannelAccess.LurkerAsync(r.Db, r.User, r.Guild) == null) throw GuildError.Member();
+        var rows = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g AND c.type NOT IN (10,11,12) ORDER BY position,c.id", ("g", r.Guild));
+        var channels = new List<GuildRow>(rows.Count);
+        foreach (var row in rows) channels.Add(await ChannelRow(r, row.Id()));
+        return Results.Json(channels);
     }
 
     private static async Task<ulong> RequireChannel(GuildRequest r, long id, ulong perm = 0)
@@ -159,7 +158,7 @@ public static partial class GuildEndpoints
     private static async Task<Dictionary<string, object?>> ChannelFields(GuildRequest r, long gid, long id, int type, JsonElement body, ulong bits, bool creating)
     {
         Only(body, "name", "type", "topic", "nsfw", "bitrate", "user_limit", "rate_limit_per_user", "default_thread_rate_limit_per_user", "parent_id",
-            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags", "application_id");
+            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags", "application_id", "icon");
         var fields = new Dictionary<string, object?>();
         if (body.TryGetProperty("default_reaction_emoji", out var reaction))
         {
@@ -255,6 +254,12 @@ public static partial class GuildEndpoints
                     }
                     fields[prop.Name] = parent; break;
                 case "nsfw": fields[prop.Name] = Bool(v, prop.Name); break;
+                case "icon":
+                    // discord-oss #channel_id/index.ts:385 handleFile('/channel-icons/:id', icon).
+                    if (creating) throw GuildError.Invalid("icon");
+                    fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null
+                        : await AccountEndpoints.SaveGuildImage(r.Http, "channel-icons", id, v, r.Http.RequestAborted);
+                    break;
                 case "topic": fields[prop.Name] = v.ValueKind == JsonValueKind.Null || (v.ValueKind == JsonValueKind.String && v.GetString() == "") ? null : String(v, prop.Name, 0, await Setting(r, "limits_channel_maxTopic", 1024)); break;
                 default:
                     int max = prop.Name switch { "rate_limit_per_user" or "default_thread_rate_limit_per_user" => 21600, "video_quality_mode" => 2, _ => int.MaxValue };
@@ -307,8 +312,9 @@ public static partial class GuildEndpoints
             Only(body, "name", "icon", "owner");
             var dmFields = new Dictionary<string, object?>();
             if (body.TryGetProperty("name", out var n)) dmFields["name"] = String(n, "name", 1, 100);
-            // discord-oss #channel_id/index.ts: icon goes through handleFile (not ported here).
-            if (body.TryGetProperty("icon", out var icon)) dmFields["icon"] = icon.ValueKind == JsonValueKind.Null ? null : throw GuildError.Invalid("icon upload");
+            // discord-oss #channel_id/index.ts:385 handleFile('/channel-icons/:id', icon).
+            if (body.TryGetProperty("icon", out var icon)) dmFields["icon"] = icon.ValueKind == JsonValueKind.Null ? null
+                : await AccountEndpoints.SaveGuildImage(r.Http, "channel-icons", id, icon, r.Http.RequestAborted);
             if (body.TryGetProperty("owner", out var ownerValue))
             {
                 if (dmType != 3) throw new GuildError(400, 50024, "Cannot execute action on this channel type");

@@ -176,6 +176,9 @@ public static class AdminUsersAndConfig
         await using (var reader = await del.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct)) removed.Add(reader.GetString(0));
         await tx.CommitAsync(ct);
+        // sessions/index.ts: a device whose session was just removed can never be re-signed, so
+        // revoke it (and tell the owner and their DM peers) before announcing the removal.
+        if (removed.Count > 0) await E2eeEndpoints.RevokeStaleE2eeDevices(db, userId, http.RequestServices, ct);
         var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         foreach (var session in removed) events.PublishToSession(userId, session, "SB_SESSION_REMOVE", new { });
         return Results.NoContent();
@@ -223,6 +226,8 @@ public static class AdminUsersAndConfig
         var delivery = await AccountEndpoints.AdminResetMail(db, tx, http.RequestServices.GetRequiredService<IConfiguration>(), email, link, sendEmail, ct);
         if (delivery.Error != null) return delivery.Error;
         await tx.CommitAsync(ct);
+        // password-reset.ts revokeSessions also revokes the user's stale E2EE devices.
+        if (revoke) await E2eeEndpoints.RevokeStaleE2eeDevices(db, userId, http.RequestServices, ct);
         return Results.Json(new { link, expires_in = 3600, emailed = delivery.Available && sendEmail, email_available = delivery.Available });
     }
 

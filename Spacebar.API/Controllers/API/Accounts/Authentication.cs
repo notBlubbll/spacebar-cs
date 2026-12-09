@@ -54,6 +54,10 @@ public static partial class AccountEndpoints
                 ? $"Tell us a bit more about why you want to join. Use at least {reasonMin} characters."
                 : $"This instance asks why you want to join. Write at least {reasonMin} characters.");
         if (joinReason.Length > reasonMax) throw Field("join_reason","BASE_TYPE_BAD_LENGTH",$"Must be {reasonMax} or fewer in length.");
+        // register.ts instanceAutomodMatch(joinReason, true): classify only the join reason, with the
+        // same allow list and soft-a switch /api/admin/automod/test uses.
+        if (joinReason.Length > 0 && await JoinReasonBlocked(db, tx, joinReason, ct))
+            throw Field(reasonField,"JOIN_REASON_NOT_ALLOWED","Your answer contains words that aren't allowed on this instance.");
         var instanceInvite = Text(body,"instance_invite",64)?.Trim();
         bool inviteRequired = !registrationGrant && policy.Get("register_requireInvite",false);
         if (inviteRequired && string.IsNullOrEmpty(instanceInvite))
@@ -173,6 +177,26 @@ public static partial class AccountEndpoints
         }
         if (list.Count > PrideBadgeCatalogSize) throw Field("pride_badges","BASE_TYPE_INVALID","Choose flags from the pride badge catalog.");
         return JsonSerializer.Serialize(list);
+    }
+
+    private static async Task<bool> JoinReasonBlocked(SqlConnection db, SqlTransaction tx, string text, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, "SELECT settings FROM dbo.instance_automod_config WHERE id=1;", tx);
+        if (await cmd.ExecuteScalarAsync(ct) is not string json || json.Length == 0) return false;
+        // Only the two values the matcher takes; the settings bag also holds sections this
+        // registration check does not need (and must not fail on).
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var allow = root.TryGetProperty("allowList", out var list) && list.ValueKind == JsonValueKind.Array
+                ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray()
+                : [];
+            bool softA = root.TryGetProperty("slurs", out var slurs) && slurs.ValueKind == JsonValueKind.Object
+                && slurs.TryGetProperty("includeSoftA", out var flag) && flag.ValueKind == JsonValueKind.True;
+            return InstanceAutomod.MatchesSlur(text, allow, softA);
+        }
+        catch (JsonException) { return false; }
     }
 
     // register.ts inviteError: the same code is attached to username and instance_invite.

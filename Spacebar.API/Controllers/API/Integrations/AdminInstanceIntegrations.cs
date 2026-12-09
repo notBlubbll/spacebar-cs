@@ -16,9 +16,9 @@ public static class AdminInstanceIntegrations
 {
     private static readonly Dictionary<string, string> Names = new(StringComparer.Ordinal)
     {
-        ["battlenet"] = "Battle.net", ["discord"] = "Discord", ["epicgames"] = "Epic Games",
-        ["facebook"] = "Facebook", ["github"] = "GitHub", ["reddit"] = "Reddit", ["spotify"] = "Spotify",
-        ["twitch"] = "Twitch", ["twitter"] = "Twitter", ["xbox"] = "Xbox", ["youtube"] = "YouTube",
+        ["battlenet"] = "Battle.net", ["bungie"] = "Bungie.net", ["discord"] = "Discord", ["epicgames"] = "Epic Games",
+        ["facebook"] = "Facebook", ["github"] = "GitHub", ["reddit"] = "Reddit", ["roblox"] = "Roblox", ["spotify"] = "Spotify",
+        ["steam"] = "Steam", ["twitch"] = "Twitch", ["twitter"] = "Twitter", ["xbox"] = "Xbox", ["youtube"] = "YouTube",
     };
 
     public static void Map(WebApplication app)

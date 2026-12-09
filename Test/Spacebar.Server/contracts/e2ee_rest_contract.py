@@ -551,6 +551,53 @@ def run_contract(origin, datasource):
         sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{ivan_device}' AND status=N'revoked') "
             "THROW 51000, 'E2EE device was not revoked on logout', 1;")
         checks += 1
+        # ------------------------------------------------------------------
+        # The same revokeStaleE2eeDevices call after the other self-service
+        # security events: password change, account disable and deletion.
+        # Each device is linked to a live session first, so it only becomes
+        # stale when the event deletes that session.
+        # ------------------------------------------------------------------
+        def linked_device(label, token, user_id):
+            device = "dev-" + label.lower() + "-" + uuid4().hex[:12]
+            seed_device(device, user_id)
+            sql(datasource, f"UPDATE dbo.e2ee_devices SET session_id=(SELECT TOP 1 session_id FROM dbo.sessions WHERE user_id={user_id}) WHERE id=N'{device}';")
+            return device
+
+        def assert_revoked(device, message):
+            sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{device}' AND status=N'revoked') THROW 51000, '{message}', 1;")
+
+        password_token, password_id, password_value = register("PasswordRotate")
+        password_device = linked_device("PasswordRotate", password_token, password_id)
+        call("PATCH", "/users/@me", password_token, {"password": password_value, "new_password": "Test!9" + uuid4().hex})
+        assert_revoked(password_device, "E2EE device was not revoked on password change")
+        checks += 1
+
+        disable_token, disable_id, disable_value = register("Disable")
+        disable_device = linked_device("Disable", disable_token, disable_id)
+        call("POST", "/users/@me/disable", disable_token, {"password": disable_value}, expected=204)
+        assert_revoked(disable_device, "E2EE device was not revoked on disable")
+        checks += 1
+
+        delete_token, delete_id, delete_value = register("Delete")
+        linked_device("Delete", delete_token, delete_id)
+        call("POST", "/users/@me/delete", delete_token, {"password": delete_value}, expected=204)
+        sql(datasource, f"IF EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE user_id={delete_id}) THROW 51000, 'E2EE device survived account deletion', 1;")
+        checks += 1
+
+        sms_token, sms_id, sms_value = register("Sms")
+        sms_phone = "+1555" + "".join(str((int(c, 16) + i) % 10) for i, c in enumerate(uuid4().hex[:7]))
+        sent = call("POST", "/users/@me/mfa/sms/enable", sms_token, {"phone": sms_phone, "password": sms_value})
+        assert sent.get("dev_code") and len(sent["dev_code"]) == 6, sent
+        sms_device = linked_device("Sms", sms_token, sms_id)
+        enabled = call("POST", "/users/@me/mfa/sms/enable", sms_token, {"phone": sms_phone, "password": sms_value, "code": sent["dev_code"]})
+        assert enabled["token"], enabled
+        assert_revoked(sms_device, "E2EE device was not revoked on SMS enable")
+        checks += 1
+        sms_device2 = linked_device("Sms2", enabled["token"], sms_id)
+        disabled = call("POST", "/users/@me/mfa/sms/disable", enabled["token"], {"password": sms_value})
+        assert disabled["token"], disabled
+        assert_revoked(sms_device2, "E2EE device was not revoked on SMS disable")
+        checks += 1
     finally:
         for token, cid in channels.values():
             http(origin, "DELETE", "/api/v9" + f"/channels/{cid}", token)
@@ -594,7 +641,7 @@ def _bootstrap_and_run():
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
-                       "Spacebar__Limits__Rate__Enabled": "false"})
+                       "Spacebar__Limits__Rate__Enabled": "false", "Spacebar__Sms__DevMode": "true"})
             key = Path(directory) / "test-jwt.key"
             key.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))

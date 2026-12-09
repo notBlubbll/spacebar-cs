@@ -153,7 +153,7 @@ public static partial class GuildEndpoints
         await r.Db.Write("""
             UPDATE dbo.guilds SET afk_channel_id=NULLIF(afk_channel_id,@c),system_channel_id=NULLIF(system_channel_id,@c),
                 rules_channel_id=NULLIF(rules_channel_id,@c),public_updates_channel_id=NULLIF(public_updates_channel_id,@c),
-                widget_channel_id=NULLIF(widget_channel_id,@c) WHERE id=@g
+                widget_channel_id=NULLIF(widget_channel_id,@c),safety_alerts_channel_id=NULLIF(safety_alerts_channel_id,@c) WHERE id=@g
             """, ("g",gid),("c",cid));
     }
 }

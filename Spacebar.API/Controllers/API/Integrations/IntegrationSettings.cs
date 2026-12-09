@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Spacebar.Server;
 
-internal sealed record OAuthSettings(bool Enabled, string? ClientId, string? ClientSecret)
+internal sealed record OAuthSettings(bool Enabled, string? ClientId, string? ClientSecret, string? ApiKey = null)
 {
     internal bool Available => Enabled && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(ClientSecret);
 }
@@ -22,9 +22,17 @@ internal sealed class IntegrationDefaults(SpacebarDatabase database) : IHostedSe
             FROM OPENJSON(@providers) AS provider
             CROSS JOIN (VALUES (N'_enabled',N'false'), (N'_clientId',NULL), (N'_clientSecret',NULL)) AS leaf(suffix,default_value)
             WHERE NOT EXISTS (SELECT 1 FROM dbo.connection_config WITH (TABLOCKX,HOLDLOCK) WHERE [key]=provider.[value] + leaf.suffix);
+            -- Steam defaults to enabled upstream (SteamSettings.enabled = true), so it is not seeded false.
+            IF NOT EXISTS (SELECT 1 FROM dbo.connection_config WITH (TABLOCKX,HOLDLOCK) WHERE [key]=N'steam_enabled')
+                INSERT dbo.connection_config ([key],[value]) VALUES (N'steam_enabled',N'true');
+            -- Optional provider API keys (Bungie requires one, Steam's is optional).
+            IF NOT EXISTS (SELECT 1 FROM dbo.connection_config WITH (TABLOCKX,HOLDLOCK) WHERE [key]=N'bungie_apiKey')
+                INSERT dbo.connection_config ([key],[value]) VALUES (N'bungie_apiKey',NULL);
+            IF NOT EXISTS (SELECT 1 FROM dbo.connection_config WITH (TABLOCKX,HOLDLOCK) WHERE [key]=N'steam_apiKey')
+                INSERT dbo.connection_config ([key],[value]) VALUES (N'steam_apiKey',NULL);
             IF NOT EXISTS (SELECT 1 FROM dbo.config WITH (UPDLOCK,HOLDLOCK) WHERE [key]=N'integrations_gifs_klipy_enabled')
                 INSERT dbo.config ([key],[value]) VALUES (N'integrations_gifs_klipy_enabled',N'false');
-            """, tx, ("providers", JsonSerializer.Serialize(ConnectionProviders.All.Keys)));
+            """, tx, ("providers", JsonSerializer.Serialize(ConnectionProviders.All.Keys.Where(id => id != "steam"))));
         await command.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
     }
@@ -45,7 +53,7 @@ internal sealed class IntegrationSettings(SpacebarDatabase database, IConfigurat
         foreach (var id in ConnectionProviders.All.Keys)
         {
             string? Get(string key) => configuration[$"Spacebar:Connections:{id}:{key}"] ?? rows.GetValueOrDefault(id + "_" + key);
-            result.Add(id, new(thirdParty && bool.TryParse(Get("enabled"), out var enabled) && enabled, Get("clientId"), Get("clientSecret")));
+            result.Add(id, new(thirdParty && bool.TryParse(Get("enabled"), out var enabled) && enabled, Get("clientId"), Get("clientSecret"), Get("apiKey")));
         }
         return result;
     }

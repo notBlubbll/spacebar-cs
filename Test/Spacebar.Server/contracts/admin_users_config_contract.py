@@ -145,17 +145,33 @@ def run_contract(origin, datasource):
     # --- sessions + logout ---
     sessions = call("GET", f"/admin/users/{target_id}/sessions", admin_token)
     assert isinstance(sessions, list) and len(sessions) >= 1, sessions
+    # A live E2EE device bound to the target's session: ending the session must revoke it
+    # (upstream sessions/index.ts calls revokeStaleE2eeDevices after deleting sessions).
+    logout_device = "dev-logout-" + uuid4().hex[:12]
+    sql(datasource, "SET NOCOUNT ON; "
+        f"INSERT dbo.e2ee_devices (id,user_id,session_id,signing_key,status,prekey_id,prekey_public,prekey_signature,prekey_updated_at) "
+        f"SELECT TOP (1) N'{logout_device}',{target_id},session_id,N'contract',N'active',1,N'contract',N'contract',SYSUTCDATETIME() "
+        f"FROM dbo.sessions WHERE user_id={target_id};")
     call("POST", f"/admin/users/{target_id}/sessions/logout", admin_token, {"session_ids": []}, expected=204)
     call("GET", "/auth/whoami", target_token)
     call("POST", f"/admin/users/{target_id}/sessions/logout", admin_token, {}, expected=204)
     sessions_after = call("GET", f"/admin/users/{target_id}/sessions", admin_token)
     assert sessions_after == [], sessions_after
+    sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{logout_device}' AND status=N'revoked') "
+        "THROW 51000, 'E2EE device was not revoked on admin session logout', 1;")
     # The revoked session's bearer token stops authenticating (valid_tokens_since bumped).
     assert call("GET", "/auth/whoami", target_token, expected=400)["code"] == 40001
 
     # --- password reset: genuinely redeemable via POST /auth/reset ---
-    reset = call("POST", f"/admin/users/{target_id}/password-reset", admin_token, {"send_email": True})
+    # password-reset.ts revokeSessions: an admin reset with revoke_sessions revokes stale E2EE devices too.
+    admin_reset_device = "dev-admin-reset-" + uuid4().hex[:12]
+    sql(datasource, "SET NOCOUNT ON; "
+        f"INSERT dbo.e2ee_devices (id,user_id,signing_key,status,prekey_id,prekey_public,prekey_signature,prekey_updated_at) "
+        f"VALUES (N'{admin_reset_device}',{target_id},N'contract',N'active',1,N'contract',N'contract',SYSUTCDATETIME());")
+    reset = call("POST", f"/admin/users/{target_id}/password-reset", admin_token, {"send_email": True, "revoke_sessions": True})
     assert reset["email_available"] and reset["emailed"] and reset["expires_in"] == 3600 and "#token=" in reset["link"]
+    sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.e2ee_devices WHERE id=N'{admin_reset_device}' AND status=N'revoked') "
+        "THROW 51000, 'E2EE device was not revoked on admin password reset', 1;")
     reset_token = reset["link"].split("#token=", 1)[1]
     new_password = "Reset!9" + uuid4().hex
     reset_device = "dev-reset-" + uuid4().hex[:12]

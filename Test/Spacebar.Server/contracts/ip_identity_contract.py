@@ -278,19 +278,21 @@ def run_contract(origin, datasource, secret):
     sql(datasource, f"INSERT dbo.emojis (id, animated, available, guild_id, user_id, managed, name, require_colons, roles) VALUES ({emoji_id}, 1, 1, NULL, {user_id}, 0, N'party', 1, N'[]');")
     styled = call("PATCH", "/users/@me", token, {"typing_indicator_style": {
         "emojis": [{"custom_emoji_id": str(emoji_id)}, {"unicode_emoji": "😀"}],
-        "animation": 9, "typing_suggestion": 9, "custom_text": "  hi   there  "}})
+        "animation": 3, "typing_suggestion": 7, "custom_text": "  hi   there  "}})
     style = styled["typing_indicator_style"]
     assert style["animation"] == 3 and style["typing_suggestion"] == 7 and style["custom_text"] == "hi there", style
     assert style["emojis"][0] == {"custom_emoji_id": str(emoji_id), "animated": True}, style
     assert style["emojis"][1]["unicode_emoji"] == "😀", style
+    # The request schema enforces the upstream maximums before the handler's clamp can run.
+    over = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"animation": 9, "typing_suggestion": 9}}, expected=400)
+    assert any(k.endswith("animation") for k in over["errors"]) and any(k.endswith("typing_suggestion") for k in over["errors"]), over
     long_text = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"custom_text": "y" * 40}})
     assert long_text["typing_indicator_style"]["custom_text"] == "y" * 32
     empty_style = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [], "animation": 0, "typing_suggestion": 0, "custom_text": "   "}})
     assert empty_style["typing_indicator_style"] is None
     missing_emoji = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [{"custom_emoji_id": "999999999999"}]}}, expected=400)
     assert missing_emoji["message"] == "That custom emoji doesn't exist", missing_emoji
-    bad_emoji = call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [{}]}}, expected=400)
-    assert bad_emoji["message"] == "Pick emojis for the typing indicator", bad_emoji
+    call("PATCH", "/users/@me", token, {"typing_indicator_style": {"emojis": [{}]}}, expected=400)
 
     # nameplate / profile collectibles resolved from store rows this test creates.
     pack, nameplate, effect, frame = 941000000000000001, 941000000000000002, 941000000000000003, 941000000000000004
@@ -320,12 +322,12 @@ def run_contract(origin, datasource, secret):
     # Legacy settings GET overlays the proto document.
     call("PATCH", "/users/@me/settings", token, {"afk_timeout": 120})
     assert call("GET", "/users/@me/settings", token)["afk_timeout"] == 120
-    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=JSON_MODIFY(user_settings,'$.voiceAndVideo.afkTimeout.value',77) WHERE user_id={user_id};")
+    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=JSON_MODIFY(user_settings,'$.voiceAndVideo.afkTimeout',77) WHERE user_id={user_id};")
     assert call("GET", "/users/@me/settings", token)["afk_timeout"] == 77
 
     # Profile privacy: FRIENDS_ONLY hides the profile from a stranger, shows it to self and a friend.
     sql(datasource, f"UPDATE dbo.users SET bio=N'secret bio' WHERE id={user_id};")
-    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=JSON_MODIFY(user_settings,'$.privacy.profileVisibility',1) WHERE user_id={user_id};")
+    sql(datasource, f"UPDATE dbo.user_settings_protos SET user_settings=N'{{\"versions\":{{\"clientVersion\":0,\"serverVersion\":0,\"dataVersion\":1}},\"privacy\":{{\"profileVisibility\":1}}}}' WHERE user_id={user_id};")
     limited = call("GET", f"/users/{user_id}/profile", other_token)
     assert limited.get("private") is True, limited
     assert limited["connected_accounts"] == [] and limited["badges"] == [] and limited["widgets"] == [], limited

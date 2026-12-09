@@ -211,10 +211,13 @@ public static partial class ScheduledEventsEndpoints
         if (await r.Db.GuildScheduledEvents.CountAsync(e => e.GuildId == r.GuildId && (e.Status == 1 || e.Status == 2), r.Ct) >= 100)
             throw Invalid("guild_id", "Maximum number of scheduled events reached (100).");
         var item = new GuildScheduledEvent { Id = r.Guild.Next(), GuildId = r.GuildId, CreatorId = r.User };
-        Apply(item, await r.Body(), true, DateTime.UtcNow);
+        var body = await r.Body();
+        Apply(item, body, true, DateTime.UtcNow);
+        var previousImage = await ApplyImage(r, item, body);
         await ValidateChannel(r, item);
         r.Db.GuildScheduledEvents.Add(item);
         await r.Db.SaveChangesAsync(r.Ct);
+        await DeleteImage(r, item, previousImage);
         // Upstream emits CREATE before the creator's implicit interested RSVP.
         await r.Queue(item, "GUILD_SCHEDULED_EVENT_CREATE", await Serialize(r.Db, item, r.Ct));
         var attendee = new GuildScheduledEventUser { Id = r.Guild.Next(), GuildId = item.GuildId, GuildScheduledEventId = item.Id, UserId = r.User };
@@ -233,6 +236,7 @@ public static partial class ScheduledEventsEndpoints
         var body = await r.Body();
         int status = Status(item.Status, body);
         Apply(item, body, false, DateTime.UtcNow);
+        var previousImage = await ApplyImage(r, item, body);
         await ValidateChannel(r, item);
         if (status != item.Status && item.EntityType == 1 && item.ChannelId is long stageChannel)
         {
@@ -242,6 +246,7 @@ public static partial class ScheduledEventsEndpoints
         }
         ScheduledEventsLifecycle.SetStatus(item, status, DateTime.UtcNow);
         await r.Db.SaveChangesAsync(r.Ct);
+        await DeleteImage(r, item, previousImage);
         var result = await Serialize(r.Db, item, r.Ct);
         await r.Queue(item, "GUILD_SCHEDULED_EVENT_UPDATE", result);
         // Existing viewers of an event moved into a private channel get no private target data.
@@ -312,6 +317,25 @@ public static partial class ScheduledEventsEndpoints
         return Results.NoContent();
     }
 
+    // JSON data-URI counterpart of the images endpoint (upstream handleFile('/guild-events/:id')).
+    // Returns the replaced hash so the caller can delete it after the row is saved.
+    private static async Task<string?> ApplyImage(Request r, GuildScheduledEvent item, JsonElement body)
+    {
+        if (!body.TryGetProperty("image", out var image)) return null;
+        string? previous = item.Image;
+        item.Image = image.ValueKind == JsonValueKind.Null
+            ? null : await AccountEndpoints.SaveGuildImage(r.Http, "guild-events", item.Id, image, r.Ct);
+        return previous == item.Image ? null : previous;
+    }
+
+    private static async Task DeleteImage(Request r, GuildScheduledEvent item, string? hash)
+    {
+        if (hash == null) return;
+        var services = r.Http.RequestServices;
+        var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IHostEnvironment>().ContentRootPath);
+        await store.DeleteAsync($"guild-events/{item.Id}/{hash}", r.Ct);
+    }
+
     // POST /guilds/:id/scheduled-events/:event_id/images: store the upload under the upstream
     // guild-events CDN key, keep the content hash on the event and return the CDN upload shape.
     private static async Task<IResult> UploadImage(Request r)
@@ -327,8 +351,10 @@ public static partial class ScheduledEventsEndpoints
         string hash = Convert.ToHexStringLower(MD5.HashData(data));
         var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IHostEnvironment>().ContentRootPath);
         await store.Write($"guild-events/{item.Id}/{hash}", data, r.Ct);
+        string? previous = item.Image;
         item.Image = hash;
         await r.Db.SaveChangesAsync(r.Ct);
+        await DeleteImage(r, item, previous == hash ? null : previous);
         var result = await Serialize(r.Db, item, r.Ct);
         await r.Queue(item, "GUILD_SCHEDULED_EVENT_UPDATE", result);
         await Audit(r, item, 101, before);

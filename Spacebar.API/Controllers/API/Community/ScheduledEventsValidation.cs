@@ -82,9 +82,6 @@ internal static class ScheduledEventsValidation
             }
         }
         if (body.TryGetProperty("auto_start", out var autoStart)) item.AutoStart = GuildInput.Bool(autoStart, "auto_start");
-        if (body.TryGetProperty("image", out var image) && image.ValueKind != JsonValueKind.Null)
-            throw new GuildError(501, 0, "Scheduled event image uploads are not implemented; omit image or send null.");
-        if (body.TryGetProperty("image", out _)) item.Image = null;
         if (item.ScheduledEndTime is DateTime finish && finish <= item.ScheduledStartTime)
             throw Invalid("scheduled_end_time", "End time must be after start time.");
         if (item.EntityType == 3)

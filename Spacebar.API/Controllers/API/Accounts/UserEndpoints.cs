@@ -437,6 +437,8 @@ public static partial class AccountEndpoints
             foreach (var image in images) await store.Write($"{image.Category}/{AccountSql.Id(me.UserId)}/{image.Hash}",image.Bytes,ct);
         }
         await tx.CommitAsync(ct);
+        // @me/index.ts password change -> revokeSessions -> revokeStaleE2eeDevices (after the commit).
+        if (newToken is not null) await E2eeEndpoints.RevokeStaleE2eeDevices(db, me.UserId, http.RequestServices, ct);
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId,"USER_UPDATE",new Dictionary<string,object?>(result));
         if (newToken is not null) result["token"]=newToken;
         return Results.Json(profile ? await ProfileMetadata(db,null,me.UserId,result,ct) : result);
@@ -648,6 +650,8 @@ public static partial class AccountEndpoints
         await using var update=AccountSql.Command(db,"UPDATE dbo.users SET disabled=1,totp_last_ticket=NULL,data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.legacy_disabled',CAST(1 AS bit)),'$.reset_mail',NULL),'$.backup_challenge',NULL) WHERE id=@id; DELETE FROM dbo.sessions WHERE user_id=@id;",tx,("id",me.UserId));
         await update.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
+        // disable.ts -> revokeSessions -> revokeStaleE2eeDevices.
+        await E2eeEndpoints.RevokeStaleE2eeDevices(db, me.UserId, http.RequestServices, ct);
         return Results.NoContent();
     }
     private static async Task<IResult> GetNote(long userId,HttpContext http,SpacebarDatabase database,CancellationToken ct)

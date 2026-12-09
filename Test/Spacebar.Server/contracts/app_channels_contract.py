@@ -61,7 +61,7 @@ def contract(origin, datasource):
 
     owner, _, _ = register(origin, "AppChOwn")
     member, member_id, _ = register(origin, "AppChMem")
-    outsider, _, _ = register(origin, "AppChOut")
+    outsider, outsider_id, _ = register(origin, "AppChOut")
     guild = call("POST", "/guilds", owner, {"name": "AppChannels"}, expected=201)
     gid = guild["id"]
     call("PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
@@ -131,12 +131,20 @@ def contract(origin, datasource):
     hidden_everyone = call("POST", f"/guilds/{gid}/channels", owner, {"name": "hidden-everyone", "type": 0}, expected=201)
     call("PATCH", f"/channels/{hidden_everyone['id']}", owner, {"permission_overwrites": [
         {"id": gid, "type": 0, "allow": "0", "deny": "1024"}]})
-    member_ids = {row["id"] for row in call("GET", f"/guilds/{gid}/channels", member)}
-    assert text["id"] in member_ids and hidden_member["id"] not in member_ids and hidden_everyone["id"] not in member_ids, member_ids
+    # Upstream returns every non-thread channel (no VIEW filter) to a member and to a lurker.
+    member_rows = call("GET", f"/guilds/{gid}/channels", member)
+    member_ids = {row["id"] for row in member_rows}
+    assert {text["id"], hidden_member["id"], hidden_everyone["id"]} <= member_ids, member_ids
+    assert all(isinstance(row.get("permission_overwrites"), list) for row in member_rows), member_rows
     lurker_ids = {row["id"] for row in call("GET", f"/guilds/{gid}/channels", outsider)}
-    assert text["id"] in lurker_ids and hidden_everyone["id"] not in lurker_ids, lurker_ids
+    assert {text["id"], hidden_everyone["id"]} <= lurker_ids, lurker_ids
+    category = call("POST", f"/guilds/{gid}/channels", owner, {"name": "cat", "type": 4}, expected=201)
+    nested = call("POST", f"/guilds/{gid}/channels", owner, {"name": "nested", "type": 0, "parent_id": category["id"]}, expected=201)
+    listed = {row["id"]: row for row in call("GET", f"/guilds/{gid}/channels", owner)}
+    assert listed[nested["id"]]["parent_id"] == category["id"] and isinstance(listed[nested["id"]]["parent_id"], str), listed[nested["id"]]
     private_guild = call("POST", "/guilds", owner, {"name": "Private"}, expected=201)
-    expect_code("GET", f"/guilds/{private_guild['id']}/channels", outsider, None, 403, 50001)
+    # Upstream EntityNotFound(Member) is surfaced as 404 UNKNOWN_MEMBER for a private-guild non-member.
+    expect_code("GET", f"/guilds/{private_guild['id']}/channels", outsider, None, 404, 10007)
 
     # A known channel the caller cannot VIEW is MISSING_ACCESS (403 50001), not UNKNOWN_CHANNEL.
     expect_code("GET", f"/channels/{hidden_member['id']}", member, None, 403, 50001)
@@ -177,6 +185,14 @@ def contract(origin, datasource):
     assert sql_scalar(datasource, "SET NOCOUNT ON; SELECT CASE WHEN " +
         " AND ".join(f"{column} IS NULL" for column in pointers) +
         f" THEN 'cleared' ELSE 'stale' END FROM dbo.guilds WHERE id={gid}") == "cleared"
+
+    # Group-DM icon upload runs through the shared image pipeline (handleFile) and is projected.
+    group = call("POST", "/users/@me/channels", owner, {"recipients": [member_id, outsider_id]})
+    icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    updated = call("PATCH", f"/channels/{group['id']}", owner, {"icon": icon})
+    assert isinstance(updated["icon"], str) and len(updated["icon"]) == 32, updated
+    assert call("GET", f"/channels/{group['id']}", owner)["icon"] == updated["icon"]
+    assert call("PATCH", f"/channels/{group['id']}", owner, {"icon": None})["icon"] is None
 
     picker = f"/guilds/{gid}/embedded-applications"
     items = call("GET", picker + "?surface=1", owner)["items"]
