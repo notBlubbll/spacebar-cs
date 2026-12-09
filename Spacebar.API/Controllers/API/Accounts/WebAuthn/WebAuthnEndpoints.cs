@@ -42,10 +42,10 @@ public static partial class AccountEndpoints
     }
 
     private static async Task<string> SaveWebAuthnState(SqlConnection db, SqlTransaction tx, long id, WebAuthnParty rp,
-        string? state, string? device, CancellationToken ct)
+        string? state, string? device, CancellationToken ct, string? ticket = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(state);
-        string ticket = AccountSql.Id(id) + "." + WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        ticket ??= AccountSql.Id(id) + "." + WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         await using var save = AccountSql.Command(db, """
             UPDATE dbo.users SET data=JSON_MODIFY(data,@path,JSON_QUERY((SELECT @hash AS ticket, @device AS device,
               @rp AS rp, @origin AS origin, DATEADD(minute,5,SYSUTCDATETIME()) AS expires, JSON_QUERY(@state) AS state

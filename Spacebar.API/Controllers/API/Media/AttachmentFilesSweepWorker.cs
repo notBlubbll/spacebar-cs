@@ -30,6 +30,7 @@ public static class AttachmentFilesSweepWorkerRegistration
 
 public sealed class AttachmentFilesSweepWorker(
     SpacebarDatabase database,
+    JobLease leases,
     IConfiguration configuration,
     IHostEnvironment environment,
     ILogger<AttachmentFilesSweepWorker> logger) : BackgroundService
@@ -60,6 +61,8 @@ public sealed class AttachmentFilesSweepWorker(
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("attachment-files", TimeSpan.FromMinutes(1), ct);
+            if (lease is null) return;
             await using var db = await database.OpenAsync(ct);
             if (!await SweepSchema.Ensure(db, logger, "dbo.attachment_file_deletes", """
                 CREATE TABLE dbo.attachment_file_deletes (

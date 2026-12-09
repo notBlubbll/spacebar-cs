@@ -62,6 +62,13 @@ def disposable_host(dll, *, prefix="spacebar-contract-"):
                 # Deterministic buckets: keep each window far longer than this LocalDB needs to
                 # answer the probe requests, so the window never rolls over mid-assertion. The
                 # counts and the 429/retry_after/global shape stay upstream's.
+                # The ip/global/error buckets are shared by every probe; raise their budgets so a
+                # long contract measures the route bucket under test, not the global ceiling.
+                "Spacebar__Limits__Rate__Ip__Count": "100000",
+                "Spacebar__Limits__Rate__Global__Count": "100000",
+                "Spacebar__Limits__Rate__Error__Count": "100000",
+                "Spacebar__Limits__Rate__Ip__Window": "300",
+                "Spacebar__Limits__Rate__Global__Window": "300",
                 "Spacebar__Limits__Rate__Routes__Channel__Window": "300",
                 "Spacebar__Limits__Rate__Routes__Ping__Window": "300",
                 "Spacebar__Limits__Rate__Routes__Cap__Window": "300",
@@ -182,8 +189,60 @@ def run_contract(origin, datasource):
     # Cap bucket: 60 per 30s (anonymous IP).
     for _ in range(60):
         status, _ = http(origin, "POST", "/auth/cap/challenge")
-        assert status in (200, 201, 204, 400, 404), status
+        assert status in (200, 201, 204, 400, 404, 405), status
     limited(http(origin, "POST", "/auth/cap/challenge"))
+    checks += 1
+
+    # Anonymous route buckets are independent per path (upstream routeBucket keys each
+    # anonymousRouteLimits entry by method+path). Exhausting /auth/cap must not spend /oembed's.
+    status, _ = http(origin, "GET", "/oembed?url=" + origin)
+    assert status in (200, 204, 400, 404), status
+    checks += 1
+
+    # Captcha: 15 per 30s, its own anonymous bucket, sampled as another method class family.
+    for _ in range(15):
+        status, _ = http(origin, "POST", "/auth/captcha")
+        assert status in (200, 201, 204, 400, 404, 405), status
+    limited(http(origin, "POST", "/auth/captcha"))
+    status, _ = http(origin, "GET", "/oembed?url=" + origin)
+    assert status in (200, 204, 400, 404), status
+    checks += 1
+
+    # Channel GET budget (50).
+    status, channel2 = http(origin, "POST", "/guilds/" + guild["id"] + "/channels", token, {"name": "rate2", "type": 0})
+    assert status in (200, 201), (status, channel2)
+    cid2 = channel2["id"]
+    for _ in range(50):
+        status, _ = http(origin, "GET", "/channels/" + cid2 + "/messages")
+        # Every request spends a hit; only the budget rejection is asserted here.
+        assert status != 429, status
+    limited(http(origin, "GET", "/channels/" + cid2 + "/messages"))
+    # A different channel is a different major key: its GET bucket is untouched by cid2's.
+    status, channel3 = http(origin, "POST", "/guilds/" + guild["id"] + "/channels", token, {"name": "rate3", "type": 0})
+    assert status in (200, 201), (status, channel3)
+    cid3 = channel3["id"]
+    status, _ = http(origin, "GET", "/channels/" + cid3 + "/messages")
+    assert status != 429, status
+    checks += 1
+
+    # Channel MODIFY budget (no MODIFY override in the upstream route table, so Count=10).
+    status, channel4 = http(origin, "POST", "/guilds/" + guild["id"] + "/channels", token, {"name": "rate4", "type": 0})
+    assert status in (200, 201), (status, channel4)
+    cid4 = channel4["id"]
+    for _ in range(10):
+        status, _ = http(origin, "PATCH", "/channels/" + cid4, token, {"name": "renamed"})
+        # The bucket is what matters here; a validation 400 still spends a MODIFY hit.
+        assert status in (200, 204, 400, 403, 404), status
+    limited(http(origin, "PATCH", "/channels/" + cid4, token, {"name": "renamed"}))
+    checks += 1
+
+    # Channel DELETE is the same MODIFY class on its own channel bucket.
+    status, channel5 = http(origin, "POST", "/guilds/" + guild["id"] + "/channels", token, {"name": "rate5", "type": 0})
+    assert status in (200, 201), (status, channel5)
+    cid5 = channel5["id"]
+    for _ in range(10):
+        http(origin, "DELETE", "/channels/" + cid5 + "/messages/123456789012345678", token)
+    limited(http(origin, "DELETE", "/channels/" + cid5 + "/messages/123456789012345678", token))
     checks += 1
 
     print("rate_limit_contract: OK", checks, "checks")

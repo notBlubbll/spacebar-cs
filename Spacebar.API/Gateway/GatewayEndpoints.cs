@@ -461,7 +461,10 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             bot = await lookup.Scalar("SELECT bot FROM dbo.users WHERE id=@u", ("u", me.UserId)) is bool flag && flag;
             if (bot)
             {
-                applicationFlags = await lookup.Scalar("SELECT flags FROM dbo.applications WHERE id=@u", ("u", me.UserId)) is long flags ? flags : 0;
+                // dbo.applications.flags is an int column: SqlClient returns Int32, so an
+                // "is long" pattern would always miss and every bot would look unapproved.
+                var storedFlags = await lookup.Scalar("SELECT flags FROM dbo.applications WHERE id=@u", ("u", me.UserId));
+                applicationFlags = storedFlags == null ? 0 : Convert.ToInt64(storedFlags, CultureInfo.InvariantCulture);
                 guildCount = Convert.ToInt32(await lookup.Scalar("SELECT COUNT(*) FROM dbo.members WHERE id=@u", ("u", me.UserId)) ?? 0);
             }
         }
@@ -639,6 +642,14 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             resumeState = state;
             sequence = state.NextSequence;
             keepReservation = true;
+            // Resume.ts:52-53: the socket keeps its member_lists views across the reconnect; re-add
+            // every subscription to its shared list state and rebuild it once (LazyRequest.ts
+            // resubscribeMemberLists + the staleness refresh).
+            foreach (var memberList in sub.MemberLists.Values)
+            {
+                GatewayMemberLists.BindQueue(memberList, sub.Queue.Writer);
+                GatewayMemberLists.Resubscribe(memberList);
+            }
 
             // Replay frames are a non-destructive snapshot of state.Replay: a send failure here leaves
             // the source buffer untouched for a future resume attempt.
@@ -698,7 +709,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 // mutual friend's presence) - not just the one guild-member path that reproduced it.
                 var state = new GatewayState(db, null, http, me!, ct);
                 await state.UpdatePresence(presence, true, properties);
-                var snapshot = await state.Ready(clientStateV2, url, gatewaySessionId);
+                var snapshot = await state.Ready(clientStateV2, url, gatewaySessionId, intents);
                 return (db, snapshot);
             }
             catch (SqlException error) when (error.Number == 1205 && attempt < maxAttempts)

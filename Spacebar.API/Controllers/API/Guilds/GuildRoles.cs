@@ -81,10 +81,12 @@ public static partial class GuildEndpoints
         if (!fields.ContainsKey("permissions")) fields["permissions"] = AuthorizeRolePermissions(auth, ulong.Parse((string)everyone["permissions"]!, CultureInfo.InvariantCulture));
         await ResolveRoleIcon(r, id, fields, body);
         int pos = body.TryGetProperty("position", out var position) ? Number(position, "position", 1, 999) : 1;
-        pos = Math.Min(pos, count);
+        // discord-oss roles/index.ts assertRolePosition: no cap to the role count.
         if (!auth.Owner && pos > auth.Highest) throw GuildError.Denied();
         await r.Db.Write("""
-            UPDATE dbo.roles SET position=position+1 WHERE guild_id=@g AND position>=@pos AND id<>@g;
+            -- discord-oss roles/index.ts moves EVERY non-@everyone role up one position,
+            -- regardless of the requested position.
+            UPDATE dbo.roles SET position=position+1 WHERE guild_id=@g AND id<>@g;
             INSERT dbo.roles(id,guild_id,name,color,colors,position,hoist,managed,mentionable,permissions,flags)
             VALUES(@r,@g,'new role',0,N'{"primary_color":0}',@pos,0,0,0,'0',0)
             """, ("g", gid), ("r", id), ("pos", pos));
@@ -244,8 +246,8 @@ public static partial class GuildEndpoints
         if (id == gid) throw new GuildError(400, 0, "You can't delete the @everyone role");
         CanManageRole(auth, role);
         await AuditRole(r, gid, 32, id, role, null);
-        await r.Db.Write("DELETE FROM dbo.roles WHERE id=@id AND guild_id=@g; UPDATE dbo.roles SET position=position-1 WHERE guild_id=@g AND position>@p",
-            ("id", id), ("g", gid), ("p", role.Int("position")));
+        // discord-oss roles/#role_id/index.ts deletes the row and leaves the position gap.
+        await r.Db.Write("DELETE FROM dbo.roles WHERE id=@id AND guild_id=@g", ("id", id), ("g", gid));
         r.Emit(await r.Audience(gid), "GUILD_ROLE_DELETE", new { guild_id = Snow(gid), role_id = Snow(id) });
         return Results.NoContent();
     }

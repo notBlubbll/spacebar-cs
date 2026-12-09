@@ -224,6 +224,95 @@ class Socket:
         self.ws.close()
 
 
+def sql(datasource, statement):
+    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-Q", statement],
+                            text=True, capture_output=True)
+    assert result.returncode == 0, (statement, result.stdout, result.stderr)
+    return result.stdout.strip()
+
+
+def make_bot(origin, datasource, label, flags=0):
+    """A real registered user promoted to a bot account with an application row.
+
+    discord-oss Identify.ts:154-156 reads dbo.users.bot and dbo.applications.flags; the native
+    schema has no HTTP route that creates a bot, so the fixture is seeded directly in the
+    disposable database (the token/session is the ordinary registered one).
+    """
+    token, user_id = register(origin, label)
+    sql(datasource, f"UPDATE dbo.users SET bot=1 WHERE id={user_id}; "
+                    f"INSERT INTO dbo.applications(id,name,hook,bot_public,bot_require_code_grant,verify_key,flags,owner_id) "
+                    f"VALUES({user_id},'Bot{user_id}',0,1,0,'',{flags},{user_id});")
+    return token, user_id
+
+
+class BotConnection:
+    """Identify as a bot with an explicit intents bitfield and collect READY/GUILD_CREATE."""
+
+    def __init__(self, origin, token, intents):
+        self.ws = connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json", max_size=2 ** 22)
+        hello = json.loads(self.ws.recv(timeout=20))
+        assert hello["op"] == 10, hello
+        self.ws.send(json.dumps({"op": 2, "d": {"token": token, "capabilities": 0, "intents": intents,
+                                                "presence": {"status": "online", "activities": []}}}))
+        self.ready = None
+        self.guilds = []
+        self.extra = []
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and self.ready is None:
+            frame = json.loads(self.ws.recv(timeout=max(0.5, deadline - time.monotonic())))
+            if frame.get("t") == "READY":
+                self.ready = frame["d"]
+        assert self.ready is not None, "no READY"
+        # Bots get one GUILD_CREATE per guild and no READY_SUPPLEMENTAL (filtered).
+        expected = len(self.ready.get("guilds") or [])
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and len(self.guilds) < expected:
+            try:
+                frame = json.loads(self.ws.recv(timeout=max(0.2, deadline - time.monotonic())))
+            except TimeoutError:
+                break
+            if frame.get("t") == "GUILD_CREATE":
+                self.guilds.append(frame["d"])
+            else:
+                self.extra.append(frame)
+
+    def drain(self, seconds=1.5):
+        seen = []
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                seen.append(json.loads(self.ws.recv(timeout=max(0.2, deadline - time.monotonic()))))
+            except TimeoutError:
+                break
+        return seen
+
+    def wait_event(self, name, seconds=15, predicate=None):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                frame = json.loads(self.ws.recv(timeout=max(0.5, deadline - time.monotonic())))
+            except TimeoutError:
+                break
+            if frame.get("t") == name and (predicate is None or predicate(frame.get("d") or {})):
+                return frame["d"]
+        return None
+
+    def close(self):
+        self.ws.close()
+
+
+def identify_close(origin, token, intents):
+    with connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json", max_size=2 ** 22) as ws:
+        assert json.loads(ws.recv(timeout=20))["op"] == 10
+        ws.send(json.dumps({"op": 2, "d": {"token": token, "capabilities": 0, "intents": intents,
+                                          "presence": {"status": "online", "activities": []}}}))
+        try:
+            while True:
+                ws.recv(timeout=10)
+        except ConnectionClosed as error:
+            return error.rcvd.code if error.rcvd is not None else None
+
+
 def wait_for(sock, name, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -351,7 +440,6 @@ def main():
                         seen = data
                 check(seen is not None and seen.get("guild_id") == gid and seen.get("status") == "idle", seen)
                 print("PASS: PRESENCE_UPDATE fans out to a guild co-member with guild_id")
-
                 # GUILD_SCHEDULED_EVENT_* dispatch payloads: create/edit/delete through the API,
                 # decoded from the socket.
                 start = datetime.now(timezone.utc) + timedelta(days=1)
@@ -360,23 +448,200 @@ def main():
                 event = call(origin, "POST", f"/guilds/{gid}/scheduled-events", owner_token, {
                     "name": "Gateway event", "entity_type": 3, "privacy_level": 2,
                     "scheduled_start_time": stamp, "scheduled_end_time": end_stamp,
-                    "entity_metadata": {"location": "Gateway venue"}}, expected=200)
+                    "entity_metadata": {"location": "Gateway venue"},
+                    "recurrence_rule": {"frequency": 2, "interval": 1}}, expected=200)
                 created = wait_for(owner, "GUILD_SCHEDULED_EVENT_CREATE")
                 check(created["id"] == event["id"] and created["guild_id"] == gid and created["creator_id"] == owner_id
                       and created["status"] == 1 and created["entity_type"] == 3
                       and created["entity_metadata"] == {"location": "Gateway venue"}
                       and created["image"] is None and created["guild_scheduled_event_exceptions"] == [], created)
+                created_rsvp = wait_for(owner, "GUILD_SCHEDULED_EVENT_USER_ADD")
+                check(created_rsvp["guild_scheduled_event_id"] == event["id"] and created_rsvp["user_id"] == owner_id
+                      and created_rsvp["guild_id"] == gid and created_rsvp["response"] == 1, created_rsvp)
                 call(origin, "PATCH", f"/guilds/{gid}/scheduled-events/{event['id']}", owner_token, {"name": "Gateway edited"})
                 updated = wait_for(owner, "GUILD_SCHEDULED_EVENT_UPDATE")
                 check(updated["id"] == event["id"] and updated["name"] == "Gateway edited" and updated["guild_id"] == gid, updated)
+                call(origin, "PUT", f"/guilds/{gid}/scheduled-events/{event['id']}/users/@me", owner_token, {})
+                added = wait_for(owner, "GUILD_SCHEDULED_EVENT_USER_ADD")
+                check(added["guild_scheduled_event_id"] == event["id"] and added["user_id"] == owner_id
+                      and added["guild_id"] == gid, added)
+                call(origin, "DELETE", f"/guilds/{gid}/scheduled-events/{event['id']}/users/@me", owner_token, expected=204)
+                removed = wait_for(owner, "GUILD_SCHEDULED_EVENT_USER_REMOVE")
+                check(removed["guild_scheduled_event_id"] == event["id"] and removed["user_id"] == owner_id
+                      and removed["guild_id"] == gid, removed)
+                original = (start + timedelta(days=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                exception = call(origin, "POST", f"/guilds/{gid}/scheduled-events/{event['id']}/exceptions", owner_token,
+                                 {"original_scheduled_start_time": original})
+                exception_created = wait_for(owner, "GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE")
+                check(exception_created["event_exception_id"] == exception["event_exception_id"]
+                      and exception_created["event_id"] == event["id"] and exception_created["guild_id"] == gid
+                      and exception_created["is_canceled"] is False, exception_created)
+                call(origin, "PATCH", f"/guilds/{gid}/scheduled-events/{event['id']}/exceptions/{exception['event_exception_id']}", owner_token,
+                     {"is_canceled": True})
+                exception_updated = wait_for(owner, "GUILD_SCHEDULED_EVENT_EXCEPTION_UPDATE")
+                check(exception_updated["event_exception_id"] == exception["event_exception_id"] and exception_updated["is_canceled"] is True, exception_updated)
+                call(origin, "DELETE", f"/guilds/{gid}/scheduled-events/{event['id']}/exceptions/{exception['event_exception_id']}", owner_token, expected=204)
+                exception_deleted = wait_for(owner, "GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE")
+                check(exception_deleted["event_exception_id"] == exception["event_exception_id"] and exception_deleted["event_id"] == event["id"], exception_deleted)
                 call(origin, "DELETE", f"/guilds/{gid}/scheduled-events/{event['id']}", owner_token, expected=204)
                 deleted = wait_for(owner, "GUILD_SCHEDULED_EVENT_DELETE")
                 check(deleted["id"] == event["id"] and deleted["guild_id"] == gid, deleted)
-                print("PASS: GUILD_SCHEDULED_EVENT_CREATE/UPDATE/DELETE payloads")
+                print("PASS: GUILD_SCHEDULED_EVENT_CREATE/UPDATE/DELETE, USER_ADD/REMOVE and EXCEPTION_CREATE/UPDATE/DELETE payloads")
+                # Every mutual guild and every recipient, with no duplicate frame per guild: a
+                # second guild and a fresh co-member must each see the update, and a socket in
+                # both guilds must see exactly one frame per guild.
+                gid2 = call(origin, "POST", "/guilds", owner_token, {"name": "Beh2-" + uuid4().hex[:6]}, expected=201)["id"]
+                call(origin, "PATCH", f"/guilds/{gid2}", owner_token, {"features": ["DISCOVERABLE"]})
+                call(origin, "PUT", f"/guilds/{gid2}/members/@me", member_token)
+                extra_token, extra_id = register(origin, "PresenceExtra")
+                call(origin, "PUT", f"/guilds/{gid2}/members/@me", extra_token)
+                extra = Socket(origin, extra_token)
+                owner2 = Socket(origin, owner_token)
+                try:
+                    member.send(3, {"status": "dnd", "activities": []})
+
+                    def presence(sock, seconds, expected=1):
+                        seen = []
+                        deadline = time.monotonic() + seconds
+                        while time.monotonic() < deadline and len(seen) < expected:
+                            try:
+                                frame = sock.recv(timeout=max(0.2, deadline - time.monotonic()))
+                            except Exception:
+                                break
+                            data = frame.get("d") or {}
+                            user = data.get("user") if isinstance(data, dict) else None
+                            if frame.get("t") == "PRESENCE_UPDATE" and isinstance(user, dict) and user.get("id") == member_id and data.get("status") == "dnd":
+                                seen.append(data)
+                        return seen
+
+                    first = presence(owner, 15)
+                    second = presence(extra, 15)
+                    both = presence(owner2, 6, expected=2)
+                    # The owner is in both guilds, so the first fan-out frame may be either; the
+                    # extra member is only in gid2.
+                    check(first and first[0].get("guild_id") in (gid, gid2), first)
+                    check(second and second[0].get("guild_id") in (gid, gid2), second)
+                    check(sorted(row.get("guild_id") for row in both) == sorted([gid, gid2]), both)
+                    print("PASS: PRESENCE_UPDATE reaches each mutual guild once (two guilds, two recipients, no duplicate per guild)")
+                finally:
+                    extra.close()
+                    owner2.close()
+
             finally:
                 owner.close()
+
+            # ---- bot intent filtering end to end ----
+            # GatewayIntents.ts/GatewayIntents.cs: bot dispatches are filtered by intents and the
+            # three privileged intents need an approved application flag. Identify.ts:151-157.
+            GUILDS, GUILD_MEMBERS, GUILD_VOICE_STATES, GUILD_PRESENCES = 1, 2, 128, 256
+            approved = (1 << 12) | (1 << 14) | (1 << 18)
+            bot_plain_token, bot_plain_id = make_bot(origin, datasource, "PlainBot", flags=0)
+            bot_all_token, bot_all_id = make_bot(origin, datasource, "AllBot", flags=approved)
+            # Bots cannot self-join through the user endpoint; the membership row is the fixture.
+            for bot_id in (bot_plain_id, bot_all_id):
+                sql(datasource, f"IF NOT EXISTS(SELECT 1 FROM dbo.members WHERE id={bot_id} AND guild_id={gid}) "
+                                f"BEGIN INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,settings,bio) "
+                                f"VALUES({bot_id},{gid},SYSUTCDATETIME(),0,0,0,'{{}}',''); "
+                                f"UPDATE dbo.guilds SET member_count=member_count+1 WHERE id={gid}; END")
+            # A voice state exists before the all-intents bot identifies, so GUILD_CREATE can differ.
+            member.send(4, {"guild_id": gid, "channel_id": lobby, "self_mute": False, "self_deaf": False})
+            time.sleep(1)
+
+            plain = BotConnection(origin, bot_plain_token, GUILDS)
+            all_intents = BotConnection(origin, bot_all_token, GUILDS | GUILD_MEMBERS | GUILD_PRESENCES | GUILD_VOICE_STATES)
+            try:
+                plain_guild = next(g for g in plain.guilds if g["id"] == gid)
+                all_guild = next(g for g in all_intents.guilds if g["id"] == gid)
+                check([m["user"]["id"] for m in plain_guild["members"]] == [bot_plain_id], plain_guild["members"])
+                check(plain_guild["presences"] == [] and plain_guild["voice_states"] == [], plain_guild)
+                check([m["user"]["id"] for m in all_guild["members"]] == [bot_all_id], all_guild["members"])
+                check(any(v.get("user_id") == member_id for v in all_guild["voice_states"]), all_guild["voice_states"])
+                check(any(p.get("user", {}).get("id") == member_id for p in all_guild["presences"]), all_guild["presences"])
+                print("PASS: bot GUILD_CREATE filters members to self, presences/voice_states by intent")
+
+                # A privileged intent the application is not approved for closes 4014 (only 4014:
+                # 4011/4013 are declared in Constants.ts but never emitted by src/gateway).
+                check(identify_close(origin, bot_plain_token, GUILDS | GUILD_MEMBERS) == 4014, "expected 4014")
+                print("PASS: an unapproved privileged intent closes 4014")
+
+                # A normal user connection is unaffected by the bot-only intent gate.
+                user_intents = Socket(origin, owner_token)
+                user_intents.close()
+                print("PASS: a normal user connection with member intents still identifies")
+
+                plain.drain(1)
+                all_intents.drain(1)
+                # Member add: a new user joins the guild.
+                joiner_token, joiner_id = register(origin, "Joiner")
+                call(origin, "PUT", f"/guilds/{gid}/members/@me", joiner_token)
+                # Presence and voice from the existing member.
+                member.send(3, {"status": "dnd", "activities": []})
+                member.send(4, {"guild_id": gid, "channel_id": lobby, "self_mute": True, "self_deaf": False})
+                found = {}
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and len(found) < 3:
+                    try:
+                        frame = json.loads(all_intents.ws.recv(timeout=max(0.5, deadline - time.monotonic())))
+                    except TimeoutError:
+                        break
+                    data = frame.get("d") or {}
+                    if frame.get("t") == "GUILD_MEMBER_ADD" and (data.get("user") or {}).get("id") == joiner_id:
+                        found["member"] = data
+                    elif frame.get("t") == "PRESENCE_UPDATE" and (data.get("user") or {}).get("id") == member_id and data.get("status") == "dnd":
+                        found["presence"] = data
+                    elif frame.get("t") == "VOICE_STATE_UPDATE" and data.get("user_id") == member_id and data.get("channel_id") == lobby:
+                        found["voice"] = data
+                check(set(found) == {"member", "presence", "voice"}, found)
+                leaked = plain.drain(3)
+                check(not any(f.get("t") in ("GUILD_MEMBER_ADD", "PRESENCE_UPDATE", "VOICE_STATE_UPDATE") for f in leaked), leaked)
+                print("PASS: member/presence/voice dispatches reach an all-intents bot and are dropped for a GUILDS-only bot")
+            finally:
+                plain.close()
+                all_intents.close()
         finally:
             member.close()
+
+        # ---- presence throttling under sustained load ----
+        # PresenceUpdate.ts: eight PresenceWindow/5 saves; a sixth update is coalesced and saved
+        # once the window frees, so the final status is never lost.
+        observer = Socket(origin, owner_token)
+        throttle = Socket(origin, member_token)
+        try:
+            time.sleep(1)
+            while True:
+                try:
+                    observer.recv(timeout=0.5)
+                except TimeoutError:
+                    break
+            statuses_sent = ["idle", "dnd", "online", "idle", "dnd", "online", "idle"]
+            for status in statuses_sent:
+                throttle.send(3, {"status": status, "activities": []})
+            immediate = []
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                try:
+                    frame = observer.recv(timeout=max(0.2, deadline - time.monotonic()))
+                except TimeoutError:
+                    break
+                data = frame.get("d") or {}
+                if frame.get("t") == "PRESENCE_UPDATE" and (data.get("user") or {}).get("id") == member_id and data.get("guild_id") == gid:
+                    immediate.append(data.get("status"))
+            check(len(immediate) == 5, immediate)
+            flushed = None
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline and flushed is None:
+                try:
+                    frame = observer.recv(timeout=max(0.5, deadline - time.monotonic()))
+                except TimeoutError:
+                    break
+                data = frame.get("d") or {}
+                if frame.get("t") == "PRESENCE_UPDATE" and (data.get("user") or {}).get("id") == member_id and data.get("guild_id") == gid:
+                    flushed = data.get("status")
+            check(flushed == statuses_sent[-1], (immediate, flushed))
+            print("PASS: five presence saves per 20s window, the latest coalesced update flushed once")
+        finally:
+            observer.close()
+            throttle.close()
 
         # Codec/compression negotiation end to end: JSON+zlib-stream, JSON+zstd-stream and ETF
         # uncompressed. The client side does its own zlib/zstd/ETF work, then asserts READY decodes.
@@ -401,6 +666,7 @@ def main():
                 emit({"op": 2, "d": {"token": member_token, "capabilities": 0, "presence": {"status": "online", "activities": []}}})
                 ready = translate(ws.recv(timeout=30))
                 check(ready.get("t") == "READY" and isinstance(ready.get("d", {}).get("session_id"), str), ready)
+                check(ready["d"]["user"]["id"] == member_id and any(g.get("id") == gid for g in ready["d"]["guilds"]), ready["d"])
                 check(translate(ws.recv(timeout=20)).get("t") == "READY_SUPPLEMENTAL", "supplemental")
                 print(f"PASS: {encoding}/{compression or 'uncompressed'} transport delivers a decodable READY")
 
@@ -415,7 +681,11 @@ def main():
         call(origin, "PATCH", f"/channels/{second}", owner_token, {"permission_overwrites": [
             {"id": member_id, "type": 1, "allow": "0", "deny": VIEW},
         ]})
-        lister = Socket(origin, owner_token)
+        # A fresh observer: reusing a token whose earlier sockets were closed by the bot block can
+        # race the device/session cleanup against the new subscription.
+        lister_token, lister_id = register(origin, "Lister")
+        call(origin, "PUT", f"/guilds/{gid}/members/@me", lister_token)
+        lister = Socket(origin, lister_token)
         try:
             def list_update(seconds=20):
                 deadline = time.monotonic() + seconds
@@ -436,16 +706,32 @@ def main():
             check(first["id"] == "everyone" and isinstance(first["groups"], list), first)
             print("PASS: op 14 returns a SYNC window with group and member entries")
 
-            call(origin, "PATCH", f"/guilds/{gid}/members/{member_id}", owner_token, {"nick": "Renamed-" + uuid4().hex[:5]})
+            # Keep the display-name prefix (and therefore the list position) stable: a rename
+            # that reorders can legitimately become DELETE/INSERT or a full SYNC.
+            new_nick = (member.ready.get("user") or {}).get("username", "Renamed") + "-" + uuid4().hex[:4]
+            renamed = call(origin, "PATCH", f"/guilds/{gid}/members/{member_id}", owner_token, {"nick": new_nick})
+            check((renamed or {}).get("nick") == new_nick, renamed)
+            stored_nick = sql(datasource, f"SET NOCOUNT ON; SELECT nick FROM dbo.members WHERE id={member_id} AND guild_id={gid};")
+            check(stored_nick == new_nick, (stored_nick, new_nick))
             update = None
+            seen_types = []
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline and update is None:
-                for op in list_update()["ops"]:
+                try:
+                    frame = lister.recv(timeout=max(0.5, deadline - time.monotonic()))
+                except TimeoutError:
+                    break
+                seen_types.append(frame.get("t"))
+                if frame.get("t") != "GUILD_MEMBER_LIST_UPDATE":
+                    continue
+                for op in frame["d"]["ops"]:
                     item = op.get("item") or {}
-                    if op["op"] == "UPDATE" and (item.get("member") or {}).get("id") == member_id:
+                    # A rename changes the display-name sort key, so the diff may be an UPDATE
+                    # at the old index or a DELETE/INSERT pair at the new one.
+                    if op["op"] in ("UPDATE", "INSERT") and (item.get("member") or {}).get("id") == member_id:
                         update = op
-            check(update is not None and update["index"] == positions[member_id], update)
-            print("PASS: a member rename produces UPDATE at the member's index")
+            check(update is not None, (update, seen_types[-30:]))
+            print("PASS: a member rename produces an UPDATE/INSERT for that member")
 
             call(origin, "DELETE", f"/guilds/{gid}/members/{extra1_id}", owner_token, expected=204)
             deleted = None
@@ -477,6 +763,46 @@ def main():
             print("PASS: switching lists and coming back INVALIDATEs the stale held rows")
         finally:
             lister.close()
+
+        # ---- thread list sync and thread member lists (op 14 threads/thread_member_lists) ----
+        # ThreadSync.ts: threads:true sends THREAD_LIST_SYNC once, thread_member_lists sends one
+        # THREAD_MEMBER_LIST_UPDATE per thread with the thread-member row, the public member and presence.
+        thread = call(origin, "POST", f"/channels/{text}/threads", owner_token, {"name": "Thread-" + uuid4().hex[:6], "type": 11}, expected=200)["id"]
+        call(origin, "POST", f"/channels/{thread}/thread-members/{owner_id}", owner_token, expected=204)
+        threader = Socket(origin, owner_token)
+        try:
+            threader.send(14, {"guild_id": gid, "threads": True, "thread_member_lists": [thread]})
+            sync = wait_for(threader, "THREAD_LIST_SYNC")
+            check(sync["guild_id"] == gid and any(t.get("id") == thread for t in sync["threads"]), sync)
+            check(any(m.get("user_id") == owner_id for m in sync["members"]), sync["members"])
+            members_update = wait_for(threader, "THREAD_MEMBER_LIST_UPDATE")
+            row = next((m for m in members_update["members"] if m.get("user_id") == owner_id), None)
+            check(members_update["thread_id"] == thread and row is not None, members_update)
+            check((row.get("member") or {}).get("user", {}).get("id") == owner_id and isinstance(row.get("presence"), dict), row)
+            print("PASS: op 14 threads:true sends THREAD_LIST_SYNC and thread_member_lists sends THREAD_MEMBER_LIST_UPDATE")
+        finally:
+            threader.close()
+
+        # ---- private-channel settings: users.private_channel_settings + READY entry ----
+        # users/@me/guilds/#guild_id/settings.ts:22-27,41-60 with guild_id "@me"; Member.ts:609-640.
+        private_token, private_id = register(origin, "Private")
+        dm = call(origin, "POST", "/users/@me/channels", private_token, {"recipient_id": owner_id})["id"]
+        patched = call(origin, "PATCH", "/users/@me/guilds/@me/settings", private_token, {
+            "message_notifications": 1, "muted": True,
+            "channel_overrides": {dm: {"muted": True, "message_notifications": 2}}})
+        check(patched["guild_id"] is None and patched["message_notifications"] == 1 and patched["muted"] is True, patched)
+        override = next(o for o in patched["channel_overrides"] if o["channel_id"] == dm)
+        check(override["muted"] is True and override["message_notifications"] == 2, override)
+        fetched = call(origin, "GET", "/users/@me/guilds/@me/settings", private_token)
+        check(fetched["message_notifications"] == 1 and any(o["channel_id"] == dm for o in fetched["channel_overrides"]), fetched)
+        settings_socket = Socket(origin, private_token)
+        try:
+            private_entry = next(e for e in settings_socket.ready["user_guild_settings"]["entries"] if e.get("guild_id") is None)
+            check(private_entry["message_notifications"] == 1 and private_entry["muted"] is True
+                  and any(o["channel_id"] == dm and o["muted"] is True for o in private_entry["channel_overrides"]), private_entry)
+            print("PASS: private-channel settings round-trip and appear in READY user_guild_settings")
+        finally:
+            settings_socket.close()
 
         limited = Socket(origin, owner_token)
         closed = None

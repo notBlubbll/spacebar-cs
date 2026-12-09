@@ -85,6 +85,9 @@ class FakeSmtp:
         self.port = self.sock.getsockname()[1]
         self.messages = []
         self.lock = threading.Lock()
+        # When set, DATA is refused with a 5xx so the caller's delivery-failure path can be
+        # exercised without killing the relay (the SMTP transport maps it to a 503).
+        self.reject_data = False
         self.accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.accept_thread.start()
 
@@ -118,6 +121,9 @@ class FakeSmtp:
                     continue
                 upper = text.upper()
                 if upper.startswith("DATA"):
+                    if self.reject_data:
+                        conn.sendall(b"550 mailbox unavailable\r\n")
+                        continue
                     in_data = True
                     conn.sendall(b"354 send\r\n")
                 elif upper.startswith("QUIT"):
@@ -142,10 +148,12 @@ class FakeSmtp:
 
 
 def make_stub():
-    """A tiny ThreadingHTTPServer that records every request and replies 200. Used for the
-    Mailgun/Mailjet/SendGrid/SMS-webhook local stubs."""
+    """A tiny ThreadingHTTPServer that records every request and replies 200 (or the mutable
+    state["status"], so a phase can exercise a provider 4xx/5xx). Used for the Mailgun/Mailjet/
+    SendGrid/SMS-webhook/IP-reputation local stubs."""
     received = []
     lock = threading.Lock()
+    state = {"status": 200, "body": b"{}", "by_path": {}}
 
     class Handler(BaseHTTPRequestHandler):
         def _read_body(self):
@@ -168,11 +176,12 @@ def make_stub():
             with lock:
                 received.append({"method": method, "path": self.path,
                                  "headers": {k: v for k, v in self.headers.items()}, "body": body})
-            self.send_response(200)
+            payload = next((value for prefix, value in state["by_path"].items() if prefix in self.path), state["body"])
+            self.send_response(state["status"])
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(payload)
 
         def do_GET(self):
             self._handle("GET")
@@ -198,7 +207,7 @@ def make_stub():
         except OSError:
             pass
 
-    return listener.server_address[1], received, lock, stop
+    return listener.server_address[1], received, lock, stop, state
 
 
 @contextmanager
@@ -256,7 +265,7 @@ def hash_code(purpose, subject, code):
     return hashlib.sha256(f"{purpose}\x01{subject}\x01{code}".encode("utf-8")).digest()
 
 
-def phase_email(origin, smtp):
+def phase_email(origin, smtp, datasource):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -291,7 +300,19 @@ def phase_email(origin, smtp):
     assert replay["errors"]["code"]["_errors"][0]["code"] == "INVALID_EMAIL_VERIFICATION_CODE", replay
     change = {"password": password, "email": "new-" + _email, "email_token": good["token"]}
     call("PATCH", "/users/@me", token, {**change, "password": "wrong"}, expected=400)
-    call("PATCH", "/users/@me", token, change)
+    # SMTP transport failure: the relay rejecting DATA surfaces as 503, and the change token
+    # survives because the whole transaction rolls back.
+    smtp.reject_data = True
+    try:
+        call("PATCH", "/users/@me", token, change, expected=503)
+    finally:
+        smtp.reject_data = False
+    # Upstream users/@me/index.ts:146 always marks the account unverified on an email change,
+    # even when the old address was verified; the mailed token only authorises the change.
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q",
+        f"UPDATE dbo.users SET verified=1 WHERE id={user_id};")
+    changed = call("PATCH", "/users/@me", token, change)
+    assert changed["verified"] is False, changed
     call("PATCH", "/users/@me", token, {**change, "email": _email}, expected=400)
 
     # PATCH /users/@me/email-settings: per-category prefs persist and round-trip.
@@ -308,7 +329,7 @@ def phase_email(origin, smtp):
     return token, user_id
 
 
-def phase_phone(origin, datasource, sms_received, sms_lock):
+def phase_phone(origin, datasource, sms_received, sms_lock, sms_state):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -327,6 +348,17 @@ def phase_phone(origin, datasource, sms_received, sms_lock):
     call("POST", "/users/@me/phone", token, {"phone": phone}, expected=204)
     # POST /phone-verifications/resend: same send path, independently reachable.
     call("POST", "/phone-verifications/resend", token, {"phone": phone}, expected=204)
+    # Provider failure: a 5xx webhook answer is a 503, with exactly one attempt (no retry).
+    with sms_lock:
+        sms_received.clear()
+    sms_state["status"] = 500
+    try:
+        call("POST", "/phone-verifications/resend", token, {"phone": phone}, expected=503)
+    finally:
+        sms_state["status"] = 200
+    time.sleep(0.5)
+    with sms_lock:
+        assert len(sms_received) == 1, sms_received
 
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -586,7 +618,7 @@ def seed_provider(datasource, provider):
         "WHEN NOT MATCHED THEN INSERT ([key],[value]) VALUES (N'email_provider', " + quoted + ");")
 
 
-def phase_http_email(origin, datasource, provider, received, lock):
+def phase_http_email(origin, datasource, provider, received, lock, state):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -649,18 +681,141 @@ def phase_http_email(origin, datasource, provider, received, lock):
     good = call("POST", "/users/@me/email/verify-code", token, {"code": match.group(1)})
     assert isinstance(good.get("token"), str) and good["token"], good
 
-    print(f"PASS: {checks} {provider} HTTP email checks (local stub)")
+    # Provider 4xx/5xx: PUT /users/@me/email swallows the delivery error (204) and makes a
+    # single attempt -- there is no retry loop to double the request.
+    for failure in (429, 500):
+        with lock:
+            received.clear()
+        state["status"] = failure
+        try:
+            call("PUT", "/users/@me/email", token, expected=204)
+        finally:
+            state["status"] = 200
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with lock:
+                if received:
+                    break
+            time.sleep(0.1)
+        with lock:
+            assert len(received) == 1, (provider, failure, received)
+
+    print(f"PASS: {checks} {provider} HTTP email checks (local stub, success + 4xx/5xx)")
     return token, user_id
+
+
+def config_set(datasource, key, value):
+    """Write one dbo.config row (value is JSON text, e.g. 'true' or '"api-key"')."""
+    statement = ("SET NOCOUNT ON; MERGE dbo.config AS t USING (SELECT N'%s' AS [key]) AS s ON t.[key]=s.[key] "
+                 "WHEN MATCHED THEN UPDATE SET [value]=N'%s' WHEN NOT MATCHED THEN INSERT([key],[value]) VALUES(N'%s',N'%s');"
+                 % (key, value, key, value))
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", input=statement, text=True)
+
+
+def phase_ip_screening(origin, datasource, ip_received, ip_lock, ip_state, abuse_received, abuse_lock, abuse_state):
+    """IPData/AbuseIPDB screening against local stubs: the country lookup (404-free 502 on a
+    provider error, then a cached CA answer), location-metadata's loopback US default, and the
+    registration gates (a non-blocked threat type passes, a provider error fails open, a score
+    under the threshold passes, a score at the threshold blocks and is remembered for 24h)."""
+    checks = 0
+
+    def call(method, path, token=None, body=None, expected=200):
+        nonlocal checks
+        status, result = http(origin, method, path, token, body)
+        assert status == expected, (method, path, status, result)
+        checks += 1
+        return result
+
+    def attempt(label):
+        name = "IpScreen" + label + uuid4().hex[:8]
+        return http(origin, "POST", "/auth/register", body={
+            "username": name, "email": name.lower() + "@example.org", "password": "Test!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True})
+
+    config_set(datasource, "security_ipdataApiKey", '"ipdata-key"')
+    config_set(datasource, "security_abuseIpDbApiKey", '"abuse-key"')
+
+    token, _, _ = register(origin, "IpCountry")
+    # Fail closed: the billing country lookup answers 502 when IPData errors ...
+    ip_state["status"] = 500
+    with ip_lock:
+        before_failure = len(ip_received)
+    call("GET", "/users/@me/billing/country-code", token, expected=502)
+    with ip_lock:
+        assert len(ip_received) == before_failure + 1, (
+            "the IPData stub was not called: Spacebar:Security:IpDataBaseUrl is not wired into this build "
+            "(a stale or isolated dll predating the base-URL change reproduces the 502)")
+    # ... and a successful answer is projected and cached (no second provider request).
+    ip_state["status"] = 200
+    ip_state["body"] = b'{"country_code":"CA"}'
+    with ip_lock:
+        before = len(ip_received)
+    assert call("GET", "/users/@me/billing/country-code", token) == {"country_code": "CA"}
+    with ip_lock:
+        assert len(ip_received) == before + 1
+        assert "api-key=ipdata-key" in ip_received[-1]["path"], ip_received[-1]["path"]
+    assert call("GET", "/users/@me/billing/country-code", token) == {"country_code": "CA"}
+    with ip_lock:
+        assert len(ip_received) == before + 1
+
+    # Fail open: location-metadata always answers the full shape. Loopback short-circuits the
+    # lookup, so the country defaults to US without a provider call.
+    with ip_lock:
+        before = len(ip_received)
+    metadata = call("GET", "/auth/location-metadata")
+    assert metadata == {"consent_required": False, "country_code": "US",
+                        "promotional_email_opt_in": {"required": False, "pre_checked": False}}, metadata
+    with ip_lock:
+        assert len(ip_received) == before
+
+    # IPData threat gate: a threat type outside the blocked list passes registration.
+    config_set(datasource, "register_enableIpData", "true")
+    config_set(datasource, "register_enableAbuseIpDb", "false")
+    config_set(datasource, "register_blockIpDataCoThreatTypes", '["proxy"]')
+    ip_state["body"] = b'{"threat":{"is_datacenter":true}}'
+    assert attempt("Allowed")[0] == 200
+    checks += 1
+
+    # AbuseIPDB gate, still with third-party requests enabled: a provider error fails open,
+    # then a score under the threshold passes and a score at it blocks.
+    config_set(datasource, "register_enableIpData", "false")
+    config_set(datasource, "register_enableAbuseIpDb", "true")
+    config_set(datasource, "register_blockAbuseIpDbAboveScore", "75")
+    abuse_state["status"] = 500
+    assert attempt("FailOpen")[0] == 200
+    checks += 1
+    abuse_state["status"] = 200
+    abuse_state["by_path"] = {"/blacklist": b'{"data":[]}', "/check": b'{"data":{"abuseConfidenceScore":74}}'}
+    below = attempt("Below")
+    assert below[0] == 200, below
+    checks += 1
+    abuse_state["by_path"] = {"/blacklist": b'{"data":[]}', "/check": b'{"data":{"abuseConfidenceScore":75}}'}
+    status, result = attempt("Blocked")
+    assert status == 400 and result["message"] == "Your IP is blocked from registration", (status, result)
+    checks += 1
+    # The block is remembered for 24h: the next attempt is refused without another lookup.
+    with abuse_lock:
+        sent = len(abuse_received)
+    status, result = attempt("BlockedAgain")
+    assert status == 400 and result["message"] == "Your IP is blocked from registration", (status, result)
+    with abuse_lock:
+        assert len(abuse_received) == sent
+    checks += 1
+
+    print(f"PASS: {checks} IP screening checks (IPData country lookup + 502, location-metadata US default, "
+          "IPData/AbuseIPDB gates, fail-open, 24h block)")
 
 
 def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     smtp = FakeSmtp()
-    mg_port, mg_received, mg_lock, mg_stop = make_stub()
-    mj_port, mj_received, mj_lock, mj_stop = make_stub()
-    sg_port, sg_received, sg_lock, sg_stop = make_stub()
-    sms_port, sms_received, sms_lock, sms_stop = make_stub()
+    mg_port, mg_received, mg_lock, mg_stop, mg_state = make_stub()
+    mj_port, mj_received, mj_lock, mj_stop, mj_state = make_stub()
+    sg_port, sg_received, sg_lock, sg_stop, sg_state = make_stub()
+    sms_port, sms_received, sms_lock, sms_stop, sms_state = make_stub()
+    ip_port, ip_received, ip_lock, ip_stop, ip_state = make_stub()
+    abuse_port, abuse_received, abuse_lock, abuse_stop, abuse_state = make_stub()
     try:
         with tempfile.TemporaryDirectory(prefix="spacebar-accounts-apps-extra-", dir=r"D:\Users\Administrator\AppData\Local\Temp\opencode") as directory:
             run("sqllocaldb", "create", instance, "-s")
@@ -690,6 +845,11 @@ def main(dll):
                     "Spacebar__email__sendgrid__apiKey": "sg-key",
                     "Spacebar__email__sendgrid__url": "http://127.0.0.1:" + str(sg_port) + "/v3/mail/send",
                     "Spacebar__Sms__WebhookUrl": "http://127.0.0.1:" + str(sms_port) + "/",
+                    "Spacebar__Security__IpDataBaseUrl": "http://127.0.0.1:" + str(ip_port) + "/",
+                    "Spacebar__Security__AbuseIpDbBaseUrl": "http://127.0.0.1:" + str(abuse_port),
+                    # Registration screening only runs while third-party requests are enabled;
+                    # the per-provider flags stay off until phase_ip_screening turns them on.
+                    "Spacebar__externalRequests__thirdParty": "true",
 
                     # Not the rate-limit contract; keep the fixture's many writes unthrottled.
                     "Spacebar__Limits__Rate__Enabled": "false",
@@ -698,20 +858,23 @@ def main(dll):
                 seed_provider(datasource, "smtp")
 
                 with server(dll, base_env, directory, origin):
-                    phase_email(origin, smtp)
-                    phase_phone(origin, datasource, sms_received, sms_lock)
-                    phase_http_email(origin, datasource, "mailgun", mg_received, mg_lock)
-                    phase_http_email(origin, datasource, "mailjet", mj_received, mj_lock)
-                    phase_http_email(origin, datasource, "sendgrid", sg_received, sg_lock)
+                    phase_email(origin, smtp, datasource)
+                    phase_phone(origin, datasource, sms_received, sms_lock, sms_state)
+                    phase_http_email(origin, datasource, "mailgun", mg_received, mg_lock, mg_state)
+                    phase_http_email(origin, datasource, "mailjet", mj_received, mj_lock, mj_state)
+                    phase_http_email(origin, datasource, "sendgrid", sg_received, sg_lock, sg_state)
                     phase_notifications(origin, datasource)
                     phase_harvest(origin, datasource)
                     phase_applications(origin, datasource)
+                    # Last: a positive abuse-score hit blocks every later registration from this
+                    # address for 24 hours (in-process), so nothing may register afterwards.
+                    phase_ip_screening(origin, datasource, ip_received, ip_lock, ip_state, abuse_received, abuse_lock, abuse_state)
             finally:
                 subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
                 run("sqllocaldb", "delete", instance)
     finally:
         smtp.stop()
-        for _stop in (mg_stop, mj_stop, sg_stop, sms_stop):
+        for _stop in (mg_stop, mj_stop, sg_stop, sms_stop, ip_stop, abuse_stop):
             _stop()
 
 

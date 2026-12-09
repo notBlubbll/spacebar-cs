@@ -19,7 +19,7 @@ public static partial class ChatEndpoints
         r.Notify(channel, "MESSAGE_CREATE", await OneMessage(r, channel.Id, id), true);
     }
 
-    private static async Task ForumStarter(Request r, Channel parent, Channel thread, JsonObject message)
+    private static async Task<JsonObject> ForumStarter(Request r, Channel parent, Channel thread, JsonObject message)
     {
         await r.Right(RightSend);
         await r.Require(parent, Send);
@@ -46,6 +46,7 @@ public static partial class ChatEndpoints
         var saved = await OneMessage(r, id, id);
         if (await Member(r, thread, r.User) is {} member) saved["member"] = member;
         r.Notify(thread, "MESSAGE_CREATE", saved, true);
+        return saved;
     }
 
     private static async Task ForumAttachments(Request r, Channel parent, Channel thread, JsonObject message)

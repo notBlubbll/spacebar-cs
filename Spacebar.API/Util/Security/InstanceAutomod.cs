@@ -58,6 +58,8 @@ public sealed class InstanceAutomod
     private readonly ConcurrentDictionary<string, AttachmentWindow> _attachmentWindows = new();
     private readonly ConcurrentDictionary<long, DmWindow> _dmWindows = new();
     private readonly ConcurrentDictionary<long, MentionWindow> _mentionWindows = new();
+    private readonly SpamDetector _spamDetector = new();
+    private readonly ConcurrentDictionary<long, DateTime> _instanceMutes = new();
 
     // Default configuration (can be overridden in DB)
     private AutomodConfig _config = AutomodConfig.Default;
@@ -89,192 +91,124 @@ public sealed class InstanceAutomod
             if (authority != null && (authority.Bits & (GuildPerm.Admin | GuildPerm.Guild)) != 0) return null;
         }
 
-        var now = DateTime.UtcNow;
-        var accountAge = now - accountCreatedAt;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var created = new DateTimeOffset(DateTime.SpecifyKind(accountCreatedAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+        // Skip if account is old enough to be exempt from all rules.
+        if (_config.ExemptAccountAgeDays > 0 && now - created > (long)_config.ExemptAccountAgeDays * 86_400_000) return null;
 
-        // Skip if account is old enough to be exempt from all rules
-        if (accountAge.TotalDays > _config.ExemptAccountAgeDays) return null;
-
-        AutomodResult? result = null;
-
-        // 1. Flood check: 15 messages in 10 seconds
-        if (_config.Flood.Enabled)
+        var settings = ToSpamSettings(_config);
+        var hits = _spamDetector.Inspect(new SpamInput
         {
-            var window = _messageWindows.GetOrAdd(userId, _ => new MessageWindow());
-            lock (window)
-            {
-                window.Prune(now, _config.Flood.WindowSeconds);
-                window.Add(now);
-                if (window.Count >= _config.Flood.MessageLimit)
-                {
-                    result = new AutomodResult(RuleFlood, _config.Flood.Action, $"Sent {window.Count} messages in {_config.Flood.WindowSeconds}s");
-                }
-            }
-        }
+            Id = "",
+            UserId = userId.ToString(CultureInfo.InvariantCulture),
+            ChannelId = channelId.ToString(CultureInfo.InvariantCulture),
+            GuildId = guildId?.ToString(CultureInfo.InvariantCulture),
+            Content = content,
+            At = now,
+            AccountCreatedAt = created,
+            CanMentionEveryone = hasEveryonePermission,
+            Moderator = false,
+            Dm = guildId is null,
+            Attachments = attachmentHashes?.ToList(),
+            IgnoredLinkHosts = settings.IgnoreLinkDomains,
+        }, settings);
+        if (hits.Count == 0) return null;
 
-        // 2. Channel spam check: posting in too many channels too quickly
-        if (result == null && _config.Flood.Enabled && _config.Flood.ChannelLimit > 0)
-        {
-            var window = _channelWindows.GetOrAdd(userId, _ => new ChannelWindow());
-            lock (window)
-            {
-                window.Prune(now, _config.Flood.ChannelWindowSeconds);
-                window.Add(channelId, now);
-                if (window.ChannelCount >= _config.Flood.ChannelLimit)
-                {
-                    result = new AutomodResult(RuleFlood, _config.Flood.Action, $"Posted in {window.ChannelCount} channels in {_config.Flood.ChannelWindowSeconds}s");
-                }
-            }
-        }
-
-        // 3. Duplicate content check
-        if (result == null && _config.Duplicate.Enabled && !string.IsNullOrEmpty(content) && content.Length >= _config.Duplicate.MinLength)
-        {
-            var normalized = NormalizeContent(content);
-            var hash = ComputeContentHash(normalized);
-            var key = $"{userId}:{hash}";
-
-            var window = _contentWindows.GetOrAdd(key, _ => new ContentWindow());
-            lock (window)
-            {
-                window.Prune(now, _config.Duplicate.WindowSeconds);
-                window.Add(channelId, now);
-                if (window.ChannelCount >= _config.Duplicate.ChannelLimit)
-                {
-                    result = new AutomodResult(RuleDuplicate, _config.Duplicate.Action, $"Duplicate content in {window.ChannelCount} channels");
-                }
-            }
-
-            // Also check across accounts (new account burst)
-            if (result == null && _config.NewAccountBurst.Enabled && accountAge.TotalDays < _config.NewAccountBurst.AccountAgeDays)
-            {
-                var burstWindow = _contentWindows.GetOrAdd($"burst:{hash}", _ => new ContentWindow());
-                lock (burstWindow)
-                {
-                    burstWindow.Prune(now, _config.NewAccountBurst.WindowSeconds);
-                    burstWindow.AddUser(userId, now);
-                    if (burstWindow.UserCount >= _config.NewAccountBurst.AccountLimit)
-                    {
-                        result = new AutomodResult(RuleNewAccountBurst, _config.NewAccountBurst.Action, $"{burstWindow.UserCount} new accounts posting same content");
-                    }
-                }
-            }
-        }
-
-        // 4. Link spam check
-        if (result == null && _config.LinkSpam.Enabled && !string.IsNullOrEmpty(content))
-        {
-            var inviteCount = CountInvites(content);
-            var linkCount = CountLinks(content) - inviteCount;
-
-            if (inviteCount > 0 || linkCount > 0)
-            {
-                var window = _contentWindows.GetOrAdd($"links:{userId}", _ => new ContentWindow());
-                lock (window)
-                {
-                    window.Prune(now, _config.LinkSpam.WindowSeconds);
-                    for (int i = 0; i < inviteCount; i++) window.AddInvite(now);
-                    for (int i = 0; i < linkCount; i++) window.AddLink(now);
-
-                    if (window.InviteCount >= _config.LinkSpam.InviteLimit)
-                    {
-                        result = new AutomodResult(RuleLinkSpam, _config.LinkSpam.Action, $"Posted {window.InviteCount} invite links");
-                    }
-                    else if (window.LinkCount >= _config.LinkSpam.LinkLimit)
-                    {
-                        result = new AutomodResult(RuleLinkSpam, _config.LinkSpam.Action, $"Posted {window.LinkCount} links");
-                    }
-                }
-            }
-        }
-
-        // 5. Mention spam check
-        if (result == null && _config.MentionSpam.Enabled && mentionCount > 0)
-        {
-            if (mentionCount >= _config.MentionSpam.MessageLimit)
-            {
-                result = new AutomodResult(RuleMentionSpam, _config.MentionSpam.Action, $"{mentionCount} mentions in one message");
-            }
-            else
-            {
-                var window = _mentionWindows.GetOrAdd(userId, _ => new MentionWindow());
-                lock (window)
-                {
-                    window.Prune(now, _config.MentionSpam.WindowSeconds);
-                    window.Add(mentionCount, now);
-                    if (window.TotalMentions >= _config.MentionSpam.WindowLimit)
-                    {
-                        result = new AutomodResult(RuleMentionSpam, _config.MentionSpam.Action, $"{window.TotalMentions} mentions across messages");
-                    }
-                }
-            }
-        }
-
-        // 6. @everyone spam check
-        if (result == null && _config.EveryoneSpam.Enabled && mentionsEveryone)
-        {
-            var window = _contentWindows.GetOrAdd($"everyone:{userId}", _ => new ContentWindow());
-            lock (window)
-            {
-                window.Prune(now, _config.EveryoneSpam.WindowSeconds);
-                if (hasEveryonePermission)
-                    window.AddPermitted(now);
-                else
-                    window.AddUnpermitted(now);
-
-                if (!hasEveryonePermission && window.UnpermittedCount >= _config.EveryoneSpam.UnpermittedLimit)
-                {
-                    result = new AutomodResult(RuleEveryoneSpam, _config.EveryoneSpam.Action, $"{window.UnpermittedCount} @everyone attempts without permission");
-                }
-                else if (hasEveryonePermission && window.PermittedCount >= _config.EveryoneSpam.PermittedLimit)
-                {
-                    result = new AutomodResult(RuleEveryoneSpam, _config.EveryoneSpam.Action, $"{window.PermittedCount} @everyone pings");
-                }
-            }
-        }
-
-        // 7. Duplicate attachment check
-        if (result == null && _config.DuplicateAttachment.Enabled && attachmentHashes?.Count > 0)
-        {
-            foreach (var hash in attachmentHashes)
-            {
-                var userKey = $"attach:{userId}:{hash}";
-                var globalKey = $"attach:global:{hash}";
-
-                var userWindow = _attachmentWindows.GetOrAdd(userKey, _ => new AttachmentWindow());
-                var globalWindow = _attachmentWindows.GetOrAdd(globalKey, _ => new AttachmentWindow());
-
-                lock (userWindow)
-                {
-                    userWindow.Prune(now, _config.DuplicateAttachment.WindowSeconds);
-                    userWindow.Add(channelId, now);
-                    if (userWindow.ChannelCount >= _config.DuplicateAttachment.ChannelLimit)
-                    {
-                        result = new AutomodResult(RuleDuplicateAttachment, _config.DuplicateAttachment.Action, $"Same file in {userWindow.ChannelCount} channels");
-                        break;
-                    }
-                }
-
-                lock (globalWindow)
-                {
-                    globalWindow.Prune(now, _config.DuplicateAttachment.WindowSeconds);
-                    globalWindow.AddUser(userId, now);
-                    if (globalWindow.UserCount >= _config.DuplicateAttachment.AccountLimit)
-                    {
-                        result = new AutomodResult(RuleDuplicateAttachment, _config.DuplicateAttachment.Action, $"Same file from {globalWindow.UserCount} accounts");
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (result != null)
-        {
-            await LogActionAsync(db, userId, guildId, channelId, null, result, content, ct);
-        }
-
+        // Highest-action hit first (SpamDetector.finish sorts them), matching spamGuard.
+        var hit = hits[0];
+        var result = new AutomodResult(hit.Rule, hit.Action, DescribeSpamHit(hit));
+        if (hit.Action != ActionLog)
+            await ApplySpamActionAsync(db, userId, guildId, hit.Action, ct);
+        await LogActionAsync(db, userId, guildId, channelId, null, result, content, ct);
+        _ = mentionCount;
+        _ = mentionsEveryone;
         return result;
     }
+
+    private static string DescribeSpamHit(SpamHit hit) =>
+        hit.Rule + ": " + string.Join(", ", hit.Detail.Select(entry => entry.Key + "=" + entry.Value.ToString(CultureInfo.InvariantCulture)));
+
+    // applySpamAction's account-level effects. A contact check has no guild, so a timeout is an
+    // instance mute (in memory, like spamGuard's instanceMutes) rather than a member timeout.
+    private async Task ApplySpamActionAsync(SqlConnection db, long userId, long? guildId, string action, CancellationToken ct)
+    {
+        if (action is ActionLog or ActionDelete) return;
+        if (action == ActionTimeout)
+        {
+            if (guildId is long gid)
+            {
+                await using var timeout = SqlScope.Command(db);
+                timeout.CommandText = "UPDATE dbo.members SET communication_disabled_until = DATEADD(MINUTE, @min, SYSUTCDATETIME()) WHERE id = @id AND guild_id = @guild;";
+                timeout.Parameters.AddWithValue("@id", userId);
+                timeout.Parameters.AddWithValue("@guild", gid);
+                timeout.Parameters.AddWithValue("@min", _config.TimeoutMinutes);
+                await timeout.ExecuteNonQueryAsync(ct);
+            }
+            else _instanceMutes[userId] = DateTime.UtcNow.AddMinutes(_config.TimeoutMinutes);
+            return;
+        }
+        // suspend / hold / disable share the account-state writes used by verified reports.
+        await ApplySlurActionAsync(db, userId, guildId, action, _config.SuspendHours / 24, ct);
+    }
+
+    // Native engine sections -> the SpamDetector configuration shape. Field names and defaults
+    // follow AutomodConfiguration.spam; the engine sections keep the existing admin surface.
+    internal static SpamSettings ToSpamSettings(AutomodConfig config) => new()
+    {
+        Everyone = new SpamEveryoneSettings
+        {
+            Enabled = config.EveryoneSpam.Enabled, Action = config.EveryoneSpam.Action,
+            WindowSeconds = config.EveryoneSpam.WindowSeconds, UnpermittedLimit = config.EveryoneSpam.UnpermittedLimit,
+            PermittedLimit = config.EveryoneSpam.PermittedLimit,
+        },
+        Mentions = new SpamMentionSettings
+        {
+            Enabled = config.MentionSpam.Enabled, Action = config.MentionSpam.Action,
+            MessageLimit = config.MentionSpam.MessageLimit, WindowLimit = config.MentionSpam.WindowLimit,
+            WindowSeconds = config.MentionSpam.WindowSeconds,
+        },
+        Flood = new SpamFloodSettings
+        {
+            Enabled = config.Flood.Enabled, Action = config.Flood.Action,
+            MessageLimit = config.Flood.MessageLimit, WindowSeconds = config.Flood.WindowSeconds,
+            ChannelLimit = config.Flood.ChannelLimit, ChannelWindowSeconds = config.Flood.ChannelWindowSeconds,
+        },
+        Duplicates = new SpamDuplicateSettings
+        {
+            Enabled = config.Duplicate.Enabled, Action = config.Duplicate.Action,
+            MinLength = config.Duplicate.MinLength, WindowSeconds = config.Duplicate.WindowSeconds,
+            ChannelLimit = config.Duplicate.ChannelLimit, AccountLimit = config.Duplicate.AccountLimit,
+        },
+        Links = new SpamLinkSettings
+        {
+            Enabled = config.LinkSpam.Enabled, Action = config.LinkSpam.Action,
+            InviteLimit = config.LinkSpam.InviteLimit, LinkLimit = config.LinkSpam.LinkLimit,
+            WindowSeconds = config.LinkSpam.WindowSeconds,
+        },
+        Burst = new SpamBurstSettings
+        {
+            Enabled = config.NewAccountBurst.Enabled, Action = config.NewAccountBurst.Action,
+            AccountLimit = config.NewAccountBurst.AccountLimit, MinLength = config.NewAccountBurst.MinLength,
+            WindowSeconds = config.NewAccountBurst.WindowSeconds,
+            ExemptAccountAgeDays = config.NewAccountBurst.AccountAgeDays,
+        },
+        Attachments = new SpamAttachmentSettings
+        {
+            Enabled = config.DuplicateAttachment.Enabled, Action = config.DuplicateAttachment.Action,
+            ChannelLimit = config.DuplicateAttachment.ChannelLimit, AccountLimit = config.DuplicateAttachment.AccountLimit,
+            MinBytes = config.DuplicateAttachment.MinBytes, WindowSeconds = config.DuplicateAttachment.WindowSeconds,
+        },
+        Dms = new SpamDmSettings
+        {
+            Enabled = config.DmSpam.Enabled, Action = config.DmSpam.Action,
+            OpenLimit = config.DmSpam.OpenLimit, FriendRequestLimit = config.DmSpam.FriendRequestLimit,
+            SameContentLimit = config.DmSpam.SameContentLimit, MinLength = config.DmSpam.MinLength,
+            WindowSeconds = config.DmSpam.WindowSeconds, ExemptAccountAgeDays = config.DmSpam.ExemptAccountAgeDays,
+            NewAccountHours = config.DmSpam.NewAccountHours, NewAccountDmsPerHour = config.DmSpam.NewAccountDmsPerHour,
+        },
+        TimeoutMinutes = config.TimeoutMinutes,
+        SuspendHours = config.SuspendHours,
+    };
 
     /// <summary>
     /// Check DM/friend request spam.
@@ -285,79 +219,47 @@ public sealed class InstanceAutomod
         SqlConnection db, CancellationToken ct)
     {
         await EnsureConfigAsync(db, ct);
-        if (!_config.Enabled || !_config.DmSpam.Enabled) return null;
+        var dms = _config.DmSpam;
+        if (!_config.Enabled || !dms.Enabled) return null;
 
-        var now = DateTime.UtcNow;
-        var accountAge = now - accountCreatedAt;
+        // spamGuard.checkContactSpam: a still-muted account is refused before any window check.
+        if (_instanceMutes.TryGetValue(userId, out var muted) && muted > DateTime.UtcNow)
+            return new AutomodResult(RuleDmSpam, ActionTimeout, "This account is muted for spam");
 
-        var window = _dmWindows.GetOrAdd(userId, _ => new DmWindow());
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var created = new DateTimeOffset(DateTime.SpecifyKind(accountCreatedAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+        var age = now - created;
+        var kind = isFriendRequest ? SpamDetector.ContactFriend : SpamDetector.ContactDm;
+        var user = userId.ToString(CultureInfo.InvariantCulture);
+        var settings = ToSpamSettings(_config);
 
-        lock (window)
+        // New accounts get a stricter hourly conversation limit, exempt once the target is known.
+        if (!isFriendRequest && dms.NewAccountHours > 0 && dms.NewAccountDmsPerHour > 0 &&
+            age < (long)dms.NewAccountHours * 3_600_000 &&
+            _spamDetector.RecentContacts(user, SpamDetector.ContactDm, 3_600_000, now) >= dms.NewAccountDmsPerHour &&
+            !_spamDetector.HasContact(user, SpamDetector.ContactDm, targetUserId.ToString(CultureInfo.InvariantCulture)) &&
+            !(dms.ExemptAccountAgeDays > 0 && age >= (long)dms.ExemptAccountAgeDays * 86_400_000))
         {
-            window.Prune(now, _config.DmSpam.WindowSeconds);
-
-            if (isFriendRequest)
-            {
-                window.AddFriendRequest(now);
-                if (_config.DmSpam.FriendRequestLimit > 0 && window.FriendRequestCount >= _config.DmSpam.FriendRequestLimit)
-                {
-                    var result = new AutomodResult(RuleDmSpam, _config.DmSpam.Action, $"{window.FriendRequestCount} friend requests");
-                    _ = LogActionAsync(db, userId, null, null, null, result, null, ct);
-                    return result;
-                }
-            }
-            else
-            {
-                window.AddDm(targetUserId, now);
-
-                // Check new DM limit
-                if (_config.DmSpam.OpenLimit > 0 && window.NewDmCount >= _config.DmSpam.OpenLimit)
-                {
-                    var result = new AutomodResult(RuleDmSpam, _config.DmSpam.Action, $"{window.NewDmCount} new DMs opened");
-                    _ = LogActionAsync(db, userId, null, null, null, result, null, ct);
-                    return result;
-                }
-
-                // Check same content limit
-                if (_config.DmSpam.SameContentLimit > 0 && !string.IsNullOrEmpty(content) && content.Length >= _config.DmSpam.MinLength)
-                {
-                    var normalized = NormalizeContent(content);
-                    var hash = ComputeContentHash(normalized);
-                    var contentWindow = _contentWindows.GetOrAdd($"dm:{userId}:{hash}", _ => new ContentWindow());
-
-                    lock (contentWindow)
-                    {
-                        contentWindow.Prune(now, _config.DmSpam.WindowSeconds);
-                        contentWindow.AddUser(targetUserId, now);
-
-                        if (contentWindow.UserCount >= _config.DmSpam.SameContentLimit)
-                        {
-                            var result = new AutomodResult(RuleDmSpam, _config.DmSpam.Action, $"Same DM sent to {contentWindow.UserCount} people");
-                            _ = LogActionAsync(db, userId, null, null, null, result, content, ct);
-                            return result;
-                        }
-                    }
-                }
-
-                // New account DM rate limit
-                if (_config.DmSpam.NewAccountHours > 0 && accountAge.TotalHours < _config.DmSpam.NewAccountHours)
-                {
-                    var hourWindow = _dmWindows.GetOrAdd(userId, _ => new DmWindow());
-                    lock (hourWindow)
-                    {
-                        hourWindow.PruneHour(now);
-                        if (hourWindow.DmsThisHour >= _config.DmSpam.NewAccountDmsPerHour)
-                        {
-                            var result = new AutomodResult(RuleDmSpam, _config.DmSpam.Action, $"New account sent {hourWindow.DmsThisHour} DMs in one hour");
-                            _ = LogActionAsync(db, userId, null, null, null, result, null, ct);
-                            return result;
-                        }
-                    }
-                }
-            }
+            var limit = new AutomodResult(RuleDmSpam, dms.Action, "New account opened " + dms.NewAccountDmsPerHour + " DMs in an hour");
+            if (dms.Action != ActionLog) await ApplySpamActionAsync(db, userId, null, dms.Action, ct);
+            await LogActionAsync(db, userId, null, null, null, limit, null, ct);
+            return limit;
         }
 
-        return null;
+        var hits = _spamDetector.Contact(new ContactInput
+        {
+            UserId = user,
+            TargetId = targetUserId.ToString(CultureInfo.InvariantCulture),
+            Kind = kind,
+            AccountCreatedAt = created,
+            At = now,
+        }, settings);
+        if (hits.Count == 0) return null;
+        var hit = hits[0];
+        var result = new AutomodResult(hit.Rule, hit.Action, DescribeSpamHit(hit));
+        if (hit.Action != ActionLog) await ApplySpamActionAsync(db, userId, null, hit.Action, ct);
+        await LogActionAsync(db, userId, null, null, null, result, content, ct);
+        return result;
     }
     /// <summary>
     /// discord-oss instanceAutomod.ts automodVerifiedReport: a verified encrypted report snapshot
@@ -381,14 +283,14 @@ public sealed class InstanceAutomod
 
         if (messageId is long mid)
         {
-            await using var prior = db.CreateCommand();
+            await using var prior = SqlScope.Command(db);
             prior.CommandText = "SELECT 1 FROM dbo.instance_automod_log WHERE message_id = @mid AND source = @source;";
             prior.Parameters.AddWithValue("@mid", mid);
             prior.Parameters.AddWithValue("@source", SourceReport);
             if (await prior.ExecuteScalarAsync(ct) is not null) return null;
 
             long? messageGuild = guildId, messageChannel = channelId;
-            await using (var lookup = db.CreateCommand())
+            await using (var lookup = SqlScope.Command(db))
             {
                 lookup.CommandText = "SELECT channel_id, guild_id FROM dbo.messages WHERE id = @mid;";
                 lookup.Parameters.AddWithValue("@mid", mid);
@@ -402,7 +304,7 @@ public sealed class InstanceAutomod
             }
             if (messageChannel is long cid)
             {
-                await using var delete = db.CreateCommand();
+                await using var delete = SqlScope.Command(db);
                 delete.CommandText = "DELETE FROM dbo.messages WHERE id = @mid;";
                 delete.Parameters.AddWithValue("@mid", mid);
                 if (await delete.ExecuteNonQueryAsync(ct) > 0)
@@ -422,7 +324,7 @@ public sealed class InstanceAutomod
 
     private static async Task<AutomodConfig?> ReadConfigAsync(SqlConnection db, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand();
+        await using var cmd = SqlScope.Command(db);
         cmd.CommandText = "SELECT settings FROM dbo.instance_automod_config WHERE id = 1";
         var json = await cmd.ExecuteScalarAsync(ct) as string;
         return string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<AutomodConfig>(json);
@@ -434,7 +336,7 @@ public sealed class InstanceAutomod
         if (action == ActionSuspend)
         {
             var days = Math.Clamp(suspendDays, 1, 365);
-            await using var merge = db.CreateCommand();
+            await using var merge = SqlScope.Command(db);
             merge.CommandText = """
                 MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
                 WHEN MATCHED THEN UPDATE SET suspended_until = DATEADD(DAY, @days, SYSUTCDATETIME()), updated_at = SYSUTCDATETIME()
@@ -446,14 +348,14 @@ public sealed class InstanceAutomod
         }
         else if (action == ActionDisable)
         {
-            await using var disable = db.CreateCommand();
+            await using var disable = SqlScope.Command(db);
             disable.CommandText = "UPDATE dbo.users SET disabled = 1 WHERE id = @id;";
             disable.Parameters.AddWithValue("@id", userId);
             await disable.ExecuteNonQueryAsync(ct);
         }
         else if (action == ActionHold)
         {
-            await using var hold = db.CreateCommand();
+            await using var hold = SqlScope.Command(db);
             hold.CommandText = """
                 MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
                 WHEN MATCHED THEN UPDATE SET join_status = N'pending', updated_at = SYSUTCDATETIME()
@@ -464,7 +366,7 @@ public sealed class InstanceAutomod
         }
         else if (action == ActionTimeout && guildId is long gid)
         {
-            await using var timeout = db.CreateCommand();
+            await using var timeout = SqlScope.Command(db);
             timeout.CommandText = "UPDATE dbo.members SET communication_disabled_until = DATEADD(MINUTE, 60, SYSUTCDATETIME()) WHERE id = @id AND guild_id = @guild;";
             timeout.Parameters.AddWithValue("@id", userId);
             timeout.Parameters.AddWithValue("@guild", gid);
@@ -544,7 +446,7 @@ public sealed class InstanceAutomod
     {
         try
         {
-            await using var cmd = db.CreateCommand();
+            await using var cmd = SqlScope.Command(db);
             cmd.CommandText = """
                 INSERT INTO dbo.instance_automod_log
                     (id, user_id, guild_id, channel_id, message_id, [rule], action, would_action, source, matched_content, report_id, created_at)
@@ -574,13 +476,35 @@ public sealed class InstanceAutomod
     // Helpers
     // ========================================================================
 
+    /// <summary>Replace the cached engine configuration (admin settings PATCH).</summary>
+    public void ApplyConfig(AutomodConfig config)
+    {
+        _config = config ?? AutomodConfig.Default;
+        _configLoaded = DateTime.UtcNow;
+    }
+
+    public AutomodConfig Config => _config;
+
+    /// <summary>Drop all in-memory windows (contracts and manual moderation resets).</summary>
+    public void ResetState()
+    {
+        _spamDetector.Reset();
+        _instanceMutes.Clear();
+        _messageWindows.Clear();
+        _channelWindows.Clear();
+        _contentWindows.Clear();
+        _attachmentWindows.Clear();
+        _dmWindows.Clear();
+        _mentionWindows.Clear();
+    }
+
     private async Task EnsureConfigAsync(SqlConnection db, CancellationToken ct)
     {
         if ((DateTime.UtcNow - _configLoaded).TotalMinutes < 5) return;
 
         try
         {
-            await using var cmd = db.CreateCommand();
+            await using var cmd = SqlScope.Command(db);
             cmd.CommandText = "SELECT settings FROM dbo.instance_automod_config WHERE id = 1";
             var json = await cmd.ExecuteScalarAsync(ct) as string;
 
@@ -628,7 +552,7 @@ public sealed class InstanceAutomod
         try
         {
             var id = _snowflakes.Next();
-            await using var cmd = db.CreateCommand();
+            await using var cmd = SqlScope.Command(db);
             cmd.CommandText = """
                 INSERT INTO dbo.instance_automod_log
                     (id, user_id, guild_id, channel_id, message_id, rule, action, source, matched_content, created_at)
@@ -799,6 +723,8 @@ public sealed class InstanceAutomod
     {
         public bool Enabled { get; set; } = true;
         public int ExemptAccountAgeDays { get; set; } = 0;
+        public int TimeoutMinutes { get; set; } = 60;
+        public int SuspendHours { get; set; } = 24;
         public FloodConfig Flood { get; set; } = new();
         public DuplicateConfig Duplicate { get; set; } = new();
         public LinkSpamConfig LinkSpam { get; set; } = new();
@@ -947,5 +873,6 @@ public sealed class InstanceAutomod
         public int WindowSeconds { get; set; } = 300;
         public int NewAccountHours { get; set; } = 24;
         public int NewAccountDmsPerHour { get; set; } = 5;
+        public int ExemptAccountAgeDays { get; set; }
     }
 }

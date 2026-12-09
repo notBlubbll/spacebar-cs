@@ -174,7 +174,9 @@ def run_contract(origin, datasource):
     token_b, user_b, email_b, password_b = register("B")
 
     plain, _ = call("POST", "/auth/appeal", body={"login": email_b, "password": password_b})
-    assert plain == {"restricted": False}, plain
+    # appeal.ts always spreads `verified` ({appeal_ticket}) into the response, even when no
+    # restriction is active; the native state fields are restricted/appeal_submitted.
+    assert plain["restricted"] is False and plain["appeal_submitted"] is False and plain["appeal_ticket"], plain
 
     base = 910000000000000000 + int(uuid4().hex[:6], 16)
     restrict(datasource, user_a, base)

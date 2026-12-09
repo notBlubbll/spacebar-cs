@@ -239,54 +239,31 @@ internal static class AutomodEnforcer
     private static readonly Regex ScamPhrase = new(
         @"free\s+(discord\s+)?nitro|nitro\s+(for\s+)?free|steam\s+(gift|giveaway).*https?://|airdrop.*https?://",
         RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
-    private static readonly Regex LinkHost = new(
-        @"https?://(?:[^\s/@<>]+@)?([^\s/:?#<>]+)",
-        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
-    private static readonly Regex FingerprintNoise = new(
-        @"<a?:(\w+):\d+>|<(?:@[!&]?|#)\d+>|@(?:everyone|here)|\p{Cf}+",
-        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+    private static readonly SpamSettings SpamDefaults = new();
 
-    private static async Task<(bool, string?, string?)> EvaluateSpam(SqlConnection db, long guildId, long userId, string content, long? except, CancellationToken ct)
+    // SpamDetector.recentSameContent, fed by a SpamDetector.Record of the message under test.
+    private static Task<(bool, string?, string?)> EvaluateSpam(SqlConnection db, long guildId, long userId, string content, long? except, CancellationToken ct)
     {
-        if (ScamPhrase.IsMatch(content)) return (true, null, null);
+        if (ScamPhrase.IsMatch(content)) return Task.FromResult<(bool, string?, string?)>((true, null, null));
         var normalized = content.Trim();
-        if (normalized.Length < 10 && !LinkHost.IsMatch(normalized)) return (false, null, null);
-        var exact = SpamExact(normalized);
-        if (exact.Length == 0) return (false, null, null);
-        var since = DateTime.UtcNow.AddSeconds(-60);
-        await using var ctx = EfChatReads.Bound(db);
-        var query = ctx.Messages.AsNoTracking().Where(m => m.AuthorId == userId && m.GuildId == guildId && m.Timestamp >= since);
-        if (except is long skip) query = query.Where(m => m.Id != skip);
-        var recent = await query.OrderByDescending(m => m.Id).Select(m => m.Content).Take(100).ToListAsync(ct);
-        var copies = recent.Count(row => SpamExact(row) == exact);
-        return copies >= 2 ? (true, null, null) : (false, null, null);
-    }
-
-    // spamFingerprint().exact: NFKC, lower case, mentions and links collapsed, digits dropped,
-    // runs of the same character shortened to two. Empty means "not substantial enough to match".
-    private static string SpamExact(string? content)
-    {
-        if (string.IsNullOrEmpty(content)) return "";
-        var source = content.Normalize(System.Text.NormalizationForm.FormKC).ToLowerInvariant();
-        source = FingerprintNoise.Replace(source, " ");
-        source = LinkHost.Replace(source, " ");
-        var builder = new System.Text.StringBuilder(source.Length);
-        char previous = (char)0;
-        int run = 0;
-        bool space = false;
-        foreach (var ch in source)
+        if (normalized.Length < 10 && SpamDetector.CountLinks(normalized) == 0) return Task.FromResult<(bool, string?, string?)>((false, null, null));
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var user = userId.ToString(CultureInfo.InvariantCulture);
+        var exceptId = except?.ToString(CultureInfo.InvariantCulture);
+        // Count the author's earlier copies first, then record this one: the message under test
+        // never counts against itself (upstream passes its id as recentSameContent's except).
+        var copies = SpamDetector.Shared.RecentSameContent(user, guildId.ToString(CultureInfo.InvariantCulture), normalized, 60_000, now, exceptId);
+        SpamDetector.Shared.Record(new SpamInput
         {
-            if (char.IsDigit(ch)) { space = true; continue; }
-            if (!char.IsLetter(ch) && ch != '.') { space = true; continue; }
-            if (ch == '.' ) { space = true; continue; }
-            if (space && builder.Length > 0) { builder.Append(' '); previous = ' '; run = 0; }
-            space = false;
-            if (ch == previous) { if (++run >= 3) continue; }
-            else run = 1;
-            previous = ch;
-            builder.Append(ch);
-        }
-        return builder.ToString().Trim();
+            Id = exceptId ?? "",
+            UserId = user,
+            ChannelId = "",
+            GuildId = guildId.ToString(CultureInfo.InvariantCulture),
+            Content = normalized,
+            At = now,
+            AccountCreatedAt = now,
+        }, SpamDefaults);
+        return Task.FromResult<(bool, string?, string?)>((copies >= 2, null, null));
     }
 
     private static (bool Triggered, string? MatchedKeyword, string? MatchedContent) EvaluateTrigger(

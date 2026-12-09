@@ -335,7 +335,11 @@ internal static class VapidSettings
         var privateKey = config["Spacebar:Security:WebPush:VapidPrivateKey"] ?? config["VAPID_PRIVATE_KEY"];
         var subject = config["Spacebar:Security:WebPush:Subject"] ?? config["VAPID_SUBJECT"] ?? "mailto:push@localhost";
         var disabled = config.GetValue<bool?>("Spacebar:Security:WebPush:Enabled") == false;
-        var ready = !disabled && !string.IsNullOrWhiteSpace(publicKey) && !string.IsNullOrWhiteSpace(privateKey);
+        // discord-oss vapidPublicKey/sendWebPush require externalRequests.thirdParty as well as the
+        // web-push switch: a subscription endpoint is a third-party request, so keys alone are not
+        // enough to advertise or use the capability.
+        var thirdParty = config.GetValue<bool?>("Spacebar:externalRequests:thirdParty") ?? false;
+        var ready = thirdParty && !disabled && !string.IsNullOrWhiteSpace(publicKey) && !string.IsNullOrWhiteSpace(privateKey);
         return new Config(ready, ready ? publicKey : null, ready ? privateKey : null, subject);
     }
 }

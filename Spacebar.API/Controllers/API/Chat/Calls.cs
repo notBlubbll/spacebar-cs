@@ -29,7 +29,13 @@ public static partial class ChatEndpoints
     private const int RingTimeoutSeconds = 60;
     private const int DefaultMaxRingRecipients = 25; // limits.channel.maxGroupDmRecipients default
     private const ulong SetVoiceChannelStatus = 1UL << 48; // Permissions.ts SET_VOICE_CHANNEL_STATUS
-    private const string DefaultCallRegion = "spacebar";
+    // PrivateCalls.ts:39-42 uses the configured default region, not a literal. Resolved from the
+    // same Spacebar:regions:default configuration key the admin system page reads (IConfiguration
+    // via the root resolved in MapCalls); "spacebar" is only the fallback when it is unset.
+    private static string DefaultCallRegion =>
+        callsRoot?.GetService(typeof(IConfiguration)) is IConfiguration config
+            ? config["Spacebar:regions:default"] ?? "spacebar"
+            : "spacebar";
 
     public static void MapCalls(this WebApplication app)
     {

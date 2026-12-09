@@ -5,7 +5,7 @@
 // Pack, item and builtin-override rows live in dbo.store_packs / store_items / store_hidden_packs
 // (Database/0036_store_catalog.sql). GET / returns those rows plus the Orbs builtin category.
 // POST/PATCH/DELETE are AdminStoreWrites; sticker POST/PATCH are AdminStickerWrites.
-// unverified: custom packs are not merged into the public collectibles catalogue.
+// Custom packs are merged into the public collectibles catalogue (store_directory_contract.py).
 using System.Text.Json;
 
 namespace Spacebar.Server;
@@ -144,8 +144,6 @@ public static partial class AdminCommerce
         await DeleteStickerFiles(http, [stickerId], ct);
         return Results.NoContent();
     }
-
-    private static Task DeleteStickerFiles(HttpContext http, IReadOnlyList<long> ids, CancellationToken ct) => Task.CompletedTask;
 
     private sealed class Pack(long id, string name, string description, string? cover, int position, bool hidden)
     {

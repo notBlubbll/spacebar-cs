@@ -64,18 +64,21 @@ public static partial class ChatEndpoints
     {
         var parent = await ThreadParent(r);
         var guild = parent.Guild!.Value;
-        await r.Require(parent, CreatePublicThread);
+        bool forum = parent.Type is 15 or 16;
+        // discord-oss threads.ts: a forum/media post checks SEND_MESSAGES (the starter is a normal
+        // message); every other parent checks CREATE_PUBLIC_THREADS before the type is resolved.
+        await r.Require(parent, forum ? Send : CreatePublicThread);
         var data = await r.Body();
         string name = Text(data, "name")?.Trim() ?? "";
         if (name.Length is < 1 or > 100 || name.Any(char.IsControl)) throw Invalid("Invalid thread name");
 
-        bool forum = parent.Type is 15 or 16;
-        int type = fromMessage ? (parent.Type == 5 ? 10 : 11) : Integer(data, "type", forum ? 11 : 12);
-        if (fromMessage && forum || !fromMessage && (type is not (11 or 12) || type == 12 && parent.Type != 0)) throw Invalid("Invalid thread type for parent");
+        int type = fromMessage ? (parent.Type == 5 ? 10 : 11) : forum ? 11 : Integer(data, "type", 12);
+        if (fromMessage && forum || !fromMessage && !forum && (type is not (11 or 12) || type == 12 && parent.Type != 0)) throw Invalid("Invalid thread type for parent");
         if (type == 12) await r.Require(parent, CreatePrivateThread);
         var parentRow = await GuildEndpoints.ThreadChannel(r.ThreadGuild, parent.Id);
-        int duration = Integer(data, "auto_archive_duration", parentRow["default_auto_archive_duration"] == null ? 4320 : parentRow.Int("default_auto_archive_duration"));
-        int slowmode = Integer(data, "rate_limit_per_user", 0);
+        int duration = Integer(data, "auto_archive_duration", parentRow["default_auto_archive_duration"] == null ? (forum ? 10080 : 4320) : parentRow.Int("default_auto_archive_duration"));
+        int slowmode = forum ? (parentRow["default_thread_rate_limit_per_user"] == null ? 0 : parentRow.Int("default_thread_rate_limit_per_user"))
+            : Integer(data, "rate_limit_per_user", 0);
         if (duration is not (60 or 1440 or 4320 or 10080) || slowmode is < 0 or > 21600) throw Invalid("Invalid auto-archive duration or slowmode");
         string[] tags = await AppliedTags(r, parent, data, parentRow.Int("flags"));
         var starter = data["message"] as JsonObject;
@@ -107,6 +110,8 @@ public static partial class ChatEndpoints
             """, ("@id", id), ("@g", guild), ("@c", parent.Id), ("@u", r.User), ("@type", type), ("@name", name),
             ("@time", time), ("@slow", slowmode), ("@nsfw", parentRow["nsfw"]), ("@tags", JsonSerializer.Serialize(tags)), ("@meta", metadata.ToJsonString()));
         await GuildEndpoints.OrderNewThread(r.ThreadGuild, guild, id);
+        // discord-oss createThread: a forum/media post becomes the parent channel's last message.
+        if (forum) await r.Execute("UPDATE dbo.channels SET last_message_id=@id WHERE id=@c", ("@id", id), ("@c", parent.Id));
         var thread = await r.GetChannel(id);
         // Dispatch thread creation before the starter message so a new thread is known by the client.
         // The payload can be completed after writing its messages; FlushEvents runs after commit.
@@ -118,9 +123,13 @@ public static partial class ChatEndpoints
             await ThreadSystemMessage(r, thread, 21, "", EventIds(parent, id));
         }
         if (!forum && type != 12) await ThreadSystemMessage(r, parent, 18, name, EventIds(thread));
-        if (starter != null) await ForumStarter(r, parent, thread, starter);
+        JsonObject? starterMessage = null;
+        if (starter != null) starterMessage = await ForumStarter(r, parent, thread, starter);
         var result = await GuildEndpoints.ThreadChannel(r.ThreadGuild, id);
         foreach (var field in result) announcement[field.Key] = field.Value;
+        // discord-oss returns { ...thread.toJSON(), member, message } for a forum/media post; the
+        // THREAD_CREATE dispatch above stays the thread object only.
+        if (starterMessage != null) result["message"] = starterMessage;
         if (fromMessage)
         {
             var original = await OneMessage(r, parent.Id, id);
@@ -157,7 +166,11 @@ public static partial class ChatEndpoints
     private static async Task<string[]> AppliedTags(Request r, Channel parent, JsonObject body, int flags)
     {
         var ids = ArrayField(body, "applied_tags").Select(t => Id(Snowflake(t?.ToString(), "applied_tags"))).Distinct().ToArray();
-        if (ids.Length > 5 || (flags & 16) != 0 && ids.Length == 0) throw Invalid("Invalid number of applied tags");
+        // discord-oss threads.ts: REQUIRE_TAG (flag 16) is waived for MANAGE_THREADS, and its
+        // error is TAG_REQUIRED (40067), not a generic field error.
+        if (ids.Length > 5) throw Invalid("Invalid number of applied tags");
+        if ((flags & 16) != 0 && ids.Length == 0 && !await r.Has(parent, GuildPerm.Threads))
+            throw new ChatError(400, 40067, "A tag is required to create a forum post in this channel");
         if (ids.Length == 0) return ids;
         var tags = await r.Rows("SELECT moderated FROM dbo.tags WHERE channel_id=@c AND id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
             row => row.GetBoolean(0), ("@c", parent.Id), ("@ids", JsonSerializer.Serialize(ids)));

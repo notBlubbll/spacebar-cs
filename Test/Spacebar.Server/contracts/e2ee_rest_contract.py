@@ -7,7 +7,10 @@ PATCH /users/@me/e2ee/backup — implemented in Security/E2eeEndpoints.cs.
 
 Device registration (POST /users/@me/e2ee/devices) verifies a raw Ed25519 signature
 with NSec, the same bytes Node's crypto.verify accepts. The envelope section below
-signs a device and a message that way. The other routes still don't verify Ed25519
+signs a device and a message that way. The backup escrow/recovery section uses
+deterministic identity/backup keys and a fixed 32-byte backup secret, sealed exactly
+like e2eeRecovery.ts; it needs E2EE_RECOVERY_MASTER_KEY (standalone mode sets a fixed
+one, --origin mode skips the section unless the host was started with it). The other routes still don't verify Ed25519
 themselves, so their prerequisite rows are seeded via sqlcmd while every route under
 test is driven over real HTTP.
 
@@ -36,8 +39,10 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import websocket
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
 
@@ -79,14 +84,17 @@ def gateway_connect(origin, token):
 def wait_for_dispatch(ws, event_name, timeout=10):
     ws.settimeout(timeout)
     deadline = time.monotonic() + timeout
+    seen = []
     while time.monotonic() < deadline:
         try:
             message = json.loads(ws.recv())
         except websocket.WebSocketTimeoutException:
             break
-        if message.get("op") == 0 and message.get("t") == event_name:
-            return message["d"]
-    raise AssertionError(f"Timed out waiting for gateway dispatch {event_name}")
+        if message.get("op") == 0:
+            seen.append(message.get("t"))
+            if message.get("t") == event_name:
+                return message["d"]
+    raise AssertionError(f"Timed out waiting for gateway dispatch {event_name}; saw {seen[-20:]}")
 
 
 def run_contract(origin, datasource):
@@ -129,6 +137,19 @@ def run_contract(origin, datasource):
             f"INSERT dbo.e2ee_backups (user_id,mode,kdf,salt,identity_key,wrapped_identity,backup_public_key,backup_key_signature,wrapped_backup_key,version) "
             f"VALUES ({user_id},N'password',N'{{}}',N'{b64url(os.urandom(16))}',N'{identity_key}',N'{b64url(os.urandom(48))}',"
             f"N'{b64url(os.urandom(32))}',N'{b64url(os.urandom(64))}',N'{b64url(os.urandom(48))}',1);")
+
+    def hkdf32(secret, info):
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=bytes(32), info=info).derive(secret)
+
+    def seal_box(key, plaintext, aad):
+        iv = os.urandom(12)
+        return b64url(iv + AESGCM(key).encrypt(iv, plaintext, aad))
+
+    def jwk_box(secret, user_id, label, jwk):
+        # e2eeRecovery.ts: HKDF-SHA256(secret, 32 zero bytes, "fosscord-e2ee/v1/backup/<label>"),
+        # AES-256-GCM with "<label>\n<user id>" as AAD.
+        return seal_box(hkdf32(secret, f"fosscord-e2ee/v1/backup/{label}".encode()),
+                        json.dumps(jwk, separators=(",", ":")).encode(), f"{label}\n{user_id}".encode())
 
     def seed_former_recipient(channel_id, user_id):
         # Simulates "left the group DM": no HTTP path populates dbo.former_recipients (nothing in the
@@ -367,6 +388,7 @@ def run_contract(origin, datasource):
         finally:
             call("DELETE", f"/guilds/{gid}", alice, expected=204)
 
+
         # ------------------------------------------------------------------
         # POST /e2ee/link — device link protocol messages
         # ------------------------------------------------------------------
@@ -395,6 +417,45 @@ def run_contract(origin, datasource):
         unknown_device = call("POST", "/users/@me/e2ee/link", alice,
                               {"stage": "request", "request_id": "contractlinkunknown001", "device_id": "no-such-device-at-all"}, expected=403)
         assert unknown_device["code"] == 90006, unknown_device
+
+        # ------------------------------------------------------------------
+        # Gateway delivery, on a real socket (not just HTTP state):
+        # CHANNEL_E2EE_UPDATE when a channel is enabled, and MESSAGE_DELETE_BULK.
+        # ------------------------------------------------------------------
+        # Fresh pair: a friend accept already creates and enables a DM between friends
+        # (RelationshipEndpoints calls EnsureDefaultPrivateEncryption), so only strangers
+        # give the PUT path a channel that is still disabled.
+        judy, judy_id, _ = register("Judy")
+        mallory, mallory_id, _ = register("Mallory")
+        dm_jm = call("POST", "/users/@me/channels", judy, {"recipients": [mallory_id]})["id"]
+        channels["dm_jm"] = (judy, dm_jm)
+        sql(datasource, f"IF (SELECT e2ee_enabled_at FROM dbo.channels WHERE id={dm_jm}) IS NOT NULL THROW 51000, 'fresh DM was already E2EE-enabled', 1;")
+        mallory_ws = gateway_connect(origin, mallory)
+        try:
+            enabled = call("PUT", f"/channels/{dm_jm}/e2ee", judy, {"enabled": True})
+            assert enabled["enabled"] is True and enabled["enabled_at"] is not None, enabled
+            update = wait_for_dispatch(mallory_ws, "CHANNEL_E2EE_UPDATE")
+            assert update["channel_id"] == dm_jm and update["enabled"] is True, update
+            assert update["enabled_at"] == enabled["enabled_at"] and update["user_id"] == judy_id, update
+            # A channel that is already encrypted cannot be disabled (90011), so no disable event exists.
+            assert call("PUT", f"/channels/{dm_jm}/e2ee", judy, {"enabled": False}, expected=400)["code"] == 90011
+        finally:
+            mallory_ws.close()
+
+        bulk_guild = call("POST", "/guilds", alice, {"name": "E2eeBulk-" + uuid4().hex[:8]}, expected=201)
+        try:
+            bulk_channel = call("POST", f"/guilds/{bulk_guild['id']}/channels", alice, {"name": "bulk", "type": 0}, expected=201)
+            bulk_ids = [call("POST", f"/channels/{bulk_channel['id']}/messages", alice, {"content": f"bulk {n}"})["id"] for n in range(3)]
+            alice_ws = gateway_connect(origin, alice)
+            try:
+                call("POST", f"/channels/{bulk_channel['id']}/messages/bulk-delete", alice, {"messages": bulk_ids}, expected=204)
+                deleted = wait_for_dispatch(alice_ws, "MESSAGE_DELETE_BULK")
+                assert deleted["channel_id"] == bulk_channel["id"], deleted
+                assert {str(i) for i in deleted["ids"]} == set(bulk_ids), deleted
+            finally:
+                alice_ws.close()
+        finally:
+            call("DELETE", f"/guilds/{bulk_guild['id']}", alice, expected=204)
 
 
         # ------------------------------------------------------------------
@@ -436,9 +497,14 @@ def run_contract(origin, datasource):
                 signed.append({"mentions": sorted(env["mentions"])})
             return json.dumps(signed, separators=(",", ":"), ensure_ascii=False)
 
-        def seal_slot(user_id, device_id, prekey_id=1):
+        def seal_slot(user_id, device_id, prekey_id=1, enc=None, wrapped=None):
+            # Fixed enc/wrapped make the accepted envelope a deterministic HPKE-shape vector:
+            # 32-byte X25519 encapsulation key and 48-byte AES-256-GCM ciphertext of a 32-byte key.
             return {"user_id": str(user_id), "device_id": device_id, "prekey_id": prekey_id,
-                    "enc": x25519_public(), "wrapped": b64url(os.urandom(48))}
+                    "enc": enc or x25519_public(), "wrapped": wrapped or b64url(os.urandom(48))}
+
+        deterministic_enc = b64url(bytes(range(32)))
+        deterministic_wrapped = b64url(bytes(range(48)))
 
         def signed_envelope(sender, keys, nonce, secret, channel_id, author_id, backup=None, mentions=None, mid=None):
             env = {"v": 1, "alg": "x25519-hpke-aes256gcm-ed25519", "sender_device": sender,
@@ -482,6 +548,39 @@ def run_contract(origin, datasource):
         assert call("GET", f"/channels/{frank_grace}/e2ee", frank)["enabled"] is True
 
         nonce = "envelope" + uuid4().hex[:16]
+
+        # Malformed envelopes are never a 500. Two layers reject them, exactly as upstream:
+        # the MessageCreateSchema request validation (E2eeEnvelope required/typed fields ->
+        # 50035) and applyE2eeToMessage/isEnvelope (90003). Cases the schema lets through are
+        # asserted at the handler boundary.
+        def assert_malformed(label, mutate, codes):
+            env = signed_envelope(frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+                                  nonce, frank_device_key, frank_grace, frank_id)
+            mutate(env)
+            result = call("POST", f"/channels/{frank_grace}/messages", frank,
+                          {"nonce": nonce, "encrypted": env}, expected=400)
+            assert result["code"] in codes, (label, result)
+
+        # E2eeEnvelope / E2eeEnvelopeKey required properties: request-schema 50035. A
+        # wrong-typed scalar may be coerced by the schema layer and then rejected by
+        # isEnvelope, so those accept either 50035 or 90003 - but never a 500.
+        assert_malformed("missing sender_device", lambda env: env.pop("sender_device"), (50035,))
+        assert_malformed("missing keys", lambda env: env.pop("keys"), (50035,))
+        assert_malformed("wrong-typed sig", lambda env: env.__setitem__("sig", 123), (50035, 90003))
+        assert_malformed("missing enc", lambda env: env["keys"][0].pop("enc"), (50035,))
+        assert_malformed("missing wrapped", lambda env: env["keys"][0].pop("wrapped"), (50035,))
+        assert_malformed("wrong-typed prekey_id", lambda env: env["keys"][0].__setitem__("prekey_id", "not-a-number"), (50035,))
+        assert_malformed("backup missing enc", lambda env: env.__setitem__("backup", [{"user_id": grace_id, "wrapped": b64url(os.urandom(48))}]), (50035,))
+
+        # Shape-valid JSON that isEnvelope still rejects: 90003 from the handler.
+        assert_malformed("empty keys", lambda env: env.__setitem__("keys", []), (90003,))
+        assert_malformed("short sig", lambda env: env.__setitem__("sig", b64url(os.urandom(10))), (90003,))
+        assert_malformed("short enc", lambda env: env["keys"][0].__setitem__("enc", b64url(os.urandom(31))), (90003,))
+        assert_malformed("short wrapped", lambda env: env["keys"][0].__setitem__("wrapped", b64url(os.urandom(47))), (90003,))
+        assert_malformed("duplicate device", lambda env: env["keys"].__setitem__(1, dict(env["keys"][0])), (90003,))
+        assert_malformed("non-numeric mid", lambda env: env.__setitem__("mid", "not-a-snowflake"), (90003,))
+        assert_malformed("empty mentions", lambda env: env.__setitem__("mentions", []), (90003,))
+
         missing_slot = call("POST", f"/channels/{frank_grace}/messages", frank, {
             "nonce": nonce, "encrypted": signed_envelope(frank_device, [seal_slot(frank_id, frank_device)], nonce, frank_device_key, frank_grace, frank_id),
         }, expected=409)
@@ -520,8 +619,26 @@ def run_contract(origin, datasource):
         plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"}, expected=400)
         assert plaintext["code"] == 90002, plaintext
 
-        slots = [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)]
-        backup = [{"user_id": grace_id, "enc": x25519_public(), "wrapped": b64url(os.urandom(48))}]
+        # Envelope version and key sizes are checked before any device lookup; a bad v, enc or
+        # wrapped is always 90003 (e2ee.ts isEnvelope).
+        wrong_version = signed_envelope(frank_device, [seal_slot(frank_id, frank_device), seal_slot(grace_id, grace_device)],
+                                        nonce, frank_device_key, frank_grace, frank_id)
+        wrong_version["v"] = 2
+        wrong_version["sig"] = ed_sign(frank_device_key, signed_document(frank_grace, frank_id, nonce, wrong_version))
+        assert call("POST", f"/channels/{frank_grace}/messages", frank,
+                    {"nonce": nonce, "encrypted": wrong_version}, expected=400)["code"] == 90003
+        long_enc = signed_envelope(frank_device, [seal_slot(frank_id, frank_device, enc=b64url(os.urandom(33))),
+                                                  seal_slot(grace_id, grace_device)], nonce, frank_device_key, frank_grace, frank_id)
+        assert call("POST", f"/channels/{frank_grace}/messages", frank,
+                    {"nonce": nonce, "encrypted": long_enc}, expected=400)["code"] == 90003
+        long_wrapped = signed_envelope(frank_device, [seal_slot(frank_id, frank_device, wrapped=b64url(os.urandom(49))),
+                                                      seal_slot(grace_id, grace_device)], nonce, frank_device_key, frank_grace, frank_id)
+        assert call("POST", f"/channels/{frank_grace}/messages", frank,
+                    {"nonce": nonce, "encrypted": long_wrapped}, expected=400)["code"] == 90003
+
+        slots = [seal_slot(frank_id, frank_device, enc=deterministic_enc, wrapped=deterministic_wrapped),
+                 seal_slot(grace_id, grace_device, enc=deterministic_enc, wrapped=deterministic_wrapped)]
+        backup = [{"user_id": grace_id, "enc": deterministic_enc, "wrapped": deterministic_wrapped}]
         sealed = signed_envelope(frank_device, slots, nonce, frank_device_key, frank_grace, frank_id,
                                  backup=backup, mentions=[grace_id])
         stored = call("POST", f"/channels/{frank_grace}/messages", frank, {"nonce": nonce, "content": "", "encrypted": sealed})
@@ -532,6 +649,9 @@ def run_contract(origin, datasource):
         assert stored["encrypted"]["mentions"] == [grace_id]
         fetched = call("GET", f"/channels/{frank_grace}/messages/{stored['id']}", grace)
         assert fetched["encrypted"]["ct"] == sealed["ct"] and fetched["encrypted"]["sig"] == sealed["sig"]
+        # The deterministic HPKE-shaped wraps round-trip byte for byte.
+        assert {k["wrapped"] for k in fetched["encrypted"]["keys"]} == {deterministic_wrapped}
+        assert fetched["encrypted"]["backup"][0]["wrapped"] == deterministic_wrapped
         assert fetched["content"] == stored["content"]
 
         dropped = call("PATCH", f"/channels/{frank_grace}/messages/{stored['id']}", frank, {"encrypted": signed_envelope(
@@ -541,6 +661,98 @@ def run_contract(origin, datasource):
                                   nonce, frank_device_key, frank_grace, frank_id, mid=stored["id"])
         edited = call("PATCH", f"/channels/{frank_grace}/messages/{stored['id']}", frank, {"encrypted": revised})
         assert edited["encrypted"]["mid"] == stored["id"] and edited["encrypted"]["ct"] == revised["ct"]
+
+        # Device prekey rotation: only a higher id signed by the device key is accepted.
+        next_prekey = x25519_public()
+        next_sig = ed_sign(frank_device_key, f"fosscord-e2ee/v1/prekey\n{frank_device}\n2\n{next_prekey}")
+        rotated = call("PUT", f"/users/@me/e2ee/devices/{frank_device}/prekey", frank,
+                       {"id": 2, "public_key": next_prekey, "signature": next_sig})
+        assert rotated["prekey"] == {"id": 2, "public_key": next_prekey, "signature": next_sig}, rotated
+        stale_update = call("PUT", f"/users/@me/e2ee/devices/{frank_device}/prekey", frank,
+                            {"id": 1, "public_key": next_prekey,
+                             "signature": ed_sign(frank_device_key, f"fosscord-e2ee/v1/prekey\n{frank_device}\n1\n{next_prekey}")}, expected=400)
+        assert stale_update["code"] == 90009, stale_update
+        bad_update_sig = call("PUT", f"/users/@me/e2ee/devices/{frank_device}/prekey", frank,
+                              {"id": 3, "public_key": next_prekey, "signature": b64url(os.urandom(64))}, expected=400)
+        assert bad_update_sig["code"] == 90009, bad_update_sig
+
+        # ------------------------------------------------------------------
+        # HPKE backup escrow/recovery (e2eeRecovery.ts, backup/escrow.ts):
+        # deterministic identity/backup keys and backup secret, sealed boxes,
+        # upload, status, password recovery, and wrong-tag/version/device rejects.
+        # ------------------------------------------------------------------
+        if os.environ.get("E2EE_RECOVERY_MASTER_KEY"):
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+            def raw_public(key):
+                return b64url(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+            henry, henry_id, henry_pw = register("Henry")
+            identity_seed = bytes(range(32))
+            identity_secret = Ed25519PrivateKey.from_private_bytes(identity_seed)
+            identity_pub = raw_public(identity_secret)
+            call("PUT", "/users/@me/e2ee/identity", henry, {"public_key": identity_pub})
+            _, henry_device = register_signed_device(henry, henry_id, identity_secret)
+
+            backup_secret = bytes(range(100, 132))
+            backup_secret_b64 = b64url(backup_secret)
+            backup_seed = bytes(range(32, 64))
+            backup_secret_key = X25519PrivateKey.from_private_bytes(backup_seed)
+            backup_pub = raw_public(backup_secret_key)
+            identity_jwk = {"kty": "OKP", "crv": "Ed25519", "x": identity_pub, "d": b64url(identity_seed)}
+            backup_jwk = {"kty": "OKP", "crv": "X25519", "x": backup_pub, "d": b64url(backup_seed)}
+            wrapped_identity = jwk_box(backup_secret, henry_id, "identity", identity_jwk)
+            wrapped_backup = jwk_box(backup_secret, henry_id, "backup-key", backup_jwk)
+            backup_sig = ed_sign(identity_secret, f"fosscord-e2ee/v1/backup-key\n{henry_id}\n{backup_pub}")
+
+            created = call("PUT", "/users/@me/e2ee/backup", henry, {
+                "version": 0, "mode": "password",
+                "kdf": {"name": "argon2id", "memory": 19456, "iterations": 2, "parallelism": 1},
+                "salt": b64url(bytes(range(16))), "wrapped_secret": b64url(bytes(range(16, 48))),
+                "identity_key": identity_pub, "wrapped_identity": wrapped_identity,
+                "backup_public_key": backup_pub, "backup_key_signature": backup_sig,
+                "wrapped_backup_key": wrapped_backup,
+            })
+            assert created["version"] == 1 and created["wrapped_identity"] == wrapped_identity, created
+            trust_data = b64url(b"trusted device list")
+            trust = call("PUT", "/users/@me/e2ee/backup/trust", henry, {"version": 0, "data": trust_data})
+            assert trust == {"version": 1, "data": trust_data}, trust
+            assert call("GET", "/users/@me/e2ee/backup", henry)["trust"] == trust
+            assert call("PUT", "/users/@me/e2ee/backup/trust", henry,
+                        {"version": 0, "data": trust_data}, expected=409)["code"] == 90012
+            assert call("GET", "/users/@me/e2ee/backup/escrow", henry) == {"ready": False}
+
+            proof = ed_sign(identity_secret,
+                            f"fosscord-e2ee/v1/server-recovery\n{henry_id}\n{identity_pub}\n1\n{henry_device}\n"
+                            f"{b64url(hashlib.sha256(backup_secret).digest())}")
+            escrow = {"identity_key": identity_pub, "backup_version": 1, "device_id": henry_device,
+                      "backup_secret": backup_secret_b64, "signature": proof}
+            call("PUT", "/users/@me/e2ee/backup/escrow", henry, escrow, expected=204)
+            status = call("GET", "/users/@me/e2ee/backup/escrow", henry)
+            assert status == {"ready": True, "identity_key": identity_pub,
+                              "backup_public_key": backup_pub, "backup_version": 1}, status
+            recovered = call("POST", "/users/@me/e2ee/backup/escrow/recover", henry, {"password": henry_pw})
+            assert recovered == {"backup_secret": backup_secret_b64}, recovered
+            assert call("POST", "/users/@me/e2ee/backup/escrow/recover", henry,
+                        {"password": "not henry's password"}, expected=400)["code"] == 50018
+
+            conflict = call("PUT", "/users/@me/e2ee/backup/escrow", henry,
+                            {**escrow, "backup_version": 2}, expected=409)
+            assert conflict["code"] == 90012, conflict
+            stranger_device = call("PUT", "/users/@me/e2ee/backup/escrow", henry,
+                                   {**escrow, "device_id": "no-such-device"}, expected=403)
+            assert stranger_device["code"] == 90006, stranger_device
+
+            # Wrong AEAD tag: the stored identity box no longer opens, so status is not ready
+            # and password recovery reports an invalid backup instead of returning a secret.
+            tampered = wrapped_identity[:-1] + ("A" if wrapped_identity[-1] != "A" else "B")
+            sql(datasource, f"UPDATE dbo.e2ee_backups SET wrapped_identity=N'{tampered}' WHERE user_id={henry_id}")
+            assert call("GET", "/users/@me/e2ee/backup/escrow", henry) == {"ready": False}
+            assert call("POST", "/users/@me/e2ee/backup/escrow/recover", henry,
+                        {"password": henry_pw}, expected=400)["code"] == 90014
+        else:
+            print("SKIP: E2EE_RECOVERY_MASTER_KEY not set; escrow/recovery vectors not exercised")
 
         # ------------------------------------------------------------------
         # POST /e2ee/password, POST /e2ee/reset — already-shipped routes,
@@ -619,8 +831,9 @@ def run_contract(origin, datasource):
     finally:
         for token, cid in channels.values():
             http(origin, "DELETE", "/api/v9" + f"/channels/{cid}", token)
-    print(f"PASS: {checks} E2EE REST remainder HTTP checks, plus 3 gateway dispatch deliveries "
-          f"(CHANNEL_E2EE_UPDATE on first GET, E2EE_LINK_REQUEST, E2EE_LINK_RESPONSE+E2EE_DEVICES_UPDATE)")
+    print(f"PASS: {checks} E2EE REST remainder HTTP checks, plus 5 gateway assertions "
+          f"(CHANNEL_E2EE_UPDATE on first GET and on PUT, E2EE_LINK_REQUEST, "
+          f"E2EE_LINK_RESPONSE+E2EE_DEVICES_UPDATE, MESSAGE_DELETE_BULK)")
 
 
 def _bootstrap_and_run():
@@ -646,6 +859,8 @@ def _bootstrap_and_run():
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-e2ee-") as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service account.
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -657,9 +872,12 @@ def _bootstrap_and_run():
                 port = sock.getsockname()[1]
             origin = f"http://127.0.0.1:{port}"
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
+            recovery_master = "5a" * 32
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
-                       "Spacebar__Limits__Rate__Enabled": "false", "Spacebar__Sms__DevMode": "true"})
+                       "Spacebar__Limits__Rate__Enabled": "false", "Spacebar__Sms__DevMode": "true",
+                       "E2EE_RECOVERY_MASTER_KEY": recovery_master})
+            os.environ.setdefault("E2EE_RECOVERY_MASTER_KEY", recovery_master)
             key = Path(directory) / "test-jwt.key"
             key.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -683,7 +901,12 @@ def _bootstrap_and_run():
                     if not ready:
                         log.seek(0)
                         raise RuntimeError("Native host did not become ready:\n" + log.read().decode(errors="replace"))
-                    run_contract(origin, datasource)
+                    try:
+                        run_contract(origin, datasource)
+                    except BaseException:
+                        log.seek(0)
+                        print(log.read().decode(errors="replace")[-8000:])
+                        raise
                 finally:
                     if process.poll() is None:
                         process.terminate()

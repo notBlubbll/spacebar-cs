@@ -52,7 +52,7 @@ internal static class InstanceEndpoints
         app.MapGet("/api/updates", LatestRelease);
         app.MapGet("/api/download", LatestRelease);
         app.MapGet("/api/policies/stats", InstanceStats);
-        app.MapGet("/api/experiments", () => new { fingerprint = "", assignments = Array.Empty<object>(), guild_experiments = Array.Empty<object>() });
+        app.MapGet("/api/experiments", Experiments);
         app.MapGet("/api/scheduled-maintenances/upcoming.json", () => new { page = new { }, scheduled_maintenances = new { } });
         // science.ts and track.ts are authentication:never and res.sendStatus(204) under an explicit TODO.
         app.MapPost("/api/science", () => Results.NoContent());
@@ -61,6 +61,29 @@ internal static class InstanceEndpoints
             app.MapPost(path, () => Results.NoContent()).AddEndpointFilter(RequireSession);
         app.MapGet("/api/collectibles-categories", () => Array.Empty<object>()).AddEndpointFilter(RequireSession);
     }
+
+    // experiments.ts: authentication optional. A signed-in caller gets the user experiment
+    // assignments (getUserExperiments) and no fingerprint; an anonymous caller echoes
+    // X-Fingerprint or gets a fresh {snowflake}.{base64url(20 bytes)}.
+    private static async Task<IResult> Experiments(HttpRequest request, SpacebarSessions sessions, SpacebarSnowflake snowflakes, CancellationToken ct)
+    {
+        var user = await sessions.FindUserAsync(request.Headers.Authorization.ToString(), ct);
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (user.HasValue) payload["assignments"] = AdminUsersAndConfig.UserExperiments(user.Value);
+        else
+        {
+            string? header = request.Headers["X-Fingerprint"];
+            payload["fingerprint"] = !string.IsNullOrEmpty(header)
+                ? header
+                : snowflakes.Next().ToString(System.Globalization.CultureInfo.InvariantCulture) + "." + Base64Url(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20));
+            payload["assignments"] = Array.Empty<object>();
+        }
+        payload["guild_experiments"] = Array.Empty<object>();
+        return Results.Json(payload);
+    }
+
+    private static string Base64Url(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     // src/util/config/types/GeneralConfiguration.ts, in declaration order.
     internal static object General(InstanceSettings s) => new

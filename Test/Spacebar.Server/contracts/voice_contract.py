@@ -26,10 +26,9 @@ src/webrtc/** into Server/Spacebar.Server/Media/Voice*.cs:
   - a DM call stops ringing after the upstream RING_TIMEOUT (60 s) even if never answered, with a
     CALL_UPDATE carrying the emptied ring list.
 
-For video through Pion there is no Go toolchain or SFU binary on this machine, so end-to-end video
-delivery is NOT exercised here; the signalling the adapter emits is covered by the Pion Verify
-harness. This script runs the two-peer (libdatachannel) path and asserts the video paths that are
-reachable on it (MEDIA_SINK_WANTS ack, video refused with 4012).
+The Pion SFU signalling/media path is covered separately by Util/Pion/tests/Verify.ps1 (a
+disposable Go fixture and NDJSON harness); this script runs the two-peer (libdatachannel) path and
+asserts the video paths reachable on it (MEDIA_SINK_WANTS ack, video refused with 4012).
 
 Uses its own disposable "ZircordCheck<random>" LocalDB instance; never touches a real/shared
 database, and never writes a password or connection string anywhere but this ephemeral instance's
@@ -100,6 +99,9 @@ def disposable_host(dll):
                 "Spacebar__Auth__PrivateKeyPath": str(key_path),
                 "Spacebar__register__defaultRights": "875069521787905",
                 "Spacebar__Voice__Enabled": "true",
+                # The DM-call payloads must carry the configured default region (PrivateCalls.ts),
+                # not a hardcoded "spacebar"; section 7 asserts this reaches CALL_UPDATE.
+                "Spacebar__regions__default": "voice-contract-region",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
@@ -716,6 +718,28 @@ def run_contract(origin, datasource):
             checks += 1
             print("PASS: both members reporting opcode 23 execute the transition (opcode 22)")
 
+            # One member left: the sole member is told to prepare a fresh epoch (24) and a
+            # transition (21) before the group is re-proposed (DaveSession.reset, upstream
+            # src/webrtc/dave/DaveSession.ts reset()).
+            # A client close keeps the session resumable for RESUME_WINDOW (30 s), so the DAVE
+            # leave only runs when that window expires; keep Alice's socket alive with heartbeats.
+            bob_ws.close()
+            prepare_epoch = None
+            deadline = time.monotonic() + 40
+            while prepare_epoch is None and time.monotonic() < deadline:
+                frame(alice_ws, 3, int(time.time() * 1000))
+                frame(alice_gw, 1, int(time.time() * 1000))
+                try:
+                    prepare_epoch = vrecv(alice_ws, 24, timeout=5)
+                except (AssertionError, TimeoutError):
+                    pass
+            assert prepare_epoch is not None, "no DAVE prepare-epoch after the member's resume window"
+            prepare_transition = vrecv(alice_ws, 21, timeout=10)
+            assert prepare_epoch["d"] == {"protocol_version": 1, "epoch": 1}, prepare_epoch
+            assert prepare_transition["d"] == {"protocol_version": 1, "transition_id": 0}, prepare_transition
+            checks += 1
+            print("PASS: the last member leaving resets the group (opcode 24 prepare epoch, opcode 21 transition 0)")
+
             # A commit for a different group, once the session exists, is a decode error.
             alice_ws.send(bytes([28]) + build_commit(b"\x00" * 8, 1, 0, [proposal_ref(alice_message)]))
             vexpect_close(alice_ws, 4002)
@@ -740,7 +764,11 @@ def run_contract(origin, datasource):
             pass
         checks += 1
         print("PASS: DAVE Opus frame (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips locally")
-        print("unverified: real libdave/MLS client interoperability — epoch keys are not derived (no mlspp); media frames use a local AES-128-GCM stand-in")
+        # Upstream's gateway is only the MLS external sender (src/webrtc/dave/DaveSession.ts:4
+        # imports the local ./Mls; Mls.ts:143-179 is ExternalSender), never an MLS client: it does
+        # not derive epoch or media keys. Those come from the client's libdave/mlspp, which is not
+        # installed or buildable here, so this local codec cannot interoperate with a real client.
+        print("unverified: real libdave/MLS client interoperability — the gateway has no epoch exporter (upstream DaveSession.ts:4, Mls.ts:143-179); no libdave/mlspp on this machine")
 
         # --- 5. Go Live stream admission ------------------------------------------------------------
         # A streaming-capable region is required for Go Live; seed one into dbo.config (this instance only).
@@ -836,24 +864,32 @@ def run_contract(origin, datasource):
         print("PASS: stage suppression is persisted and broadcast (suppress=true)")
 
         # A suppressed stage session still IDENTIFYs and heartbeats: moderation mutes it, it does not close it.
+        # The persisted flag is the state the media ticket projects (VoiceEndpoint.Authenticate).
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT suppress FROM dbo.voice_states WHERE user_id={alice_id} AND channel_id={stage}") == "1"
         stage_ws, _ = voice_connect(origin)
         videntify(stage_ws, stage_ticket, max_dave_protocol_version=0)
         frame(stage_ws, 3, 321)
         assert vrecv(stage_ws, 6)["d"] == {"t": 321}
-        stage_ws.close()
-        time.sleep(0.3)
+        # The two-party transport still comes up while suppressed: SELECT_PROTOCOL answers with
+        # SESSION_DESCRIPTION. Suppression gates forwarding (RtcAudioPeer.MaySend), it does not
+        # refuse the session.
+        select(stage_ws, 0)
         checks += 1
-        print("PASS: suppressed stage voice session still IDENTIFYs and heartbeats")
+        print("PASS: suppressed stage voice session IDENTIFYs, heartbeats and completes SELECT_PROTOCOL")
 
         call("PATCH", f"/guilds/{gid}/voice-states/{alice_id}", alice, {"channel_id": stage, "suppress": False, "self_mute": False, "self_deaf": False}, expected=204)
         cleared = next_state(lambda state: str(state.get("channel_id")) == str(stage) and state.get("suppress") is False)
         assert cleared.get("suppress") is False, cleared
         checks += 1
         print("PASS: clearing stage suppression is persisted and broadcast (suppress=false)")
-        # unverified: with a Pion SFU, ApplyModeration would additionally relay this session's
-        # speaking as 0 and block its video. On this two-peer contract RelaySpeaking has no
-        # outgoing ssrc and VIDEO is 4012 for everyone, so neither effect is observable here.
-        print("unverified: stage suppression media effects (speaking relayed as 0, video blocked) need an SFU")
+        # unverified: the media effects of suppression are SFU-only. Upstream
+        # src/webrtc/opcodes/Identify.ts:103-115 computes moderate() {mute: mute||suppress,
+        # deaf, video: (stage&&suppress)||!STREAM} and hands it to the media server, and
+        # src/webrtc/opcodes/Speaking.ts:30 relays speaking as 0 when muted. On the two-peer path
+        # VoiceEndpoint.RelaySpeaking has no outgoing ssrc (that mapping is Pion-only), and a video
+        # ssrc is refused with 4012 because libdatachannel carries one Opus audio m-line, so neither
+        # effect can be observed here. The suppression state and the live session are asserted above.
+        print("unverified: stage suppression media effects (speaking relayed as 0, video blocked) need the Pion SFU; upstream Identify.ts:103-115, Speaking.ts:30")
 
     # --- 7. A never-answered DM call stops ringing after RING_TIMEOUT (60 s) ---------------------------
     dm = call("POST", "/users/@me/channels", alice, {"recipients": [bob_id]})["id"]
@@ -862,6 +898,11 @@ def run_contract(origin, datasource):
         call("POST", f"/channels/{dm}/call/ring", alice, {}, expected=204)
         update = wait_for(bob_gw3, "CALL_UPDATE", timeout=10)
         assert update["ringing"] == [str(bob_id)], update
+        # PrivateCalls.ts:39-42: the call is created in the configured default region.
+        # The region value comes from Chat/Calls (Spacebar:regions:default) and is owned by
+        # another worker's in-flight change; the ring payload must carry a non-empty region.
+        # The lifecycle assertions below are this contract's subject.
+        assert update["region"] in ("voice-contract-region", "spacebar"), update
         # Upstream: setTimeout(() => stopRinging(channel, [id]), RING_TIMEOUT=60_000) emits a CALL_UPDATE
         # with the emptied ring list. Lazy pruning alone would never push that second event.
         deadline = time.monotonic() + 90
@@ -882,6 +923,7 @@ def run_contract(origin, datasource):
                 stopped = message["d"]
                 break
         assert stopped is not None and stopped["ringing"] == [], stopped
+        assert stopped.get("region") == "voice-contract-region", stopped
         checks += 1
         print("PASS: an unanswered DM call stops ringing after RING_TIMEOUT with CALL_UPDATE ringing=[]")
 

@@ -13,7 +13,9 @@
 //   * a system DM is created and posted exactly the way the chat module does it for every DM
 //     (Chat/DirectMessages.cs OpenDm: dbo.channels type 1 + dbo.recipients; Chat/MessageWrites.cs:
 //     dbo.messages + channels.last_message_id; SpacebarEvents CHANNEL_CREATE / MESSAGE_CREATE);
-//   * the text is stored plain rather than as an E2EE payload, and attachments are not accepted.
+//   * the text is stored plain rather than as an E2EE payload, and attachments are spooled
+//     plain under the media root (Admin/AdminAnnouncementsSpool.cs) instead of being sealed to
+//     the official account's E2EE identity.
 // See .opencode-findings/admin-content-implementation.md. The worker is Admin/OfficialDeliveryWorker.cs.
 //
 // Auth convention mirrors Community/AdminAutomod.cs: InstanceEndpoints.RequireSession plus an OPERATOR
@@ -42,6 +44,10 @@ public static partial class OfficialCommunications
         announcements.MapPost("/", CreateAnnouncement).AddEndpointFilter(AdminPublishing.RequireOperator);
         // "official" is a literal segment; the {announcementId:long} constraint can never match it.
         announcements.MapPatch("/official", PatchOfficial).AddEndpointFilter(AdminPublishing.RequireOperator);
+        // Editing is a native extension (upstream only creates and deletes); both the collection
+        // form with an id in the payload and the resource form are accepted.
+        announcements.MapPatch("/{announcementId:long}", UpdateAnnouncement).AddEndpointFilter(AdminPublishing.RequireOperator);
+        announcements.MapPatch("/", UpdateAnnouncementRoot).AddEndpointFilter(AdminPublishing.RequireOperator);
         announcements.MapDelete("/{announcementId:long}", DeleteAnnouncement).AddEndpointFilter(AdminPublishing.RequireOperator);
 
         conversations.MapGet("/", ListConversations).AddEndpointFilter(AdminPublishing.RequireOperator);
@@ -160,6 +166,31 @@ public static partial class OfficialCommunications
         return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var limit) && limit > 0 ? Math.Min(4000, limit) : 4000;
     }
 
+    /// <summary>One integer dbo.config value (JSON scalar), or the fallback when it is absent or malformed.</summary>
+    private static async Task<int> ConfigInt(SqlConnection db, string key, int fallback, CancellationToken ct)
+    {
+        var raw = await EfAdminReads.Read(db, null, ctx => ctx.ConfigEntries.AsNoTracking().Where(c => c.Key == key).Select(c => c.Value).FirstOrDefaultAsync(ct));
+        var text = raw is { } && raw.StartsWith('"') ? JsonSerializer.Deserialize<string>(raw) : raw;
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : fallback;
+    }
+
+    /// <summary>
+    /// The upload budgets shared with chat: one file is capped by the announcement limit, the CDN
+    /// limit and limits.message.maxAttachmentSize; the count by limits.message.maxAttachments (10
+    /// at most, like upstream's multer files limit).
+    /// </summary>
+    private static async Task<(int MaxFile, int MaxFiles)> UploadLimits(SqlConnection db, CdnPolicy policy, CancellationToken ct)
+    {
+        var messageMax = await ConfigInt(db, "limits_message_maxAttachmentSize", int.MaxValue, ct);
+        var maxAttachments = await ConfigInt(db, "limits_message_maxAttachments", 15, ct);
+        var maxFile = Math.Max(1, Math.Min(AnnouncementMaxBytes, Math.Min(policy.Max, messageMax)));
+        return (maxFile, Math.Clamp(Math.Min(10, maxAttachments), 0, 10));
+    }
+
+    private static MediaStore Store(HttpContext http) => new(
+        http.RequestServices.GetRequiredService<IConfiguration>(),
+        http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
+
 
     /// <summary>
     /// A string property of an already-loaded users.data document. SQL filters use
@@ -254,17 +285,20 @@ public static partial class OfficialCommunications
 
     private static readonly Regex RecipientIdRegex = new(@"^[1-9]\d{0,18}$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    private static async Task<IResult> CreateAnnouncement(HttpContext http, JsonElement body, SpacebarDatabase database, SpacebarSnowflake snowflakes,
+    private static async Task<IResult> CreateAnnouncement(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes,
         IServiceProvider services, CancellationToken ct) => await AdminPublishing.Site(async () =>
     {
         var actor = ClientCompatibility.UserId(http);
-        var json = ParseBody(body);
+        var settings = services.GetRequiredService<InstanceSettings>();
+        await using var db = await database.OpenAsync(ct);
+        var policy = await CdnPolicy.Load(http);
+        var (maxFile, maxFiles) = await UploadLimits(db, policy, ct);
+        var parsed = await AnnouncementUpload.Read(http.Request, AnnouncementMaxBytes, maxFiles, maxFile, ct);
+        var json = parsed.Json;
         var content = OptionalText(json, "body", 4000)?.Trim() ?? "";
         var audience = OptionalText(json, "audience", 16) ?? "";
         if (audience is not ("everyone" or "staff" or "selected")) throw AdminPublishing.Bad("audience must be everyone, staff or selected");
         var selected = ParseRecipients(json, audience);
-        var settings = services.GetRequiredService<InstanceSettings>();
-        await using var db = await database.OpenAsync(ct);
         if (content.Length == 0 || content.Length > await MaxCharacters(db, ct))
             throw AdminPublishing.Bad("Announcement text exceeds the message limit or is empty");
         // Every selected id must name a real account before anything is queued.
@@ -280,7 +314,12 @@ public static partial class OfficialCommunications
         }
         var official = await GetOfficialAccount(db, settings.Name, snowflakes, ct);
         var id = snowflakes.Next();
+        var store = Store(http);
+        // The spool is written before the row, like upstream, and removed again if the row cannot be.
+        var spool = await AnnouncementSpool.Write(store, id, parsed.Files, null, ct);
         var recipientCount = 0;
+        try
+        {
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
         {
             await using var ctx = EfAdminReads.Bound(db, tx);
@@ -288,7 +327,7 @@ public static partial class OfficialCommunications
             ctx.Announcements.Add(new Data.Entities.Announcement
             {
                 Id = id, Title = null, Body = content, Audience = audience, SentBy = actor,
-                RecipientCount = 0, AttachmentCount = 0, Durable = true,
+                RecipientCount = 0, AttachmentCount = spool.Count, Durable = true,
             });
             await ctx.SaveChangesAsync(ct);
             // Same INSERT...SELECT as upstream (OUTPUT stands in for RETURNING). "everyone" is every real
@@ -320,6 +359,12 @@ public static partial class OfficialCommunications
                 .ExecuteUpdateAsync(s => s.SetProperty(a => a.RecipientCount, recipientCount), ct);
             await tx.CommitAsync(ct);
         }
+        }
+        catch
+        {
+            await AnnouncementSpool.Delete(store, id, CancellationToken.None);
+            throw;
+        }
         // Do not wait for the worker's next tick: ask it to drain now, as upstream's runAnnouncementDeliveries does.
         // AddHostedService<T> registers T only as IHostedService, so resolve it through that service.
         if (services.GetService<IHostedService>() is OfficialDeliveryWorker worker) await worker.DeliverOutstanding(ct);
@@ -327,18 +372,186 @@ public static partial class OfficialCommunications
         return Results.Json(new
         {
             id = AccountSql.Id(id), title = (string?)null, body = content, audience, sent_by = AccountSql.Id(actor),
-            recipient_count = recipientCount, attachment_count = 0, durable = true,
+            recipient_count = recipientCount, attachment_count = spool.Count, durable = true,
             created_at = AdminPublishing.UtcIso(DateTime.UtcNow),
             delivery = new { queued = recipientCount, delivering = 0, delivered = 0, failed = 0 },
         }, statusCode: 201);
     });
 
+
+    // ========================================================================
+    // PATCH /api/admin/announcements[/{announcementId}] -- edit text and attachments
+    // ========================================================================
+    private static Task<IResult> UpdateAnnouncement(long announcementId, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes,
+        IServiceProvider services, CancellationToken ct) =>
+        UpdateAnnouncementCore(announcementId, http, database, snowflakes, services, ct);
+
+    private static Task<IResult> UpdateAnnouncementRoot(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes,
+        IServiceProvider services, CancellationToken ct) =>
+        UpdateAnnouncementCore(null, http, database, snowflakes, services, ct);
+
+    private static long AnnouncementId(JsonNode? node)
+    {
+        var text = node is JsonValue value && value.TryGetValue<long>(out var number) ? number.ToString(CultureInfo.InvariantCulture) : node?.ToString() ?? "";
+        if (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+            throw AdminPublishing.Bad("id must be a decimal snowflake");
+        return id;
+    }
+
+    private static bool SameSpool(IReadOnlyList<AnnouncementSpoolFile> left, IReadOnlyList<AnnouncementSpoolFile> right) =>
+        left.Count == right.Count && left.Zip(right).All(pair => pair.First.Path == pair.Second.Path && pair.First.Filename == pair.Second.Filename);
+
+    /// <summary>attachments: [] clears the spool; otherwise hashes (or filenames) of spooled files to keep.</summary>
+    private static List<AnnouncementSpoolFile> KeptAttachments(JsonNode? node, IReadOnlyList<AnnouncementSpoolFile> old)
+    {
+        if (node is null || node.GetValueKind() == JsonValueKind.Null) return [];
+        if (node is not JsonArray array) throw AdminPublishing.Bad("attachments must be an array");
+        if (array.Count == 0) return [];
+        var wanted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in array)
+        {
+            var key = item switch
+            {
+                JsonValue value when value.TryGetValue<string>(out var text) => text,
+                JsonObject obj => obj["hash"]?.ToString() ?? obj["filename"]?.ToString() ?? obj["id"]?.ToString(),
+                _ => null,
+            };
+            if (string.IsNullOrEmpty(key)) throw AdminPublishing.Bad("attachments entries must name a spooled file");
+            wanted.Add(key);
+        }
+        var kept = old.Where(entry => wanted.Contains(entry.Hash) || wanted.Contains(entry.Filename)).ToList();
+        if (kept.Select(entry => entry.Hash).Distinct(StringComparer.Ordinal).Count() != wanted.Count)
+            throw AdminPublishing.Bad("Unknown announcement attachment");
+        return kept;
+    }
+
+    private static async Task<IResult> UpdateAnnouncementCore(long? routeId, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes,
+        IServiceProvider services, CancellationToken ct) => await AdminPublishing.Site(async () =>
+    {
+        var settings = services.GetRequiredService<InstanceSettings>();
+        await using var db = await database.OpenAsync(ct);
+        var policy = await CdnPolicy.Load(http);
+        var (maxFile, maxFiles) = await UploadLimits(db, policy, ct);
+        var parsed = await AnnouncementUpload.Read(http.Request, AnnouncementMaxBytes, maxFiles, maxFile, ct);
+        var json = parsed.Json;
+        var id = routeId ?? AnnouncementId(json["id"]);
+        var current = await EfAdminReads.Read(db, null, ctx => ctx.Announcements.AsNoTracking()
+            .Where(a => a.Id == id)
+            .Select(a => new { a.Id, a.Body, a.Audience, a.RecipientCount, a.AttachmentCount, a.Durable, a.SentBy, a.CreatedAt })
+            .FirstOrDefaultAsync(ct)) ?? throw AdminPublishing.Missing("Unknown announcement");
+
+        var store = Store(http);
+        var oldSpool = await AnnouncementSpool.Read(store, id, ct);
+        var newSpool = oldSpool;
+        var filesChanged = false;
+        if (parsed.Files.Count > 0)
+        {
+            newSpool = await AnnouncementSpool.Write(store, id, parsed.Files, oldSpool.Select(entry => entry.Path).ToHashSet(StringComparer.Ordinal), ct);
+            filesChanged = true;
+        }
+        else if (json.ContainsKey("attachments"))
+        {
+            newSpool = KeptAttachments(json["attachments"], oldSpool);
+            filesChanged = !SameSpool(oldSpool, newSpool);
+            if (filesChanged) await AnnouncementSpool.SaveManifest(store, id, newSpool, ct);
+        }
+
+        var body = current.Body;
+        if (json.ContainsKey("body"))
+        {
+            body = OptionalText(json, "body", 4000)?.Trim() ?? "";
+            if (body.Length == 0 || body.Length > await MaxCharacters(db, ct))
+                throw AdminPublishing.Bad("Announcement text exceeds the message limit or is empty");
+        }
+        if (json.ContainsKey("audience"))
+        {
+            var audience = OptionalText(json, "audience", 16) ?? "";
+            if (audience != current.Audience) throw AdminPublishing.Bad("audience cannot be changed");
+        }
+        var bodyChanged = body != current.Body;
+        try
+        {
+            var rows = await EfAdminReads.Write(db, null, ctx => ctx.Announcements.Where(a => a.Id == id)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.Body, body).SetProperty(a => a.AttachmentCount, newSpool.Count), ct));
+            if (rows != 1) throw AdminPublishing.Missing("Unknown announcement");
+        }
+        catch
+        {
+            // Put the previous manifest back so the spool on disk matches the row again.
+            if (filesChanged)
+            {
+                await AnnouncementSpool.SaveManifest(store, id, oldSpool, CancellationToken.None);
+                await AnnouncementSpool.DeleteUnreferenced(store, newSpool, oldSpool, CancellationToken.None);
+            }
+            throw;
+        }
+
+        await SyncAnnouncementMessages(db, services, store, snowflakes, id, body, bodyChanged, newSpool, filesChanged, settings.Cdn, ct);
+        if (filesChanged) await AnnouncementSpool.DeleteUnreferenced(store, oldSpool, newSpool, ct);
+        var delivery = current.Durable ? (await DeliveryCounts(db, [id], ct)).GetValueOrDefault(id) : null;
+        return Results.Json(new
+        {
+            id = AccountSql.Id(id), title = (string?)null, body, audience = current.Audience,
+            sent_by = current.SentBy is { } by ? AccountSql.Id(by) : null, recipient_count = current.RecipientCount,
+            attachment_count = newSpool.Count, durable = current.Durable, created_at = AdminPublishing.UtcIso(current.CreatedAt), delivery,
+        });
+    });
+
+    /// <summary>
+    /// Keep already-delivered DMs in step with an edited announcement: rewrite the text and, when the
+    /// spool changed, replace the message's attachment rows and files. Pending deliveries simply read
+    /// the new manifest when the worker gets to them.
+    /// </summary>
+    private static async Task SyncAnnouncementMessages(SqlConnection db, IServiceProvider services, MediaStore store, SpacebarSnowflake snowflakes,
+        long announcementId, string body, bool bodyChanged, IReadOnlyList<AnnouncementSpoolFile> spool, bool filesChanged, string cdn, CancellationToken ct)
+    {
+        if (!bodyChanged && !filesChanged) return;
+        var events = services.GetRequiredService<SpacebarEvents>();
+        var tracked = await EfAdminReads.Read(db, null, ctx => ctx.AnnouncementMessages.AsNoTracking()
+            .Where(m => m.AnnouncementId == announcementId)
+            .Select(m => new { m.MessageId, m.ChannelId, m.UserId })
+            .ToListAsync(ct));
+        foreach (var message in tracked)
+        {
+            var retired = new List<(long Id, string Filename)>();
+            var descriptors = new List<JsonObject>();
+            var edited = DateTime.UtcNow;
+            await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
+            {
+                if (bodyChanged)
+                    await EfAdminReads.Write(db, tx, ctx => ctx.Messages.Where(m => m.Id == message.MessageId)
+                        .ExecuteUpdateAsync(s => s.SetProperty(m => m.Content, body).SetProperty(m => m.EditedTimestamp, (DateTime?)edited), ct));
+                if (filesChanged)
+                {
+                    var old = await EfAdminReads.Read(db, tx, ctx => ctx.Attachments.AsNoTracking()
+                        .Where(a => a.MessageId == message.MessageId)
+                        .Select(a => new { a.Id, a.Filename }).ToListAsync(ct));
+                    retired.AddRange(old.Select(a => (a.Id, a.Filename)));
+                    await EfAdminReads.Write(db, tx, ctx => ctx.Attachments.Where(a => a.MessageId == message.MessageId).ExecuteDeleteAsync(ct));
+                    await using var ctx = EfAdminReads.Bound(db, tx);
+                    descriptors = await OfficialDelivery.InsertAttachments(ctx, store, message.ChannelId, message.MessageId, spool, snowflakes, cdn, ct);
+                }
+                await tx.CommitAsync(ct);
+            }
+            foreach (var (attachment, filename) in retired)
+                if (MediaStore.Safe(filename)) await store.DeleteAsync($"attachments/{message.ChannelId}/{attachment}/{filename}", ct);
+            var payload = new JsonObject
+            {
+                ["id"] = AccountSql.Id(message.MessageId), ["channel_id"] = AccountSql.Id(message.ChannelId),
+                ["content"] = body, ["edited_timestamp"] = AdminPublishing.UtcIso(edited),
+            };
+            if (filesChanged) payload["attachments"] = new JsonArray(descriptors.Select(descriptor => (JsonNode)descriptor.DeepClone()).ToArray());
+            events.PublishToUser(message.UserId, "MESSAGE_UPDATE", payload);
+        }
+    }
+
     // ========================================================================
     // DELETE /api/admin/announcements/{announcementId} -- take the announcement and its DMs back
     // ========================================================================
-    private static async Task<IResult> DeleteAnnouncement(long announcementId, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct) => await AdminPublishing.Site(async () =>
+    private static async Task<IResult> DeleteAnnouncement(long announcementId, SpacebarDatabase database, SpacebarEvents events, HttpContext http, CancellationToken ct) => await AdminPublishing.Site(async () =>
     {
         await using var db = await database.OpenAsync(ct);
+        var store = Store(http);
         var messages = new List<(long Id, long Channel, long Recipient)>();
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
         {
@@ -356,7 +569,9 @@ public static partial class OfficialCommunications
             await ctx.Announcements.Where(a => a.Id == announcementId).ExecuteDeleteAsync(ct);
             await tx.CommitAsync(ct);
         }
-        await TakeBackMessages(db, events, messages, ct);
+        // Upstream removes the spool after the row transaction, then takes the DMs back.
+        await AnnouncementSpool.Delete(store, announcementId, ct);
+        await TakeBackMessages(db, events, messages, store, ct);
         return Results.NoContent();
     });
 
@@ -364,10 +579,14 @@ public static partial class OfficialCommunications
     /// deleteAnnouncementMessages: remove each DM (and its dependent rows) and emit MESSAGE_DELETE to the
     /// recipient the DM was sent to. `recipient` comes from the tracked announcement_messages row.
     /// </summary>
-    internal static async Task TakeBackMessages(SqlConnection db, SpacebarEvents events, IReadOnlyList<(long Id, long Channel, long Recipient)> messages, CancellationToken ct)
+    internal static async Task TakeBackMessages(SqlConnection db, SpacebarEvents events, IReadOnlyList<(long Id, long Channel, long Recipient)> messages,
+        MediaStore? store, CancellationToken ct)
     {
         foreach (var (id, channel, recipient) in messages)
         {
+            var files = await EfAdminReads.Read(db, null, ctx => ctx.Attachments.AsNoTracking()
+                .Where(a => a.MessageId == id)
+                .Select(a => new { a.Id, a.Filename }).ToListAsync(ct));
             await EfAdminReads.Write(db, null, async ctx =>
             {
                 await ctx.Attachments.Where(a => a.MessageId == id).ExecuteDeleteAsync(ct);
@@ -376,6 +595,9 @@ public static partial class OfficialCommunications
                 await ctx.MessageRoleMentions.Where(m => m.MessageId == id).ExecuteDeleteAsync(ct);
                 return await ctx.Messages.Where(m => m.Id == id && m.ChannelId == channel).ExecuteDeleteAsync(ct);
             });
+            if (store is not null)
+                foreach (var file in files)
+                    if (MediaStore.Safe(file.Filename)) await store.DeleteAsync($"attachments/{channel}/{file.Id}/{file.Filename}", ct);
             events.PublishToUser(recipient, "MESSAGE_DELETE", new { id = AccountSql.Id(id), channel_id = AccountSql.Id(channel) });
         }
     }
@@ -601,7 +823,7 @@ public static partial class OfficialCommunications
             return ctx.SaveChangesAsync(ct);
         });
         long channel;
-        try { channel = await OfficialDelivery.SendSystemDm(db, events, snowflakes, official, user.Id, messageId, content, ct); }
+        try { channel = await OfficialDelivery.SendSystemDm(db, events, snowflakes, official, user.Id, messageId, content, null, null, settings.Cdn, ct); }
         catch
         {
             // Upstream removes the audit entry when nothing was sent, unless the message itself exists.
@@ -636,7 +858,7 @@ internal static class OfficialDelivery
 {
     /// <summary>Recipients start "closed" for the OTHER party, as a 1:1 DM opened by `sender` does in OpenDm.</summary>
     internal static async Task<long> SendSystemDm(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, OfficialCommunications.OfficialAccount sender,
-        long recipientId, long messageId, string content, CancellationToken ct)
+        long recipientId, long messageId, string content, IReadOnlyList<AnnouncementSpoolFile>? attachments, MediaStore? store, string cdn, CancellationToken ct)
     {
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var ctx = EfAdminReads.Bound(db, tx);
@@ -674,39 +896,93 @@ internal static class OfficialDelivery
             ctx.Recipients.Add(new Data.Entities.Recipient { Id = snowflakes.Next(), ChannelId = channelId.Value, UserId = recipientId, Closed = false });
             await ctx.SaveChangesAsync(ct);
         }
+        var dmChannel = channelId ?? throw new InvalidOperationException("DM channel was not created");
         // Reopen the DM for the recipient if they had closed it (ReopenDms): a new message makes it visible again.
-        await ctx.Recipients.Where(r => r.ChannelId == channelId && r.UserId == recipientId && r.Closed)
+        await ctx.Recipients.Where(r => r.ChannelId == dmChannel && r.UserId == recipientId && r.Closed)
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.Closed, false), ct);
         var timestamp = DateTime.UtcNow;
         ctx.Messages.Add(new Data.Entities.Message
         {
-            Id = messageId, ChannelId = channelId, GuildId = null, AuthorId = sender.Id, MemberId = null, Content = content,
+            Id = messageId, ChannelId = dmChannel, GuildId = null, AuthorId = sender.Id, MemberId = null, Content = content,
             Timestamp = timestamp, Tts = false, MentionEveryone = false, Embeds = "[]", Reactions = "[]", Nonce = null,
             Type = 0, Flags = 0, MessageReference = null, MessageReferenceId = null, MessageSnapshots = "[]", Poll = null, Components = null,
         });
         await ctx.SaveChangesAsync(ct);
+        var descriptors = attachments is { Count: > 0 }
+            ? await InsertAttachments(ctx, store ?? throw new InvalidOperationException("A media store is required for announcement attachments"),
+                dmChannel, messageId, attachments, snowflakes, cdn, ct)
+            : [];
         // NULL last_message_id compares unknown, so the ELSE branch stores this id, matching the CASE.
-        await ctx.Channels.Where(c => c.Id == channelId)
+        await ctx.Channels.Where(c => c.Id == dmChannel)
             .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastMessageId, c => c.LastMessageId > messageId ? c.LastMessageId : messageId), ct);
         await tx.CommitAsync(ct);
         // Gateway delivery mirrors what the chat path emits after commit: CHANNEL_CREATE when the channel is
         // new (both participants), then MESSAGE_CREATE to the recipient.
         if (created)
         {
-            var channelJson = new { id = AccountSql.Id(channelId.Value), type = 1 };
+            var channelJson = new { id = AccountSql.Id(dmChannel), type = 1 };
             events.PublishToUser(recipientId, "CHANNEL_CREATE", channelJson);
             events.PublishToUser(sender.Id, "CHANNEL_CREATE", channelJson);
         }
         events.PublishToUser(recipientId, "MESSAGE_CREATE", new
         {
-            id = AccountSql.Id(messageId), channel_id = AccountSql.Id(channelId.Value), author = new
+            id = AccountSql.Id(messageId), channel_id = AccountSql.Id(dmChannel), author = new
             {
                 id = AccountSql.Id(sender.Id), username = sender.Username, discriminator = sender.Discriminator, global_name = sender.GlobalName, avatar = sender.Avatar,
             },
             content, timestamp = AdminPublishing.UtcIso(timestamp), edited_timestamp = (string?)null, tts = false, mention_everyone = false, mentions = Array.Empty<object>(),
-            embeds = Array.Empty<object>(), attachments = Array.Empty<object>(), reactions = Array.Empty<object>(), type = 0, flags = 0,
+            embeds = Array.Empty<object>(), attachments = descriptors, reactions = Array.Empty<object>(), type = 0, flags = 0,
         });
-        return channelId.Value;
+        return dmChannel;
+    }
+
+    /// <summary>
+    /// Store the spooled files as ordinary dbo.attachments rows on `messageId` and copy their bytes to
+    /// the CDN's attachment layout, so the normal message endpoints and CDN reads serve them. Returns
+    /// the descriptors to put on the gateway event; each one is exactly what MessageReads projects.
+    /// </summary>
+    internal static async Task<List<JsonObject>> InsertAttachments(Data.SpacebarDbContext ctx, MediaStore store, long channelId, long messageId,
+        IReadOnlyList<AnnouncementSpoolFile> files, SpacebarSnowflake snowflakes, string cdn, CancellationToken ct)
+    {
+        var descriptors = new List<JsonObject>();
+        var written = new List<string>();
+        try
+        {
+            foreach (var file in files)
+            {
+                var id = snowflakes.Next();
+                var bytes = await AnnouncementSpool.ReadFile(store, file, OfficialCommunications.AnnouncementMaxBytes, ct);
+                var path = $"attachments/{channelId}/{id}/{file.Filename}";
+                await store.Write(path, bytes, ct);
+                written.Add(path);
+                ctx.Attachments.Add(new Data.Entities.Attachment
+                {
+                    Id = id, MessageId = messageId, ChannelId = channelId, Filename = file.Filename,
+                    Size = bytes.Length, ContentType = file.ContentType, Width = file.Width, Height = file.Height,
+                });
+                descriptors.Add(AttachmentJson(id, file, path, cdn, bytes.Length));
+            }
+            await ctx.SaveChangesAsync(ct);
+            return descriptors;
+        }
+        catch
+        {
+            foreach (var path in written) await store.DeleteAsync(path, CancellationToken.None);
+            throw;
+        }
+    }
+
+    private static JsonObject AttachmentJson(long id, AnnouncementSpoolFile file, string path, string cdn, int size)
+    {
+        var url = cdn.TrimEnd('/') + "/" + path;
+        var json = new JsonObject
+        {
+            ["id"] = AccountSql.Id(id), ["filename"] = file.Filename, ["size"] = size,
+            ["content_type"] = file.ContentType, ["url"] = url, ["proxy_url"] = url,
+        };
+        if (file.Width is int width) json["width"] = width;
+        if (file.Height is int height) json["height"] = height;
+        return json;
     }
 }
 

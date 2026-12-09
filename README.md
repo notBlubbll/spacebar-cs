@@ -18,7 +18,7 @@ Work in progress. This is a snapshot of the port work — not production-ready.
 | Applications | Complete (101 HTTP assertions) |
 | Validation | Complete (2,911 Ajv schema comparisons) |
 | Operations | Complete (rate limits, metrics) |
-| Pion SFU | In progress |
+| Pion SFU | Signaling adapter complete and wired; Tier 1 (IPC/signaling, join, offer/answer, publish, subscribe, moderate, Go Live rooms, reconnect) verified against the real Go SFU. End-to-end media remains unverified. |
 
 ## Build
 

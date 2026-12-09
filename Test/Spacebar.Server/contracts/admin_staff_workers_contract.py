@@ -106,10 +106,11 @@ def main(dll):
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
-                        "Spacebar__guild__autoJoin__enabled": "false", "Spacebar__Limits__Rate__Enabled": "false"})
+                        "Spacebar__guild__autoJoin__enabled": "false", "Spacebar__Limits__Rate__Enabled": "false",
+                        "Spacebar__Client__ActivityApplicationHost": "https://activities.example.com/some/path"})
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with server(dll, env, directory, origin):
-                run_contract(origin, datasource)
+                run_contract(origin, datasource, directory)
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
@@ -149,7 +150,7 @@ def server(dll, env, directory, origin):
     return _server()
 
 
-def run_contract(origin, datasource):
+def run_contract(origin, datasource, directory):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200, api=True):
@@ -256,6 +257,7 @@ def run_contract(origin, datasource):
     checks += 1
     portal, headers = call("GET", "/developers/applications", api=False)
     assert "Developer Portal" in portal and "portal-config" in portal and "no-cache" in headers["Cache-Control"], portal[:200]
+    assert '"activityHost":"activities.example.com"' in portal, "activityApplicationHost is normalized to host only"
     css, headers = call("GET", "/developers/portal.css", api=False)
     assert "text/css" in headers["Content-Type"] and "no-cache" in headers["Cache-Control"] and len(css) > 100
     icon_status, icon, icon_headers = http(origin, "GET", "/static/email/icon.png", api=False)
@@ -267,6 +269,27 @@ def run_contract(origin, datasource):
     word_status, _, _ = http(origin, "GET", "/static/email/wordmark.png", api=False)
     assert word_status == 404, word_status
     checks += 1
+    # Branding.ts resolveBrandImage: a bare path is a file under the branding directory.
+    branding = Path(directory) / "branding"
+    branding.mkdir(parents=True, exist_ok=True)
+    (branding / "icon.png").write_bytes(b"BRAND-ICON-CONTRACT")
+    (branding / "logo.png").write_bytes(b"BRAND-LOGO-CONTRACT")
+    sql(datasource, """
+        MERGE dbo.config AS t USING (SELECT N'general_image' AS [key]) AS s ON t.[key]=s.[key]
+        WHEN MATCHED THEN UPDATE SET [value]=N'"branding/icon.png"'
+        WHEN NOT MATCHED THEN INSERT ([key],[value]) VALUES (N'general_image', N'"branding/icon.png"');
+        MERGE dbo.config AS t USING (SELECT N'client_logo' AS [key]) AS s ON t.[key]=s.[key]
+        WHEN MATCHED THEN UPDATE SET [value]=N'"branding/logo.png"'
+        WHEN NOT MATCHED THEN INSERT ([key],[value]) VALUES (N'client_logo', N'"branding/logo.png"');
+    """)
+    file_icon_status, file_icon, file_icon_headers = http(origin, "GET", "/static/email/icon.png", api=False)
+    assert file_icon_status == 200 and file_icon_headers["Content-Type"].startswith("image/png") and file_icon == "BRAND-ICON-CONTRACT", (file_icon_status, file_icon_headers["Content-Type"])
+    checks += 1
+    file_word_status, file_word, _ = http(origin, "GET", "/static/email/wordmark.png", api=False)
+    assert file_word_status == 200 and file_word == "BRAND-LOGO-CONTRACT", file_word_status
+    checks += 1
+    wordmark, wordmark_headers = call("GET", "/static/wordmark", api=False)
+    assert wordmark == "BRAND-LOGO-CONTRACT", wordmark[:80]
     status_page, status_headers = call("GET", "/status", api=False)
     assert "Status" in status_page and "no-cache" in status_headers["Cache-Control"] and "summary.json" in status_page, status_page[:180]
     discovery, discovery_headers = call("GET", "/.well-known/discord-oss", api=False)

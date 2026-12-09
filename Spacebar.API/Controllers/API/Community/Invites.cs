@@ -298,20 +298,35 @@ public static partial class CommunityEndpoints
             await EfCommunityReads.Bound(r.Db, r.Tx).Invites.Where(i => i.Code == code).ExecuteDeleteAsync(r.Ct);
             throw Missing(10006,"Invite");
         }
-        // discord-oss invites/index.ts: a group-DM invite seats the caller as a recipient of that channel.
+        // discord-oss invites/index.ts joinGroupDm: seat the caller as a recipient (cap enforced),
+        // send the RECIPIENT_ADD system message authored by the inviter and answer the public
+        // invite JSON. An existing closed recipient row is only reopened.
         if (raw["guild_id"] == null)
         {
             long group = ParseId(raw["channel_id"] as string,"channel_id");
-            // EF twins of the group-DM channel/recipient probes. Bound joins the serializable transaction.
+            bool newMember = false, reopened = false;
+            int recipientCount;
             await using (var groupCtx = EfCommunityReads.Bound(r.Db, r.Tx))
             {
                 if (!await groupCtx.Channels.AsNoTracking().AnyAsync(c => c.Id == group && c.Type == 3, r.Ct)) throw Missing(10006,"Invite");
-                if (!await groupCtx.Recipients.AsNoTracking().AnyAsync(x => x.ChannelId == group && x.UserId == r.User, r.Ct))
+                var existing = await groupCtx.Recipients.FirstOrDefaultAsync(x => x.ChannelId == group && x.UserId == r.User, r.Ct);
+                if (existing == null)
                 {
+                    int limit = await r.Setting("limits_channel_maxGroupDmRecipients", 25);
+                    if (await groupCtx.Recipients.CountAsync(x => x.ChannelId == group, r.Ct) >= limit)
+                        throw new Failure(400, 30004, $"Maximum number of recipients reached ({limit})");
                     groupCtx.Recipients.Add(new Data.Entities.Recipient { Id = r.Next(), ChannelId = group, UserId = r.User, Closed = false });
                     await groupCtx.SaveChangesAsync(r.Ct);
                     await groupCtx.Invites.Where(i => i.Code == code).ExecuteUpdateAsync(s => s.SetProperty(i => i.Uses, i => i.Uses + 1), r.Ct);
+                    newMember = true;
                 }
+                else if (existing.Closed)
+                {
+                    existing.Closed = false;
+                    await groupCtx.SaveChangesAsync(r.Ct);
+                    reopened = true;
+                }
+                recipientCount = await groupCtx.Recipients.CountAsync(x => x.ChannelId == group, r.Ct);
             }
             await r.Commit();
             // Post-commit reads. CONVERT(varchar(20), id) and the long owner_id both become invariant strings.
@@ -330,10 +345,30 @@ public static partial class CommunityEndpoints
             var recipientIds = await EfCommunityReads.Bound(r.Db).Recipients.AsNoTracking()
                 .Where(x => x.ChannelId == group && !x.Closed).OrderBy(x => x.Id).Select(x => x.UserId).ToListAsync(r.Ct);
             joined["recipients"]=recipients.Count==1 && recipients[0].Count==0 ? new List<Dictionary<string,object?>>() : recipients;
-            var joiner = (await EfCommunityReads.PublicUser(EfCommunityReads.Bound(r.Db), r.User, r.Ct))!;
-            foreach (long recipient in recipientIds) r.Events.PublishToUser(recipient,"CHANNEL_RECIPIENT_ADD",new { channel_id=Id(group),user=joiner });
-            r.Events.PublishToUser(r.User,"CHANNEL_CREATE",joined);
-            return Results.Json(raw);
+            if (newMember || reopened)
+            {
+                var joiner = (await EfCommunityReads.PublicUser(EfCommunityReads.Bound(r.Db), r.User, r.Ct))!;
+                if (newMember) foreach (long recipient in recipientIds) r.Events.PublishToUser(recipient,"CHANNEL_RECIPIENT_ADD",new { channel_id=Id(group),user=joiner });
+                r.Events.PublishToUser(r.User,"CHANNEL_CREATE",joined);
+            }
+            if (newMember)
+            {
+                long? inviter = raw["inviter_id"] is long inv ? inv : null;
+                await GroupDmSystemMessage(r, group, 1, "", [r.User], inviter);
+            }
+            var groupInvite = (await r.Rows("""
+                SELECT i.code,1 type,i.flags,i.expires_at,
+                  (SELECT CONVERT(varchar(20),c.id) id,c.type,c.name,c.icon,
+                     (SELECT CONVERT(varchar(20),u.id) id,u.username,JSON_VALUE(u.data,'$.global_name') global_name,u.avatar
+                      FROM dbo.recipients r JOIN dbo.users u ON u.id=r.user_id WHERE r.channel_id=c.id ORDER BY r.id FOR JSON PATH) recipients
+                   FROM dbo.channels c WHERE c.id=i.channel_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) channel,
+                  (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot FROM dbo.users u WHERE u.id=i.inviter_id
+                   FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) inviter
+                FROM dbo.invites i WHERE i.code=@code
+                """, ("code", code))).Single();
+            groupInvite["approximate_member_count"] = recipientCount;
+            groupInvite["new_member"] = newMember;
+            return Results.Json(groupInvite);
         }
         long guild = ParseId(raw["guild_id"] as string,"guild_id");
         var invite = await PublicInvite(r,code);
@@ -355,6 +390,10 @@ public static partial class CommunityEndpoints
         // EF twins of the membership/count/limit probes below; the UPDLOCK/HOLDLOCK guards and
         // the member_count>=max_members pair stay raw (lock hints define the race semantics).
         bool alreadyMember = await r.Scalar("SELECT 1 FROM dbo.members WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND id=@u",("g",guild),("u",r.User)) != null;
+        // discord-oss invites/index.ts: a raid pause (guild.incidents_data.invites_disabled_until)
+        // refuses a non-member's invite accept. Native stores the pause in guild_raid_state
+        // (RaidProtection) and the manual pause in guild_incident_actions.
+        if (!alreadyMember && await InvitesPaused(r, guild)) throw new Failure(403,0,"Invites to this server are paused.");
         var join = new GuildRequest(r.Http,new GuildStore(r.Db,r.Tx,r.Ct),r.User,r.Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
         // discord-oss 5ca66ac3 src/api/routes/invites/index.ts: a guild whose features mark it
         // "apply to join" (Membership Screening, manual approval) routes a first-time joiner
@@ -366,10 +405,10 @@ public static partial class CommunityEndpoints
             var joinRequest = await GuildEndpoints.StartJoinRequest(join, guild);
             await r.Commit();
             foreach (var (recipient,name,data) in join.Events) r.Events.PublishToUser(recipient,name,data);
-            raw["new_member"] = true;
-            raw["show_verification_form"] = true;
-            raw["join_request"] = joinRequest;
-            return Results.Json(raw);
+            invite["new_member"] = true;
+            invite["show_verification_form"] = true;
+            invite["join_request"] = joinRequest;
+            return Results.Json(invite);
         }
         // discord-oss Invite.joinGuild: an existing member is not an error -- the invite's roles are
         // still granted and the invite is returned with new_member=false (and uses is not bumped).
@@ -377,7 +416,7 @@ public static partial class CommunityEndpoints
         {
             if (await ctx.Members.CountAsync(m => m.Id == r.User, r.Ct) >= await r.Setting("limits_user_maxGuilds",1048576)) throw new Failure(403,30001,"Maximum number of guilds reached");
             if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members",("g",guild))!=null) throw new Failure(403,30019,"Maximum number of guild members reached");
-            await GuildEndpoints.JoinByInvite(join, guild, code);
+            await GuildEndpoints.JoinByInvite(join, guild, code, raw["inviter_id"] is long inviterId ? inviterId : null);
             // Single-statement UPDATE over the shared connection inside the serializable transaction.
             await EfCommunityReads.Bound(r.Db, r.Tx).Invites.Where(i => i.Code == code)
                 .ExecuteUpdateAsync(s => s.SetProperty(i => i.Uses, i => i.Uses + 1), r.Ct);
@@ -408,7 +447,39 @@ public static partial class CommunityEndpoints
         foreach (var (recipient,name,data) in join.Events) r.Events.PublishToUser(recipient,name,data);
         if (memberRow != null) await r.Publish(guild,"GUILD_MEMBER_UPDATE",memberRow);
         if (alreadyMember) { invite["new_member"] = false; return Results.Json(invite); }
-        return Results.Json(raw);
+        // discord-oss invites/index.ts: the join response is the public invite JSON (re-read after
+        // the join), never the raw row; new_member distinguishes a first join.
+        invite["new_member"] = true;
+        return Results.Json(invite);
+    }
+
+    // Channel.sendSystemMessage for a group DM from the invite surface: insert the system row,
+    // advance last_message_id and publish MESSAGE_CREATE to every open recipient.
+    private static async Task GroupDmSystemMessage(Request r, long channel, int type, string content, long[] mentions, long? author)
+    {
+        long id = r.Next(), authorId = author ?? r.User;
+        var timestamp = DateTime.UtcNow;
+        await r.Execute("""
+            INSERT dbo.messages(id,channel_id,guild_id,author_id,type,content,embeds,reactions,tts,mention_everyone,[timestamp])
+            VALUES(@id,@c,NULL,@u,@type,@content,N'[]',N'[]',0,0,@ts);
+            UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@id THEN last_message_id ELSE @id END WHERE id=@c;
+            """, ("id", id), ("c", channel), ("u", authorId), ("type", type), ("content", content), ("ts", timestamp));
+        foreach (long mention in mentions) await r.Execute("INSERT dbo.message_user_mentions(message_id,user_id) VALUES(@m,@u)", ("m", id), ("u", mention));
+        var authorRow = (await r.Rows(PartialUserJson + " FROM dbo.users u WHERE u.id=@u", ("u", authorId))).FirstOrDefault();
+        var payload = new { id = Id(id), channel_id = Id(channel), guild_id = (string?)null, author = authorRow, content, timestamp,
+            edited_timestamp = (string?)null, tts = false, mention_everyone = false, mentions = mentions.Select(Id).ToArray(),
+            attachments = Array.Empty<object>(), embeds = Array.Empty<object>(), reactions = Array.Empty<object>(), pinned = false, type, flags = 0 };
+        foreach (var row in await r.Rows("SELECT user_id FROM dbo.recipients WHERE channel_id=@c AND closed=0", ("c", channel)))
+            r.Events.PublishToUser(Convert.ToInt64(row["user_id"], CultureInfo.InvariantCulture), "MESSAGE_CREATE", payload);
+    }
+
+    // RaidProtection.AreInvitesPaused only sees in-memory state, so the durable pause columns are
+    // read first; the helper is consulted for a pause raised in this process but not yet flushed.
+    private static async Task<bool> InvitesPaused(Request r, long guild)
+    {
+        if (await r.Scalar("SELECT 1 FROM dbo.guild_raid_state WHERE guild_id=@g AND invites_paused_until>SYSUTCDATETIME()",("g",guild)) != null) return true;
+        if (await r.Scalar("SELECT 1 FROM dbo.guild_incident_actions WHERE guild_id=@g AND invites_disabled_until>SYSUTCDATETIME()",("g",guild)) != null) return true;
+        return r.Http.RequestServices.GetService<RaidProtection>()?.AreInvitesPaused(guild) == true;
     }
 
     // EF twin of SELECT c.id FROM dbo.guilds g JOIN dbo.channels c ON c.id=g.system_channel_id AND c.guild_id=g.id.
@@ -491,9 +562,9 @@ public static partial class GuildEndpoints
 {
     // Invite use and membership are one transaction, with exactly the same roles, settings and
     // gateway projection as discovery joins. The caller publishes the queued events after commit.
-    internal static async Task JoinByInvite(GuildRequest request, long guild, string? inviteCode = null)
+    internal static async Task JoinByInvite(GuildRequest request, long guild, string? inviteCode = null, long? inviter = null)
     {
-        await AddMember(request, guild, inviteCode, 5);
+        await AddMember(request, guild, inviteCode, 5, inviter);
         await JoinedGuild(request, guild);
     }
 }

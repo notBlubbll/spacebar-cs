@@ -12,7 +12,10 @@ namespace Spacebar.Server;
 
 internal static class LastFmNowPlaying
 {
-    private const string Api = "https://ws.audioscrobbler.com/2.0/";
+    private const string DefaultApi = "https://ws.audioscrobbler.com/2.0/";
+    private const string DefaultAuthorizeUrl = "https://www.last.fm/api/auth/";
+    private static string Api(IConfiguration configuration) => configuration["Spacebar:Connections:lastfm:apiBase"] ?? DefaultApi;
+    private static string AuthorizeUrl(IConfiguration configuration) => configuration["Spacebar:Connections:lastfm:authorizeUrl"] ?? DefaultAuthorizeUrl;
     private const string Placeholder = "2a96cbd8b46e442fc41c2b86b821562f";
     private static readonly string[] ImageSizes = ["extralarge", "large", "medium", "small"];
     private static readonly Regex TrackUrlHost = new(@"(^|\.)last\.fm$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -25,7 +28,6 @@ internal static class LastFmNowPlaying
     internal static bool SafeKey(string? key) => key is { Length: > 0 and <= 128 } && key.All(char.IsAsciiLetterOrDigit);
     internal static bool SafeUser(string? name) => name is { Length: > 0 and <= 64 } && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
     private static readonly Regex SessionToken = new("^[A-Za-z0-9_-]{1,128}$", RegexOptions.CultureInvariant);
-    private const string AuthorizeUrl = "https://www.last.fm/api/auth/";
 
     // auth.getSession signs every parameter except format/callback, in key order, then MD5(base + secret).
     // The secret is only appended for the digest. It is never placed in the query or an error body.
@@ -37,7 +39,7 @@ internal static class LastFmNowPlaying
     }
 
     // LastFm/index.ts getAuthorizationUrl. No outbound call: the browser is sent to last.fm/api/auth.
-    internal static async Task<IResult> AuthorizeAsync(HttpContext http, IntegrationSettings settings, ConnectionState states, CancellationToken ct)
+    internal static async Task<IResult> AuthorizeAsync(HttpContext http, IntegrationSettings settings, ConnectionState states, IConfiguration configuration, CancellationToken ct)
     {
         var (available, apiKey, _) = await settings.LastFmAsync(ct);
         if (!available || apiKey is null) return IntegrationEndpoints.DisabledProvider(http.Request);
@@ -46,7 +48,7 @@ internal static class LastFmNowPlaying
         var state = states.Issue("lastfm", new ConnectionGrant(ClientCompatibility.UserId(http), apiKey, redirect, null));
         if (state is null) return IntegrationEndpoints.Error(http.Request, 429, 0, "Too many pending connection requests.");
         var callback = QueryHelpers.AddQueryString(redirect, "state", state);
-        var url = QueryHelpers.AddQueryString(AuthorizeUrl, new Dictionary<string, string?> { ["api_key"] = apiKey, ["cb"] = callback });
+        var url = QueryHelpers.AddQueryString(AuthorizeUrl(configuration), new Dictionary<string, string?> { ["api_key"] = apiKey, ["cb"] = callback });
         http.Response.Headers.CacheControl = "no-store";
         return Results.Ok(new { url });
     }
@@ -55,7 +57,7 @@ internal static class LastFmNowPlaying
     // A well-formed token is exchanged with auth.getSession. The session key is discarded: the link
     // stores only the account name, matching the upstream createConnection call.
     internal static async Task<IResult> CallbackAsync(HttpContext http, IntegrationSettings settings, ConnectionState states,
-        IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, CancellationToken ct)
+        IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, IConfiguration configuration, CancellationToken ct)
     {
         var (available, apiKey, secret) = await settings.LastFmAsync(ct);
         if (!available || apiKey is null || secret is null) return IntegrationEndpoints.DisabledProvider(http.Request);
@@ -83,7 +85,7 @@ internal static class LastFmNowPlaying
         try
         {
             using var client = clients.CreateClient(ProviderHttp.ClientName);
-            using var document = await GetAsync(client, query, ct);
+            using var document = await GetAsync(client, query, Api(configuration), ct);
             name = document.RootElement.TryGetProperty("session", out var session) && session.TryGetProperty("name", out var raw) && raw.ValueKind == JsonValueKind.String
                 ? raw.GetString()?.Trim() : null;
         }
@@ -122,7 +124,7 @@ internal static class LastFmNowPlaying
         return Results.NoContent();
     }
 
-    internal static async Task<Dictionary<string, object?>?> TrackAsync(HttpClient client, string username, string apiKey, CancellationToken ct)
+    internal static async Task<Dictionary<string, object?>?> TrackAsync(HttpClient client, string username, string apiKey, string apiBase, CancellationToken ct)
     {
         var user = username.ToLowerInvariant();
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -130,19 +132,19 @@ internal static class LastFmNowPlaying
             if (Recent.TryGetValue(user, out var cached) && now - cached.At < 10_000)
                 return WithElapsed(cached.Track, now);
         Dictionary<string, object?>? track = null;
-        try { track = await ReadAsync(client, username, apiKey, ct); }
+        try { track = await ReadAsync(client, username, apiKey, apiBase, ct); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e) when (e is HttpRequestException or IOException or JsonException or BadHttpRequestException or TaskCanceledException) { track = null; }
         lock (Gate) Remember(Recent, user, (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), track), 2000);
         return WithElapsed(track, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
-    private static async Task<Dictionary<string, object?>?> ReadAsync(HttpClient client, string username, string apiKey, CancellationToken ct)
+    private static async Task<Dictionary<string, object?>?> ReadAsync(HttpClient client, string username, string apiKey, string apiBase, CancellationToken ct)
     {
         using var recent = await GetAsync(client, new Dictionary<string, string>
         {
             ["method"] = "user.getRecentTracks", ["user"] = username, ["api_key"] = apiKey, ["limit"] = "1",
-        }, ct);
+        }, apiBase, ct);
         var track = FromRecent(recent);
         var user = username.ToLowerInvariant();
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -159,12 +161,12 @@ internal static class LastFmNowPlaying
             Remember(Started, user, (key, since), 2000);
         }
         track["since"] = since;
-        var duration = await DurationAsync(client, (string)track["artist"]!, (string)track["title"]!, apiKey, ct);
+        var duration = await DurationAsync(client, (string)track["artist"]!, (string)track["title"]!, apiKey, apiBase, ct);
         if (duration is long ms) track["duration_ms"] = ms;
         return track;
     }
 
-    private static async Task<long?> DurationAsync(HttpClient client, string artist, string title, string apiKey, CancellationToken ct)
+    private static async Task<long?> DurationAsync(HttpClient client, string artist, string title, string apiKey, string apiBase, CancellationToken ct)
     {
         var key = artist.ToLowerInvariant() + "\n" + title.ToLowerInvariant();
         lock (Gate)
@@ -175,7 +177,7 @@ internal static class LastFmNowPlaying
             using var info = await GetAsync(client, new Dictionary<string, string>
             {
                 ["method"] = "track.getInfo", ["api_key"] = apiKey, ["artist"] = artist, ["track"] = title, ["autocorrect"] = "1",
-            }, ct);
+            }, apiBase, ct);
             if (info.RootElement.TryGetProperty("track", out var track) && track.TryGetProperty("duration", out var raw))
             {
                 var text = raw.ValueKind == JsonValueKind.String ? raw.GetString() : raw.ValueKind == JsonValueKind.Number ? raw.GetRawText() : null;
@@ -188,10 +190,10 @@ internal static class LastFmNowPlaying
         return duration;
     }
 
-    private static async Task<JsonDocument> GetAsync(HttpClient client, Dictionary<string, string> query, CancellationToken ct)
+    private static async Task<JsonDocument> GetAsync(HttpClient client, Dictionary<string, string> query, string apiBase, CancellationToken ct)
     {
         var parameters = string.Join("&", query.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)).Append("format=json"));
-        using var request = new HttpRequestMessage(HttpMethod.Get, Api + "?" + parameters);
+        using var request = new HttpRequestMessage(HttpMethod.Get, apiBase + "?" + parameters);
         request.Headers.UserAgent.ParseAdd("instance-connections");
         request.Headers.Accept.ParseAdd("application/json");
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);

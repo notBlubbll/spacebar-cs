@@ -50,8 +50,11 @@ def _sqlcmd(args, attempts=4):
 
 
 @contextmanager
-def disposable_host(dll, *, prefix="spacebar-contract-"):
-    """Yield (origin, datasource) for a migrated ZircordCheck<random> instance and a live host."""
+def disposable_host(dll, *, prefix="spacebar-contract-", extra_env=None):
+    """Yield (origin, datasource) for a migrated ZircordCheck<random> instance and a live host.
+
+    extra_env adds or overrides environment entries for this host only, e.g. a rate-limit
+    configuration a contract needs without changing the shared defaults."""
     dll = Path(dll).absolute()
     if not dll.is_file():
         raise FileNotFoundError(dll)
@@ -87,6 +90,7 @@ def disposable_host(dll, *, prefix="spacebar-contract-"):
                 # Register is otherwise capped at two successes per twelve hours.
                 "Spacebar__Limits__Rate__Enabled": "false",
             })
+            env.update(extra_env or {})
             subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
                     ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:

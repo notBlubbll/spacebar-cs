@@ -242,6 +242,11 @@ public static partial class GuildEndpoints
             await r.Db.Update("members", new Dictionary<string, object?> { ["pending"] = false }, "id=@u AND guild_id=@g", ("u", r.User), ("g", gid));
             var updated = await MemberRow(r, gid, r.User);
             r.Emit(await r.Audience(gid), "GUILD_MEMBER_UPDATE", updated);
+            // discord-oss requests/@me.ts: an omitted form_fields falls back to the stored
+            // member-verification form fields (form_responses: body.form_fields ?? ... ?? []).
+            string formResponses = formJson;
+            if (!body.TryGetProperty("form_fields", out _))
+                formResponses = (await r.Db.Scalar("SELECT JSON_QUERY(member_verification,'$.form_fields') FROM dbo.guilds WHERE id=@g", ("g", gid))) as string ?? "[]";
             long syntheticId = r.Next();
             return Results.Json(new
             {
@@ -251,7 +256,7 @@ public static partial class GuildEndpoints
                 application_status = "APPROVED",
                 guild_id = Snow(gid),
                 user_id = Snow(r.User),
-                form_responses = JsonSerializer.Deserialize<JsonElement>(formJson),
+                form_responses = JsonSerializer.Deserialize<JsonElement>(formResponses),
                 last_seen = (DateTime?)null,
                 actioned_at = Snow(syntheticId),
                 actioned_by_user = (object?)null,

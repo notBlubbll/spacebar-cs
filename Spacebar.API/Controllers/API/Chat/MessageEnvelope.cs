@@ -25,6 +25,14 @@ internal static class MessageEnvelope
 
     private static readonly System.Text.RegularExpressions.Regex Base64Url = new("^[A-Za-z0-9_-]+$", System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    // Shape readers that never dereference a missing or wrong-typed node. IsEnvelope is the
+    // boundary that decides whether the rest of the pipeline may use these values.
+    private static string? Text(JsonObject value, string name) =>
+        value[name] is JsonValue node && node.GetValueKind() == JsonValueKind.String && node.TryGetValue<string>(out var text) ? text : null;
+
+    private static int? Integer(JsonObject value, string name) =>
+        value[name] is JsonValue node && node.GetValueKind() == JsonValueKind.Number && node.TryGetValue<int>(out var number) ? number : null;
+
     /// <summary>One opened envelope. Reason is set only when verification failed.</summary>
     internal readonly record struct Opened(bool Verified, string? Reason, string? Content, IReadOnlyList<string> Files);
 
@@ -80,7 +88,7 @@ internal static class MessageEnvelope
         if (!editing || mid is not null)
             await RequireKeySlots(db, envelope, authorId, channelId, ct);
 
-        string sender = envelope["sender_device"]!.ToString();
+        string sender = Text(envelope, "sender_device") ?? throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
         var device = await SenderDevice(db, authorId, sender, ct);
         if (device is null || device.Value.Status != "active")
             throw new ChatEndpoints.ChatError(403, 90006, "E2EE_UNKNOWN_DEVICE");
@@ -132,13 +140,13 @@ internal static class MessageEnvelope
         var backupKeys = await BackupKeys(db, members, ct);
         foreach (var key in (envelope["keys"] as JsonArray ?? []).OfType<JsonObject>())
         {
-            string deviceId = key["device_id"]!.ToString();
+            string deviceId = Text(key, "device_id") ?? throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
             given.Add(deviceId);
             if (!required.TryGetValue(deviceId, out var device)
-                || device.UserId.ToString(CultureInfo.InvariantCulture) != key["user_id"]!.ToString()
-                || !key["prekey_id"]!.AsValue().TryGetValue<int>(out var prekey) || prekey != device.PrekeyId)
+                || device.UserId.ToString(CultureInfo.InvariantCulture) != Text(key, "user_id")
+                || Integer(key, "prekey_id") is not int prekey || prekey != device.PrekeyId)
                 throw new ChatEndpoints.ChatError(409, 90001, "E2EE_DEVICE_MISMATCH");
-            if (!HpkeBase.IsContentKeyWrap(device.PrekeyPublic, key["enc"]!.ToString(), key["wrapped"]!.ToString()))
+            if (!HpkeBase.IsContentKeyWrap(device.PrekeyPublic, Text(key, "enc"), Text(key, "wrapped")))
                 throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
         }
         if (devices.Any(d => !given.Contains(d.Id)))
@@ -146,12 +154,12 @@ internal static class MessageEnvelope
         if (envelope["backup"] is JsonArray backupEntries)
             foreach (var entry in backupEntries.OfType<JsonObject>())
             {
-                string user = entry["user_id"]!.ToString();
+                string user = Text(entry, "user_id") ?? throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
                 // No published backup key: upstream still stores the entry. The 48-byte shape was
                 // already required by IsEnvelope. A published key lets us reject a wrap that is not
                 // even the right size for that key.
                 if (backupKeys.TryGetValue(user, out var backupKey)
-                    && !HpkeBase.IsContentKeyWrap(backupKey, entry["enc"]!.ToString(), entry["wrapped"]!.ToString()))
+                    && !HpkeBase.IsContentKeyWrap(backupKey, Text(entry, "enc"), Text(entry, "wrapped")))
                     throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
             }
     }
@@ -160,20 +168,21 @@ internal static class MessageEnvelope
     /// <summary>True when the object matches e2ee.ts isEnvelope (v1, algorithm, key lengths, unique devices).</summary>
     internal static bool IsEnvelope(JsonObject env)
     {
-        if (env["v"] is not JsonValue version || !version.TryGetValue<int>(out var v) || v != 1) return false;
-        if (env["alg"]?.ToString() != Algorithm) return false;
-        if (env["sender_device"] is not JsonValue || env["sender_device"]!.GetValueKind() != JsonValueKind.String) return false;
+        if (Integer(env, "v") != 1) return false;
+        if (Text(env, "alg") != Algorithm) return false;
+        if (Text(env, "sender_device") is null) return false;
         if (env["keys"] is not JsonArray keys || keys.Count is < 1 or > MaxDevices) return false;
-        if (!KeyOf(env["iv"]?.ToString(), 12) || !Base64Url.IsMatch(env["ct"]?.ToString() ?? "") || !KeyOf(env["sig"]?.ToString(), 64)) return false;
-        if (env.ContainsKey("mid") && (env["mid"] is not JsonValue || env["mid"]!.GetValueKind() != JsonValueKind.String || !Digits(env["mid"]!.ToString()))) return false;
+        if (!KeyOf(Text(env, "iv"), 12) || Text(env, "ct") is not { } ciphertext || !Base64Url.IsMatch(ciphertext)
+            || !KeyOf(Text(env, "sig"), 64)) return false;
+        if (env.ContainsKey("mid") && (Text(env, "mid") is not { } mid || !Digits(mid))) return false;
         if (env.ContainsKey("backup"))
         {
             if (env["backup"] is not JsonArray backup || backup.Count > MaxDevices) return false;
             var users = new HashSet<string>(StringComparer.Ordinal);
             foreach (var entry in backup)
             {
-                if (entry is not JsonObject b || b["user_id"] is not JsonValue || b["user_id"]!.GetValueKind() != JsonValueKind.String) return false;
-                if (!users.Add(b["user_id"]!.ToString()) || !KeyOf(b["enc"]?.ToString(), 32) || !KeyOf(b["wrapped"]?.ToString(), HpkeBase.WrappedBytes)) return false;
+                if (entry is not JsonObject b || Text(b, "user_id") is not { } userId) return false;
+                if (!users.Add(userId) || !KeyOf(Text(b, "enc"), 32) || !KeyOf(Text(b, "wrapped"), HpkeBase.WrappedBytes)) return false;
             }
         }
         if (env.ContainsKey("mentions"))
@@ -182,16 +191,16 @@ internal static class MessageEnvelope
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in mentions)
             {
-                if (item is not JsonValue || item.GetValueKind() != JsonValueKind.String || !seen.Add(item.ToString())) return false;
+                if (item is not JsonValue value || value.GetValueKind() != JsonValueKind.String
+                    || !value.TryGetValue<string>(out var mention) || !seen.Add(mention)) return false;
             }
         }
         var devices = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in keys)
         {
             if (item is not JsonObject key) return false;
-            if (key["user_id"] is not JsonValue || key["device_id"] is not JsonValue device || device.GetValueKind() != JsonValueKind.String) return false;
-            if (key["prekey_id"] is not JsonValue prekey || !prekey.TryGetValue<int>(out _)) return false;
-            if (!devices.Add(device.ToString()) || !KeyOf(key["enc"]?.ToString(), 32) || !KeyOf(key["wrapped"]?.ToString(), HpkeBase.WrappedBytes)) return false;
+            if (Text(key, "user_id") is null || Text(key, "device_id") is not { } device || Integer(key, "prekey_id") is null) return false;
+            if (!devices.Add(device) || !KeyOf(Text(key, "enc"), 32) || !KeyOf(Text(key, "wrapped"), HpkeBase.WrappedBytes)) return false;
         }
         return true;
     }

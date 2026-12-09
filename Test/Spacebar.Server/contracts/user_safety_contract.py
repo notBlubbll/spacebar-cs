@@ -13,7 +13,9 @@ Usage (from repo root, after a normal build):
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -262,9 +264,64 @@ def run_contract(origin, datasource):
         assert all(isinstance(r["id"], str) for r in opened["recipients"]), opened
     dms = call("GET", "/users/@me/channels", target)
     assert len(dms) == 1 and dms[0]["id"] == dm["id"], dms
-    # The DM is usable by both friends.
-    sent = call("POST", f"/channels/{dm['id']}/messages", target, {"content": "thanks for the request"}, expected=200)
-    assert call("GET", f"/channels/{dm['id']}/messages/{sent['id']}", reporter)["content"] == "thanks for the request"
+    # The friend DM is private by default: newFriends.ts creates it with e2ee_enabled_at,
+    # so a plaintext send is refused exactly like upstream applyE2eeToMessage.
+    refused = call("POST", f"/channels/{dm['id']}/messages", target, {"content": "thanks for the request"}, expected=400)
+    assert refused["code"] == 90002 and refused["message"] == "E2EE_REQUIRED", refused
+
+    # Real Ed25519 device registration and an encrypted envelope, same shapes as
+    # e2ee_rest_contract.py. The only active device in this DM is the sender's.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    def b64url(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    def x25519_public():
+        return b64url(X25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+    def ed25519_pair():
+        secret = Ed25519PrivateKey.generate()
+        return secret, b64url(secret.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+    def ed_sign(secret, message):
+        return b64url(secret.sign(message.encode()))
+
+    def signed_document(channel_id, author_id, nonce, env):
+        bind = ("m:" + env["mid"]) if env.get("mid") is not None else "n:" + (nonce or "")
+        keys = sorted(env["keys"], key=lambda key: key["device_id"])
+        signed = ["fosscord-e2ee/v1/sig", str(channel_id), str(author_id), bind, env["v"], env["alg"],
+                  env["sender_device"], env.get("mid"), env["iv"], env["ct"],
+                  [[key["user_id"], key["device_id"], key["prekey_id"], key["enc"], key["wrapped"]] for key in keys]]
+        return json.dumps(signed, separators=(",", ":"), ensure_ascii=False)
+
+    identity_secret, identity_public = ed25519_pair()
+    call("PUT", "/users/@me/e2ee/identity", target, {"public_key": identity_public})
+    device_secret, device_public = ed25519_pair()
+    device_id = b64url(hashlib.sha256(base64.urlsafe_b64decode(device_public + "==")).digest()[:16])
+    prekey = x25519_public()
+    call("POST", "/users/@me/e2ee/devices", target, {
+        "device_id": device_id, "signing_key": device_public, "name": "user-safety",
+        "prekey": {"id": 1, "public_key": prekey,
+                   "signature": ed_sign(device_secret, f"fosscord-e2ee/v1/prekey\n{device_id}\n1\n{prekey}")},
+        "identity_signature": ed_sign(identity_secret, f"fosscord-e2ee/v1/device\n{target_id}\n{device_id}\n{device_public}"),
+    })
+    nonce = "safety" + uuid4().hex[:16]
+    # Fixed HPKE-shape vector, matching e2ee_rest_contract.py's accepted envelope: a 32-byte
+    # X25519 encapsulation key and a 48-byte AES-256-GCM ciphertext of a 32-byte content key.
+    envelope = {"v": 1, "alg": "x25519-hpke-aes256gcm-ed25519", "sender_device": device_id,
+                "iv": b64url(os.urandom(12)), "ct": b64url(os.urandom(24)),
+                "keys": [{"user_id": str(target_id), "device_id": device_id, "prekey_id": 1,
+                          "enc": b64url(bytes(range(32))), "wrapped": b64url(bytes(range(48)))}]}
+    envelope["sig"] = ed_sign(device_secret, signed_document(dm["id"], target_id, nonce, envelope))
+    sent = call("POST", f"/channels/{dm['id']}/messages", target, {"nonce": nonce, "encrypted": envelope})
+    stored = call("GET", f"/channels/{dm['id']}/messages/{sent['id']}", reporter)
+    assert stored["content"] == "\U0001F512 Encrypted message" and stored["encrypted"], stored
+    assert stored["flags"] & 4 and stored["encrypted"]["sender_device"] == device_id, stored
+    assert {key["device_id"] for key in stored["encrypted"]["keys"]} == {device_id}, stored["encrypted"]
+    assert stored["author"]["id"] == str(target_id), stored
 
     # "Nobody": a new request is refused with INCOMING_FRIEND_REQUESTS_DISABLED (80000) and nothing is stored.
     set_friend_sources(friend, {"mutual_friends": False, "mutual_guilds": False})

@@ -8,6 +8,12 @@
 // is the NIST SP 800-38D multiplication. Opus encrypts the whole payload: there is no
 // unencrypted range. The per-sender key is NOT an MLS epoch exporter output — mlspp's
 // HashRatchet is not linked — so a frame from a real libdave client cannot be opened here.
+//
+// This is not a gateway responsibility: upstream discord-oss e9d908f3 only brokers MLS
+// (src/webrtc/dave/DaveSession.ts:4 imports the local ./Mls; Mls.ts:143-179 is the external
+// sender) and the SFU relays DAVE ciphertext untouched. The media key schedule lives in the
+// client's discord/libdave + mlspp, which are not present on this machine, so this codec is
+// exercised only by SelfCheck and makes no interoperability claim.
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -15,9 +16,22 @@ public static partial class ChatEndpoints
     private static async Task<IResult> SearchThreads(Request r)
     {
         var parent = await ThreadParent(r);
-        if (!await r.Has(parent, History)) return Results.Json(new { threads = Array.Empty<object>(), total_results = 0, members = Array.Empty<object>(), first_messages = Array.Empty<object>(), has_more = false });
-        int limit = r.Number("limit", 25, 1, 25), offset = r.Number("offset", 0, 0, int.MaxValue);
-        string sort = r.Query("sort_by") switch { null or "creation_time" => "c.created_at", "last_message_time" => "c.last_message_id", _ => throw Invalid("Invalid sort_by") };
+        if (!await r.Has(parent, History)) return Results.Json(new { threads = Array.Empty<object>(), members = Array.Empty<object>(),
+            first_messages = Array.Empty<object>(), most_recent_messages = Array.Empty<object>(), total_results = 0, has_more = false });
+        // discord-oss threads.ts clamps paging instead of rejecting it:
+        // take = min(max(Number(limit) || 25, 1), 25), skip = max(Number(offset) || 0, 0).
+        static int? Parsed(string? raw) => int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : null;
+        int limit = Parsed(r.Query("limit")) is int requested && requested != 0 ? Math.Clamp(requested, 1, 25) : 25;
+        int offset = Math.Max(Parsed(r.Query("offset")) ?? 0, 0);
+        // The upstream sort key is a bigint (thread id, last message id or archive instant); relevance
+        // falls through to the last-message default.
+        string sort = r.Query("sort_by") switch
+        {
+            "creation_time" => "c.id",
+            "archive_time" => "TRY_CONVERT(datetime2(6),JSON_VALUE(c.thread_metadata,'$.archive_timestamp'))",
+            null or "last_message_time" or "relevance" => "CASE WHEN c.last_message_id IS NULL THEN c.id ELSE c.last_message_id END",
+            _ => throw Invalid("Invalid sort_by")
+        };
         string order = r.Query("sort_order") switch { null or "desc" => "DESC", "asc" => "ASC", _ => throw Invalid("Invalid sort_order") };
         string? archived = r.Query("archived") switch { null => null, "true" => "true", "false" => "false", _ => throw Invalid("Invalid archived") };
         long[] tags = (r.Query("tag") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(t => Snowflake(t, "tag")).Distinct().ToArray();
@@ -35,13 +49,27 @@ public static partial class ChatEndpoints
             ("@name", name), ("@archived", archived), ("@min", QueryId(r, "min_id")), ("@max", QueryId(r, "max_id")), ("@tags", Ids(tags)),
             ("@tagCount", tags.Length), ("@required", matchAll ? tags.Length : 1), ("@offset", offset), ("@limit", limit) };
         int total = Convert.ToInt32(await r.Scalar("SELECT COUNT(*) FROM dbo.channels c WHERE " + predicate, args));
-        var ids = await r.Rows($"SELECT c.id FROM dbo.channels c WHERE {predicate} ORDER BY {sort} {order},c.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY", row => row.GetInt64(0), args);
+        // The id tie-breaker is only needed when the primary key is not already the id.
+        string ordering = sort == "c.id" ? $"c.id {order}" : $"{sort} {order},c.id {order}";
+        var ids = await r.Rows($"SELECT c.id FROM dbo.channels c WHERE {predicate} ORDER BY {ordering} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY", row => row.GetInt64(0), args);
         var threads = new List<GuildRow>();
         foreach (long id in ids) threads.Add(await GuildEndpoints.ThreadChannel(r.ThreadGuild, id));
+        // threadSearchExtras: each thread carries its owner (public member, @everyone role removed).
+        long? Column(GuildRow row, string key) => row[key] is null ? null : Convert.ToInt64(row[key], CultureInfo.InvariantCulture);
+        var ownerIds = threads.Select(t => Column(t, "owner_id")).Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToArray();
+        var owners = await GuildEndpoints.ThreadMemberRows(r.ThreadGuild, parent.Guild!.Value, ownerIds);
+        foreach (var thread in threads)
+        {
+            var owner = owners.GetValueOrDefault(Column(thread, "owner_id") ?? 0);
+            thread["owner"] = owner == null ? null : JsonSerializer.SerializeToNode(PublicThreadOwner(owner, parent.Guild!.Value));
+        }
         var members = await r.Rows(ThreadMemberSelect + " WHERE m.guild_id=@g AND m.id=@u AND t.id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
             ReadThreadMember, ("@g", parent.Guild), ("@u", r.User), ("@ids", Ids(ids)));
-        var messages = await Task.WhenAll((await LoadMessages(r, ids, ids.Append(parent.Id).ToArray())).Select(m => ForViewer(r, m, r.User)));
-        return Results.Json(new { threads, members, messages, total_results = total, has_more = offset < total - threads.Count });
+        var lastIds = threads.Select(t => Column(t, "last_message_id")).Where(id => id.HasValue && !ids.Contains(id.Value)).Select(id => id!.Value).Distinct().ToArray();
+        var firsts = await Task.WhenAll((await LoadMessages(r, ids, ids)).Select(m => ForViewer(r, m, r.User)));
+        JsonObject[] lasts = lastIds.Length == 0 ? [] : await Task.WhenAll((await LoadMessages(r, lastIds, ids)).Select(m => ForViewer(r, m, r.User)));
+        return Results.Json(new { threads, members, first_messages = firsts, most_recent_messages = lasts, total_results = total,
+            has_more = offset + threads.Count < total });
     }
 
     private static async Task<IResult> ThreadPostData(Request r)

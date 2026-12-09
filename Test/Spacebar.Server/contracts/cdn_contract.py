@@ -15,6 +15,8 @@ is exercised locally).
 """
 
 import argparse
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -26,6 +28,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from uuid import uuid4
 import zlib
@@ -132,11 +135,18 @@ def dimensions(data):
 
 # ---------------------------------------------------------------- HTTP helpers
 
-def request(origin, method, path, body=None, headers=None, raw=False):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keeps a 3xx response instead of following it, so a redirect's Location can be asserted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def request(origin, method, path, body=None, headers=None, raw=False, follow=True):
     data = body if isinstance(body, (bytes, bytearray)) else (None if body is None else json.dumps(body).encode())
     req = urllib.request.Request(origin + path, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})})
     try:
-        response = urllib.request.urlopen(req, timeout=30)
+        response = urllib.request.urlopen(req, timeout=30) if follow else urllib.request.build_opener(NoRedirect).open(req, timeout=30)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -181,7 +191,112 @@ def serve_fixture(handler):
     return server, server.server_address[1]
 
 
-def run_checks(origin, datasource, directory):
+class MediaStub:
+    """A loopback stand-in for Discord's CDN, so the upstream fetch path can be exercised for real."""
+
+    def __init__(self):
+        self.files = {}
+        self.hits = {}
+        self.server, port = serve_fixture(self.handle)
+        self.origin = f"http://127.0.0.1:{port}"
+
+    def handle(self, handler):
+        path = handler.path.split("?")[0]
+        self.hits[path] = self.hits.get(path, 0) + 1
+        body = self.files.get(path)
+        if body is None:
+            handler.send_response(404)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "image/png")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def close(self):
+        self.server.shutdown()
+
+
+class S3Stub:
+    """Enough of the S3 REST API (path-style) for the AWS SDK: put/get/head/delete/list/copy."""
+
+    def __init__(self, bucket):
+        self.bucket = bucket
+        self.objects = {}
+        self.requests = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self):
+                stub.handle(self)
+
+            do_GET = do_PUT = do_DELETE = do_HEAD = do_POST = _handle
+
+            def log_message(self, fmt, *args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @staticmethod
+    def _reply(handler, status, body=b"", content_type="application/xml", extra=None):
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        for name, value in (extra or {}).items():
+            handler.send_header(name, value)
+        handler.end_headers()
+        if handler.command != "HEAD" and body:
+            handler.wfile.write(body)
+
+    def _error(self, handler, code, status):
+        self._reply(handler, status, f"<Error><Code>{code}</Code><Message>{code}</Message></Error>".encode())
+
+    def handle(self, handler):
+        parsed = urllib.parse.urlparse(handler.path)
+        path = urllib.parse.unquote(parsed.path)
+        prefix = "/" + self.bucket
+        key = path[len(prefix):].lstrip("/") if path.startswith(prefix) else ""
+        key = key or None
+        self.requests.append((handler.command, key, parsed.query))
+        length = int(handler.headers.get("Content-Length") or 0)
+        body = handler.rfile.read(length) if length else b""
+        if handler.command == "PUT" and key:
+            source = handler.headers.get("x-amz-copy-source")
+            if source:
+                source_key = urllib.parse.unquote(source).split("/", 2)[2]
+                self.objects[key] = self.objects.get(source_key, b"")
+                etag = hashlib.md5(self.objects[key]).hexdigest()
+                self._reply(handler, 200, f'<CopyObjectResult><ETag>"{etag}"</ETag></CopyObjectResult>'.encode())
+            else:
+                self.objects[key] = body
+                self._reply(handler, 200, extra={"ETag": '"' + hashlib.md5(body).hexdigest() + '"'})
+        elif handler.command in ("GET", "HEAD") and key:
+            if key not in self.objects:
+                self._error(handler, "NoSuchKey", 404)
+                return
+            data = self.objects[key]
+            self._reply(handler, 200, data, "application/octet-stream", {"ETag": '"' + hashlib.md5(data).hexdigest() + '"'})
+        elif handler.command == "DELETE" and key:
+            self.objects.pop(key, None)
+            self._reply(handler, 204)
+        elif handler.command == "GET":
+            query = urllib.parse.parse_qs(parsed.query)
+            wanted = query.get("prefix", [""])[0]
+            keys = sorted(k for k in self.objects if k.startswith(wanted))[:1]
+            contents = "".join(f"<Contents><Key>{k}</Key><Size>{len(self.objects[k])}</Size></Contents>" for k in keys)
+            self._reply(handler, 200, f"<ListBucketResult><Name>{self.bucket}</Name><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>".encode())
+        else:
+            self._error(handler, "NotImplemented", 501)
+
+    def close(self):
+        self.server.shutdown()
+
+
+def run_checks(origin, datasource, directory, media):
     signed = {"signature": SIGNATURE}
 
     # ---- detectables: discord-oss detectables.ts answers the minimal catalog (remote when
@@ -294,8 +409,8 @@ def run_checks(origin, datasource, directory):
     for bad in (result["id"], result["id"] + ".jpg", result["id"] + ".webp", "0123456789abcdef0123456789abcdef", "nothex.png"):
         status, _, headers = request(origin, "GET", "/badge-icons/" + bad)
         check(f"GET /badge-icons/{bad} is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
-    # A 32-hex .png miss goes to the Discord CDN. The host cannot reach it here, so the miss is 404 no-store;
-    # the fetch would cache under badge-icons-upstream/{id}. Seed that cache entry to prove the fallback serves it.
+    # A 32-hex .png goes to the upstream CDN (MediaStub here). A miss is 404 no-store; the fetch caches under
+    # badge-icons-upstream/{id}. Seed that cache entry to prove the fallback serves it without a fetch.
     unknown = "0" * 32 + ".png"
     status, _, headers = request(origin, "GET", "/badge-icons/" + unknown)
     check("GET /badge-icons/{unknown 32-hex}.png is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
@@ -317,6 +432,69 @@ def run_checks(origin, datasource, directory):
     # A guild sticker is never proxied from Discord's CDN.
     status, _, _ = request(origin, "GET", f"/stickers/{guild_sticker}")
     check("GET /stickers/{guild sticker id} without stored art is 404", status == 404, status)
+
+    # ---- upstream fetch through the configurable CDN base -----------------------------
+    # Spacebar:Cdn:UpstreamBaseUrl points at MediaStub, so the real fetch -> cache write -> serve path runs.
+    remote_badge = "2" * 32 + ".png"
+    media.files["/badge-icons/" + remote_badge] = picture
+    status, payload, headers = request(origin, "GET", "/badge-icons/" + remote_badge, raw=True)
+    check("GET /badge-icons/{32hex}.png fetches from the upstream CDN", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    check("badge fetch hit the upstream once", media.hits.get("/badge-icons/" + remote_badge) == 1, media.hits)
+    check("badge fetch wrote the upstream cache object", (Path(directory) / "files" / "badge-icons-upstream" / remote_badge).read_bytes() == picture if (Path(directory) / "files" / "badge-icons-upstream" / remote_badge).exists() else False)
+    status, payload, _ = request(origin, "GET", "/badge-icons/" + remote_badge, raw=True)
+    check("second badge GET is served from storage without another fetch", status == 200 and payload == picture and media.hits.get("/badge-icons/" + remote_badge) == 1, (status, media.hits))
+    missing_badge = "3" * 32 + ".png"
+    status, _, headers = request(origin, "GET", "/badge-icons/" + missing_badge)
+    check("badge upstream miss is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    check("badge miss was attempted once and not cached", media.hits.get("/badge-icons/" + missing_badge) == 1 and not (Path(directory) / "files" / "badge-icons-upstream" / missing_badge).exists(), media.hits)
+
+    remote_sticker = 910000000000000125
+    sql(datasource, f"INSERT dbo.stickers(id,name,description,tags,type,format_type,available) VALUES ({remote_sticker},N'remote',N'sticker',N'test',1,1,1);")
+    media.files[f"/stickers/{remote_sticker}.png"] = picture
+    status, payload, headers = request(origin, "GET", f"/stickers/{remote_sticker}", raw=True)
+    check("GET /stickers/{standard id} fetches the standard sticker", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    check("sticker fetch hit the upstream once", media.hits.get(f"/stickers/{remote_sticker}.png") == 1, media.hits)
+    status, payload, _ = request(origin, "GET", f"/stickers/{remote_sticker}", raw=True)
+    check("second sticker GET is served from storage without another fetch", status == 200 and payload == picture and media.hits.get(f"/stickers/{remote_sticker}.png") == 1, (status, media.hits))
+    missing_sticker = 910000000000000126
+    sql(datasource, f"INSERT dbo.stickers(id,name,description,tags,type,format_type,available) VALUES ({missing_sticker},N'remote-miss',N'sticker',N'test',1,1,1);")
+    status, _, headers = request(origin, "GET", f"/stickers/{missing_sticker}")
+    check("sticker upstream miss is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+
+    # ---- bundled badge art, the nitro redirect and the wumpus avatar fallback ----------
+    assets = Path(directory) / "assets"
+    (assets / "badge-icons").mkdir(parents=True, exist_ok=True)
+    (assets / "badge-icons" / "bundled.png").write_bytes(picture)
+    status, payload, headers = request(origin, "GET", "/badge-icons/bundled.png", raw=True)
+    check("bundled badge PNG is served from assets/badge-icons", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    (assets / "badge-icons" / "vector.svg").write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>")
+    status, payload, headers = request(origin, "GET", "/badge-icons/vector.png", raw=True)
+    check("bundled badge SVG is served for a .png id", status == 200 and payload.startswith(b"<svg") and headers.get("content-type", "").startswith("image/svg+xml"), (status, headers.get("content-type")))
+    (assets / "public" / "badges" / "void").mkdir(parents=True, exist_ok=True)
+    (assets / "public" / "badges" / "void" / "nova.png").write_bytes(picture)
+    status, payload, _ = request(origin, "GET", "/badge-icons/the_void_nova.png", raw=True)
+    check("void badge art is served from assets/public", status == 200 and payload == picture, status)
+    status, _, _ = request(origin, "GET", "/badge-icons/the_void_unknown.png")
+    check("an unknown void tier is 404", status == 404, status)
+    gold = "6ecb8ab48a8abb284c3392dd956f8809fefca5f78c00e672454c16292051d576.png"
+    media.files["/assets/content/" + gold] = picture
+    status, _, headers = request(origin, "GET", "/badge-icons/premium_tenure_6_month_v2.png", follow=False)
+    location = headers.get("location", "")
+    check("nitro tier icon redirects to its content asset", status == 302 and location.endswith("/content-assets/" + gold), (status, location))
+    status, payload, _ = request(origin, "GET", urllib.parse.urlparse(location).path, raw=True)
+    check("the nitro redirect target serves the content asset", status == 200 and payload == picture, status)
+    status, _, headers = request(origin, "GET", "/badge-icons/account_age_nine_years.png", follow=False)
+    check("profile badge tier icon redirects", status == 302 and headers.get("location", "").endswith("d30993594816cc6035041941291dc7a5862e55676ce85eef91f89fd0c59f2931.png"), (status, headers.get("location")))
+    status, _, headers = request(origin, "GET", "/badge-icons/game_variety_sampler.png", follow=False)
+    check("game-variety tier icon redirects", status == 302 and headers.get("location", "").endswith("cbd75cae9bca1c49b35eb0d9c189af4c8604b4f69a1de17ae550db9f03cbd371.png"), (status, headers.get("location")))
+    status, _, headers = request(origin, "GET", "/badge-icons/no_such_tier.png")
+    check("an unknown tier icon is not redirected", status == 404 and "location" not in headers, (status, headers.get("location")))
+    status, payload, _ = request(origin, "GET", "/avatars/47835198259242069/abc123", raw=True)
+    check("wumpus avatar falls back to the bundled default", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
+    status, payload, _ = request(origin, "GET", "/avatars/47835198259242069/archived/1/abc123", raw=True)
+    check("archived wumpus avatar falls back too", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
+    status, _, _ = request(origin, "GET", "/avatars/47835198259242070/abc123")
+    check("a non-wumpus missing avatar is 404", status == 404, status)
 
     # ---- clone_to_message honours the upstream query overrides ------------------------
     name = "CdnClone" + uuid4().hex[:8]
@@ -340,6 +518,16 @@ def run_checks(origin, datasource, directory):
     check("POST clone_to_message honours ?channel_id/?attachment_id", status == 200 and cloned.get("new_path") == "attachments/999/888/a.txt", (status, cloned))
     status, payload, _ = request(origin, "GET", "/attachments/999/888/a.txt", None, signed, raw=True)
     check("GET the overridden clone destination", status == 200 and payload == b"hello", (status, payload))
+    # ?format on an attachment video: no decoder, so the upstream 415 failure path.
+    webm = b"\x1a\x45\xdf\xa3webm"
+    status, reserved, _ = request(origin, "POST", f"/api/v9/channels/{channel_id}/attachments", {"files": [{"id": "0", "filename": "v.webm", "file_size": len(webm)}]}, auth)
+    video_upload = "/attachments/" + reserved["attachments"][0]["upload_filename"]
+    request(origin, "PUT", video_upload, webm)
+    request(origin, "POST", video_upload + "/clone_to_message/77778?channel_id=999&attachment_id=887", None, signed)
+    status, payload, _ = request(origin, "GET", "/attachments/999/887/v.webm", None, signed, raw=True)
+    check("GET the video attachment", status == 200 and payload == webm, (status, payload))
+    status, payload, _ = request(origin, "GET", "/attachments/999/887/v.webm?format=1", None, signed, raw=True)
+    check("GET attachment ?format on video is the 415 failure path", status == 415 and payload == b"Unable to render a preview frame", (status, payload))
 
     body, headers = multipart("file", "v.webm", b"\x1a\x45\xdf\xa3webm", "video/webm")
     status, result, _ = request(origin, "POST", "/media/v1/collectibles-shop/1234/video", body, {**headers, **signed})
@@ -386,6 +574,30 @@ def run_checks(origin, datasource, directory):
     status, payload, _ = request(origin, "GET", f"/avatars/{user}/{result['id']}.gif?size=32", raw=True)
     frames = count_gif_frames(payload) if payload.startswith(b"GIF8") else 0
     check("resized GIF keeps every frame", status == 200 and frames == 2 and dimensions(payload) == (32, 16), (status, frames, dimensions(payload) if payload.startswith(b"GIF8") else None))
+    # SkiaSharp has no animated WebP/AVIF encoder: upstream serves the original bytes when the encoder
+    # fails, so the passthrough keeps every frame and the source content type (not the requested one).
+    for suffix in (".webp", ".avif"):
+        status, payload, headers = request(origin, "GET", f"/avatars/{user}/{result['id']}{suffix}?animated=true", raw=True)
+        check(f"animated {suffix} request passes the original GIF through", status == 200 and payload == animation and headers.get("content-type", "").startswith("image/gif"), (status, headers.get("content-type"), len(payload)))
+
+    # ---- render queue: concurrent identical requests coalesce on one pending render ----
+    request(origin, "POST", "/cdn-cache/clear")
+    queued_path = f"/avatars/{user}/{result['id']}.png?size=48&quality=lossless"
+    rendered, lock = [], threading.Lock()
+    def fetch():
+        outcome = request(origin, "GET", queued_path, raw=True)
+        with lock:
+            rendered.append(outcome)
+    workers = [threading.Thread(target=fetch) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    bodies = [body for status, body, _ in rendered]
+    check("eight concurrent renders all succeed", len(rendered) == 8 and all(status == 200 for status, _, _ in rendered), [status for status, _, _ in rendered])
+    check("concurrent renders of one variant are byte-identical", len(set(bodies)) == 1 and bodies[0].startswith(b"\x89PNG"), [len(body) for body in bodies])
+    status, payload, _ = request(origin, "GET", "/cdn-cache")
+    check("concurrent renders leave one cache entry", status == 200 and payload.get("entries") == 1, (status, payload))
 
     # ---- byte-level LRU cache for rendered variants -----------------------------------
     status, payload, _ = request(origin, "POST", "/cdn-cache/clear")
@@ -414,6 +626,13 @@ def run_checks(origin, datasource, directory):
     check("GET /external with a bad signature is 403", status == 403, status)
     status, _, _ = request(origin, "GET", "/klipy/abc/def.gif")
     check("GET /klipy is disabled unless third-party requests are enabled", status == 503, status)
+    # HEAD is mapped explicitly for the proxies (Express answers HEAD for an app.get route).
+    status, _, _ = request(origin, "HEAD", "/klipy/abc/def.gif")
+    check("HEAD /klipy is routed (503 disabled, not 405)", status == 503, status)
+    # /imageproxy admission: with previews disabled the endpoint refuses before reading the target.
+    status, _, headers = request(origin, "GET", "/imageproxy/" + "A" * 28 + "/100x100/example.com/x.png")
+    check("GET /imageproxy without previews is 403", status == 403, status)
+    check("GET /imageproxy sets no-store and nosniff", headers.get("cache-control") == "no-store" and headers.get("x-content-type-options") == "nosniff", headers)
     if allow_private:
         server, port = serve_fixture(lambda handler: (handler.send_response(200), handler.send_header("Content-Type", "image/png"), handler.send_header("Content-Length", str(len(picture))), handler.end_headers(), handler.wfile.write(picture)))
         try:
@@ -421,8 +640,21 @@ def run_checks(origin, datasource, directory):
             status, payload, headers = request(origin, "GET", path, raw=True)
             check("GET /external returns the public body", status == 200 and payload == picture and "max-age" in headers.get("cache-control", ""), (status, headers))
             check("GET /external sets nosniff", headers.get("x-content-type-options") == "nosniff", headers.get("x-content-type-options"))
+            # ?format on an image is a no-op (it keeps proxying); on a video there is no decoder,
+            # so the upstream failure path is returned verbatim.
+            status, payload, _ = request(origin, "GET", path + "?format=1", raw=True)
+            check("GET /external ?format keeps image formats working", status == 200 and payload == picture, (status, payload[:4]))
         finally:
             server.shutdown()
+    video_fixture = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    video, video_port = serve_fixture(lambda handler: (handler.send_response(200), handler.send_header("Content-Type", "video/mp4"), handler.send_header("Content-Length", str(len(video_fixture))), handler.end_headers(), handler.wfile.write(video_fixture)))
+    try:
+        target = f"http/127.0.0.1:{video_port}/v.mp4"
+        path = f"/external/{sign(target)}/" + target
+        status, payload, _ = request(origin, "GET", path + "?format=1", raw=True)
+        check("GET /external ?format on video is the 415 failure path", status == 415 and payload == b"Unable to render a preview frame", (status, payload))
+    finally:
+        video.shutdown()
 
     # redirect is not followed
     redir, redir_port = serve_fixture(lambda handler: (handler.send_response(302), handler.send_header("Location", "http://example.com/x.png"), handler.end_headers()))
@@ -495,6 +727,37 @@ def sql(datasource, query):
     subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query], check=True)
 
 
+
+def run_s3_checks(origin, datasource, s3):
+    """The S3 storage provider against a local path-style stub; the filesystem provider stays the default."""
+    signed = {"signature": SIGNATURE}
+    sound = b"OggS" + os.urandom(32)
+    body, headers = multipart("file", "sound.ogg", sound, "audio/ogg")
+    status, result, _ = request(origin, "POST", "/soundboard-sounds/777", body, {**headers, **signed})
+    check("S3: POST writes through the storage provider", status == 200 and result.get("content_type") == "audio/ogg", (status, result))
+    check("S3: put reached the stub", s3.objects.get("soundboard-sounds/777") == sound, list(s3.objects))
+    status, payload, _ = request(origin, "GET", "/soundboard-sounds/777", raw=True)
+    check("S3: get returns the stored bytes", status == 200 and payload == sound, (status, len(payload)))
+    status, result, _ = request(origin, "DELETE", "/soundboard-sounds/777", headers=signed)
+    check("S3: delete removes the object", status == 200 and result == {"success": True} and "soundboard-sounds/777" not in s3.objects, (status, list(s3.objects)))
+    status, _, _ = request(origin, "GET", "/soundboard-sounds/777")
+    check("S3: deleted object is gone", status == 404, status)
+
+    # The pre-signed CDN read (is/ex/hm) over an S3-backed attachment.
+    key, data = "attachments/123/456/a.txt", b"presigned"
+    s3.objects[key] = data
+    route = "/attachments/123/456/a.txt"
+    status, _, _ = request(origin, "GET", route)
+    check("S3: unsigned read of a signed CDN object is 404", status == 404, status)
+    now = int(time.time() * 1000)
+    issued, expires = format(now, "x"), format(now + 3600000, "x")
+    digest = hmac.new(b"s3-contract-key", (route + issued + expires).encode(), hashlib.sha256).hexdigest()
+    status, payload, response_headers = request(origin, "GET", f"{route}?is={issued}&ex={expires}&hm={digest}", raw=True)
+    check("S3: pre-signed read is served", status == 200 and payload == data, (status, payload))
+    check("S3: pre-signed read is private", response_headers.get("cache-control") == "private, no-store", response_headers.get("cache-control"))
+    status, _, _ = request(origin, "GET", f"{route}?is={issued}&ex={expires}&hm={'0' * 64}")
+    check("S3: a wrong pre-signature is 404", status == 404, status)
+
 def wait_ready(origin, process, log_path):
     deadline = time.monotonic() + 120
     while process.poll() is None and time.monotonic() < deadline:
@@ -517,6 +780,7 @@ def main(dll):
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         time.sleep(5)
         subprocess.run(["icacls", directory, "/grant", "Everyone:(OI)(CI)F"], check=False, capture_output=True)
+        media = None
         try:
             path = str(Path(directory)).replace("'", "''")
             subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
@@ -525,9 +789,12 @@ def main(dll):
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             origin = f"http://127.0.0.1:{port}"
+            media = MediaStub()
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                         "Spacebar__Security__requestSignature": SIGNATURE,
+                        # The contract's stub stands in for Discord's CDN so the fetch/cache path is exercised.
+                        "Spacebar__Cdn__UpstreamBaseUrl": media.origin,
                         # Waiving the public-address rule is what lets the contract exercise the positive proxy case on a
                         # loopback listener; a second host is started WITHOUT the waiver to prove loopback is refused.
                         "Spacebar__Security__allowPrivateNetworkRequests": "true",
@@ -538,7 +805,7 @@ def main(dll):
                 process = subprocess.Popen(["dotnet", str(dll), "--urls", origin], env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
                 try:
                     wait_ready(origin, process, log_path)
-                    run_checks(origin, datasource, directory)
+                    run_checks(origin, datasource, directory, media)
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -569,7 +836,38 @@ def main(dll):
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait()
+            # ---- third host: the S3 storage provider against a local path-style stub -------------------
+            s3 = S3Stub("cdnbucket")
+            try:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    s3_port = sock.getsockname()[1]
+                s3_origin = f"http://127.0.0.1:{s3_port}"
+                sql(datasource, "DELETE FROM dbo.config WHERE [key] IN (N'security_cdnSignUrls', N'security_cdnSignatureKey', N'security_cdnSignatureIncludeIp', N'security_cdnSignatureIncludeUserAgent');"
+                                "INSERT dbo.config([key],[value]) VALUES (N'security_cdnSignUrls', N'true'), (N'security_cdnSignatureKey', NCHAR(34)+N's3-contract-key'+NCHAR(34)),"
+                                " (N'security_cdnSignatureIncludeIp', N'false'), (N'security_cdnSignatureIncludeUserAgent', N'false');")
+                s3_env = dict(env)
+                s3_env.update({"STORAGE_PROVIDER": "s3", "STORAGE_REGION": "us-east-1", "STORAGE_BUCKET": "cdnbucket",
+                               "STORAGE_ENDPOINT": f"http://127.0.0.1:{s3.port}", "STORAGE_FORCE_PATH_STYLE": "true",
+                               "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_REGION": "us-east-1"})
+                with open(log_path, "wb") as log:
+                    process = subprocess.Popen(["dotnet", str(dll), "--urls", s3_origin], env=s3_env, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
+                    try:
+                        wait_ready(s3_origin, process, log_path)
+                        run_s3_checks(s3_origin, datasource, s3)
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+            finally:
+                s3.close()
         finally:
+            if media is not None:
+                media.close()
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             subprocess.run(["sqllocaldb", "delete", instance], check=True)
 

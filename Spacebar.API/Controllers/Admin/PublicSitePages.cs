@@ -70,12 +70,17 @@ public static class PublicSitePages
     {
         http.Response.Headers.CacheControl = "no-cache";
         var name = settings.Name;
+        // developers.ts: activityHost is client.activityApplicationHost without its scheme and path.
+        var activityHost = (http.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Client:ActivityApplicationHost"] ?? "")
+            .Trim().Replace("https://", "", StringComparison.OrdinalIgnoreCase).Replace("http://", "", StringComparison.OrdinalIgnoreCase);
+        var slash = activityHost.IndexOf('/');
+        if (slash >= 0) activityHost = activityHost[..slash];
         var config = JsonSerializer.Serialize(new
         {
             instanceName = name,
             icon = "/static/logo.png",
             cdn = settings.Cdn.TrimEnd('/'),
-            activityHost = "",
+            activityHost,
         }).Replace("<", "\u003c", StringComparison.Ordinal);
         var title = name.Replace("<", "", StringComparison.Ordinal).Replace(">", "", StringComparison.Ordinal)
             .Replace("&", "", StringComparison.Ordinal).Replace("\"", "", StringComparison.Ordinal) + " Developer Portal";
@@ -96,13 +101,18 @@ public static class PublicSitePages
     private static async Task<IResult> EmailImage(HttpContext http, string file, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
         if (file is not ("icon.png" or "wordmark.png")) return Results.StatusCode(404);
-        var (icon, logo) = await Brand(database, configuration, ct);
+        var (icon, logo) = await Brand(database, configuration, http, ct);
         var source = file == "icon.png" ? icon : logo;
         // Branding.ts sendBrandImage redirects a http(s) brand image and answers 404 when there is none.
         if (Web(source) is { } url)
         {
             http.Response.Headers.CacheControl = "public, max-age=21600";
             return Results.Redirect(url, permanent: false);
+        }
+        if (BrandFile(source, configuration, http) is { } brandFile)
+        {
+            http.Response.Headers.CacheControl = "public, max-age=21600";
+            return Results.File(brandFile, BrandContentType(brandFile));
         }
         if (file == "wordmark.png") return Results.StatusCode(404);
         http.Response.Headers.CacheControl = "public, max-age=21600";
@@ -123,16 +133,22 @@ public static class PublicSitePages
     // instance name drawn next to the icon.
     private static async Task<IResult> Wordmark(HttpContext http, InstanceSettings settings, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
-        var (icon, logo) = await Brand(database, configuration, ct);
+        var (icon, logo) = await Brand(database, configuration, http, ct);
         if (Web(logo) is { } logoUrl)
         {
             http.Response.Headers.CacheControl = "public, max-age=21600";
             return Results.Redirect(logoUrl, permanent: false);
         }
+        if (BrandFile(logo, configuration, http) is { } logoFile)
+        {
+            http.Response.Headers.CacheControl = "public, max-age=21600";
+            return Results.File(logoFile, BrandContentType(logoFile));
+        }
         http.Response.Headers.CacheControl = "public, max-age=21600";
         var name = System.Net.WebUtility.HtmlEncode(settings.Name);
         var width = 34 + settings.Name.Length * 12.5;
-        var iconMarkup = IconMarkup(0, 0, 24, Web(icon) ?? EmbeddedIconDataUri());
+        var iconUri = Web(icon) ?? (BrandFile(icon, configuration, http) is { } iconFile ? BrandDataUri(iconFile) : null) ?? EmbeddedIconDataUri();
+        var iconMarkup = IconMarkup(0, 0, 24, iconUri);
         var widthText = width.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + widthText + "\" height=\"24\" viewBox=\"0 0 " + widthText + " 24\" fill=\"none\">" + iconMarkup +
             "<text x=\"32\" y=\"19.5\" fill=\"#fff\" font-family=\"'gg sans','Noto Sans','Helvetica Neue',Helvetica,Arial,sans-serif\" font-size=\"20\" font-weight=\"800\">" + name + "</text></svg>";
@@ -156,14 +172,41 @@ public static class PublicSitePages
 
     /// <summary>
     /// Branding.ts instanceIcon()/instanceLogo(): client.icon (general_image here) and client.logo.
-    /// The host configuration wins over the dbo.config row. Only http(s) URLs are used; a bare file
-    /// path is not served (unverified: file-based branding).
+    /// The host configuration wins over the dbo.config row. An http(s) URL is redirected; a bare
+    /// path is a file under the configured branding directory (Spacebar:Branding:Directory,
+    /// defaulting to the content root) and is served only when it stays inside that directory.
     /// </summary>
-    private static async Task<(string? Icon, string? Logo)> Brand(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
+    private static async Task<(string? Icon, string? Logo)> Brand(SpacebarDatabase database, IConfiguration configuration, HttpContext http, CancellationToken ct)
     {
         var rows = await Config(database, ct, ["general_image", "client_logo"]);
         string? Pick(string key) => configuration["Spacebar:" + key.Replace('_', ':')] ?? rows.GetValueOrDefault(key);
         return (Pick("general_image")?.Trim(), Pick("client_logo")?.Trim());
+    }
+
+    private static string? BrandFile(string? value, IConfiguration configuration, HttpContext http)
+    {
+        if (string.IsNullOrWhiteSpace(value) || Web(value) != null) return null;
+        var environment = http.RequestServices.GetRequiredService<IHostEnvironment>();
+        var root = Path.GetFullPath(configuration["Spacebar:Branding:Directory"] ?? environment.ContentRootPath, environment.ContentRootPath);
+        var prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(root, value.Trim()));
+        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        return File.Exists(full) ? full : null;
+    }
+
+    private static string BrandContentType(string file) => Path.GetExtension(file).ToLowerInvariant() switch
+    {
+        ".svg" => "image/svg+xml",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        _ => "image/png",
+    };
+
+    private static string? BrandDataUri(string file)
+    {
+        try { return $"data:{BrandContentType(file)};base64,{Convert.ToBase64String(File.ReadAllBytes(file))}"; }
+        catch (IOException) { return null; }
     }
 
     // instanceDiscovery.ts buildInstanceDiscovery, the fields this port can fill without a captcha vendor.
@@ -175,16 +218,19 @@ public static class PublicSitePages
         bool Flag(string key, bool fallback) => config.GetValue("Spacebar:" + key, fallback);
         int Number(string key, int fallback) => config.GetValue<int?>("Spacebar:" + key) ?? fallback;
         var open = Flag("Register:AllowNewRegistration", true) && !Flag("Register:Disabled", false);
-        var (brandIcon, brandLogo) = await Brand(database, configuration, ct);
+        var (brandIcon, brandLogo) = await Brand(database, configuration, http, ct);
         var rows = await Config(database, ct, ["general_correspondenceEmail"]);
         var contact = (configuration["Spacebar:General:CorrespondenceEmail"] ?? rows.GetValueOrDefault("general_correspondenceEmail"))?.Trim();
         // instanceDiscovery.ts appIconUrl(512): an absolute icon URL for the instance. This port
         // serves the icon at /static/logo.png (the PWA /assets/pwa route is not mounted), with the
         // same version query appIconUrl adds.
         var icon = Web(brandIcon) ?? origin + "/static/logo.png?v=" + IconVersion();
-        var joinReasonRequired = Flag("Register:JoinReason:Required", false);
-        var defaultRegion = configuration["Spacebar:regions:default"] ?? "spacebar";
-        var regions = configuration.GetSection("Spacebar:regions:available").GetChildren()
+        bool joinReasonRequired = Flag("Register:JoinReason:Required", false);
+        // regions.available/default come from dbo.config rows plus host configuration, the same
+        // source the voice endpoints read. Deprecated regions are omitted and the configured
+        // default is marked, exactly as instanceDiscovery.ts maps Config.regions.
+        var defaultRegion = config["Spacebar:regions:default"] ?? "spacebar";
+        var regions = config.GetSection("Spacebar:regions:available").GetChildren()
             .Select(section => new
             {
                 Id = section["id"] ?? section.Key, Name = section["name"] ?? section.Key,
@@ -197,6 +243,22 @@ public static class PublicSitePages
                 ["id"] = region.Id, ["name"] = region.Name, ["endpoint"] = region.Endpoint, ["default"] = region.IsDefault
             })
             .ToList();
+        // captcha.ts capEndpoint()/capSitekey(): the core endpoint unless Cap runs standalone,
+        // which needs a server URL, site key and secret; standalone without them has no endpoint.
+        const string coreCaptcha = "/api/v9/auth/cap/";
+        string? capEndpoint, capSitekey;
+        if (!string.Equals(config["Spacebar:Security:Captcha:CapMode"] ?? "core", "standalone", StringComparison.OrdinalIgnoreCase))
+        {
+            capEndpoint = coreCaptcha; capSitekey = "fosscord";
+        }
+        else
+        {
+            var capInstance = config["Spacebar:Security:Captcha:Instance"];
+            capSitekey = config["Spacebar:Security:Captcha:Sitekey"];
+            capEndpoint = string.IsNullOrEmpty(capInstance) || string.IsNullOrEmpty(capSitekey) || string.IsNullOrEmpty(config["Spacebar:Security:Captcha:Secret"])
+                ? null : capInstance.TrimEnd('/') + "/" + Uri.EscapeDataString(capSitekey) + "/";
+        }
+        string Absolute(string value) => new Uri(new Uri(origin + "/"), value).AbsoluteUri;
         return Results.Json(new
         {
             // Version.ts packageVersion(): the assembly's informational/package version.
@@ -221,8 +283,9 @@ public static class PublicSitePages
                 join_reason = joinReasonRequired
                     ? new { required = true, min_length = Number("Register:JoinReason:MinLength", 20), max_length = Number("Register:JoinReason:MaxLength", 1000) }
                     : null,
-                // No captcha vendor is configured in this port, so this stays null like upstream when cap is off.
-                captcha = (object?)null,
+                captcha = Flag("Register:RequireCaptcha", true) && capEndpoint is not null
+                    ? new { service = "cap", sitekey = capSitekey, endpoint = Absolute(capEndpoint) }
+                    : (object?)null,
             },
             e2ee = new { protocol = 1, direct_messages = true },
             links = new

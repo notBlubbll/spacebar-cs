@@ -9,6 +9,7 @@ Usage (from repo root, after a build):
 """
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ POWERUPS = "1340102344645283891"
 COLLECTIBLES = "1096190356233670716"
 PACK = "910000000000000001"
 STICKER = "910000000000000002"
+BADGE_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 SURFACES = {
     "widget_top": {"layout": "widget_top_hero", "components": {}},
     "widget_bottom": {"layout": "widget_bottom_stats", "components": {}},
@@ -314,6 +316,9 @@ def run_contract(origin, datasource):
     _, custom = call("GET", f"/users/{user_id}/badges/custom-one", other)
     assert custom["badge_id"] == "custom-one" and custom["owned"] is True and custom["is_earnable"] is False
     assert custom["name"] == "Custom One" and custom["simple_icon_raster_url"].endswith("/badge-icons/iconhash.png")
+    # The icon URL resolves to bundled static art when the instance ships assets/badge-icons/<icon>.png.
+    with urlopen(custom["simple_icon_raster_url"], timeout=20) as response:
+        assert response.status == 200 and response.headers.get("Content-Type", "").startswith("image/png") and response.read() == BADGE_PNG
     checks += 1
     _, missing_badge = call("GET", f"/users/{user_id}/badges/missing", owner, expected=404)
     assert missing_badge["code"] == 0
@@ -531,6 +536,9 @@ def main(dll):
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             origin = f"http://127.0.0.1:{port}"
+            badge_assets = Path(directory) / "assets" / "badge-icons"
+            badge_assets.mkdir(parents=True, exist_ok=True)
+            (badge_assets / "iconhash.png").write_bytes(BADGE_PNG)
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({
                 "Spacebar__PublicOrigin": origin,

@@ -28,19 +28,22 @@ public static class RateLimitPruneWorkerRegistration
     internal static void Register(WebApplication app) => SweepHosting.Start<RateLimitPruneWorker>(app);
 }
 
-public sealed class RateLimitPruneWorker(IServiceScopeFactory scopes, SpacebarDatabase database, ILogger<RateLimitPruneWorker> logger) : BackgroundService
+public sealed class RateLimitPruneWorker(IServiceScopeFactory scopes, SpacebarDatabase database, JobLease leases, IConfiguration configuration, ILogger<RateLimitPruneWorker> logger) : BackgroundService
 {
     private int gate;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        // Contract overrides; the shipped cadence is the jobs host's one minute and 5 s slice.
+        var interval = TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Operations:RateLimitPruneSeconds") ?? 60));
+        var initial = TimeSpan.FromSeconds(Math.Max(0, configuration.GetValue<double?>("Spacebar:Operations:RateLimitPruneInitialSeconds") ?? 5));
+        using var timer = new PeriodicTimer(interval);
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+            await Task.Delay(initial, stoppingToken);
             do
             {
-                try { await Sweep(stoppingToken); }
+                try { await Sweep(interval, stoppingToken); }
                 catch (Exception error) when (!stoppingToken.IsCancellationRequested) { logger.LogWarning(error, "Rate-limit prune failed"); }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
@@ -48,11 +51,17 @@ public sealed class RateLimitPruneWorker(IServiceScopeFactory scopes, SpacebarDa
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    private async Task Sweep(CancellationToken ct)
+    private async Task Sweep(TimeSpan interval, CancellationToken ct)
     {
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            // The in-process gate only covers overlapping ticks in this process; the row lease is
+            // what stops a second host from pruning the same cadence. The TTL defaults to one
+            // interval (so the next tick can run) and is overridable for a contract.
+            var ttl = TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Operations:JobLeaseSeconds") ?? interval.TotalSeconds));
+            await using var lease = await leases.TryAcquireAsync("rate-limit-prune", ttl, ct);
+            if (lease is null) return;
             await using (var db = await database.OpenAsync(ct))
             {
                 await using var stored = AccountSql.Command(db, "DELETE FROM dbo.rate_windows WHERE expires_at <= SYSUTCDATETIME();", null);

@@ -32,6 +32,72 @@ except ImportError:  # pragma: no cover - the suite already depends on one of th
     websocket = None
 
 PROJECT = Path(__file__).absolute().parents[3] / "Spacebar.API"
+
+FAKE_PION_IPC = r'''
+param([string]$PipeName, [string]$LogPath)
+$ErrorActionPreference = 'Stop'
+$pipe = [System.IO.Pipes.NamedPipeServerStream]::new($PipeName, [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous)
+$log = $null
+$log = [System.IO.StreamWriter]::new($LogPath, $true, [System.Text.Encoding]::UTF8)
+$log.AutoFlush = $true
+$log.WriteLine("fake-ipc: listening on $PipeName")
+try {
+    $pipe.WaitForConnection()
+    $log.WriteLine("fake-ipc: connected")
+    while ($true) {
+        $header = [byte[]]::new(4)
+        $read = 0
+        while ($read -lt 4) { $n = $pipe.Read($header, $read, 4 - $read); if ($n -le 0) { throw 'ipc eof' }; $read += $n }
+        $length = ([int]$header[0] -shl 24) -bor ([int]$header[1] -shl 16) -bor ([int]$header[2] -shl 8) -bor [int]$header[3]
+        $body = [byte[]]::new($length)
+        $read = 0
+        while ($read -lt $length) { $n = $pipe.Read($body, $read, $length - $read); if ($n -le 0) { throw 'ipc eof' }; $read += $n }
+        $text = [System.Text.Encoding]::UTF8.GetString($body)
+        $log.WriteLine($text)
+        $message = $text | ConvertFrom-Json
+        if ($message.type -eq 'request') {
+            $clientId = [string]$message.payload.clientId
+            $reply = @{ id = $message.id; type = 'response'; payload = @{ type = 'response'; clientId = $clientId }; error = $null } | ConvertTo-Json -Compress -Depth 8
+            $out = [System.Text.Encoding]::UTF8.GetBytes($reply)
+            $len = $out.Length
+            $hdr = [byte[]]@((($len -shr 24) -band 255), (($len -shr 16) -band 255), (($len -shr 8) -band 255), ($len -band 255))
+            $pipe.Write($hdr, 0, 4); $pipe.Write($out, 0, $out.Length); $pipe.Flush()
+            if ($message.payload.type -eq 'join') {
+                $event = @{ id = ''; type = 'event'; payload = @{ type = 'connected'; clientId = $clientId }; error = $null } | ConvertTo-Json -Compress -Depth 8
+                $out = [System.Text.Encoding]::UTF8.GetBytes($event)
+                $len = $out.Length
+                $hdr = [byte[]]@((($len -shr 24) -band 255), (($len -shr 16) -band 255), (($len -shr 8) -band 255), ($len -band 255))
+                $pipe.Write($hdr, 0, 4); $pipe.Write($out, 0, $out.Length); $pipe.Flush()
+            }
+        }
+    }
+} catch {
+    if ($log) { $log.WriteLine("ERROR: $_") }
+} finally {
+    if ($log) { $log.Dispose() }
+    $pipe.Dispose()
+}
+'''
+
+
+def start_fake_ipc(directory: Path):
+    """A named-pipe stand-in for the Pion Go SFU IPC endpoint (4-byte BE length + JSON envelope).
+    It acknowledges requests and logs every frame, so the host's moderate message can be asserted."""
+    pipe = "sfu-ipc-" + uuid4().hex[:12]
+    log = Path(directory) / "pion-ipc.log"
+    script = Path(directory) / "fake-pion-ipc.ps1"
+    script.write_text(FAKE_PION_IPC, encoding="utf-8")
+    stderr = open(Path(directory) / "fake-pion-ipc.stderr.log", "wb")
+    try:
+        process = subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+             "-PipeName", pipe, "-LogPath", str(log)],
+            stdout=subprocess.DEVNULL, stderr=stderr)
+    finally:
+        stderr.close()
+    return process, pipe, log
+
+
 PERK_APPLICATION = "1340102344645283891"
 LEVEL_SKUS = {"1341586379779604621", "1341586379779604622", "1341586379779604623"}
 PERKS = [
@@ -80,11 +146,16 @@ def run(*args, **kwargs):
 
 
 @contextmanager
-def disposable_host(dll):
+def disposable_host(dll, sfu=False):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    with tempfile.TemporaryDirectory(prefix="spacebar-voice-powerups-") as directory:
-        run("sqllocaldb", "create", instance, "-s")
+    # A plain directory: LocalDB's service account cannot open a Python TemporaryDirectory
+    # (same note as voice_contract.py), and the named-pipe log lives here too.
+    directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("voice-powerups-" + uuid4().hex[:8])
+    directory.mkdir(parents=True, exist_ok=True)
+    ipc_process = ipc_log = None
+    run("sqllocaldb", "create", instance, "-s")
+    try:
         try:
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
@@ -102,7 +173,7 @@ def disposable_host(dll):
                 "ASPNETCORE_URLS": origin,
                 "Spacebar__PublicOrigin": origin,
                 "Spacebar__General__ServerName": "localhost",
-                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true;Connect Timeout=120",
                 "Spacebar__Auth__PrivateKeyPath": str(key_path),
                 "Spacebar__register__defaultRights": "875069521787905",
                 "Spacebar__Voice__Enabled": "true",
@@ -110,6 +181,20 @@ def disposable_host(dll):
                 "Spacebar__Voice__StreamSampleIntervalSeconds": "2",
                 "Spacebar__Limits__Rate__Enabled": "false",
             })
+            if sfu:
+                # A local fake SFU IPC endpoint: no Go toolchain or real SFU is needed to observe
+                # the moderate message the host emits for a suppressed stage session.
+                ipc_process, pipe, ipc_log = start_fake_ipc(directory)
+                with socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM) as udp:
+                    udp.bind(("127.0.0.1", 0))
+                    sfu_port = udp.getsockname()[1]
+                env.update({
+                    "Spacebar__Voice__Sfu__Enabled": "true",
+                    "Spacebar__Voice__Sfu__PublicIp": "127.0.0.1",
+                    "Spacebar__Voice__Sfu__Port": str(sfu_port),
+                    "Spacebar__Voice__Sfu__IpcTransport": "WindowsNamedPipe",
+                    "Spacebar__Voice__Sfu__IpcPath": pipe,
+                })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log, subprocess.Popen(
                     ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
@@ -126,10 +211,15 @@ def disposable_host(dll):
                             log.seek(0)
                             raise RuntimeError("Native host did not become ready:\n" + log.read()[-4000:])
                         time.sleep(0.2)
-                    yield origin, datasource
+                    yield origin, datasource, ipc_log
                 except BaseException:
                     log.seek(0)
                     print(log.read()[-4000:], file=sys.stderr)
+                    if ipc_log is not None and ipc_log.exists():
+                        print("--- fake SFU IPC log ---\n" + ipc_log.read_text(encoding="utf-8", errors="replace")[-4000:], file=sys.stderr)
+                    ipc_stderr = Path(directory) / "fake-pion-ipc.stderr.log"
+                    if ipc_stderr.exists():
+                        print("--- fake SFU IPC stderr ---\n" + ipc_stderr.read_text(encoding="utf-8", errors="replace")[-4000:], file=sys.stderr)
                     raise
                 finally:
                     server.terminate()
@@ -139,8 +229,15 @@ def disposable_host(dll):
                         server.kill()
                         server.wait()
         finally:
+            if ipc_process is not None and ipc_process.poll() is None:
+                ipc_process.terminate()
+                try: ipc_process.wait(timeout=5)
+                except subprocess.TimeoutExpired: ipc_process.kill()
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
+    finally:
+        import shutil
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def sql(datasource, query):
@@ -258,7 +355,7 @@ def int_scalar(datasource, query):
     return 0 if out in ("", "NULL") else int(out)
 
 
-def contract(origin, datasource):
+def contract(origin, datasource, ipc_log=None):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -490,6 +587,50 @@ def contract(origin, datasource):
         owner_gw.close()
         watcher_gw.close()
 
+    # --- SFU moderation IPC shape: a suppressed stage session emits moderate(blockAudio,
+    # blockVideo, deaf). Upstream Identify.ts:103-115 moderate() feeds the media server, and
+    # PionSignalingAdapter.ModerateAsync serializes it as the IPC payload asserted here.
+    if ipc_log is not None:
+        stage = call("POST", f"/guilds/{gid}/channels", owner, {"name": "stage", "type": 2}, expected=201)["id"]
+        sql(datasource, f"UPDATE dbo.channels SET type=13 WHERE id={stage};")
+        stage_gw = gateway(origin, owner)
+        stage_voice = None
+        try:
+            stage_gw.send(json.dumps({"op": 4, "d": {"guild_id": gid, "channel_id": stage, "self_mute": False, "self_deaf": False}}))
+            state = wait_voice_state(stage_gw, stage, _owner_id)
+            server_update = wait_dispatch(stage_gw, "VOICE_SERVER_UPDATE")
+            call("PATCH", f"/guilds/{gid}/voice-states/{_owner_id}", owner,
+                 {"channel_id": stage, "suppress": True, "self_mute": False, "self_deaf": False}, expected=204)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                update = wait_dispatch(stage_gw, "VOICE_STATE_UPDATE")
+                if str(update.get("channel_id")) == str(stage) and str(update.get("user_id")) == str(_owner_id) and update.get("suppress") is True:
+                    break
+            else:
+                raise AssertionError("stage suppression was not broadcast")
+            stage_voice = voice_gateway(origin)
+            voice_identify(stage_voice, gid, _owner_id, state["session_id"], server_update["token"])
+            moderation = None
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and moderation is None:
+                if ipc_log.exists():
+                    for line in ipc_log.read_text(encoding="utf-8", errors="replace").splitlines():
+                        try: message = json.loads(line)
+                        except ValueError: continue
+                        payload = message.get("payload") or {}
+                        if payload.get("type") == "moderate" and payload.get("blockAudio") is True:
+                            moderation = payload
+                            break
+                if moderation is None: time.sleep(0.25)
+            assert moderation is not None, "no moderate IPC frame for the suppressed stage session"
+            assert moderation.get("blockVideo") is True and moderation.get("deaf") is False, moderation
+            assert isinstance(moderation.get("clientId"), str) and moderation["clientId"], moderation
+            checks += 1
+            print("PASS: SFU moderation IPC frame carries blockAudio=true, blockVideo=true, deaf=false for a suppressed stage session")
+        finally:
+            if stage_voice is not None: stage_voice.close()
+            stage_gw.close()
+
     call("DELETE", f"/guilds/{gid}", owner, expected=204)
     print(f"PASS: {checks} voice-channel-effect and guild-powerup checks")
     return checks
@@ -504,7 +645,7 @@ if __name__ == "__main__":
     dll = Path(os.path.abspath(dll))
     if not dll.is_file():
         parser.error(f"missing built host: {dll}")
-    with disposable_host(dll) as (origin, datasource):
+    with disposable_host(dll, sfu=True) as (origin, datasource, ipc_log):
         if not datasource.startswith("(localdb)\\ZircordCheck"):
             raise SystemExit("refusing to run against a non-disposable datasource")
-        contract(origin, datasource)
+        contract(origin, datasource, ipc_log)

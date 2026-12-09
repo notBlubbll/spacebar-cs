@@ -14,7 +14,7 @@ namespace Spacebar.Server;
 
 public static partial class AccountEndpoints
 {
-    private const string PublicColumns = "id,username,discriminator,JSON_VALUE(data,'$.global_name') AS global_name,public_flags,avatar,accent_color,banner,bio,bot,premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,typing_indicator_style,collectibles,primary_guild,pride_badges";
+    private const string PublicColumns = "id,username,discriminator,JSON_VALUE(data,'$.global_name') AS global_name,public_flags,avatar,accent_color,banner,bio,bot,[system],premium_since,premium_type,theme_colors,pronouns,badge_ids,avatar_decoration_data,display_name_styles,typing_indicator_style,collectibles,primary_guild,pride_badges";
     private const string PrivateColumns = ",flags,mfa_enabled,email,phone,verified,nsfw_allowed,premium,purchased_flags,premium_usage_flags,disabled";
     private static readonly string[] UserJson = ["theme_colors","badge_ids","avatar_decoration_data","display_name_styles","typing_indicator_style","collectibles","primary_guild","pride_badges"];
     // Pinned UserFlags.FLAGS.PREMIUM_PROMO_DISMISSED (1<<5) | HAS_UNREAD_URGENT_MESSAGES (1<<13).
@@ -100,6 +100,8 @@ public static partial class AccountEndpoints
             ["widgets"]=widgetJson is null ? Array.Empty<object>() : JsonSerializer.Deserialize<JsonElement>(widgetJson),
             ["legacy_username"]=(string?)null
         };
+        // #user_id/profile.ts: a bot profile carries its public application summary.
+        if (user["bot"] is true && await ProfileApplication(db,id,ct) is { } application) data["application"]=application;
         async Task<List<Dictionary<string,object?>>> Rows(string sql, string[]? json = null, long? guild = null)
         {
             await using var cmd = AccountSql.Command(db,sql,null,("id",id),("me",self),("guild",guild));
@@ -162,6 +164,36 @@ public static partial class AccountEndpoints
         // accounts, badges, widgets or premium dates; everyone else gets limitedProfile().
         if (!await ViewerSeesFullProfile(db,id,self,Me(http).Rights,ct)) LimitedProfile(data);
         return Results.Json(data);
+    }
+
+    // Application.ts profileApplication: the bot's public application summary. Native keeps the
+    // bot user distinct from the application row, so bot_user_id resolves it (id is a fallback
+    // for rows that reuse the bot's snowflake).
+    private static async Task<object?> ProfileApplication(SqlConnection db, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            SELECT TOP (1) id,flags,install_params,custom_install_url FROM dbo.applications
+            WHERE bot_user_id=@id OR id=@id ORDER BY CASE WHEN bot_user_id=@id THEN 0 ELSE 1 END;
+            """, null, ("id", id));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        JsonElement? stored = reader.IsDBNull(2) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(2));
+        object install = stored is JsonElement el && el.ValueKind == JsonValueKind.Object
+            ? el : new { scopes = new[] { "bot", "applications.commands" }, permissions = "0" };
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = AccountSql.Id(reader.GetInt64(0)),
+            ["flags"] = reader.IsDBNull(1) ? 0 : Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture),
+            ["verified"] = false, ["popular_application_command_ids"] = Array.Empty<object>(),
+            ["custom_install_url"] = reader.IsDBNull(3) ? null : reader.GetString(3),
+            ["install_params"] = install,
+            ["integration_types_config"] = new Dictionary<string, object?>
+            {
+                ["0"] = new { oauth2_install_params = install },
+                ["1"] = new { oauth2_install_params = new { scopes = new[] { "applications.commands" }, permissions = "0" } }
+            },
+            ["storefront_available"] = false
+        };
     }
 
     private const long ViewUsersRight = 1L << 51;

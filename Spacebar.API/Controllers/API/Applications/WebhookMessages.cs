@@ -117,6 +117,37 @@ public static partial class ApplicationEndpoints
         else body = await r.Body();
         return await SaveHookMessage(r, hook, channel, existing, body, files, false);
     }
+    private static readonly HttpClient AvatarClient = new(new SocketsHttpHandler { AllowAutoRedirect = true, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+        { Timeout = TimeSpan.FromSeconds(10) };
+
+    // discord-oss e9d908f3 src/api/util/handlers/Message.ts:571 fetchPublicUrl + handleFile.
+    // Returns the stored avatar name (MD5 content id, a_ prefix when animated) or null when the
+    // URL is unreachable, is not an image, or exceeds the CDN attachment limit.
+    private static async Task<string?> ImportWebhookAvatar(Request r, long hookId, string url)
+    {
+        try
+        {
+            using var response = await AvatarClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, r.Ct);
+            if (!response.IsSuccessStatusCode) return null;
+            var type = response.Content.Headers.ContentType?.MediaType;
+            if (type == null || !type.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return null;
+            var policy = await CdnPolicy.Load(r.Http);
+            await using var stream = await response.Content.ReadAsStreamAsync(r.Ct);
+            var bytes = await MediaStore.ReadBounded(stream, policy.Max, r.Ct);
+            if (bytes.Length == 0) return null;
+            var info = MediaContent.Detect(bytes);
+            if (!info.Mime.StartsWith("image/", StringComparison.Ordinal)) return null;
+            string name = CdnImageVariants.Hash(bytes, info.Mime);
+            var media = new MediaStore(r.Http.RequestServices.GetRequiredService<IConfiguration>(), r.Http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
+            await media.Write($"avatars/{hookId}/{name}", info.StripMetadata(bytes), r.Ct);
+            return name;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or BadHttpRequestException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     private static async Task<IResult> SaveHookMessage(Request r, GuildRow hook, GuildRow channel, GuildRow? existing, JsonElement body, IFormFileCollection? uploads, bool defaultWait)
     {
         bool wait = !r.Http.Request.Query.ContainsKey("wait") ? defaultWait : r.Http.Request.Query["wait"].ToString() switch { "true" => true, "false" => false, _ => throw GuildError.Invalid("wait") };
@@ -134,14 +165,10 @@ public static partial class ApplicationEndpoints
         if (body.TryGetProperty("avatar_url", out var avatarUrl) && avatarUrl.ValueKind != JsonValueKind.Null)
         {
             string url = GuildInput.String(avatarUrl,"avatar_url",0,2048);
-            string prefix = $"{r.Settings.Cdn}/avatars/{hook.Id()}/";
-            if (!url.StartsWith(prefix,StringComparison.Ordinal)) throw Unsupported("Remote webhook avatar imports");
-            var match = Regex.Match(url[prefix.Length..],@"\A((?:a_)?[0-9a-f]{32})(?:\.(?:png|gif|webp|jpg))?\z",RegexOptions.CultureInvariant);
-            if (!match.Success) throw GuildError.Invalid("avatar_url");
-            avatar = match.Groups[1].Value;
-            var media = new MediaStore(r.Http.RequestServices.GetRequiredService<IConfiguration>(),r.Http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
-            await using var file = await media.OpenAsync($"avatars/{hook.Id()}/{avatar}",false,r.Ct);
-            if (file==null) throw GuildError.Invalid("Unknown local webhook avatar");
+            // Message.ts:571-584: fetch an http(s) avatar, keep it only when it is an image within
+            // the CDN size limit, and silently leave the previous avatar otherwise.
+            if (Uri.TryCreate(url,UriKind.Absolute,out var uri) && uri.Scheme is "http" or "https")
+                avatar = await ImportWebhookAvatar(r,hook.Id(),url) ?? avatar;
         }
         string? username = body.TryGetProperty("username", out _) ? await HookName(r, body, "username") : (string?)(existing?["username"] ?? hook["name"]);
         bool tts = body.TryGetProperty("tts", out var t) ? GuildInput.Bool(t, "tts") : existing?["tts"] is true;

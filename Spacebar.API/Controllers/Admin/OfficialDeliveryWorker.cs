@@ -88,6 +88,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
             var events = services.GetRequiredService<SpacebarEvents>();
             var snowflakes = services.GetRequiredService<SpacebarSnowflake>();
             var settings = services.GetRequiredService<InstanceSettings>();
+            var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IHostEnvironment>().ContentRootPath);
             // One batch of 16 per sweep, in due order, exactly like upstream's worker query.
             var due = new List<(long Announcement, long User, int Attempts)>();
             await using (var select = AccountSql.Command(db, """
@@ -115,7 +116,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
                 if (claimed == 0) continue;
                 try
                 {
-                    await DeliverOne(db, events, snowflakes, settings, announcementId, userId, token, ct);
+                    await DeliverOne(db, events, snowflakes, settings, store, announcementId, userId, token, ct);
                     delivered++;
                 }
                 catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
@@ -139,7 +140,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
     }
 
 
-    private static async Task DeliverOne(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, InstanceSettings settings, long announcementId, long userId, string token, CancellationToken ct)
+    private static async Task DeliverOne(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, InstanceSettings settings, MediaStore store, long announcementId, long userId, string token, CancellationToken ct)
     {
         // The announcement may have been deleted while this row was queued.
         string body;
@@ -164,7 +165,8 @@ public sealed class OfficialDeliveryWorker : BackgroundService
                 return;
             }
         var official = await OfficialCommunications.GetOfficialAccount(db, settings.Name, snowflakes, ct);
-        var channel = await OfficialDelivery.SendSystemDm(db, events, snowflakes, official, userId, messageId, body, ct);
+        var spool = await AnnouncementSpool.Read(store, announcementId, ct);
+        var channel = await OfficialDelivery.SendSystemDm(db, events, snowflakes, official, userId, messageId, body, spool, store, settings.Cdn, ct);
         // Record the DM only if the announcement still exists, so a concurrent DELETE cannot leave an orphan.
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(ct))
         {
@@ -173,7 +175,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
             {
                 await tx.RollbackAsync(ct);
                 // Take the just-posted DM back: the announcement was deleted mid-delivery.
-                await OfficialCommunications.TakeBackMessages(db, events, [(messageId, channel, userId)], CancellationToken.None);
+                await OfficialCommunications.TakeBackMessages(db, events, [(messageId, channel, userId)], store, CancellationToken.None);
                 return;
             }
             await AccountSql.Command(db, """

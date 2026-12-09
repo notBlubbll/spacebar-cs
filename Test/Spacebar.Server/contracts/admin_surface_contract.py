@@ -241,6 +241,10 @@ def run_contract(origin, datasource):
     reported = int(overview["rights"])
     assert reported & OPERATOR and reported & VIEW_USERS and reported & MANAGE_STAFF, "an operator reports every defined right"
     assert overview["staff_roles"] == [], overview["staff_roles"]
+    # JOB-08: Rights.ts FLAGS. An operator is ALL_RIGHTS, every defined bit 0..57.
+    for bit in (0, 2, 3, 7, 9, 42, 50, 51, 52, 53, 54, 55, 56, 57):
+        assert reported & (1 << bit), f"operator is missing right bit {bit}"
+    assert reported == (1 << 58) - 1, "ALL_RIGHTS is every defined bit 0..57"
 
     audit = call("GET", "/admin/audit-log", operator_token)
     assert "entries" in audit and "has_more" in audit, audit
@@ -250,10 +254,20 @@ def run_contract(origin, datasource):
     call("GET", "/admin/audit-log?after=2000-01-01", operator_token)
     call("GET", "/admin/audit-log?after=not-a-date", operator_token, expected=400)
 
+    # Seed the two native source tables so automod_actions and attachment_bytes are non-empty.
+    sql(datasource, """
+        DECLARE @base bigint = (DATEDIFF_BIG(millisecond, '1970-01-01', SYSUTCDATETIME()) - 1420070400000) * 4194304;
+        INSERT dbo.instance_automod_log (id, [rule], [action], [source], created_at) VALUES (@base + 1, N'contract', N'block', N'contract', SYSUTCDATETIME());
+        INSERT dbo.attachments (id, filename, size) VALUES (@base + 2, N'contract.txt', 12345);""")
+    series_by_metric = {}
     for metric in ("accounts", "messages", "active_users", "servers", "reports_opened", "reports_closed", "automod_actions", "attachment_bytes"):
         series = call("GET", f"/admin/stats/timeseries?metric={metric}", operator_token)
+        series_by_metric[metric] = series
         assert series["metric"] == metric and series["range"] == "7d" and len(series["buckets"]) == 7, series
         assert len(series["series"][0]["points"]) == 7 and "total" in series["series"][0], series
+    assert sum(series_by_metric["automod_actions"]["series"][0]["points"]) >= 1, series_by_metric["automod_actions"]
+    assert sum(series_by_metric["attachment_bytes"]["series"][0]["points"]) >= 12345, series_by_metric["attachment_bytes"]
+    assert series_by_metric["attachment_bytes"]["stored_bytes"] is not None and series_by_metric["attachment_bytes"]["stored_bytes"] >= 0, series_by_metric["attachment_bytes"]
     day = call("GET", "/admin/stats/timeseries?metric=accounts&range=24h", operator_token)
     assert day["bucket"] == "hour" and len(day["buckets"]) == 24, day
     call("GET", "/admin/stats/timeseries?metric=accounts&utc_offset=90", operator_token)
@@ -276,6 +290,16 @@ def run_contract(origin, datasource):
     assert set(collectibles) >= {"catalog", "effects", "loaded", "last_refresh", "cache"}, collectibles
     refreshed = call("POST", "/admin/system/collectibles/refresh", operator_token)
     assert refreshed["last_refresh"]["ok"] is False and refreshed["last_refresh"]["error"], refreshed
+
+    # Admin badges: the upstream array shape with holders, plus icon_data/rarity/details.
+    made_badge = call("POST", "/admin/badges", operator_token,
+                      {"description": "contract badge", "icon_data": PNG, "rarity": 3, "details": "contract details"}, expected=201)
+    assert made_badge["holders"] == 0 and made_badge["rarity"] == 3 and made_badge["details"] == "contract details" and made_badge["icon"], made_badge
+    badge_list = call("GET", "/admin/badges", operator_token)
+    assert isinstance(badge_list, list) and any(b["id"] == made_badge["id"] and b["holders"] == 0 for b in badge_list), badge_list
+    edited_badge = call("PATCH", f"/admin/badges/{made_badge['id']}", operator_token, {"rarity": 5, "details": "updated"})
+    assert edited_badge["rarity"] == 5 and edited_badge["details"] == "updated", edited_badge
+    call("DELETE", f"/admin/badges/{made_badge['id']}", operator_token, expected=204)
 
     # ================================================== 3. user directory (operator)
     listing = call("GET", "/admin/users", operator_token)
@@ -571,14 +595,27 @@ def run_contract(origin, datasource):
     staff_surface = call("GET", "/admin/staff/roles", staff_token)
     assert any(r["id"] == "990000000000001004" for r in staff_surface["roles"]), staff_surface
     assert staff_surface["operator"] is False, staff_surface
+    # Staff roles PATCH answers upstream's { roles } only, not the listing superset.
+    reordered = call("PATCH", "/admin/staff/roles", staff_token, [{"id": "990000000000001001", "position": 1}])
+    assert set(reordered) == {"roles"} and isinstance(reordered["roles"], list), reordered
     # and a MANAGE_USERS role opens the badge surface
     assign(990000000000001005)
-    assert call("GET", "/admin/badges", staff_token) == {"badges": []}
+    assert call("GET", "/admin/badges", staff_token) == []
     assert call("GET", "/admin/staff/roles", staff_token, expected=403)["code"] == 50013
     # the staff-roles listing shows the assigned role highest-first
     sql(datasource, f"INSERT dbo.staff_role_members (user_id, role_id, assigned_by) VALUES ({staff_id}, 990000000000001003, {operator_id});")
     listed_roles = call("GET", f"/admin/users/{staff_id}/staff-roles", staff_token)
     assert [r["id"] for r in listed_roles["roles"]] == ["990000000000001005", "990000000000001003"], listed_roles
+
+    # Staff alumni badge sync (moderatorBadge.ts syncModeratorAlumni): a moderation-only role
+    # sets CERTIFIED_MODERATOR (1 << 18) and removing it clears the flag again.
+    mod_role = call("POST", "/admin/staff/roles", operator_token, {"name": "contract-mod", "rights": str(1 << 52), "position": 1}, expected=201)
+    call("PUT", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)
+    assert sql(datasource, f"SELECT public_flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
+    assert sql(datasource, f"SELECT flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
+    call("DELETE", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)
+    assert sql(datasource, f"SELECT public_flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "0"
+    call("DELETE", f"/admin/staff/roles/{mod_role['id']}", operator_token, expected=204)
 
     # ============================================================== coverage
     # Every one of the 47 routes must have been exercised with its real method and path.
@@ -617,6 +654,9 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminsurface-") as directory:
+        # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

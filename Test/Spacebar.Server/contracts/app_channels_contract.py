@@ -222,6 +222,8 @@ def disposable_host(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-app-channels-") as directory:
+        # Python's private DACL hides the directory from LocalDB's service account.
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         try:
             path = str(Path(directory)).replace("'", "''")

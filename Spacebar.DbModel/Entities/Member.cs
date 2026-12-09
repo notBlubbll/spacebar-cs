@@ -62,6 +62,22 @@ public class Member
     [Column("communication_disabled_until")]
     public DateTime? CommunicationDisabledUntil { get; set; }
 
+    [Column("unusual_dm_activity_until")]
+    public DateTime? UnusualDmActivityUntil { get; set; }
+
+    [Column("source_invite_code")]
+    public string? SourceInviteCode { get; set; }
+
+    [Column("join_source_type")]
+    public int? JoinSourceType { get; set; }
+
+    [Column("inviter_id")]
+    public long? InviterId { get; set; }
+
+    // Sql/0071_channel_member_parity.sql. Supplemental member projection (always null upstream).
+    [Column("integration_type")]
+    public int? IntegrationType { get; set; }
+
     [Column("avatar_decoration_data")]
     public string? AvatarDecorationData { get; set; }
 

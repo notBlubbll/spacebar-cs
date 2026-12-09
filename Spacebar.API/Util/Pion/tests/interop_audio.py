@@ -87,20 +87,6 @@ class Harness:
                     raise RuntimeError(f'{cmd} failed: {reply["error"]}')
                 return reply
 
-    def wait_event(self, event_type, client_id, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            for e in self._events:
-                if e.get('event') == event_type and e.get('clientId') == client_id:
-                    self._events.remove(e)
-                    return
-            self.proc.stdout_timeout = 0.2
-            try:
-                self._events.append(self._readline())
-            except RuntimeError:
-                raise
-        raise TimeoutError(f'No {event_type} event for {client_id} within {timeout}s')
-
     def close(self):
         try:
             self.proc.stdin.close()
@@ -140,7 +126,12 @@ async def one_peer(harness, room, user_id, hz):
     # SSRC only exists once the genuine DTLS/SRTP session is up, which aiortc derives itself.
     real_answer = real_answer.replace('a=ssrc:0 cname:spacebar\r\n', '')
     await pc.setRemoteDescription(RTCSessionDescription(sdp=real_answer, type='answer'))
-    harness.wait_event('connected', client_id, timeout=20)
+    # Ask the harness to await the adapter's "connected" event with a real timeout. (Reading
+    # NDJSON events directly here could block forever on readline if the SFU never connects.)
+    # Run the blocking NDJSON wait off the event loop: aiortc's ICE/DTLS runs on this same
+    # asyncio loop, so a synchronous read on the harness pipe would deadlock the handshake.
+    connected = await asyncio.to_thread(harness.call, 'waitConnected', clientId=client_id, timeoutMs=20000)
+    assert connected.get('connected'), connected
     harness.call('publish', clientId=client_id, trackType='audio', audioSsrc=1)
     return pc, client_id
 

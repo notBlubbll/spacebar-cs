@@ -166,43 +166,58 @@ def disposable_host(dll):
                 # StatusMetrics buckets are five minutes; shorten them so an idle rotation flush is observable.
                 "Spacebar__Status__MetricsBucketSeconds": "2",
                 "Spacebar__Status__MetricsRotationSeconds": "1",
+                # Job leases: shorten the prune cadence and its lease so the row is observable, and
+                # let the scam-list stub on loopback through the public-address check.
+                "Spacebar__Operations__RateLimitPruneSeconds": "2",
+                "Spacebar__Operations__RateLimitPruneInitialSeconds": "0",
+                "Spacebar__Operations__JobLeaseSeconds": "2",
                 "Logging__LogLevel__Microsoft.EntityFrameworkCore": "Warning",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             seed(datasource, Path(directory))
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
                     ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
+                # A second host on the same database: the job-lease assertions need real contention.
+                with socket.socket() as sock2:
+                    sock2.bind(("127.0.0.1", 0))
+                    origin2 = f"http://127.0.0.1:{sock2.getsockname()[1]}"
+                env2 = dict(env, ASPNETCORE_URLS=origin2, Spacebar__PublicOrigin=origin2)
+                log2 = tempfile.TemporaryFile(mode="w+")
+                server2 = subprocess.Popen(["dotnet", str(dll)], env=env2, cwd=directory, stdout=log2, stderr=log2)
                 try:
-                    deadline = time.monotonic() + 120
-                    while True:
-                        try:
-                            with urlopen(origin + "/readyz", timeout=1) as response:
-                                if response.status == 200:
-                                    break
-                        except (OSError, URLError):
-                            pass
-                        if server.poll() is not None or time.monotonic() > deadline:
-                            log.seek(0)
-                            raise RuntimeError("Native host did not become ready:\n" + log.read())
-                        time.sleep(0.15)
-                    yield datasource, Path(directory), origin
+                    for target, process, handle in ((origin, server, log), (origin2, server2, log2)):
+                        deadline = time.monotonic() + 120
+                        while True:
+                            try:
+                                with urlopen(target + "/readyz", timeout=1) as response:
+                                    if response.status == 200:
+                                        break
+                            except (OSError, URLError):
+                                pass
+                            if process.poll() is not None or time.monotonic() > deadline:
+                                handle.seek(0)
+                                raise RuntimeError("Native host did not become ready:\n" + handle.read())
+                            time.sleep(0.15)
+                    yield datasource, Path(directory), origin, origin2
                 except BaseException:
                     log.seek(0)
                     print(log.read()[-5000:], file=sys.stderr)
                     raise
                 finally:
-                    server.terminate()
-                    try:
-                        server.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        server.kill()
-                        server.wait()
+                    for process in (server2, server):
+                        process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                    log2.close()
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
 
 
-def run_contract(datasource, directory, origin):
+def run_contract(datasource, directory, origin, origin2):
     checks = 0
 
     def check(condition, message):
@@ -271,6 +286,11 @@ def run_contract(datasource, directory, origin):
     await_scalar("SELECT COUNT(*) FROM dbo.guild_insights_activity WHERE day<CAST(DATEADD(day, -120, SYSUTCDATETIME()) AS date);",
                  "0", "insights rollup did not run a second tick")
     check(True, "insight-rollups repeated on its interval")
+    # The shipped cadence is 60 minutes; the 2 s override above is native test-only, so assert the
+    # default at the source (there is no short-lived runtime path that reveals it).
+    rollup_source = (PROJECT.parent / "Spacebar.API" / "Controllers" / "API" / "Guilds" / "GuildThemes.cs").read_text(encoding="utf-8")
+    check("Spacebar:Insights:RollupIntervalSeconds" in rollup_source and "?? 3600" in rollup_source,
+          "the insight-rollups 60-minute default is not source-visible")
 
     # statusMetrics.ts startStatusMetrics: one timed request opens a bucket, then the rotation
     # timer must persist it with no later traffic (bucket overridden to 2 s, rotation to 1 s).
@@ -282,6 +302,27 @@ def run_contract(datasource, directory, origin):
         assert time.monotonic() < limit, "status metrics did not flush an idle bucket"
         time.sleep(0.5)
     check(True, "status-metrics flushed a closed bucket with no later traffic")
+
+    # Cross-process job lease (0072_job_leases.sql): the prune worker holds one row and each run
+    # advances it. A stale owner/expired lease is taken over by the next tick.
+    await_scalar("SELECT COUNT(*) FROM dbo.job_leases WHERE [name]=N'rate-limit-prune';", "1", "no job lease row was written")
+    runs_before = int(scalar(datasource, "SELECT runs FROM dbo.job_leases WHERE [name]=N'rate-limit-prune';"))
+    time.sleep(4)
+    runs_after = int(scalar(datasource, "SELECT runs FROM dbo.job_leases WHERE [name]=N'rate-limit-prune';"))
+    # Two hosts tick every 2 s with a 2 s lease: about one run per interval, not two.
+    check(1 <= runs_after - runs_before <= 3, f"two hosts double-ran or stalled ({runs_before} -> {runs_after})")
+    sql(datasource, "UPDATE dbo.job_leases SET [owner]=N'stale-owner', expires_at=DATEADD(second,-5,SYSUTCDATETIME()) WHERE [name]=N'rate-limit-prune';")
+    await_scalar(f"SELECT COUNT(*) FROM dbo.job_leases WHERE [name]=N'rate-limit-prune' AND [owner]<>N'stale-owner' AND runs>{runs_after};",
+                 "1", "an expired lease was not taken over")
+    check(True, "job lease renews per run and an expired owner is taken over")
+
+    # insight-rollups takes the same lease: two hosts must produce one run per cadence.
+    await_scalar("SELECT COUNT(*) FROM dbo.job_leases WHERE [name]=N'insight-rollups';", "1", "no rollup lease row was written")
+    rollup_before = int(scalar(datasource, "SELECT runs FROM dbo.job_leases WHERE [name]=N'insight-rollups';"))
+    time.sleep(4)
+    rollup_after = int(scalar(datasource, "SELECT runs FROM dbo.job_leases WHERE [name]=N'insight-rollups';"))
+    check(1 <= rollup_after - rollup_before <= 3, f"two hosts double-ran the rollup or stalled ({rollup_before} -> {rollup_after})")
+
     print(f"PASS: {checks} background sweep observations")
 
 
@@ -289,8 +330,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dll", required=True)
     args = parser.parse_args()
-    with disposable_host(str(Path(args.dll).absolute())) as (datasource, directory, origin):
-        run_contract(datasource, directory, origin)
+    with disposable_host(str(Path(args.dll).absolute())) as (datasource, directory, origin, origin2):
+        run_contract(datasource, directory, origin, origin2)
 
 
 if __name__ == "__main__":

@@ -46,9 +46,21 @@ def request(url, status=200, method='GET', data=None, headers=None):
         return body, response.headers
 
 
+def project_root():
+    """The Spacebar.API project directory, wherever this file sits in the reordered tree."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / 'Spacebar.API.csproj').is_file():
+            return parent
+    raise RuntimeError('Spacebar.API.csproj not found above ' + __file__)
+
+
 def test(root, options):
-    server = Path(__file__).resolve().parents[2]
-    db = 'MediaVerify_' + uuid.uuid4().hex
+    server = project_root()
+    dll = Path(options.dll).absolute() if options.dll else server / 'bin' / 'Debug' / 'net11.0' / 'Spacebar.Server.dll'
+    if not dll.is_file():
+        raise RuntimeError(f'Host assembly not found: {dll}. Build the project first.')
+    # Disposable database only: a unique ZircordCheck* name, dropped in the finally block.
+    db = 'ZircordCheckMedia_' + uuid.uuid4().hex
     base = 'http://127.0.0.1:' + str(port(socket.SOCK_STREAM))
     key = base64.b64encode(os.urandom(32)).decode()
     env = dict(os.environ, ConnectionStrings__Spacebar=f'Server=(localdb)\\MSSQLLocalDB;Database={db};Integrated Security=true;Encrypt=false',
@@ -68,7 +80,7 @@ def test(root, options):
             emulator=subprocess.Popen(['node',options.s3rver,'-s','-d',str(s3root),'-a','127.0.0.1','-p',str(s3port),'--configure-bucket','spacebar-check'])
             env.update(STORAGE_PROVIDER='s3', STORAGE_BUCKET='spacebar-check',STORAGE_REGION='us-east-1',STORAGE_LOCATION='fixture/blobs/',STORAGE_ENDPOINT=f'http://127.0.0.1:{s3port}',STORAGE_FORCE_PATH_STYLE='true',AWS_ACCESS_KEY_ID='S3RVER',AWS_SECRET_ACCESS_KEY='S3RVER', AWS_EC2_METADATA_DISABLED='true')
         else: env['STORAGE_PROVIDER']='file'
-        p = subprocess.Popen(['dotnet', str(server/'bin/Debug/net11.0/Spacebar.Server.dll'), '--urls', base], cwd=root, env=env)
+        p = subprocess.Popen(['dotnet', str(dll), '--urls', base], cwd=root, env=env)
         for _ in range(120):
             if p.poll() is not None: raise RuntimeError(f'Host exited {p.returncode}')
             try:
@@ -161,5 +173,6 @@ if __name__ == '__main__':
     group.add_argument('--skip-voice',action='store_true')
     group.add_argument('--voice-only',action='store_true')
     parser.add_argument('--s3rver',metavar='PATH',help='Path to s3rver 3.7.1 bin/s3rver.js; exercise the S3 backend against a temporary local bucket')
+    parser.add_argument('--dll',metavar='PATH',help='Built Spacebar.Server.dll (default: the project bin/Debug output)')
     with tempfile.TemporaryDirectory(prefix='spacebar-media-',ignore_cleanup_errors=True) as directory:
         test(Path(directory),parser.parse_args())

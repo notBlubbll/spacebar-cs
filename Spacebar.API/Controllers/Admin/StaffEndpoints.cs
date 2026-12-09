@@ -23,7 +23,8 @@ public static class StaffEndpoints
         admin.MapPatch("/roles/{roleId:long}", UpdateRole);
         admin.MapDelete("/roles/{roleId:long}", DeleteRole);
         
-        // Role member management
+        // Role member management. These four routes (and the audit log) are extra surface kept
+        // for the native admin panel; upstream e9d908f3 admin/staff/roles has no such endpoints.
         admin.MapGet("/roles/{roleId:long}/members", GetRoleMembers);
         admin.MapPut("/roles/{roleId:long}/members/{userId:long}", AddRoleMember);
         admin.MapDelete("/roles/{roleId:long}/members/{userId:long}", RemoveRoleMember);
@@ -52,12 +53,7 @@ public static class StaffEndpoints
         | AdminAccess.SupportUsers | AdminAccess.ManageStaff | AdminAccess.ViewAuditLog | (1L << 57);
 
     // StaffRoles.ts isModeratorRole / roleBadge: moderation-only roles carry the alumni badge.
-    private const long ModerationRights = AdminAccess.ModerateUsers | AdminAccess.ManageMessages;
-    private const long AdministrationRights = AdminAccess.Operator | AdminAccess.ManageUsers | AdminAccess.ManageGuilds
-        | AdminAccess.ManageStaff | AdminAccess.BypassRateLimits | AdminAccess.SendBackdatedEvents | AdminAccess.CreateRegistrationTokens;
-
-    private static bool IsModeratorRole(long rights) =>
-        (rights & ModerationRights) != 0 && (rights & AdministrationRights) == 0;
+    private static bool IsModeratorRole(long rights) => StaffAlumniBadge.IsModeratorRole(rights);
 
     private static string? RoleBadge(long rights, bool showBadge) =>
         !showBadge ? null : IsModeratorRole(rights) ? "moderator_alumni" : "staff";
@@ -87,6 +83,15 @@ public static class StaffEndpoints
     private static async Task<int> ActorLevel(SqlConnection db, SqlTransaction? tx, long actorId, CancellationToken ct) =>
         await EfAdminReads.Read(db, tx, ctx => ctx.StaffRoleMembers.AsNoTracking().Where(m => m.UserId == actorId)
             .Join(ctx.StaffRoles, m => m.RoleId, r => r.Id, (m, r) => (int?)r.Position).MaxAsync(ct)) ?? 0;
+
+    private static async Task SyncAlumniForRole(SqlConnection db, long roleId, CancellationToken ct)
+    {
+        await using var read = AccountSql.Command(db, "SELECT user_id FROM dbo.staff_role_members WHERE role_id=@id;", null, ("id", roleId));
+        var ids = new List<long>();
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
+        await StaffAlumniBadge.SyncAsync(db, null, ids, ct);
+    }
 
     // staffRoleRules.ts parseRoleRights(): a decimal string, no OPERATOR, no unknown bits.
     // A JSON number is tolerated as well because the earlier handler accepted one.
@@ -133,6 +138,28 @@ public static class StaffEndpoints
         var actorRights = GetActorRights(http);
         await using var db = await database.OpenAsync(ct);
         
+        var roles = await LoadRolesWithMembers(db, ct);
+
+        // Get actor's level (highest role position, or null if operator)
+        var actorLevel = IsOperator(actorRights) ? (int?)null : 0;
+        if (!IsOperator(actorRights))
+        {
+            var actorId = ClientCompatibility.UserId(http);
+            actorLevel = await ActorLevel(db, null, actorId, ct);
+        }
+
+        return Results.Json(new
+        {
+            roles,
+            level = actorLevel,
+            @operator = IsOperator(actorRights),
+            assignable_rights = AssignableRights.ToString(),
+            grantable_rights = (actorRights & AssignableRights).ToString()
+        });
+    }
+
+    private static async Task<List<Dictionary<string, object?>>> LoadRolesWithMembers(SqlConnection db, CancellationToken ct)
+    {
         // position DESC, id ASC — the same order the raw list used.
         var roleRows = await EfAdminReads.Read(db, null, ctx => ctx.StaffRoles.AsNoTracking()
             .OrderByDescending(r => r.Position).ThenBy(r => r.Id)
@@ -185,22 +212,7 @@ public static class StaffEndpoints
             }
         }
 
-        // Get actor's level (highest role position, or null if operator)
-        var actorLevel = IsOperator(actorRights) ? (int?)null : 0;
-        if (!IsOperator(actorRights))
-        {
-            var actorId = ClientCompatibility.UserId(http);
-            actorLevel = await ActorLevel(db, null, actorId, ct);
-        }
-
-        return Results.Json(new
-        {
-            roles,
-            level = actorLevel,
-            @operator = IsOperator(actorRights),
-            assignable_rights = AssignableRights.ToString(),
-            grantable_rights = (actorRights & AssignableRights).ToString()
-        });
+        return roles;
     }
 
     /// <summary>
@@ -354,7 +366,9 @@ public static class StaffEndpoints
         }
 
         await tx.CommitAsync(ct);
-        return await ListRoles(http, database, ct);
+        foreach (var (id, _) in updates) await SyncAlumniForRole(db, id, ct);
+        // staff/roles/index.ts PATCH answers { roles } only; the listing superset stays on GET.
+        return Results.Json(new { roles = await LoadRolesWithMembers(db, ct) });
     }
 
     /// <summary>
@@ -466,6 +480,7 @@ public static class StaffEndpoints
 
         await LogStaffAction(db, actorId, "staff_role.update", "staff", roleId.ToString(), new { role_name = roleName }, ct, tx);
         await tx.CommitAsync(ct);
+        await SyncAlumniForRole(db, roleId, ct);
 
         return await GetRole(roleId, database, ct);
     }
@@ -494,9 +509,13 @@ public static class StaffEndpoints
                 return Results.Json(new { code = 50013, message = "You can only delete roles below your own" }, statusCode: 403);
         }
 
-        // Upstream deletes the assignments first; the role row goes after.
+        // Upstream deletes the assignments first; the role row goes after, then the alumni flags
+        // of the former members are recomputed.
+        var formerMembers = await EfAdminReads.Read(db, null, ctx => ctx.StaffRoleMembers.AsNoTracking()
+            .Where(m => m.RoleId == roleId).Select(m => m.UserId).ToListAsync(ct));
         await EfAdminReads.Write(db, null, ctx => ctx.StaffRoleMembers.Where(m => m.RoleId == roleId).ExecuteDeleteAsync(ct));
         await EfAdminReads.Write(db, null, ctx => ctx.StaffRoles.Where(r => r.Id == roleId).ExecuteDeleteAsync(ct));
+        await StaffAlumniBadge.SyncAsync(db, null, formerMembers, ct);
 
         await LogStaffAction(db, actorId, "staff_role.delete", "staff", roleId.ToString(), new { role_name = roleName }, ct);
         return Results.NoContent();
@@ -573,6 +592,7 @@ public static class StaffEndpoints
 
         await LogStaffAction(db, actorId, "staff_role.member.add", "staff", userId.ToString(), 
             new { role_id = roleId.ToString(), role_name = roleName }, ct);
+        await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
 
         return Results.NoContent();
     }
@@ -605,6 +625,7 @@ public static class StaffEndpoints
 
         await LogStaffAction(db, actorId, "staff_role.member.remove", "staff", userId.ToString(), 
             new { role_id = roleId.ToString(), role_name = roleName }, ct);
+        await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
 
         return Results.NoContent();
     }

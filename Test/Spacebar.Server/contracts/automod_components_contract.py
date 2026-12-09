@@ -278,6 +278,144 @@ def run_contract(origin):
     reject({"flags": COMPONENTS_V2, "components": [{"type": 25, "groups": [{"components": [run_action]}]}]},
            "Unsupported message component type")
 
+    # Components v2 caps at 40 nodes total, counting every menu action (discord-oss
+    # ComponentValidation.ts visit(): ++count > 40). A section + its text display + the overflow
+    # accessory are three nodes, so 37 actions fill the cap exactly.
+    def cap_actions(count, start=0):
+        return [{"type": 26, "style": 1, "label": f"cap {i}", "custom_id": f"cap-{i}"} for i in range(start, start + count)]
+
+    call("POST", f"/channels/{channel}/messages", member, menu_message([{"components": cap_actions(37)}]), content_type="text/plain")
+    reject(menu_message([{"components": cap_actions(38)}]), "up to 40 total components")
+    # The count is shared across groups, not one budget per group.
+    call("POST", f"/channels/{channel}/messages", member,
+         menu_message([{"components": cap_actions(20)}, {"components": cap_actions(17, 20)}]), content_type="text/plain")
+    reject(menu_message([{"components": cap_actions(20)}, {"components": cap_actions(18, 20)}]), "up to 40 total components")
+    # A single group is itself capped before the global count.
+    reject(menu_message([{"components": cap_actions(41)}]), "between 1 and 40 actions")
+
+    # Button validation: ComponentValidation.ts visit() type 2 branch. Link buttons (5) carry an
+    # HTTP(S) url and no custom_id; interactive buttons (1..4) carry a unique 1..100 custom_id and
+    # no url; sku_id is unavailable; a present label is 1..80; label-or-emoji is required.
+    def button_row(*buttons):
+        return {"flags": COMPONENTS_V2, "components": [{"type": 1, "components": list(buttons)}]}
+
+    link = call("POST", f"/channels/{channel}/messages", member,
+                button_row({"type": 2, "style": 5, "label": "Docs", "url": "https://example.com/docs"}), content_type="text/plain")
+    assert link["components"][0]["components"][0]["url"] == "https://example.com/docs"
+    checks += 1
+    call("POST", f"/channels/{channel}/messages", member,
+         button_row({"type": 2, "style": 1, "label": "Run", "custom_id": "row-run"}), content_type="text/plain")
+    # An emoji alone satisfies the label-or-emoji rule.
+    call("POST", f"/channels/{channel}/messages", member,
+         button_row({"type": 2, "style": 2, "emoji": {"name": "x"}, "custom_id": "emoji-only"}), content_type="text/plain")
+    reject(button_row({"type": 2, "style": 6, "label": "Six", "custom_id": "six"}), "between 1 and 5")
+    reject(button_row({"type": 2, "style": 5, "label": "No url"}), "between 1 and 512")
+    reject(button_row({"type": 2, "style": 5, "label": "Bad", "url": "javascript:alert(1)"}), "HTTP or HTTPS")
+    reject(button_row({"type": 2, "style": 5, "label": "Both", "url": "https://example.com/ok", "custom_id": "nope"}), "cannot have a custom ID")
+    reject(button_row({"type": 2, "style": 1, "label": "Url", "custom_id": "url", "url": "https://example.com/no"}), "cannot have a URL")
+    reject(button_row({"type": 2, "style": 1, "custom_id": "bare"}), "label or emoji")
+    reject(button_row({"type": 2, "style": 1, "label": "x" * 81, "custom_id": "long-label"}), "between 1 and 80")
+    reject(button_row({"type": 2, "style": 1, "label": "Ok", "custom_id": "c" * 101}), "custom_id")
+    reject(button_row({"type": 2, "style": 1, "label": "Sku", "custom_id": "sku", "sku_id": "1"}), "Purchase buttons")
+    reject(button_row({"type": 2, "style": 1, "label": "One", "custom_id": "same"},
+                      {"type": 2, "style": 2, "label": "Two", "custom_id": "same"}), "custom_id")
+    reject(button_row({"type": 2, "style": 1, "label": "Empty", "custom_id": ""}), "custom_id")
+    # Action rows only allow button/select types [2,3,5,6,7,8]; selects join the custom_id set.
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [{"type": 4, "custom_id": "x"}]}]}, "Invalid action row child")
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [{"type": 3, "custom_id": "", "options": [{"label": "a", "value": "b"}]}]}]}, "Select custom_id")
+    # Text display content is 1..4000 and separator spacing is 1 or 2.
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 10, "content": ""}]}, "Invalid text display")
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 14, "spacing": 3}]}, "Separator spacing")
+
+    # Select-menu bounds/options (ComponentValidation.ts isSelect branch).
+    def select_row(select):
+        return {"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [select]}]}
+
+    call("POST", f"/channels/{channel}/messages", member,
+         select_row({"type": 3, "custom_id": "sel-ok", "min_values": 0, "max_values": 1, "placeholder": "",
+                     "options": [{"label": "a", "value": "b"}]}), content_type="text/plain")
+    # Only the string select (type 3) validates an option list.
+    call("POST", f"/channels/{channel}/messages", member,
+         select_row({"type": 5, "custom_id": "user-ok", "min_values": 0, "max_values": 25}), content_type="text/plain")
+    reject(select_row({"type": 3, "custom_id": "sel-max", "max_values": 26, "options": [{"label": "a", "value": "b"}]}), "Select bounds")
+    reject(select_row({"type": 3, "custom_id": "sel-order", "min_values": 5, "max_values": 2, "options": [{"label": "a", "value": "b"}]}), "Select bounds")
+    reject(select_row({"type": 3, "custom_id": "sel-place", "placeholder": "p" * 151, "options": [{"label": "a", "value": "b"}]}), "placeholder")
+    reject(select_row({"type": 3, "custom_id": "sel-empty", "options": []}), "between 1 and 25 options")
+    reject(select_row({"type": 3, "custom_id": "sel-many", "options": [{"label": f"l{i}", "value": f"v{i}"} for i in range(26)]}), "between 1 and 25 options")
+    reject(select_row({"type": 3, "custom_id": "sel-label", "options": [{"label": "", "value": "b"}]}), "Option label")
+    reject(select_row({"type": 3, "custom_id": "sel-value", "options": [{"label": "a", "value": "v" * 101}]}), "Option value")
+    reject(select_row({"type": 3, "custom_id": "sel-desc", "options": [{"label": "a", "value": "b", "description": "d" * 101}]}), "Option description")
+    reject(select_row({"type": 3, "custom_id": "sel-dup", "options": [{"label": "a", "value": "b"}, {"label": "c", "value": "b"}]}), "unique")
+    reject(select_row({"type": 3, "custom_id": "sel-over", "max_values": 2, "options": [{"label": "a", "value": "b"}]}), "Cannot exceed")
+
+    # Container accent_color: only type 17 checks it; 0..0xffffff or null.
+    def container(accent):
+        node = {"type": 17, "components": [{"type": 10, "content": "x"}]}
+        if accent is not ...:
+            node["accent_color"] = accent
+        return {"flags": COMPONENTS_V2, "components": [node]}
+
+    call("POST", f"/channels/{channel}/messages", member, container(0xFFFFFF), content_type="text/plain")
+    call("POST", f"/channels/{channel}/messages", member, container(None), content_type="text/plain")
+    reject(container(0x1000000), "Accent color")
+    reject(container(-1), "Accent color")
+    reject(container("red"), "Accent color")
+    # Placement: visit() only reads accent_color inside the type 17 branch, so another type ignores it.
+    call("POST", f"/channels/{channel}/messages", member,
+         {"flags": COMPONENTS_V2, "components": [{"type": 10, "content": "x", "accent_color": -1}]}, content_type="text/plain")
+
+    # Component id: optional unsigned 32 bit integer, unique except for 0 (ComponentValidation.ts:72-74).
+    def id_node(node_id, content="x"):
+        return {"type": 10, "content": content, "id": node_id}
+
+    call("POST", f"/channels/{channel}/messages", member,
+         {"flags": COMPONENTS_V2, "components": [id_node(7), id_node(8, "y")]}, content_type="text/plain")
+    call("POST", f"/channels/{channel}/messages", member,
+         {"flags": COMPONENTS_V2, "components": [id_node(0), id_node(0, "y")]}, content_type="text/plain")
+    for bad_id in (-1, 0x100000000, 1.5, "x"):
+        reject({"flags": COMPONENTS_V2, "components": [id_node(bad_id)]}, "unsigned 32 bit")
+    reject({"flags": COMPONENTS_V2, "components": [id_node(9), id_node(9, "y")]}, "Component IDs must be unique")
+    # Overflow menu actions are visited nodes too, so they share the id set.
+    def id_action(node_id, index):
+        return {"type": 26, "style": 1, "label": f"m{index}", "custom_id": f"id-{index}", "id": node_id}
+
+    call("POST", f"/channels/{channel}/messages", member,
+         menu_message([{"components": [id_action(5, 1), id_action(6, 2)]}]), content_type="text/plain")
+    reject(menu_message([{"components": [id_action(5, 1), id_action(5, 2)]}]), "Component IDs must be unique")
+
+    # A select menu occupies its own action row (ComponentValidation.ts:93).
+    own_select = {"type": 3, "custom_id": "own-select", "options": [{"label": "a", "value": "b"}]}
+    call("POST", f"/channels/{channel}/messages", member,
+         {"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [own_select]}]}, content_type="text/plain")
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [
+        {"type": 2, "style": 1, "label": "b", "custom_id": "mix-button"}, own_select]}]}, "occupy its own action row")
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 1, "components": [
+        own_select, {"type": 3, "custom_id": "own-select-2", "options": [{"label": "a", "value": "b"}]}]}]},
+           "occupy its own action row")
+
+    # A section holds at most three text displays (ComponentValidation.ts:127).
+    def section(count):
+        return {"flags": COMPONENTS_V2, "components": [{"type": 9,
+            "components": [{"type": 10, "content": f"t{i}"} for i in range(count)],
+            "accessory": {"type": 2, "style": 1, "label": "ok", "custom_id": "section-ok"}}]}
+
+    call("POST", f"/channels/{channel}/messages", member, section(3), content_type="text/plain")
+    reject(section(4), "Invalid section length")
+
+    # Media (:151) and gallery-item (:159) descriptions are 0..1024.
+    def media_section(description):
+        return {"flags": COMPONENTS_V2, "components": [{"type": 9, "components": [{"type": 10, "content": "x"}],
+            "accessory": {"type": 11, "media": {"url": "https://example.com/a"}, "description": description}}]}
+
+    call("POST", f"/channels/{channel}/messages", member, media_section("d" * 1024), content_type="text/plain")
+    reject(media_section("d" * 1025), "Description")
+    reject({"flags": COMPONENTS_V2, "components": [{"type": 12, "items": [
+        {"media": {"url": "https://example.com/a"}, "description": "d" * 1025}]}]}, "Description")
+
+    # Legacy (no v2 flag) messages cap at five action rows.
+    reject({"components": [{"type": 1, "components": [{"type": 2, "style": 1, "label": f"r{i}", "custom_id": f"legacy-{i}"}]} for i in range(6)]},
+           "up to five action rows")
+
     posted = call("POST", f"/channels/{channel}/messages", "Bot " + bot, menu_message([
         {"components": [
             {"type": 26, "style": 1, "label": "Run", "custom_id": "run"},
@@ -323,6 +461,8 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with moderation_stub() as endpoint, tempfile.TemporaryDirectory(prefix="spacebar-automod-components-") as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service account.
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

@@ -37,17 +37,17 @@ public static class CdnAssetRoutes
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}", ChangelogDocument);
         routes.MapGet("/content-assets/{file}", async (HttpContext ctx, string file) => {
             if (!Regex.IsMatch(file, "^[0-9a-f]{32,64}(\\.[a-z0-9]{2,6})?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
-            return await UpstreamAsset(ctx, store, $"content-assets/{file}", $"https://cdn.discordapp.com/assets/content/{file}", file);
+            return await UpstreamAsset(ctx, store, $"content-assets/{file}", $"{DiscordCdn(ctx)}/assets/content/{file}", file);
         });
         routes.MapGet("/detectables/games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "games-v1.json")));
         routes.MapGet("/detectables/non-games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "non-games-v1.json")));
         routes.MapGet("/krisp_browser_models/{version}/{file}", async (HttpContext ctx, string version, string file) => {
             if (!Regex.IsMatch(version, "^v[\\w.-]{1,32}$", RegexOptions.CultureInvariant) || !Regex.IsMatch(file, "^[\\w-]{1,64}\\.kw$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
-            return await UpstreamAsset(ctx, store, $"krisp_browser_models/{version}/{file}", $"https://cdn.discordapp.com/assets/krisp_browser_models/{version}/{file}", file);
+            return await UpstreamAsset(ctx, store, $"krisp_browser_models/{version}/{file}", $"{DiscordCdn(ctx)}/assets/krisp_browser_models/{version}/{file}", file);
         });
         routes.MapGet("/media_channel/{file}", async (HttpContext ctx, string file) => {
             if (!Regex.IsMatch(file, "^[a-z0-9_]{1,64}\\.(?:mp4|webm|png|webp|gif|jpg)$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
-            return await UpstreamAsset(ctx, store, $"media_channel/{file}", $"https://cdn.discordapp.com/assets/media_channel/{file}", file);
+            return await UpstreamAsset(ctx, store, $"media_channel/{file}", $"{DiscordCdn(ctx)}/assets/media_channel/{file}", file);
         });
         routes.MapGet("/assets/collectibles/{**path}", async (HttpContext ctx, string path) => {
             // Nameplate art. Admin-panel nameplates come from the store's own uploads; everything else from upstream.
@@ -61,7 +61,7 @@ public static class CdnAssetRoutes
                 if (file == null) return MediaContent.NotFound(ctx);
                 return await ServeStored(ctx, file, custom.Groups[2].Value);
             }
-            return await UpstreamAsset(ctx, store, $"collectibles-assets-upstream/{path}", $"https://cdn.discordapp.com/assets/collectibles/{path}", path);
+            return await UpstreamAsset(ctx, store, $"collectibles-assets-upstream/{path}", $"{DiscordCdn(ctx)}/assets/collectibles/{path}", path);
         });
         // Clan badge previews for the admin panel. The templates are a generated client cache
         // (scripts/clan-badges.js writes assets/cache/clan-badges.json); without them upstream lists nothing and 404s.
@@ -102,7 +102,7 @@ public static class CdnAssetRoutes
                 try
                 {
                     lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var entry) && entry.Expires > DateTime.UtcNow) body = entry.Body;
-                    body ??= await FetchUpstreamBytes($"https://cdn.discordapp.com/bad-domains/{file}", ctx.RequestAborted);
+                    body ??= await FetchUpstreamBytes($"{DiscordCdn(ctx)}/bad-domains/{file}", ctx.RequestAborted);
                     if (body != null) lock (BadDomainCache) BadDomainCache[file] = (body, DateTime.UtcNow.Add(BadDomainTtl));
                 }
                 finally { BadDomainLock.Release(); }
@@ -242,7 +242,7 @@ private static async Task<byte[]> MinimalCatalogAsync(HttpContext ctx, string fi
 {
     // Upstream's minimalDetectable: keep id/name and the array fields only when they carry values.
     var policy = ExternalRequestPolicy.Load(ctx);
-    JsonElement? fetched = policy.DiscordGames ? await FetchMinimalListAsync(file, ct) : null;
+    JsonElement? fetched = policy.DiscordGames ? await FetchMinimalListAsync(ctx, file, ct) : null;
     bool remote = fetched is JsonElement;
     var items = remote ? MinimalCatalog(fetched!.Value) : new List<Dictionary<string, object?>>();
     if (remote && file.StartsWith("games-", StringComparison.Ordinal)) items = await MergeCustomGames(ctx, items, ct);
@@ -251,9 +251,9 @@ private static async Task<byte[]> MinimalCatalogAsync(HttpContext ctx, string fi
     return body;
 }
 
-private static async Task<JsonElement?> FetchMinimalListAsync(string file, CancellationToken ct)
+private static async Task<JsonElement?> FetchMinimalListAsync(HttpContext ctx, string file, CancellationToken ct)
 {
-    var remote = await FetchUpstreamBytes($"https://cdn.discordapp.com/detectables/{file}", ct);
+    var remote = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/detectables/{file}", ct);
     if (remote == null) return null;
     try
     {
@@ -302,6 +302,13 @@ private static async Task<List<Dictionary<string, object?>>> MergeCustomGames(Ht
 }
 
     // ---- shared asset helpers ----------------------------------------------------
+
+    /// <summary>
+    /// The base of Discord's CDN for upstream asset fetches. Production uses the real host; an operator (or a
+    /// contract) can point <c>Spacebar:Cdn:UpstreamBaseUrl</c> at a local stub so the fetch/cache path is testable.
+    /// </summary>
+    internal static string DiscordCdn(HttpContext ctx) =>
+        (ctx.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Cdn:UpstreamBaseUrl"] ?? "https://cdn.discordapp.com").TrimEnd('/');
 
     private static readonly Dictionary<string, string> ExtensionTypes = new(StringComparer.OrdinalIgnoreCase) {
         ["svg"] = "image/svg+xml", ["json"] = "application/json", ["lottie"] = "application/json", ["riv"] = "application/octet-stream",
@@ -453,8 +460,12 @@ internal sealed class ExternalRequestPolicy
 
     internal static async Task<bool> AllowsUpstreamAsync(HttpContext ctx, string raw)
     {
+        var config = ctx.RequestServices.GetRequiredService<IConfiguration>();
+        // An operator-configured upstream base is trusted: it is server configuration, never a client URL.
+        if (config["Spacebar:Cdn:UpstreamBaseUrl"] is { Length: > 0 } configured &&
+            raw.StartsWith(configured.TrimEnd('/') + "/", StringComparison.Ordinal)) return true;
         var policy = Load(ctx);
-        if (ctx.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:externalRequests:thirdParty"] is not null)
+        if (config["Spacebar:externalRequests:thirdParty"] is not null)
             return policy.AllowsCdnUpstream(raw);
         return policy.AllowsCdnUpstream(raw, await ThirdPartyAsync(ctx));
     }

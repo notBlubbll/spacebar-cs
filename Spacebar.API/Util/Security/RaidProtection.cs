@@ -2,6 +2,7 @@
 // Raid protection for join raids and DM raids.
 // Ported from discord-oss automod raid detection.
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
@@ -31,6 +32,11 @@ public sealed class RaidProtection
 
     // Per-guild tracking
     private readonly ConcurrentDictionary<long, GuildRaidState> _guildStates = new();
+    // safety.ts joinRates: a decaying count of recent joins per guild, used to scale the threshold.
+    private readonly ConcurrentDictionary<long, (double Score, long At)> _joinRates = new();
+    private const long JoinRateMemoryMs = 6 * 60 * 60 * 1000;
+    private const double UsualJoinHeadroom = 3;
+    private const double MemberSharePerWindow = 0.005;
 
     // Configuration (can be overridden from DB)
     private RaidConfig _config = RaidConfig.Default;
@@ -47,12 +53,27 @@ public sealed class RaidProtection
     /// <summary>
     /// Track a guild join and check for join raids.
     /// </summary>
-    public async Task<RaidCheckResult> OnGuildJoinAsync(long guildId, long userId, DateTime accountCreatedAt, SqlConnection db, CancellationToken ct, string? inviteCode = null)
+    public async Task<RaidCheckResult> OnGuildJoinAsync(long guildId, long userId, DateTime accountCreatedAt, SqlConnection db, CancellationToken ct, string? inviteCode = null, SqlTransaction? transaction = null)
     {
-        await EnsureConfigAsync(db, ct);
+        await EnsureConfigAsync(db, ct, transaction);
 
         var now = DateTime.UtcNow;
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var state = _guildStates.GetOrAdd(guildId, _ => new GuildRaidState());
+        var memberCount = 0;
+        try
+        {
+            await using var memberCmd = SqlScope.Command(db);
+            if (transaction is not null) memberCmd.Transaction = transaction;
+            memberCmd.CommandText = "SELECT ISNULL(member_count, 0) FROM dbo.guilds WHERE id = @g";
+            memberCmd.Parameters.AddWithValue("@g", guildId);
+            if (await memberCmd.ExecuteScalarAsync(ct) is { } count) memberCount = Convert.ToInt32(count);
+        }
+        catch (InvalidOperationException)
+        {
+            // The join route owns this connection's transaction and did not hand it over; the
+            // threshold still applies with the member-share term at zero.
+        }
 
         // Check if invites are currently paused
         if (state.InvitesPausedUntil.HasValue && now < state.InvitesPausedUntil.Value)
@@ -78,26 +99,29 @@ public sealed class RaidProtection
             state.RecentJoins.Add((userId, now, isNewAccount));
             if (inviteCode is not null) state.RecentInvites.Add((inviteCode, now));
 
-            // Check thresholds
+            // Check thresholds. safety.ts recordGuildJoin scales each one by joinThresholdScale so a
+            // busy guild is not raided by its usual traffic and a large guild tolerates more joins.
             var totalJoins = state.RecentJoins.Count;
             var newAccountJoins = state.RecentJoins.Count(j => j.IsNew);
             // safety.ts recordGuildJoin also counts joins through one invite code.
             var inviteJoins = inviteCode is null ? 0 : state.RecentInvites.Count(j => j.Invite == inviteCode);
+            var scale = JoinThresholdScale(guildId, nowMs, (long)_config.JoinWindowSeconds * 1000, memberCount, _config.JoinThreshold);
 
             bool isRaid = false;
             string? reason = null;
+            bool Reached(int count, int threshold) => threshold > 0 && count >= (int)Math.Ceiling(threshold * scale);
 
-            if (_config.JoinThreshold > 0 && totalJoins >= _config.JoinThreshold)
+            if (Reached(totalJoins, _config.JoinThreshold))
             {
                 isRaid = true;
-                reason = $"{totalJoins} joins in {_config.JoinWindowSeconds}s";
+                reason = $"{totalJoins} joins in {_config.JoinWindowSeconds}s (threshold {Math.Ceiling(_config.JoinThreshold * scale):0.##})";
             }
-            else if (_config.NewAccountJoinThreshold > 0 && newAccountJoins >= _config.NewAccountJoinThreshold)
+            else if (Reached(newAccountJoins, _config.NewAccountJoinThreshold))
             {
                 isRaid = true;
                 reason = $"{newAccountJoins} new account joins in {_config.JoinWindowSeconds}s";
             }
-            else if (_config.InviteJoinThreshold > 0 && inviteJoins >= _config.InviteJoinThreshold)
+            else if (Reached(inviteJoins, _config.InviteJoinThreshold))
             {
                 isRaid = true;
                 reason = $"{inviteJoins} joins through invite {inviteCode} in {_config.JoinWindowSeconds}s";
@@ -119,7 +143,7 @@ public sealed class RaidProtection
         {
             // Awaited: the caller shares this connection (and transaction) with the join, so a
             // fire-and-forget task must not run a second command on it concurrently.
-            await LogRaidIncidentAsync(db, guildId, TypeJoinRaid, raidJoined, raidReason!, raidUntil, ct);
+            await LogRaidIncidentAsync(db, guildId, TypeJoinRaid, raidJoined, raidReason!, raidUntil, ct, transaction);
 
             _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
             {
@@ -188,7 +212,7 @@ public sealed class RaidProtection
         {
             // discord-oss safety.ts recordGuildMemberDm: the sender's member row gets a 24h
             // unusual_dm_activity_until before the incident is flagged.
-            await using (var flag = db.CreateCommand())
+            await using (var flag = SqlScope.Command(db))
             {
                 flag.CommandText = "UPDATE dbo.members SET unusual_dm_activity_until=DATEADD(day,1,SYSUTCDATETIME()) WHERE guild_id=@g AND id=@u;";
                 flag.Parameters.AddWithValue("@g", guildId);
@@ -260,6 +284,66 @@ public sealed class RaidProtection
     {
         if (!_guildStates.TryGetValue(guildId, out var state)) return false;
         return state.InvitesPausedUntil.HasValue && DateTime.UtcNow < state.InvitesPausedUntil.Value;
+    }
+
+    /// <summary>
+    /// The persisted half of the invitation pause. The join path calls this (or
+    /// <see cref="AreInvitesPaused"/>) before accepting an invite; after a restart the in-memory
+    /// map is empty but dbo.guild_raid_state still holds the pause.
+    /// </summary>
+    public async Task<bool> AreInvitesPausedAsync(long guildId, SqlConnection db, CancellationToken ct)
+    {
+        if (AreInvitesPaused(guildId)) return true;
+        await using var cmd = SqlScope.Command(db);
+        cmd.CommandText = "SELECT 1 FROM dbo.guild_raid_state WHERE guild_id = @g AND invites_paused_until IS NOT NULL AND invites_paused_until > SYSUTCDATETIME();";
+        cmd.Parameters.AddWithValue("@g", guildId);
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
+    /// <summary>Pause invitations for a guild (manual or automatic) and publish the alert.</summary>
+    public void PauseInvites(long guildId, DateTime until)
+    {
+        var state = _guildStates.GetOrAdd(guildId, _ => new GuildRaidState());
+        lock (state) state.InvitesPausedUntil = until;
+        _events.PublishToGuild(guildId, "GUILD_RAID_ALERT", new
+        {
+            guild_id = guildId.ToString(),
+            raid_type = TypeJoinRaid,
+            invites_paused_until = until.ToString("O"),
+        });
+    }
+
+    /// <summary>Replace the active raid configuration (admin settings PATCH or a contract seed).</summary>
+    public void ApplyConfig(RaidConfig config)
+    {
+        _config = config ?? RaidConfig.Default;
+        _configLoaded = DateTime.UtcNow;
+    }
+
+    public RaidConfig Config => _config;
+
+    /// <summary>
+    /// safety.ts joinThresholdScale, exposed for callers and contracts that want the scale alone.
+    /// The usual join rate decays exponentially with a six-hour memory; the result is never below 1.
+    /// </summary>
+    public double JoinThresholdScale(long guildId, long now, long windowMs, int memberCount, int joinThreshold)
+    {
+        _joinRates.TryGetValue(guildId, out var previous);
+        var decayed = previous.Score * Math.Exp(-(double)(now - previous.At) / JoinRateMemoryMs);
+        _joinRates[guildId] = (decayed + 1, now);
+        return ScaleFromDecayed(decayed, windowMs, memberCount, joinThreshold);
+    }
+
+    /// <summary>Pure half of joinThresholdScale, for a seeded history.</summary>
+    public static double ComputeJoinThresholdScale(double previousScore, long previousAt, long now, long windowMs, int memberCount, int joinThreshold) =>
+        ScaleFromDecayed(previousScore * Math.Exp(-(double)(now - previousAt) / JoinRateMemoryMs), windowMs, memberCount, joinThreshold);
+
+    private static double ScaleFromDecayed(double decayed, long windowMs, int memberCount, int joinThreshold)
+    {
+        if (joinThreshold <= 0) return 1;
+        var usualPerWindow = decayed * windowMs / JoinRateMemoryMs;
+        return Math.Max(1, Math.Max(UsualJoinHeadroom * usualPerWindow / joinThreshold,
+            memberCount * MemberSharePerWindow / joinThreshold));
     }
 
     /// <summary>
@@ -360,13 +444,14 @@ public sealed class RaidProtection
     // Private Helpers
     // ========================================================================
 
-    private async Task EnsureConfigAsync(SqlConnection db, CancellationToken ct)
+    private async Task EnsureConfigAsync(SqlConnection db, CancellationToken ct, SqlTransaction? transaction = null)
     {
         if ((DateTime.UtcNow - _configLoaded).TotalMinutes < 5) return;
 
         try
         {
-            await using var cmd = db.CreateCommand();
+            await using var cmd = SqlScope.Command(db);
+            if (transaction is not null) cmd.Transaction = transaction;
             cmd.CommandText = "SELECT settings FROM dbo.instance_automod_config WHERE id = 1";
             var json = await cmd.ExecuteScalarAsync(ct) as string;
 
@@ -387,7 +472,7 @@ public sealed class RaidProtection
         _configLoaded = DateTime.UtcNow;
     }
 
-    private async Task LogRaidIncidentAsync(SqlConnection db, long guildId, string type, List<long> affectedUsers, string reason, DateTime pausedUntil, CancellationToken ct)
+    private async Task LogRaidIncidentAsync(SqlConnection db, long guildId, string type, List<long> affectedUsers, string reason, DateTime pausedUntil, CancellationToken ct, SqlTransaction? transaction = null)
     {
         try
         {
@@ -395,7 +480,8 @@ public sealed class RaidProtection
             var usersJson = JsonSerializer.Serialize(affectedUsers.Select(u => u.ToString()));
             var metadata = JsonSerializer.Serialize(new { reason, paused_until = pausedUntil.ToString("O") });
 
-            await using var cmd = db.CreateCommand();
+            await using var cmd = SqlScope.Command(db);
+            if (transaction is not null) cmd.Transaction = transaction;
             // Legacy columns (type/affected_users/metadata/paused_until) and the upstream
             // RaidIncident columns added by 0047 are written together.
             cmd.CommandText = """
@@ -404,7 +490,7 @@ public sealed class RaidProtection
                      event_count, deleted_messages, invite_code, details, actions)
                 VALUES
                     (@id, @guildId, @type, @status, SYSUTCDATETIME(), SYSUTCDATETIME(), @pausedUntil, @users, @metadata,
-                     1, 0, NULL, @metadata, N'[]')
+                     @eventCount, 0, NULL, @metadata, N'[]')
             """;
             cmd.Parameters.AddWithValue("@id", id);
             cmd.Parameters.AddWithValue("@guildId", guildId);
@@ -413,10 +499,26 @@ public sealed class RaidProtection
             cmd.Parameters.AddWithValue("@pausedUntil", pausedUntil);
             cmd.Parameters.AddWithValue("@users", usersJson);
             cmd.Parameters.AddWithValue("@metadata", metadata);
+            cmd.Parameters.AddWithValue("@eventCount", affectedUsers.Count);
             await cmd.ExecuteNonQueryAsync(ct);
 
+            // dbo.raid_events: one row per account in the incident. Upstream keeps this inside
+            // RaidIncident.users; the native table is the per-event log the admin surface reads.
+            foreach (var affected in affectedUsers)
+            {
+                await using var eventCmd = SqlScope.Command(db);
+                if (transaction is not null) eventCmd.Transaction = transaction;
+                eventCmd.CommandText = "INSERT INTO dbo.raid_events (id, incident_id, user_id, event_type) VALUES (@id, @incident, @user, @type);";
+                eventCmd.Parameters.AddWithValue("@id", _snowflakes.Next());
+                eventCmd.Parameters.AddWithValue("@incident", id);
+                eventCmd.Parameters.AddWithValue("@user", affected);
+                eventCmd.Parameters.AddWithValue("@type", type);
+                await eventCmd.ExecuteNonQueryAsync(ct);
+            }
+
             // Also update guild_raid_state
-            await using var stateCmd = db.CreateCommand();
+            await using var stateCmd = SqlScope.Command(db);
+            if (transaction is not null) stateCmd.Transaction = transaction;
             stateCmd.CommandText = """
                 MERGE dbo.guild_raid_state AS target
                 USING (SELECT @guildId AS guild_id) AS source
@@ -521,4 +623,78 @@ public sealed class RaidProtectionCleanupService : BackgroundService
             }
         }
     }
+}
+
+/// <summary>
+/// Creates a command on a caller-owned connection and carries over the transaction the
+/// connection is already enlisted in. ADO.NET does not expose the current transaction, so the
+/// private field is located once per connection type. Without it a command on a request
+/// connection with a pending local transaction throws before it reaches SQL Server.
+/// </summary>
+internal static class SqlScope
+{
+    private static readonly ConcurrentDictionary<Type, MemberInfo[]> CandidateMembers = new();
+
+    public static SqlCommand Command(SqlConnection db)
+    {
+        var command = db.CreateCommand();
+        if (Transaction(db) is { } transaction) command.Transaction = transaction;
+        return command;
+    }
+
+    /// <summary>
+    /// The local transaction the connection is enlisted in, if any. ADO.NET keeps it private, so
+    /// the direct members are inspected first and, when the connection stores it on an inner
+    /// object, a shallow breadth-first walk finds it. Returns null outside a transaction.
+    /// </summary>
+    public static SqlTransaction? Transaction(SqlConnection db)
+    {
+        if (Direct(db) is { } direct) return direct;
+        var queue = new Queue<(object Value, int Depth)>();
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        queue.Enqueue((db, 0));
+        while (queue.Count != 0)
+        {
+            var (value, depth) = queue.Dequeue();
+            if (!seen.Add(value)) continue;
+            foreach (var field in Fields(value.GetType()))
+            {
+                object? child;
+                try { child = field.GetValue(value); }
+                catch { continue; }
+                if (child is SqlTransaction transaction && transaction.Connection != null) return transaction;
+                if (child == null || depth >= 3 || !field.FieldType.IsClass || field.FieldType == typeof(string) ||
+                    typeof(System.Collections.IEnumerable).IsAssignableFrom(field.FieldType)) continue;
+                queue.Enqueue((child, depth + 1));
+            }
+        }
+        return null;
+    }
+
+    private static SqlTransaction? Direct(SqlConnection db)
+    {
+        foreach (var member in Members(db.GetType()))
+        {
+            object? value = member is FieldInfo field ? field.GetValue(db) : ((PropertyInfo)member).GetValue(db);
+            if (value is SqlTransaction transaction && transaction.Connection != null) return transaction;
+        }
+        return null;
+    }
+
+    private static MemberInfo[] Members(Type type) => CandidateMembers.GetOrAdd(type, _ =>
+    {
+        var found = new List<MemberInfo>();
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            found.AddRange(current.GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)
+                .Where(field => typeof(System.Data.Common.DbTransaction).IsAssignableFrom(field.FieldType)));
+            found.AddRange(current.GetProperties(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.GetIndexParameters().Length == 0 &&
+                    typeof(System.Data.Common.DbTransaction).IsAssignableFrom(property.PropertyType)));
+        }
+        return found.ToArray();
+    });
+
+    private static FieldInfo[] Fields(Type type) =>
+        type.GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
 }

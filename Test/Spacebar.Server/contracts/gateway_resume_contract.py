@@ -63,6 +63,8 @@ def disposable_host(dll):
                 # All rights: lets a plain registered "owner" account kick members (bit 33/34 checks)
                 # without provisioning an admin account. Same literal value Gateway/tests/gateway_smoke.py uses.
                 "Spacebar__register__defaultRights": "875069521787905",
+                # The contract registers several fixture users; keep the per-IP auth bucket out of it.
+                "Spacebar__Limits__Rate__Enabled": "false",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
@@ -166,10 +168,28 @@ def run_contract(origin):
     checks += 1
     print(f"PASS: IDENTIFY, READY(s=0)/READY_SUPPLEMENTAL(s=1), session_id={session_id}")
 
+    # --- Subscribe to a member list before the blip. LazyRequest.ts keeps socket.member_lists
+    # across a resume and Resume.ts calls resubscribeMemberLists; a member added while away must
+    # produce a diff on the resumed socket, proving the subscription (and its views) survived. ---
+    list_channel = call("GET", f"/guilds/{kept}/channels", owner)[0]["id"]
+    frame(ws, 14, {"guild_id": kept, "channels": {list_channel: [[0, 99]]}})
+    first_list = None
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and first_list is None:
+        item = recv(ws, timeout=max(0.5, deadline - time.monotonic()))
+        if item.get("t") == "GUILD_MEMBER_LIST_UPDATE":
+            first_list = item["d"]
+            last_seq = max(last_seq, item.get("s", last_seq))
+    assert first_list and first_list["ops"][0]["op"] == "SYNC", first_list
+    checks += 1
+    print("PASS: op 14 subscribed a member list before the blip")
+
     # --- Simulate a network blip: close the raw socket, no WS close frame at all. ---
     ws.socket.shutdown(socket_module.SHUT_RDWR)
     ws.socket.close()
-    time.sleep(2.0)  # let the server's own ReceiveAsync observe the drop and detach the session.
+    # Let the server's own ReceiveAsync observe the drop and detach. A pending member-list send to
+    # the dead socket can hold the connection until its 15s send timeout, so allow for that.
+    time.sleep(18.0)
 
     # --- While disconnected: rename a guild the resumer stays a member of (must replay), rename
     # a second guild then revoke the resumer's membership in it (must NOT replay - access lost). ---
@@ -178,7 +198,9 @@ def run_contract(origin):
     call("PATCH", f"/guilds/{kept}", owner, {"name": kept_name})
     call("PATCH", f"/guilds/{lost}", owner, {"name": lost_name})
     call("DELETE", f"/guilds/{lost}/members/{resumer_id}", owner, expected=204)
-    print("PASS: renamed both guilds while disconnected, then kicked the resumer from one of them")
+    newcomer, newcomer_id = register("Newcomer")
+    call("PUT", f"/guilds/{kept}/members/@me", newcomer)
+    print("PASS: renamed both guilds while disconnected, kicked the resumer from one, and added a member to the kept guild")
 
     # --- Reconnect and RESUME. ---
     ws2 = connect(wsurl, compression=None)
@@ -203,6 +225,21 @@ def run_contract(origin):
     assert not any(lost_name in blob for blob in dumped), ("Lost-access guild rename was replayed - access was not re-checked", seen)
     checks += 1
     print("PASS: resume replayed the kept-guild rename and correctly withheld the lost-access rename")
+
+    # --- The resumed socket still has its member-list subscription: the added member shows up
+    # as an INSERT/UPDATE (or a fresh SYNC) on a GUILD_MEMBER_LIST_UPDATE. ---
+    list_update = None
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and list_update is None:
+        item = recv(ws2, timeout=max(0.5, deadline - time.monotonic()))
+        if item.get("t") != "GUILD_MEMBER_LIST_UPDATE":
+            continue
+        blob = json.dumps(item["d"])
+        if str(newcomer_id) in blob:
+            list_update = item["d"]
+    assert list_update is not None, "member-list subscription did not survive RESUME"
+    checks += 1
+    print("PASS: the member-list subscription survived RESUME and delivered the disconnected change")
 
     # --- Sequence continuity: every dispatch (pre-close and replayed) is strictly increasing, no gaps. ---
     sequence_frames = [item for item in seen if item.get("op") == 0]

@@ -268,14 +268,15 @@ public static partial class AccountEndpoints
         if (openedDm is long channel)
         {
             // newFriends.ts sends the system message before the CHANNEL_CREATE events.
-            await SendFriendAcceptedMessage(db,gateway,channel,self,target,acceptedNote,snowflakes,ct);
+            await SendFriendAcceptedMessage(http,db,channel,self,acceptedNote,ct);
             await AnnounceFriendDm(db,gateway,channel,self,target,ct);
         }
-        // relationships.ts refreshes both users' presence once they are friends (two targeted events).
+        // relationships.ts refreshes both users' presence once they are friends. Reuse the
+        // shared broadcast so the payload cannot drift from UserSettings' own presence update.
         if (becameFriends)
         {
-            await PublishPresenceTo(db,gateway,self,target,ct);
-            await PublishPresenceTo(db,gateway,target,self,ct);
+            await AccountEndpoints.BroadcastPresence(db,gateway,self,ct);
+            await AccountEndpoints.BroadcastPresence(db,gateway,target,ct);
         }
         return Results.NoContent();
     }
@@ -376,7 +377,8 @@ public static partial class AccountEndpoints
         {
             channel=snowflakes.Next();
             // HAS_ONLY_SYSTEM_MESSAGES (1 << 23): the friend-request-accepted message is the first one.
-            await using var create = AccountSql.Command(db,"INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES (@c,SYSUTCDATETIME(),1,NULL,NULL,8388608,0);",tx,("c",channel));
+            // newFriends.ts creates the DM with e2ee_enabled_at already set (private by default).
+            await using var create = AccountSql.Command(db,"INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw,e2ee_enabled_at) VALUES (@c,SYSUTCDATETIME(),1,NULL,NULL,8388608,0,SYSUTCDATETIME());",tx,("c",channel));
             await create.ExecuteNonQueryAsync(ct);
             await using var recipients = AccountSql.Command(db,"INSERT dbo.recipients (id,channel_id,user_id,closed) VALUES (@r1,@c,@a,0),(@r2,@c,@b,0);",tx,("r1",snowflakes.Next()),("r2",snowflakes.Next()),("c",channel),("a",accepter),("b",requester));
             await recipients.ExecuteNonQueryAsync(ct);
@@ -384,84 +386,32 @@ public static partial class AccountEndpoints
         return channel;
     }
 
-    // FRIEND_REQUEST_ACCEPTED (type 67): Channel.sendSystemMessage in newFriends.ts inserts the message,
-    // advances last_message_id and emits MESSAGE_CREATE to the channel. The note the requester left is the content.
-    private static async Task SendFriendAcceptedMessage(SqlConnection db,SpacebarEvents gateway,long channel,long accepter,long requester,string? note,SpacebarSnowflake snowflakes,CancellationToken ct)
+    // FRIEND_REQUEST_ACCEPTED (type 67): newFriends.ts runs ensureDefaultPrivateEncryption and then
+    // Channel.sendSystemMessage, so the DM is private by default and the event is the full Message.toJSON
+    // projection (never a hand-built subset). ChatEndpoints owns both shared steps.
+    private static async Task SendFriendAcceptedMessage(HttpContext http,SqlConnection db,long channel,long accepter,string? note,CancellationToken ct)
     {
-        long id=snowflakes.Next();
-        var timestamp=DateTime.UtcNow;
-        await using (var insert=AccountSql.Command(db, """
-            INSERT dbo.messages (id,channel_id,guild_id,author_id,type,content,embeds,reactions,tts,mention_everyone,[timestamp])
-            VALUES (@id,@c,NULL,@u,67,@note,N'[]',N'[]',0,0,@ts);
-            UPDATE dbo.channels SET last_message_id=@id WHERE id=@c AND (last_message_id IS NULL OR last_message_id<@id);
-            """, null, ("id",id), ("c",channel), ("u",accepter), ("note",note??""), ("ts",timestamp)))
-            await insert.ExecuteNonQueryAsync(ct);
-        Dictionary<string,object?> author;
-        await using (var cmd=AccountSql.Command(db,"""
-            SELECT id,username,discriminator,avatar,public_flags,bot,accent_color,banner,avatar_decoration_data
-            FROM dbo.users WHERE id=@u;
-            """, null, ("u",accepter)))
-        await using (var reader=await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) return;
-            author=AccountSql.Row(reader,"avatar_decoration_data");
-        }
-        var dto=new Dictionary<string,object?> {
-            ["id"]=AccountSql.Id(id), ["type"]=67, ["content"]=note??"", ["channel_id"]=AccountSql.Id(channel),
-            ["author"]=author, ["timestamp"]=timestamp, ["edited_timestamp"]=(object?)null,
-            ["tts"]=false, ["mention_everyone"]=false, ["mentions"]=Array.Empty<object>(),
-            ["mention_roles"]=Array.Empty<object>(), ["mention_channels"]=Array.Empty<object>(),
-            ["attachments"]=Array.Empty<object>(), ["embeds"]=Array.Empty<object>(),
-            ["reactions"]=Array.Empty<object>(), ["pinned"]=false, ["flags"]=0,
-            ["components"]=Array.Empty<object>(), ["sticker_items"]=Array.Empty<object>()
-        };
-        foreach (long viewer in new[] { accepter, requester }) gateway.PublishToUser(viewer,"MESSAGE_CREATE",dto);
-    }
-
-    // Targeted twin of UserSettings.BroadcastPresence: same public presence row, delivered only to the
-    // viewer relationships.ts / friendInvites.ts name (getUserPresence + one PRESENCE_UPDATE each).
-    private static async Task PublishPresenceTo(SqlConnection db,SpacebarEvents gateway,long subject,long viewer,CancellationToken ct)
-    {
-        await using var cmd = AccountSql.Command(db,$"""
-            SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags,u.accent_color,u.banner,u.bio,u.bot,
-              u.premium_since,u.premium_type,u.theme_colors,u.pronouns,u.badge_ids,u.avatar_decoration_data,u.display_name_styles,u.collectibles,u.primary_guild,
-              s.status,s.activities,s.client_status
-            FROM dbo.users u OUTER APPLY (SELECT TOP (1) x.status,x.activities,x.client_status FROM dbo.sessions x
-              WHERE x.user_id=u.id AND x.is_admin_session=0
-              ORDER BY CASE x.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 WHEN 'invisible' THEN 3 WHEN 'offline' THEN 4 ELSE 5 END
-                + 2*(SELECT COUNT(*) FROM OPENJSON(x.activities)),x.last_seen DESC,x.session_id) s
-            WHERE u.id=@u;
-            """,null,("u",subject));
-        Dictionary<string,object?> row;
+        DateTime? current;
+        await using (var ef = EfChatReads.Bound(db))
+            current = (await EfChatReads.ChannelFlags(ef, ct, channel))?.Enabled;
+        var members = new List<long>();
+        await using (var cmd = AccountSql.Command(db, "SELECT user_id FROM dbo.recipients WHERE channel_id=@c;", null, ("c", channel)))
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) return;
-            row = AccountSql.Row(reader,"theme_colors","badge_ids","avatar_decoration_data","display_name_styles","collectibles","primary_guild","activities","client_status");
-        }
-        string status = row["status"] as string switch { "online" => "online", "idle" => "idle", "dnd" => "dnd", _ => "offline" };
-        var presence = new Dictionary<string,object?> {
-            ["user"] = new Dictionary<string,object?> {
-                ["id"]=row["id"], ["username"]=row["username"], ["discriminator"]=row["discriminator"], ["avatar"]=row["avatar"],
-                ["public_flags"]=row["public_flags"], ["accent_color"]=row["accent_color"], ["banner"]=row["banner"], ["bio"]=row["bio"], ["bot"]=row["bot"],
-                ["premium_since"]=row["premium_since"], ["premium_type"]=row["premium_type"], ["theme_colors"]=row["theme_colors"], ["pronouns"]=row["pronouns"],
-                ["badge_ids"]=row["badge_ids"], ["avatar_decoration_data"]=row["avatar_decoration_data"], ["display_name_styles"]=row["display_name_styles"],
-                ["collectibles"]=row["collectibles"], ["primary_guild"]=row["primary_guild"] },
-            ["status"] = status,
-            ["activities"] = status == "offline" ? new JsonArray() : row["activities"] ?? new JsonArray(),
-            ["client_status"] = status == "offline" ? new JsonObject() : row["client_status"] ?? new JsonObject() };
-        gateway.PublishPresence(subject,presence,new HashSet<long> { viewer },null);
+            while (await reader.ReadAsync(ct)) members.Add(reader.GetInt64(0));
+        await E2eeEndpoints.EnsureDefaultPrivateEncryption(http, db, channel, 1, current, members, accepter, ct);
+        await ChatEndpoints.DmSystemMessageForUser(http, db, accepter, channel, 67, note ?? "", ct);
     }
 
     // friendInvites.ts accept side effects, reused by NetworkInvites: presence to both, then the shared DM
     // with its FRIEND_REQUEST_ACCEPTED message and CHANNEL_CREATE. Runs on its own transaction.
-    internal static async Task OpenFriendDirectMessageAfterAccept(SqlConnection db,SpacebarEvents gateway,SpacebarSnowflake snowflakes,long accepter,long requester,CancellationToken ct)
+    internal static async Task OpenFriendDirectMessageAfterAccept(HttpContext http,SqlConnection db,SpacebarEvents gateway,SpacebarSnowflake snowflakes,long accepter,long requester,CancellationToken ct)
     {
-        await PublishPresenceTo(db,gateway,accepter,requester,ct);
-        await PublishPresenceTo(db,gateway,requester,accepter,ct);
+        await AccountEndpoints.BroadcastPresence(db,gateway,accepter,ct);
+        await AccountEndpoints.BroadcastPresence(db,gateway,requester,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
         var channel=await OpenFriendDm(db,tx,snowflakes,accepter,requester,ct);
         await tx.CommitAsync(ct);
-        await SendFriendAcceptedMessage(db,gateway,channel,accepter,requester,null,snowflakes,ct);
+        await SendFriendAcceptedMessage(http,db,channel,accepter,null,ct);
         await AnnounceFriendDm(db,gateway,channel,accepter,requester,ct);
     }
 

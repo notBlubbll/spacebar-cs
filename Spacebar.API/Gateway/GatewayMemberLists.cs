@@ -54,8 +54,13 @@ internal sealed class MemberListState
     internal required Func<CancellationToken, Task<SqlConnection>> Factory { get; init; }
     internal MemberListData? List { get; set; }
     internal string? Staleness { get; set; }
+    // Incremented on every staleness mark so a refresh that started earlier cannot clear a newer mark.
+    internal long Version { get; set; }
     internal bool RefreshScheduled { get; set; }
     internal Task<MemberListData>? Pending { get; set; }
+    // LazyRequest.ts keeps the loaded member rows and visible set and only reloads them when the
+    // staleness is "members"; a presence-only refresh re-layouts with fresh presences.
+    internal List<GatewayState.MemberInfo>? CachedMembers;
     internal HashSet<MemberListSubscription> Subscribers { get; } = [];
 }
 
@@ -66,6 +71,9 @@ internal static class GatewayMemberLists
     private static readonly Lock Gate = new();
     private static readonly Dictionary<string, MemberListState> Lists = new(StringComparer.Ordinal);
     private static readonly Dictionary<long, HashSet<string>> GuildLists = [];
+    // LazyRequest.ts:477-479 cleanupTimer: a list with no live subscribers, no pending rebuild and
+    // no scheduled refresh is dropped after the 60s tick (kept alive meanwhile for a quick resubscribe).
+    private static readonly Timer CleanupTimer = new(_ => Cleanup(), null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
     private static readonly MemberListEntry Placeholder = new() {
         Key = "", Compare = "", Item = new JsonObject { ["group"] = new JsonObject { ["id"] = "offline", ["count"] = 0 } }
     };
@@ -143,6 +151,21 @@ internal static class GatewayMemberLists
         }
     }
 
+    private static void Cleanup()
+    {
+        lock (Gate)
+        {
+            foreach (var state in Lists.Values.ToArray())
+            {
+                if (state.Subscribers.Count != 0 || state.Pending != null || state.RefreshScheduled) continue;
+                Lists.Remove(state.Key);
+                if (!GuildLists.TryGetValue(state.GuildId, out var keys)) continue;
+                keys.Remove(state.Key);
+                if (keys.Count == 0) GuildLists.Remove(state.GuildId);
+            }
+        }
+    }
+
     // MemberListEvents in listener.ts: a guild/channel change marks every list of that guild stale.
     internal static void MarkStale(long guild, bool members)
     {
@@ -152,7 +175,7 @@ internal static class GatewayMemberLists
             foreach (var key in keys)
             {
                 if (!Lists.TryGetValue(key, out var state)) continue;
-                if (members || state.Staleness == null) state.Staleness = members ? "members" : "presence";
+                if (members || state.Staleness == null) { state.Staleness = members ? "members" : "presence"; state.Version++; }
             }
         }
         Schedule(guild);
@@ -186,7 +209,8 @@ internal static class GatewayMemberLists
     private static async Task Refresh(MemberListState state)
     {
         string? staleness;
-        lock (Gate) staleness = state.Staleness;
+        long version;
+        lock (Gate) { staleness = state.Staleness; version = state.Version; }
         if (staleness == null) return;
         MemberListData list;
         try { list = await Build(state, force: true); }
@@ -194,7 +218,9 @@ internal static class GatewayMemberLists
         MemberListSubscription[] subscribers;
         lock (Gate)
         {
-            state.Staleness = null;
+            // A mark that arrived while this build ran leaves Staleness set, so the finally below
+            // schedules another refresh instead of silently dropping the newer members change.
+            if (state.Version == version) state.Staleness = null;
             if (!Lists.TryGetValue(state.Key, out var current) || current != state) return;
             subscribers = state.Subscribers.ToArray();
         }
@@ -220,6 +246,8 @@ internal static class GatewayMemberLists
         var diffs = new Dictionary<MemberListData, List<DiffOp>?>();
         foreach (var subscription in subscribers)
         {
+            // LazyRequest.ts liveSubscribers: a socket that moved to another list id is removed.
+            if (subscription.Key != state.Key) { lock (Gate) state.Subscribers.Remove(subscription); continue; }
             try { await Deliver(subscription, list, requested: false, diffs, null); }
             catch (Exception e) when (e is SqlException or IOException or OperationCanceledException or ObjectDisposedException) { }
         }
@@ -255,22 +283,21 @@ internal static class GatewayMemberLists
     private static async Task<MemberListData> Build(MemberListState state, bool force)
     {
         Task<MemberListData>? pending;
+        bool started = false;
         lock (Gate)
         {
             if (!force && state.List != null && state.Staleness == null) return state.List;
             if (state.Pending != null) pending = state.Pending;
-            else { pending = BuildCore(state); state.Pending = pending; }
+            else { pending = BuildCore(state); state.Pending = pending; started = true; }
         }
-        try
-        {
-            var list = await pending;
-            lock (Gate) { state.List = list; state.Staleness = null; }
-            return list;
-        }
-        finally
-        {
-            lock (Gate) if (state.Pending == pending) state.Pending = null;
-        }
+        MemberListData list;
+        try { list = await pending; }
+        finally { lock (Gate) if (state.Pending == pending) state.Pending = null; }
+        // A forced build that joined someone else's in-flight build may have missed a staleness
+        // mark it was meant to address; rebuild now that the shared task is done.
+        if (force && !started) return await Build(state, force: true);
+        lock (Gate) state.List = list;
+        return list;
     }
 
     private static async Task<MemberListData> BuildCore(MemberListState state)
@@ -282,7 +309,27 @@ internal static class GatewayMemberLists
         if (channelType == null) throw new InvalidOperationException("Unknown channel");
         var identity = new SpacebarSessions.Identity(0, "", DateTimeOffset.UtcNow, 0, 0);
         var gateway = new GatewayState(db, null, null!, identity, CancellationToken.None);
-        var members = await gateway.Members(state.GuildId, null, null, 0, MaxListMembers);
+        List<GatewayState.MemberInfo> members;
+        bool presenceOnly;
+        lock (Gate) presenceOnly = state.Staleness == "presence" && state.CachedMembers != null;
+        if (presenceOnly)
+        {
+            // Reuse the cached member identities/rows and only refresh their aggregated presence,
+            // the same split as layoutMembers(getUserPresences(...)) over a cached loaded set.
+            var cached = state.CachedMembers!;
+            var ids = cached.Select(m => long.Parse(m.Member["id"]!.ToString(), CultureInfo.InvariantCulture)).ToArray();
+            var fresh = ids.Length == 0 ? new List<GatewayState.MemberInfo>() : await gateway.Members(state.GuildId, ids, null, 0, ids.Length);
+            var byId = fresh.ToDictionary(m => long.Parse(m.Member["id"]!.ToString(), CultureInfo.InvariantCulture));
+            members = cached.Select(m => byId.TryGetValue(long.Parse(m.Member["id"]!.ToString(), CultureInfo.InvariantCulture), out var found)
+                ? m with { Presence = found.Presence, HasSession = found.HasSession, Recent = found.Recent } : m).ToList();
+            // A members mark that arrived while this presence-only build was pending must not be
+            // served from the cache: reload the member rows before laying the list out.
+            bool reload;
+            lock (Gate) reload = state.Staleness == "members";
+            if (reload) members = await gateway.Members(state.GuildId, null, null, 0, MaxListMembers);
+        }
+        else members = await gateway.Members(state.GuildId, null, null, 0, MaxListMembers);
+        lock (Gate) state.CachedMembers = members;
         var memo = new ChannelAccess.LoopCache();
         var list = new MemberListData { Id = ListId(overwrites, everyonePermissions), GuildId = state.GuildId, MemberCount = members.Count };
         var visible = new List<GatewayState.MemberInfo>();

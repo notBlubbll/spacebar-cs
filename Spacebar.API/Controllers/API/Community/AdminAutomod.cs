@@ -288,6 +288,7 @@ public static class AdminAutomod
         ["unpermittedLimit"] = "UnpermittedLimit", ["permittedLimit"] = "PermittedLimit", ["accountAgeDays"] = "AccountAgeDays",
         ["minBytes"] = "MinBytes", ["openLimit"] = "OpenLimit", ["friendRequestLimit"] = "FriendRequestLimit",
         ["sameContentLimit"] = "SameContentLimit", ["newAccountHours"] = "NewAccountHours", ["newAccountDmsPerHour"] = "NewAccountDmsPerHour",
+        ["exemptAccountAgeDays"] = "ExemptAccountAgeDays", ["timeoutMinutes"] = "TimeoutMinutes", ["suspendHours"] = "SuspendHours",
     };
 
     private static readonly Dictionary<string, string> RaidFieldMap = new(StringComparer.OrdinalIgnoreCase)
@@ -346,7 +347,7 @@ public static class AdminAutomod
         return null;
     }
 
-    private static async Task<IResult> PatchSettings(JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> PatchSettings(JsonElement body, SpacebarDatabase database, InstanceAutomod automod, RaidProtection raidProtection, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object) return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
 
@@ -398,6 +399,10 @@ public static class AdminAutomod
         }
 
         await SaveSettingsAsync(db, null, settings, ct);
+        // The engines cache their settings for five minutes; a PATCH must apply to the next
+        // message/join, both for an administrator and for a contract lowering a threshold.
+        automod.ApplyConfig(ParseEngineConfig(settings));
+        raidProtection.ApplyConfig(ParseRaidConfig(settings));
         return Results.Json(settings);
     }
 
@@ -462,7 +467,8 @@ public static class AdminAutomod
     private static readonly Regex LinkPattern = new(@"https?://[^\s<>""]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex MentionPattern = new(@"<@[!&]?\d{1,20}>", RegexOptions.Compiled);
 
-    private static async Task<IResult> PostTest(JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> PostTest(JsonElement body, SpacebarDatabase database, SpacebarSnowflake snowflakes,
+        SpacebarEvents events, ILoggerFactory loggers, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("text", out var textProp) || textProp.ValueKind != JsonValueKind.String)
             return Results.BadRequest(new { code = 50035, message = "text is required" });
@@ -497,6 +503,111 @@ public static class AdminAutomod
             ipResult = IPAddress.TryParse(ipText, out _) ? new { address = ipText, exempt = false } : new { error = "not an IP address" };
         }
 
+        // Optional deterministic spam run: feed a scripted sequence to a fresh SpamDetector with
+        // the instance's configured windows (or an explicit spam_config override) and return the
+        // hits per event. No state is shared with the live message path.
+        object? spamResult = null;
+        if (body.TryGetProperty("spam", out var spamProp) && spamProp.ValueKind == JsonValueKind.Array)
+        {
+            var spamSettings = InstanceAutomod.ToSpamSettings(config);
+            if (body.TryGetProperty("spam_config", out var spamConfig) && spamConfig.ValueKind == JsonValueKind.Object)
+                spamSettings = JsonSerializer.Deserialize<SpamSettings>(spamConfig.GetRawText(),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? spamSettings;
+            var detector = new SpamDetector();
+            var runs = new List<object>();
+            var index = 0;
+            foreach (var item in spamProp.EnumerateArray())
+            {
+                string? Str(string name) => item.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                long? Num(string name) => item.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : null;
+                bool Flag(string name) => item.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True;
+                var at = Num("at") ?? 1_700_000_000_000 + index * 1000L;
+                var input = new SpamInput
+                {
+                    Id = Str("id") ?? index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    UserId = Str("user_id") ?? "1",
+                    ChannelId = Str("channel_id") ?? "1",
+                    GuildId = Str("guild_id"),
+                    Content = Str("content"),
+                    At = at,
+                    AccountCreatedAt = Num("account_created_at") ?? at - 30L * 86_400_000,
+                    CanMentionEveryone = Flag("can_mention_everyone"),
+                    Moderator = Flag("moderator"),
+                    Dm = Flag("dm"),
+                    Edit = Flag("edit"),
+                    KnownRecipient = Flag("known_recipient"),
+                    Attachments = item.TryGetProperty("attachments", out var attachmentProp) && attachmentProp.ValueKind == JsonValueKind.Array
+                        ? attachmentProp.EnumerateArray().Select(x => x.GetString() ?? "").ToList() : null,
+                };
+                var hits = detector.Inspect(input, spamSettings);
+                runs.Add(new { index, rule = hits.FirstOrDefault()?.Rule, action = hits.FirstOrDefault()?.Action, rules = hits.Select(h => h.Rule), hits });
+                index++;
+            }
+            spamResult = runs;
+        }
+
+        object? joinScaleResult = null;
+        if (body.TryGetProperty("join_scale", out var scaleProp) && scaleProp.ValueKind == JsonValueKind.Object)
+        {
+            long Num(string name, long fallback) => scaleProp.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : fallback;
+            double Dbl(string name, double fallback) => scaleProp.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : fallback;
+            joinScaleResult = new
+            {
+                scale = RaidProtection.ComputeJoinThresholdScale(Dbl("previous_score", 0), Num("previous_at", 0), Num("now", 0),
+                    Num("window_ms", 120_000), (int)Num("member_count", 0), (int)Num("join_threshold", 10)),
+            };
+        }
+
+        // Deterministic raid run against the real OnGuildJoinAsync on a fresh, non-transactional
+        // connection, so a contract can lower thresholds and assert incidents/events/pause state
+        // without depending on the join route's transaction plumbing.
+        object? raidResult = null;
+        if (body.TryGetProperty("raid", out var raidProp) && raidProp.ValueKind == JsonValueKind.Object &&
+            raidProp.TryGetProperty("guild_id", out var raidGuild) && raidGuild.ValueKind == JsonValueKind.Number)
+        {
+            var raidConfig = new RaidProtection.RaidConfig();
+            if (raidProp.TryGetProperty("config", out var configProp) && configProp.ValueKind == JsonValueKind.Object)
+                raidConfig = JsonSerializer.Deserialize<RaidProtection.RaidConfig>(configProp.GetRawText(),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? raidConfig;
+            var engine = new RaidProtection(database, snowflakes, events, loggers.CreateLogger<RaidProtection>());
+            engine.ApplyConfig(raidConfig);
+            var outcomes = new List<object>();
+            await using var raidDb = await database.OpenAsync(ct);
+            if (raidProp.TryGetProperty("joins", out var joinsProp) && joinsProp.ValueKind == JsonValueKind.Array)
+            {
+                var index = 0;
+                foreach (var join in joinsProp.EnumerateArray())
+                {
+                    long JoinNum(string name, long fallback) => join.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : fallback;
+                    string? JoinStr(string name) => join.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                    var createdMs = JoinNum("account_created_at", DateTimeOffset.UtcNow.AddDays(-30).ToUnixTimeMilliseconds());
+                    var result = await engine.OnGuildJoinAsync(raidGuild.GetInt64(), JoinNum("user_id", index + 1),
+                        DateTimeOffset.FromUnixTimeMilliseconds(createdMs).UtcDateTime, raidDb, ct, JoinStr("invite"));
+                    outcomes.Add(new { is_raid = result.IsRaid, is_paused = result.IsPaused, paused_until = result.PausedUntil });
+                    index++;
+                }
+            }
+            var dmOutcomes = new List<object>();
+            if (raidProp.TryGetProperty("dms", out var dmsProp) && dmsProp.ValueKind == JsonValueKind.Array)
+                foreach (var dm in dmsProp.EnumerateArray())
+                {
+                    long DmNum(string name) => dm.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : 0;
+                    var result = await engine.OnDmSentAsync(raidGuild.GetInt64(), DmNum("sender"), DmNum("recipient"), raidDb, ct);
+                    dmOutcomes.Add(new { is_raid = result.IsRaid, is_paused = result.IsPaused, paused_until = result.PausedUntil });
+                }
+            var mentionOutcomes = new List<bool>();
+            if (raidProp.TryGetProperty("mentions", out var mentionsProp) && mentionsProp.ValueKind == JsonValueKind.Array)
+                foreach (var mention in mentionsProp.EnumerateArray())
+                    mentionOutcomes.Add(await engine.OnMentionSpamAsync(raidGuild.GetInt64(), mention.GetInt64(), raidDb, ct));
+            raidResult = new
+            {
+                outcomes,
+                invites_paused = engine.AreInvitesPaused(raidGuild.GetInt64()),
+                dms = dmOutcomes,
+                mentions = mentionOutcomes,
+            };
+        }
+
         return Results.Json(new
         {
             links = new { count = Math.Max(linkCount, 0), invite_count = inviteCount },
@@ -509,6 +620,9 @@ public static class AdminAutomod
             // (hard-r/soft-a matcher, configured allow list and soft-a switch), exposed so the
             // registration join-reason check and the contract can reuse it.
             slur = new { matched = InstanceAutomod.MatchesSlur(text, config.AllowList ?? [], config.Slurs?.IncludeSoftA ?? false) },
+            spam = spamResult,
+            join_scale = joinScaleResult,
+            raid = raidResult,
         });
     }
 
@@ -545,7 +659,7 @@ public static class AdminAutomod
         };
     }
 
-    private static async Task<IResult> PostScamListRefresh(SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> PostScamListRefresh(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
         var settings = await LoadSettingsAsync(db, ct);
@@ -566,14 +680,15 @@ public static class AdminAutomod
 
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-            var text = await client.GetStringAsync(url, ct);
+            // Same vetted download as the scheduled refresh; the private-network waiver is
+            // consulted only there (default off).
+            var text = await ScamListRefresh.Download(url, ScamListRefresh.AllowPrivate(configuration), ct);
             var domains = text.Split('\n').Select(line => line.Trim()).Where(line => line.Length is > 0 and <= 253 && !line.StartsWith('#')).Distinct(StringComparer.OrdinalIgnoreCase).Take(2000).ToArray();
             scamList["Domains"] = new JsonArray([.. domains.Select(d => JsonValue.Create(d))]);
             scamList["FetchedAt"] = DateTime.UtcNow;
             scamList["LastError"] = null;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or UriFormatException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or UriFormatException or InvalidOperationException)
         {
             scamList["LastError"] = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
         }

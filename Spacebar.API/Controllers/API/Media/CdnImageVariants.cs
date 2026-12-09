@@ -122,8 +122,10 @@ internal static class CdnImageVariants
         bool animated = variant.Animated && sourceAnimated && Animatable(format);
         // A sequence that cannot be decoded frame by frame keeps its original bytes (upstream SEQUENCE_DECODABLE).
         if (animated && mime is not ("image/gif" or "image/webp")) return original;
-        // No animated WebP encoder is available; fall back to the original rather than dropping frames.
-        if (animated && format == ImageFormat.Webp) return original;
+        // SkiaSharp has no animated WebP or AVIF encoder. Upstream also serves the original bytes when
+        // sharp cannot produce the requested variant, so pass the source through unchanged: every frame is
+        // kept and the response keeps the source MIME type, never the requested extension's.
+        if (sourceAnimated && variant.Animated && format is (ImageFormat.Webp or ImageFormat.Avif)) return original;
         string fingerprint = $"{source.Length}:{Convert.ToHexStringLower(source.AsSpan(Math.Max(0, source.Length - 32)))}";
         string cacheKey = $"{key}:{fingerprint}:{format}:{variant.Size ?? 0}:{variant.Animated}:{variant.Lossless}";
         lock (gate)

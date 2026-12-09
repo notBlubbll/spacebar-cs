@@ -142,11 +142,19 @@ def run_contract(origin, datasource):
         assert next(r["type"] for r in mine if r["user"]["id"] == str(inviter_id)) == 1, mine
         assert next(r["type"] for r in theirs if r["user"]["id"] == str(accepter_id)) == 1, theirs
 
-        # Targeted presence: each user sees only the other as the subject.
+        # Targeted presence: each user sees only the other as the subject, with the exact
+        # payload AccountEndpoints.BroadcastPresence publishes (no hand-built subset).
+        user_keys = {"id", "username", "discriminator", "avatar", "public_flags", "accent_color", "banner",
+                     "bio", "bot", "premium_since", "premium_type", "theme_colors", "pronouns", "badge_ids",
+                     "avatar_decoration_data", "display_name_styles", "collectibles", "primary_guild"}
         presence_for_inviter = wait_matching(ws_inviter, "PRESENCE_UPDATE", lambda d: d.get("user", {}).get("id") == str(accepter_id))
         presence_for_accepter = wait_matching(ws_accepter, "PRESENCE_UPDATE", lambda d: d.get("user", {}).get("id") == str(inviter_id))
-        assert presence_for_inviter["user"]["id"] == str(accepter_id)
-        assert presence_for_accepter["user"]["id"] == str(inviter_id)
+        for presence, subject in ((presence_for_inviter, accepter_id), (presence_for_accepter, inviter_id)):
+            assert set(presence) == {"user", "status", "activities", "client_status"}, presence
+            assert set(presence["user"]) == user_keys, presence["user"]
+            assert presence["user"]["id"] == str(subject), presence
+            assert presence["status"] in ("online", "idle", "dnd", "offline"), presence
+            assert isinstance(presence["activities"], list) and isinstance(presence["client_status"], dict), presence
 
         # Both sides get the FRIEND_REQUEST_ACCEPTED (type 67) message first, then the channel.
         message_inviter = wait_matching(ws_inviter, "MESSAGE_CREATE", lambda d: d.get("type") == 67)
@@ -159,9 +167,20 @@ def run_contract(origin, datasource):
         assert message_inviter["id"] == message_accepter["id"] and message_inviter["channel_id"] == dm_inviter["id"], message_inviter
         assert message_inviter["author"]["id"] == str(accepter_id) and message_inviter["content"] == "", message_inviter
 
-        # The system message is stored and readable in the DM.
+        # The system message is the shared Message projection, not a hand-built subset: the
+        # event equals the stored message and carries the full key set.
         stored = call("GET", f"/channels/{dm_inviter['id']}/messages", inviter)
-        assert any(m["type"] == 67 and m["id"] == message_inviter["id"] for m in stored), stored
+        persisted = next(m for m in stored if m["type"] == 67 and m["id"] == message_inviter["id"])
+        assert message_inviter == persisted, (message_inviter, persisted)
+        assert {"id", "channel_id", "type", "content", "timestamp", "edited_timestamp", "tts",
+                "mention_everyone", "flags", "pinned", "embeds", "components", "reactions", "author",
+                "mentions", "mention_roles", "attachments", "sticker_items", "mention_channels"} <= set(persisted), persisted
+        assert persisted["author"]["id"] == str(accepter_id), persisted["author"]
+
+        # newFriends.ts creates the DM private by default (e2ee_enabled_at) and only then sends
+        # the system message, so the DM row carries the encryption timestamp.
+        dm = call("GET", f"/users/@me/dms/{accepter_id}", inviter)
+        assert dm["id"] == dm_inviter["id"] and dm.get("e2ee_enabled_at"), dm
 
     # The inviter replaying their own link is refused (cannot friend self); the row is now FRIEND.
     replay = call("POST", "/friend-invites/" + code, inviter, expected=400)

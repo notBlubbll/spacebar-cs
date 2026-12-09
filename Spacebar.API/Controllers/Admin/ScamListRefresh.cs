@@ -36,10 +36,10 @@ public static class ScamListRefresh
         if (Interlocked.Exchange(ref started, 1) != 0) return;
         var database = app.Services.GetRequiredService<SpacebarDatabase>();
         var log = app.Logger;
-        app.Lifetime.ApplicationStarted.Register(() => _ = Loop(app.Lifetime.ApplicationStopping, database, log));
+        app.Lifetime.ApplicationStarted.Register(() => _ = Loop(app.Lifetime.ApplicationStopping, database, app.Configuration, log));
     }
 
-    private static async Task Loop(CancellationToken stopping, SpacebarDatabase database, ILogger log)
+    private static async Task Loop(CancellationToken stopping, SpacebarDatabase database, IConfiguration configuration, ILogger log)
     {
         var last = DateTime.MinValue;
         string? attempted = null;
@@ -56,7 +56,7 @@ public static class ScamListRefresh
                     {
                         attempted = url;
                         last = DateTime.UtcNow;
-                        await Refresh(database, url, log, stopping);
+                        await Refresh(database, url, AllowPrivate(configuration), log, stopping);
                     }
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
@@ -77,7 +77,11 @@ public static class ScamListRefresh
         return (list?["RemoteListUrl"]?.GetValue<string>(), minutes);
     }
 
-    internal static async Task Refresh(SpacebarDatabase database, string? url, ILogger log, CancellationToken ct)
+    /// <summary>The preview pipeline's explicit operator waiver (ExternalMediaRoutes.AllowPrivateNetwork).</summary>
+    internal static bool AllowPrivate(IConfiguration configuration) =>
+        configuration.GetValue("Spacebar:Security:allowPrivateNetworkRequests", false);
+
+    internal static async Task Refresh(SpacebarDatabase database, string? url, bool allowPrivate, ILogger log, CancellationToken ct)
     {
         var settings = await Load(database, ct);
         var list = settings["ScamList"] as JsonObject ?? new JsonObject();
@@ -92,7 +96,7 @@ public static class ScamListRefresh
         }
         try
         {
-            var text = await Download(url, ct);
+            var text = await Download(url, allowPrivate, ct);
             var domains = Parse(text);
             list["RemoteListUrl"] = url;
             list["Domains"] = new JsonArray(domains.Select(domain => (JsonNode?)JsonValue.Create(domain)).ToArray());
@@ -156,19 +160,24 @@ public static class ScamListRefresh
         return result;
     }
 
-    private static async Task<string> Download(string url, CancellationToken ct)
+    internal static async Task<string> Download(string url, bool allowPrivate, CancellationToken ct)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length != 0)
             throw new InvalidOperationException("the list address is not a public http(s) url");
-        if (IPAddress.TryParse(uri.IdnHost, out var literal))
+        // The waiver is consulted here only; DNS/address vetting stays the default for every other
+        // caller (previews, Bluesky, domain verification).
+        if (!allowPrivate)
         {
-            if (!PublicPreviewHttp.PublicAddress(literal)) throw new InvalidOperationException("the list address is not public");
-        }
-        else
-        {
-            var records = await Dns.GetHostAddressesAsync(uri.IdnHost, ct);
-            if (records.Length == 0 || records.Any(address => !PublicPreviewHttp.PublicAddress(address)))
-                throw new InvalidOperationException("the list address is not public");
+            if (IPAddress.TryParse(uri.IdnHost, out var literal))
+            {
+                if (!PublicPreviewHttp.PublicAddress(literal)) throw new InvalidOperationException("the list address is not public");
+            }
+            else
+            {
+                var records = await Dns.GetHostAddressesAsync(uri.IdnHost, ct);
+                if (records.Length == 0 || records.Any(address => !PublicPreviewHttp.PublicAddress(address)))
+                    throw new InvalidOperationException("the list address is not public");
+            }
         }
         using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(5) };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };

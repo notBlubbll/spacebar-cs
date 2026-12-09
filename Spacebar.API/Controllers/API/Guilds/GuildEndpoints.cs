@@ -27,6 +27,12 @@ public static partial class GuildEndpoints
         Map(app, "DELETE", "/api/users/@me/guilds/{guildId:long}", r => RemoveMember(r, r.User));
         Map(app, "GET", "/api/users/@me/guilds/{guildId:long}/settings", MemberSettings);
         Map(app, "PATCH", "/api/users/@me/guilds/{guildId:long}/settings", MemberSettings);
+        // users/@me/guilds/#guild_id/settings.ts: isPrivate(guild_id) for "@me" and "null".
+        foreach (string privateId in new[] { "@me", "null" })
+        {
+            Map(app, "GET", $"/api/users/@me/guilds/{privateId}/settings", PrivateChannelSettings);
+            Map(app, "PATCH", $"/api/users/@me/guilds/{privateId}/settings", PrivateChannelSettings);
+        }
         MapChannels(app);
         MapRoles(app);
         MapRooms(app);

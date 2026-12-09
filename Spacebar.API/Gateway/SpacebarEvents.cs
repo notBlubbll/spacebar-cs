@@ -67,6 +67,9 @@ public sealed class SpacebarEvents
         internal int Threshold = 250;
         // guild id -> this socket's member-list subscription (ranges, list key and per-socket views).
         internal Dictionary<long, MemberListSubscription> MemberLists { get; } = [];
+        // LazyRequest.ts syncThreadList's per-socket WeakMap<socket, Set<guild>>, persisted with the
+        // subscription so a resumed socket does not receive its thread list twice.
+        internal HashSet<long> SyncedThreadGuilds { get; } = [];
         internal HashSet<(long Guild, long User)> PresenceWatches { get; } = [];
         internal Channel<Dispatch> Queue { get; } = Channel.CreateBounded<Dispatch>(new BoundedChannelOptions(256) { SingleReader = true });
         internal volatile bool Overflow;

@@ -31,6 +31,7 @@ public static class ImageFilesSweepWorkerRegistration
 
 public sealed class ImageFilesSweepWorker(
     IConfiguration configuration,
+    JobLease leases,
     IHostEnvironment environment,
     IServiceScopeFactory scopes,
     ILogger<ImageFilesSweepWorker> logger) : BackgroundService
@@ -62,6 +63,8 @@ public sealed class ImageFilesSweepWorker(
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("image-files", TimeSpan.FromMinutes(1), ct);
+            if (lease is null) return;
             var store = new MediaStore(configuration, environment.ContentRootPath);
             var until = DateTime.UtcNow + Slice;
             while (!ct.IsCancellationRequested && DateTime.UtcNow < until)

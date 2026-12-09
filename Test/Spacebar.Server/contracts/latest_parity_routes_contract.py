@@ -8,6 +8,7 @@ Uses a disposable ZircordCheck<random> LocalDB instance only. Run after a succes
 import argparse
 import json
 import os
+import re
 import socket as socket_module
 import subprocess
 import sys
@@ -97,9 +98,9 @@ def sql(datasource, query):
         raise RuntimeError(f"sqlcmd failed ({result.returncode}):\n{result.stdout}\n{result.stderr}\nQuery: {query}")
 
 
-def request(origin, method, path, token=None, body=None, expected=200):
+def request(origin, method, path, token=None, body=None, expected=200, extra_headers=None):
     data = None if body is None else json.dumps(body).encode()
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **(extra_headers or {})}
     if token:
         headers["Authorization"] = token
     req = Request(origin + "/api/v9" + path, data=data, method=method, headers=headers)
@@ -114,12 +115,26 @@ def request(origin, method, path, token=None, body=None, expected=200):
     return parsed
 
 
+def root_request(origin, path, headers=None, expected=200):
+    """A request outside /api (public pages and the well-known document)."""
+    req = Request(origin + path, headers=headers or {})
+    try:
+        response = urlopen(req, timeout=15)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        parsed = json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else raw
+    assert response.status == expected, (path, response.status, parsed if isinstance(parsed, dict) else parsed[:200])
+    return parsed, dict(response.headers)
+
+
 def run_contract(origin, datasource):
     checks = 0
 
-    def call(method, path, token=None, body=None, expected=200):
+    def call(method, path, token=None, body=None, expected=200, extra_headers=None):
         nonlocal checks
-        result = request(origin, method, path, token, body, expected)
+        result = request(origin, method, path, token, body, expected, extra_headers)
         checks += 1
         return result
 
@@ -127,7 +142,7 @@ def run_contract(origin, datasource):
         name = "Latest" + label + uuid4().hex[:6]
         token = call("POST", "/auth/register", body={
             "username": name, "email": name.lower() + "@example.org", "password": "Check!" + uuid4().hex,
-            "date_of_birth": "1995-01-01", "consent": True,
+            "date_of_birth": "1995-01-01", "consent": True, "join_reason": "contract check",
         })["token"]
         user_id = call("GET", "/auth/whoami", token)["id"]
         return token, user_id
@@ -142,6 +157,59 @@ def run_contract(origin, datasource):
     role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "LatestRole"})
     role_id = role["id"]
     print("PASS: users, guild memberships and role fixture")
+
+    # --- GET /experiments ----------------------------------------------------------------------
+    # experiments.ts: anonymous callers echo X-Fingerprint or get a generated one; signed-in
+    # callers omit the fingerprint and receive getUserExperiments assignments.
+    seeded = "123456789012345678.seeded"
+    anonymous = call("GET", "/experiments", extra_headers={"X-Fingerprint": seeded})
+    assert anonymous == {"fingerprint": seeded, "assignments": [], "guild_experiments": []}, anonymous
+    generated = call("GET", "/experiments")
+    assert generated["assignments"] == [] and generated["guild_experiments"] == [], generated
+    assert re.fullmatch(r"\d{1,20}\.[A-Za-z0-9_-]{27}", generated["fingerprint"]), generated
+    assert generated["fingerprint"] != seeded
+    authenticated = call("GET", "/experiments", owner)
+    assert "fingerprint" not in authenticated and len(authenticated["assignments"]) == 1 and authenticated["guild_experiments"] == [], authenticated
+    print("PASS: /experiments seeded and generated anonymous fingerprints, authenticated assignments")
+
+    # --- DELETE /channels/{channel_id}/threads/ack ----------------------------------------------
+    ack_parent = call("POST", f"/guilds/{gid}/channels", owner, {"name": "ack-parent", "type": 0}, expected=201)["id"]
+    ack_message = call("POST", f"/channels/{ack_parent}/messages", owner, {"content": "ack me"})
+    ack_thread = call("POST", f"/channels/{ack_parent}/messages/{ack_message['id']}/threads", owner, {"name": "Ack thread"})["id"]
+    read_state = 944000000000000001
+    sql(datasource, f"INSERT dbo.read_states (id,channel_id,user_id,read_state_type) VALUES ({read_state},{ack_thread},{owner_id},0);")
+    sql(datasource, f"IF NOT EXISTS(SELECT 1 FROM dbo.read_states WHERE id={read_state}) THROW 50000,'read state missing',1;")
+    call("DELETE", f"/channels/{ack_parent}/threads/ack", owner, {"version": 2, "read_state_type": 0}, expected=204)
+    sql(datasource, f"IF EXISTS(SELECT 1 FROM dbo.read_states WHERE id={read_state}) THROW 50000,'read state survived threads/ack',1;")
+    # messages/index.ts DELETE /ack: unsupported version/type is a 204 no-op, not an error.
+    sql(datasource, f"INSERT dbo.read_states (id,channel_id,user_id,read_state_type) VALUES ({read_state + 1},{ack_thread},{owner_id},0);")
+    call("DELETE", f"/channels/{ack_parent}/threads/ack", owner, {"version": 1, "read_state_type": 0}, expected=204)
+    sql(datasource, f"IF NOT EXISTS(SELECT 1 FROM dbo.read_states WHERE id={read_state + 1}) THROW 50000,'unsupported ack deleted read state',1;")
+    print("PASS: DELETE /channels/{id}/threads/ack clears thread read states")
+
+    # --- /policies/instance/limits full key tree ------------------------------------------------
+    # The embedded template is the default tree; the live endpoint layers this host's
+    # Spacebar__Limits__Rate__Enabled=false over it, so compare the asset to the fixture and
+    # assert only that documented override on the response.
+    fixture = json.loads((Path(__file__).absolute().parents[1] / "fixtures/upstream-http.json").read_text(encoding="utf-8"))
+    limits = json.loads((PROJECT / "Resources/Assets/limits.json").read_bytes())
+    assert limits == fixture["/api/v9/policies/instance/limits"]["body"], "limits key tree drifted"
+    served = call("GET", "/policies/instance/limits")
+    fixture_limits = json.loads(json.dumps(fixture["/api/v9/policies/instance/limits"]["body"]))
+    fixture_limits["rate"]["enabled"] = False
+    assert served == fixture_limits, "served limits drifted"
+    print("PASS: /policies/instance/limits deep-equals the e9d908f3 key tree")
+
+    # --- public page families ------------------------------------------------------------------
+    for page_path, marker in [
+        ("/blog", "Blog"), ("/support", "Help Centre"), ("/support/search?q=nothing", "Help Centre"),
+        ("/guidelines", "Community Guidelines"), ("/terms", "Terms of Service"),
+        ("/privacy", "Privacy Policy"), ("/tos", "Terms of Service"),
+    ]:
+        page, page_headers = root_request(origin, page_path)
+        assert marker.encode() in page and "text/html" in page_headers.get("Content-Type", ""), (page_path, page_headers, page[:160])
+        assert page_headers.get("Cache-Control") == "no-cache", (page_path, page_headers)
+    print("PASS: blog, support/help and legal page families render")
 
     # --- POST /guilds/{guild_id}/bulk/role -------------------------------------------------------
     first = call("POST", f"/guilds/{gid}/bulk/role", owner,

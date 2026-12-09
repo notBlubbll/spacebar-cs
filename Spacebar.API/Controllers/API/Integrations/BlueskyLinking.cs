@@ -22,8 +22,7 @@ internal static class BlueskyLinking
         var target = BlueskyAtproto.NormalizeHandle(handle);
         if (target is null)
             return IntegrationEndpoints.FieldError(http.Request, "handle", "Enter your Bluesky handle, like example.bsky.social.", "BLUESKY_HANDLE_INVALID");
-        var allowPrivate = configuration.GetValue("Spacebar:Security:allowPrivateNetworkRequests", false);
-        var network = BlueskyAtproto.Live(allowPrivate);
+        var network = Network(configuration);
         var did = target.Did ?? await BlueskyAtproto.ResolveHandleAsync(network, target.Handle!, ct);
         if (did is null)
             return IntegrationEndpoints.FieldError(http.Request, "handle", $"We couldn't find a Bluesky account for {target.Handle}. Check the spelling and try again.", "BLUESKY_HANDLE_INVALID");
@@ -102,8 +101,7 @@ internal static class BlueskyLinking
         catch (CryptographicException) { return IntegrationEndpoints.Error(http.Request, 400, 50012, "Invalid OAuth2 state"); }
         var form = "grant_type=authorization_code&code=" + Uri.EscapeDataString(code) + "&redirect_uri=" + Uri.EscapeDataString(redirect)
             + "&client_id=" + Uri.EscapeDataString(clientId) + "&code_verifier=" + Uri.EscapeDataString(verifier);
-        var allowPrivate = configuration.GetValue("Spacebar:Security:allowPrivateNetworkRequests", false);
-        var network = BlueskyAtproto.Live(allowPrivate);
+        var network = Network(configuration);
         pending.TryGetValue("nonce", out var nonce);
         var token = await BlueskyAtproto.DpopPostAsync(network, tokenEndpoint, form, key, nonce, ct);
         var sub = token is { Status: < 300 } result && result.Body.TryGetProperty("sub", out var subEl) && subEl.ValueKind == JsonValueKind.String ? subEl.GetString() : null;
@@ -119,6 +117,12 @@ internal static class BlueskyLinking
         var name = claimed is not null && await BlueskyAtproto.ResolveHandleAsync(network, claimed, ct) == sub ? claimed : sub;
         return await StoreAsync(database, snowflakes, events, grant.UserId, sub, name, friendSync, ct);
     }
+
+    // Default is the live network. A contract may point every host at one loopback origin.
+    private static IAtprotoNetwork Network(IConfiguration configuration) =>
+        configuration["Spacebar:Connections:bluesky:networkOrigin"] is { Length: > 0 } origin
+            ? BlueskyAtproto.Stub(origin)
+            : BlueskyAtproto.Live(configuration.GetValue("Spacebar:Security:allowPrivateNetworkRequests", false));
 
     // Bluesky.isAvailable: third-party requests on, an origin to publish, and bluesky_enabled not stored as false.
     // The row is absent until an operator writes it; absence keeps the upstream default of enabled.

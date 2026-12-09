@@ -47,8 +47,10 @@ public static partial class ChatEndpoints
     private static async Task<IResult> AckThreads(Request r)
     {
         var body = await r.Body();
+        // messages/index.ts DELETE /ack: a version other than 2 or a non-CHANNEL read state is a
+        // silent 204 no-op upstream, not an error.
         if (Integer(body, "version", -1) != 2 || Integer(body, "read_state_type", -1) != 0)
-            throw Unsupported("This read state type/version");
+            return Results.NoContent();
         var parent = await r.GetChannel();
         // Single-statement EF DELETE over the request's own connection (same ambient scope): only
         // the caller's own read-state rows for this parent's threads are removed.

@@ -13,11 +13,14 @@ helpers from gateway_behavior_contract) to observe INTERACTION_CREATE tokens.
     python Test/Spacebar.Server/contracts/interactions_contract.py --dll <Spacebar.Server.dll>
 """
 import argparse
+import hashlib
 import json
 import struct
+import subprocess
 import threading
 import time
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -111,7 +114,7 @@ def multipart(origin, path, payload, files, token=None, method="POST"):
 
 
 def main(dll):
-    with disposable_host(dll) as (origin, _datasource):
+    with disposable_host(dll) as (origin, datasource):
         checks = 0
 
         def check(condition, detail):
@@ -165,6 +168,7 @@ def main(dll):
         result = call(origin, "POST", f"/interactions/{auto['id']}/{auto['token']}/callback?with_response=true", None,
                       {"type": 8, "data": {"choices": [{"name": "hello", "value": "hello"}, {"name": "help", "value": "help"}]}})
         check(result["resource"]["type"] == 8, result)
+        check([row["name"] for row in result["resource"]["choices"]] == ["hello", "help"], result)
         event = next_of(owner, "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE")
         check([row["name"] for row in event["choices"]] == ["hello", "help"], event)
 
@@ -239,13 +243,30 @@ def main(dll):
         counts = after_vote["poll"]["results"]["answer_counts"]
         check(status == 200 and any(int(c["id"]) == 1 and c["count"] == 1 for c in counts), (status, after_vote.get("poll")))
 
+        # --- poll scheduling: the DB sweep finalises at expiry (observable parity with the heap) --
+        def sql(statement):
+            done = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-I", "-E", "-C", "-b", "-h", "-1", "-Q", "SET NOCOUNT ON; " + statement],
+                                  capture_output=True, text=True)
+            assert done.returncode == 0, done.stderr
+            return done.stdout.strip()
+
+        sql(f"UPDATE dbo.messages SET poll=JSON_MODIFY(poll,'$.expiry','2020-01-01T00:00:00.0000000Z') WHERE id={polled['id']}")
+        finalised = None
+        for _ in range(40):
+            time.sleep(0.5)
+            finalised = call(origin, "GET", f"/channels/{channel}/messages/{polled['id']}", owner_token)
+            if finalised.get("poll", {}).get("results", {}).get("is_finalized"):
+                break
+        check(finalised["poll"]["results"]["is_finalized"] is True, finalised.get("poll"))
+        check(int(sql(f"SELECT COUNT(*) FROM dbo.messages WHERE channel_id={channel} AND type=46 AND message_reference_id={polled['id']}")) >= 1, "poll result message")
+
         # --- modal create (9) and submit (5) --------------------------------------------
-        def open_modal(label):
+        def open_modal(label, inputs=None):
             invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
             base = next_of(bot, "INTERACTION_CREATE")
             call(origin, "POST", f"/interactions/{base['id']}/{base['token']}/callback", None, {
                 "type": 9, "data": {"custom_id": label, "title": "Test modal", "components": [
-                    {"type": 1, "components": [
+                    {"type": 1, "components": inputs or [
                         {"type": 4, "custom_id": "field", "label": "Field", "style": 1, "required": True, "min_length": 2, "max_length": 10}]}]}}, expected=204)
             shown = next_of(owner, "INTERACTION_MODAL_CREATE")
             check(shown["custom_id"] == label and isinstance(shown["components"][0]["components"][0].get("id"), int), shown)
@@ -260,6 +281,18 @@ def main(dll):
                     {"type": 4, "data": {"content": "done"}})
         check(done["resource"]["message"]["content"] == "done", done)
 
+        # Entity select values in a modal submission resolve like command options (buildResolved).
+        modal_id = open_modal("m3", [
+            {"type": 4, "custom_id": "field", "label": "Field", "style": 1, "required": False},
+            {"type": 5, "custom_id": "person", "label": "Person"}])
+        invoke({"type": 5, "data": {"id": modal_id, "custom_id": "m3", "components": [
+            {"type": 1, "components": [{"type": 4, "custom_id": "field", "value": ""},
+                                      {"type": 5, "custom_id": "person", "values": [owner_id]}]}]}})
+        submit = next_of(bot, "INTERACTION_CREATE")
+        resolved = submit["data"].get("resolved") or {}
+        check(resolved.get("users", {}).get(owner_id, {}).get("id") == owner_id, resolved)
+        check(owner_id in resolved.get("members", {}), resolved)
+
         # A value shorter than min_length is a 50035 field error before an interaction is created.
         modal_id = open_modal("m2")
         status, body = http(origin, "POST", "/interactions", owner_token, {
@@ -267,6 +300,64 @@ def main(dll):
             "data": {"id": modal_id, "custom_id": "m2", "components": [
                 {"type": 1, "components": [{"type": 4, "custom_id": "field", "value": "x"}]}]}})
         check(status == 400 and body["code"] == 50035, (status, body))
+
+        # FieldCaps.ts interactionRequestErrors: request-wide length caps.
+        status, body = http(origin, "POST", "/interactions", owner_token, {
+            "application_id": app_id, "guild_id": gid, "channel_id": channel, "type": 2, "nonce": "x" * 26,
+            "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+        check(status == 400 and body["code"] == 50035, (status, body))
+
+        # --- callback edit (type 7) keeps/removes attachments by reference ----------------
+        invoke({"type": 2, "data": {"id": command["id"], "name": "ping", "type": 1, "options": []}})
+        editable = next_of(bot, "INTERACTION_CREATE")
+        status, made = multipart(origin, f"/interactions/{editable['id']}/{editable['token']}/callback?with_response=true",
+                                 {"type": 4, "data": {"content": "edit me", "components": [{"type": 1, "components": [
+                                     {"type": 2, "style": 1, "label": "Press", "custom_id": "press"}]}],
+                                     "attachments": [{"id": "0", "filename": "one.png"}]}},
+                                 [("one.png", png(6, 6, (7, 8, 9)), "image/png")])
+        check(status == 200 and len(made["resource"]["message"]["attachments"]) == 1, (status, made))
+        edited_id = made["resource"]["message"]["id"]; kept_id = made["resource"]["message"]["attachments"][0]["id"]
+
+        def press():
+            invoke({"type": 3, "message_id": edited_id, "data": {"custom_id": "press", "component_type": 2}})
+            return next_of(bot, "INTERACTION_CREATE")
+
+        component = press()
+        kept = call(origin, "POST", f"/interactions/{component['id']}/{component['token']}/callback?with_response=true", None,
+                    {"type": 7, "data": {"attachments": [{"id": kept_id, "filename": "one.png", "description": "kept"}]}})
+        rows = kept["resource"]["message"]["attachments"]
+        check(len(rows) == 1 and rows[0]["id"] == kept_id and rows[0]["description"] == "kept", kept)
+        component = press()
+        cleared = call(origin, "POST", f"/interactions/{component['id']}/{component['token']}/callback?with_response=true", None,
+                       {"type": 7, "data": {"attachments": []}})
+        check(cleared["resource"]["message"]["attachments"] == [], cleared)
+
+        # --- remote webhook avatar import ------------------------------------------------
+        avatar_png = png(7, 5, (20, 30, 40))
+        class AvatarStub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body, kind = {"/good.png": (avatar_png, "image/png"), "/bad.txt": (b"not an image", "text/plain")}.get(self.path, (None, None))
+                if body is None:
+                    self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *args): pass
+
+        stub = ThreadingHTTPServer(("127.0.0.1", 0), AvatarStub)
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        try:
+            hook = call(origin, "POST", f"/channels/{channel}/webhooks", owner_token, {"name": "avatarhook"})
+            status, with_avatar = http(origin, "POST", f"/webhooks/{hook['id']}/{hook['token']}?wait=true",
+                                       body={"content": "avatar", "avatar_url": f"http://127.0.0.1:{stub.server_port}/good.png"})
+            digest = hashlib.md5(avatar_png).hexdigest()
+            check(status == 200 and with_avatar["author"]["avatar"] == digest, (status, with_avatar.get("author")))
+            with urlopen(origin + f"/avatars/{hook['id']}/{digest}") as served:
+                check(served.status == 200 and served.headers.get("Content-Type", "").startswith("image/png") and served.read() == avatar_png, served.status)
+            status, ignored = http(origin, "POST", f"/webhooks/{hook['id']}/{hook['token']}?wait=true",
+                                   body={"content": "plain", "avatar_url": f"http://127.0.0.1:{stub.server_port}/bad.txt"})
+            check(status == 200 and ignored["author"]["avatar"] is None, (status, ignored.get("author")))
+        finally:
+            stub.shutdown(); stub.server_close()
 
         # --- avatar index ----------------------------------------------------------------
         info = call(origin, "GET", "/oauth2/userinfo", owner_token)

@@ -209,7 +209,9 @@ def contract(origin, datasource):
         checks += 1
         mention_dm = call("POST", f"/channels/{dm}/messages", owner, {"content": f"hi <@{pid}>"})["id"]
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT mention_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "1"
-        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT badge_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "1"
+        # Upstream notifications.ts only increments mention_count; ReadState.badge_count is a
+        # deprecated column that no handler writes in e9d908f3.
+        assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT badge_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "0"
         checks += 2
         call("POST", f"/channels/{dm}/messages/{mention_dm}/ack", peer, expected=200)
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT mention_count FROM dbo.read_states WHERE channel_id={dm} AND user_id={pid}") == "0"
@@ -301,6 +303,20 @@ def contract(origin, datasource):
             event = wait_for(ws, "THREAD_UPDATE", timeout=5)
         assert event["id"] == stale and event["thread_metadata"]["archived"] is True
         checks += 1
+
+    # Group-DM name/icon changes post CHANNEL_NAME_CHANGE (4) / CHANNEL_ICON_CHANGE (5) system
+    # messages (discord-oss #channel_id/index.ts:423-430, Channel.sendSystemMessage).
+    # Registration is rate limited per address (only two accounts exist), so the existing
+    # two-person DM is promoted to a group DM instead of registering a third user.
+    group = dm
+    sql(datasource, f"UPDATE dbo.channels SET type=3, owner_id={oid} WHERE id={group};")
+    call("PATCH", f"/channels/{group}", owner, {"name": "Group Renamed"})
+    group_messages = call("GET", f"/channels/{group}/messages", owner)
+    assert any(m["type"] == 4 and m["content"] == "Group Renamed" for m in group_messages), [m["type"] for m in group_messages]
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    call("PATCH", f"/channels/{group}", owner, {"icon": "data:image/png;base64," + png})
+    group_messages = call("GET", f"/channels/{group}/messages", owner)
+    assert any(m["type"] == 5 for m in group_messages), [m["type"] for m in group_messages]
 
     print(f"PASS: {checks} chat-depth checks")
     return checks

@@ -7,8 +7,8 @@ namespace Spacebar.Server;
 
 public static partial class AccountEndpoints
 {
-    private static readonly HttpClient AccountProvider = new(new SocketsHttpHandler {
-        AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    private static readonly HttpClient AccountProvider = new(new ScreeningRedirectHandler {
+        InnerHandler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }
     }) { Timeout = TimeSpan.FromSeconds(8), MaxResponseContentBufferSize = 64 * 1024 };
     private static readonly MemoryCache Countries = new(new MemoryCacheOptions { SizeLimit = 8192 });
 
@@ -59,7 +59,7 @@ public static partial class AccountEndpoints
         {
             try
             {
-                var uri = new Uri("https://eu-api.ipdata.co/" + Uri.EscapeDataString(ip.ToString()) + "?api-key=" + Uri.EscapeDataString(key));
+                var uri = new Uri(ScreeningProviders.IpData, Uri.EscapeDataString(ip.ToString()) + "?api-key=" + Uri.EscapeDataString(key));
                 using var response = await AccountProvider.GetAsync(uri, ct);
                 if (response.IsSuccessStatusCode)
                 {
@@ -73,5 +73,67 @@ public static partial class AccountEndpoints
         }
         if (country is not null) result["country_code"] = country;
         return Results.Json(result);
+    }
+}
+
+/// <summary>
+/// Base addresses for the third-party IP-reputation providers (IPData and AbuseIPDB). The real
+/// hosts are the defaults, so nothing changes unless an operator (or a contract test) overrides
+/// them. An override must be an absolute http(s) URL; plaintext http is only accepted for a
+/// loopback listener, and user info, a query or a fragment is refused, so credentials can never be
+/// smuggled into a base address. Configured once from <c>app.Configuration</c> in
+/// <c>UserClientEndpoints.MapUserClient</c>; requests to the upstream hosts are then redirected to
+/// the configured bases by <see cref="ScreeningRedirectHandler"/>.
+/// </summary>
+internal static class ScreeningProviders
+{
+    internal const string IpDataDefault = "https://eu-api.ipdata.co/";
+    internal const string AbuseIpDbDefault = "https://api.abuseipdb.com";
+
+    private static Uri ipData = new(IpDataDefault);
+    private static Uri abuseIpDb = new(AbuseIpDbDefault);
+
+    internal static Uri IpData => ipData;
+    internal static Uri AbuseIpDb => abuseIpDb;
+
+    internal static void Configure(IConfiguration configuration)
+    {
+        ipData = BaseUrl(configuration["Spacebar:Security:IpDataBaseUrl"], IpDataDefault);
+        abuseIpDb = BaseUrl(configuration["Spacebar:Security:AbuseIpDbBaseUrl"], AbuseIpDbDefault);
+    }
+
+    private static Uri BaseUrl(string? configured, string fallback)
+    {
+        var text = string.IsNullOrWhiteSpace(configured) ? fallback : configured.Trim();
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var url) ||
+            (url.Scheme != "https" && !(url.Scheme == "http" && url.IsLoopback)) ||
+            url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0)
+            return new Uri(fallback);
+        return url;
+    }
+
+    /// <summary>The configured base for a known provider host, or null when the request is not
+    /// one of the two screening providers (for example the CAPTCHA endpoints).</summary>
+    internal static Uri? Redirect(Uri request)
+    {
+        Uri? target = request.Host switch
+        {
+            "eu-api.ipdata.co" => ipData,
+            "api.abuseipdb.com" => abuseIpDb,
+            _ => null
+        };
+        return target is null ? null : new Uri(target, request.PathAndQuery);
+    }
+}
+
+/// <summary>Points the shared screening HttpClient at the configured provider bases without
+/// changing any caller (including Authentication.cs's registration screen).</summary>
+internal sealed class ScreeningRedirectHandler : DelegatingHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.RequestUri is { } uri && ScreeningProviders.Redirect(uri) is { } target)
+            request.RequestUri = target;
+        return base.SendAsync(request, cancellationToken);
     }
 }

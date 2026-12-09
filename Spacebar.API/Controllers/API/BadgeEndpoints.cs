@@ -17,32 +17,17 @@ public static class BadgeEndpoints
         auth.MapGet("/{userId}/badges", GetUserBadges);
         auth.MapPatch("/@me/badges/settings", UpdateBadgeSettings);
         
-        // Admin badge routes
-        var admin = app.MapGroup("/api/admin/badges").AddEndpointFilter(InstanceEndpoints.RequireSession).AddEndpointFilter(RequireManageUsers);
-        admin.MapGet("", ListBadges);
-        admin.MapPost("", CreateBadge);
-        admin.MapGet("/{badgeId}", GetBadge);
-        admin.MapPatch("/{badgeId}", UpdateBadge);
-        admin.MapDelete("/{badgeId}", DeleteBadge);
-        admin.MapPost("/{badgeId}/grant/{userId:long}", GrantBadge);
-        admin.MapDelete("/{badgeId}/revoke/{userId:long}", RevokeBadge);
-    }
-
-    // Rights flag for MANAGE_USERS: AdminAccess bit 7 (discord-oss src/util/util/Rights.ts).
-    // The former local constant `1L << 23` is upstream's SELF_EDIT_MESSAGES, not MANAGE_USERS.
-    private const long ManageUsersRight = AdminAccess.ManageUsers;
-
-    private static async ValueTask<object?> RequireManageUsers(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
-    {
-        var http = context.HttpContext;
-        // Effective rights: raw users.rights OR the rights of the caller's assigned staff roles.
-        await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
-        var access = await AdminAccess.Of(db, ClientCompatibility.UserId(http), http.RequestAborted);
-
-        if (!access.IsOperator && (access.Effective & ManageUsersRight) == 0)
-            return Results.Json(new { code = 50013, message = "Missing Permissions" }, statusCode: 403);
-        
-        return await next(context);
+        // Admin badge routes. Upstream src/api/routes/admin/badges: reads need VIEW_USERS,
+        // writes need OPERATOR. GET /{id}, grant and revoke are extra surface, kept because
+        // they are OPERATOR-gated and do not change the upstream shapes.
+        var admin = app.MapGroup("/api/admin/badges").AddEndpointFilter(InstanceEndpoints.RequireSession);
+        admin.MapGet("", ListBadges).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
+        admin.MapGet("/{badgeId}", GetBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
+        admin.MapPost("", CreateBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        admin.MapPatch("/{badgeId}", UpdateBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        admin.MapDelete("/{badgeId}", DeleteBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        admin.MapPost("/{badgeId}/grant/{userId:long}", GrantBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+        admin.MapDelete("/{badgeId}/revoke/{userId:long}", RevokeBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
     }
 
     /// <summary>
@@ -281,34 +266,41 @@ public static class BadgeEndpoints
     }
 
     /// <summary>
-    /// GET /api/admin/badges - List all custom badges
+    /// GET /api/admin/badges - List all badges with how many users hold each (upstream badges/index.ts).
     /// </summary>
     private static async Task<IResult> ListBadges(SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT id, description, icon, link FROM dbo.badges ORDER BY id;";
-        
+        cmd.CommandText = """
+            SELECT b.id, b.description, b.icon, b.link, b.rarity, b.details,
+                   (SELECT COUNT(*) FROM dbo.users u
+                    WHERE EXISTS (SELECT 1 FROM OPENJSON(u.badge_ids) j WHERE j.value = b.id)) AS holders
+            FROM dbo.badges b ORDER BY b.description ASC;
+            """;
         var badges = new List<object>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            badges.Add(new
-            {
-                id = reader.GetString(0),
-                description = reader.GetString(1),
-                icon = reader.GetString(2),
-                link = reader.IsDBNull(3) ? null : reader.GetString(3)
-            });
-        }
+        while (await reader.ReadAsync(ct)) badges.Add(BadgeJson(reader, holders: true));
+        return Results.Json(badges);
+    }
 
-        return Results.Json(new { badges });
+    private static Dictionary<string, object?> BadgeJson(SqlDataReader reader, bool holders = false)
+    {
+        var badge = new Dictionary<string, object?>
+        {
+            ["id"] = reader.GetString(0), ["description"] = reader.GetString(1), ["icon"] = reader.GetString(2),
+            ["link"] = reader.IsDBNull(3) ? null : reader.GetString(3),
+            ["rarity"] = reader.IsDBNull(4) ? null : reader.GetInt32(4),
+            ["details"] = reader.IsDBNull(5) ? null : reader.GetString(5),
+        };
+        if (holders) badge["holders"] = reader.GetInt32(6);
+        return badge;
     }
 
     /// <summary>
-    /// POST /api/admin/badges - Create a custom badge
+    /// POST /api/admin/badges - Create a custom badge (upstream badges/index.ts).
     /// </summary>
-    private static async Task<IResult> CreateBadge(JsonElement body, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
+    private static async Task<IResult> CreateBadge(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object)
             return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
@@ -316,55 +308,81 @@ public static class BadgeEndpoints
         var id = body.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
             ? idProp.GetString()!
             : snowflakes.Next().ToString();
-        
-        if (!body.TryGetProperty("description", out var descProp) || descProp.ValueKind != JsonValueKind.String)
+        if (!body.TryGetProperty("description", out var descProp) || descProp.ValueKind != JsonValueKind.String || descProp.GetString()!.Trim().Length == 0)
             return Results.BadRequest(new { code = 50035, message = "description is required" });
-        var description = descProp.GetString()!;
+        var description = descProp.GetString()!.Trim();
 
-        if (!body.TryGetProperty("icon", out var iconProp) || iconProp.ValueKind != JsonValueKind.String)
-            return Results.BadRequest(new { code = 50035, message = "icon is required" });
-        var icon = iconProp.GetString()!;
+        var resolved = await ResolveBadgeIcon(http, body, ct);
+        if (resolved.Error is not null) return resolved.Error;
+        if (resolved.Icon is null) return Results.BadRequest(new { code = 50035, message = "A badge needs an icon (icon or icon_data)" });
 
-        var link = body.TryGetProperty("link", out var linkProp) && linkProp.ValueKind == JsonValueKind.String
-            ? linkProp.GetString()
-            : null;
+        var link = body.TryGetProperty("link", out var linkProp) && linkProp.ValueKind == JsonValueKind.String ? linkProp.GetString()!.Trim() : null;
+        int? rarity = body.TryGetProperty("rarity", out var rarityProp) && rarityProp.ValueKind == JsonValueKind.Number ? rarityProp.GetInt32() : null;
+        string? details = body.TryGetProperty("details", out var detailsProp) && detailsProp.ValueKind == JsonValueKind.String ? detailsProp.GetString()!.Trim() : null;
 
         await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db,
-            "INSERT INTO dbo.badges (id, description, icon, link) VALUES (@id, @desc, @icon, @link);",
-            null, ("id", id), ("desc", description), ("icon", icon), ("link", (object?)link ?? DBNull.Value));
+            "INSERT INTO dbo.badges (id, description, icon, link, rarity, details) VALUES (@id, @desc, @icon, @link, @rarity, @details);",
+            null, ("id", id), ("desc", description), ("icon", resolved.Icon),
+            ("link", (object?)link ?? DBNull.Value), ("rarity", (object?)rarity ?? DBNull.Value), ("details", (object?)details ?? DBNull.Value));
         await cmd.ExecuteNonQueryAsync(ct);
 
-        return Results.Json(new { id, description, icon, link }, statusCode: 201);
+        return Results.Json(new { id, description, icon = resolved.Icon, link, rarity, details, holders = 0 }, statusCode: 201);
+    }
+
+    private readonly record struct BadgeIcon(string? Icon, IResult? Error);
+
+    // badges/index.ts resolveBadgeIcon: a data: URI is stored under badge-icons, or an existing
+    // icon hash is accepted; anything else is refused.
+    private static async Task<BadgeIcon> ResolveBadgeIcon(HttpContext http, JsonElement body, CancellationToken ct)
+    {
+        if (body.TryGetProperty("icon_data", out var dataProp) && dataProp.ValueKind == JsonValueKind.String)
+        {
+            var data = dataProp.GetString()!;
+            var comma = data.IndexOf(',');
+            if (comma < 0 || !data.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || !data[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+                return new BadgeIcon(null, Results.BadRequest(new { code = 50035, message = "icon_data must be a data: URI image" }));
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(data[(comma + 1)..]); }
+            catch (FormatException) { return new BadgeIcon(null, Results.BadRequest(new { code = 50035, message = "icon_data must be a data: URI image" })); }
+            var info = MediaContent.Detect(bytes);
+            if (info.Mime is not ("image/png" or "image/jpeg" or "image/webp" or "image/avif" or "image/gif"))
+                return new BadgeIcon(null, Results.BadRequest(new { code = 50035, message = "icon_data must be a PNG, JPEG, WebP, AVIF or GIF image" }));
+            var hash = Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(bytes));
+            var store = new MediaStore(http.RequestServices.GetRequiredService<IConfiguration>(), http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
+            await store.Write("badge-icons/" + hash + ".png", bytes, ct);
+            return new BadgeIcon(hash, null);
+        }
+        if (body.TryGetProperty("icon", out var iconProp) && iconProp.ValueKind == JsonValueKind.String)
+        {
+            var icon = iconProp.GetString()!.Trim();
+            if (icon.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) icon = icon[..^4];
+            if (!System.Text.RegularExpressions.Regex.IsMatch(icon, "^[a-zA-Z0-9_-]{1,64}$"))
+                return new BadgeIcon(null, Results.BadRequest(new { code = 50035, message = "icon must be an icon hash" }));
+            return new BadgeIcon(icon, null);
+        }
+        return new BadgeIcon(null, null);
     }
 
     /// <summary>
-    /// GET /api/admin/badges/{badgeId} - Get a badge
+    /// GET /api/admin/badges/{badgeId} - Get a badge (extra surface; upstream has no such route).
     /// </summary>
     private static async Task<IResult> GetBadge(string badgeId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db, 
-            "SELECT id, description, icon, link FROM dbo.badges WHERE id = @id;", 
+        await using var cmd = AccountSql.Command(db,
+            "SELECT id, description, icon, link, rarity, details FROM dbo.badges WHERE id = @id;",
             null, ("id", badgeId));
-        
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
             return Results.NotFound(new { code = 10040, message = "Unknown Badge" });
-
-        return Results.Json(new
-        {
-            id = reader.GetString(0),
-            description = reader.GetString(1),
-            icon = reader.GetString(2),
-            link = reader.IsDBNull(3) ? null : reader.GetString(3)
-        });
+        return Results.Json(BadgeJson(reader));
     }
 
     /// <summary>
-    /// PATCH /api/admin/badges/{badgeId} - Update a badge
+    /// PATCH /api/admin/badges/{badgeId} - Update a badge (upstream badges/#badge_id/index.ts).
     /// </summary>
-    private static async Task<IResult> UpdateBadge(string badgeId, JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> UpdateBadge(string badgeId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object)
             return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
@@ -372,20 +390,29 @@ public static class BadgeEndpoints
         var updates = new List<string>();
         var parameters = new List<(string, object?)> { ("id", badgeId) };
 
+        var resolved = await ResolveBadgeIcon(http, body, ct);
+        if (resolved.Error is not null) return resolved.Error;
+        if (resolved.Icon is not null) { updates.Add("icon = @icon"); parameters.Add(("icon", resolved.Icon)); }
         if (body.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String)
         {
-            updates.Add("description = @desc");
-            parameters.Add(("desc", desc.GetString()!));
-        }
-        if (body.TryGetProperty("icon", out var icon) && icon.ValueKind == JsonValueKind.String)
-        {
-            updates.Add("icon = @icon");
-            parameters.Add(("icon", icon.GetString()!));
+            var text = desc.GetString()!.Trim();
+            if (text.Length == 0) return Results.BadRequest(new { code = 50035, message = "description is required" });
+            updates.Add("description = @desc"); parameters.Add(("desc", text));
         }
         if (body.TryGetProperty("link", out var link))
         {
             updates.Add("link = @link");
-            parameters.Add(("link", link.ValueKind == JsonValueKind.String ? link.GetString() : null));
+            parameters.Add(("link", link.ValueKind == JsonValueKind.String ? link.GetString()!.Trim() : null));
+        }
+        if (body.TryGetProperty("rarity", out var rarity))
+        {
+            updates.Add("rarity = @rarity");
+            parameters.Add(("rarity", rarity.ValueKind == JsonValueKind.Null ? DBNull.Value : rarity.GetInt32()));
+        }
+        if (body.TryGetProperty("details", out var details))
+        {
+            updates.Add("details = @details");
+            parameters.Add(("details", details.ValueKind == JsonValueKind.String ? details.GetString()!.Trim() : null));
         }
 
         if (updates.Count == 0)
@@ -395,11 +422,8 @@ public static class BadgeEndpoints
         await using var cmd = AccountSql.Command(db,
             $"UPDATE dbo.badges SET {string.Join(", ", updates)} WHERE id = @id;",
             null, parameters.ToArray());
-        
-        var affected = await cmd.ExecuteNonQueryAsync(ct);
-        if (affected == 0)
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0)
             return Results.NotFound(new { code = 10040, message = "Unknown Badge" });
-
         return await GetBadge(badgeId, database, ct);
     }
 
@@ -409,12 +433,33 @@ public static class BadgeEndpoints
     private static async Task<IResult> DeleteBadge(string badgeId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.badges WHERE id = @id;", null, ("id", badgeId));
-        
-        var affected = await cmd.ExecuteNonQueryAsync(ct);
-        if (affected == 0)
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+
+        var holders = new List<long>();
+        await using (var read = AccountSql.Command(db, "SELECT u.id FROM dbo.users u WHERE EXISTS (SELECT 1 FROM OPENJSON(u.badge_ids) j WHERE j.value=@id);", tx, ("id", badgeId)))
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) holders.Add(reader.GetInt64(0));
+
+        // Upstream takes the badge off everyone who has it, then deletes the row. One row at a
+        // time keeps the JSON rewrite simple and avoids the set-based UPDATE ... FROM OPENJSON
+        // plan SQL Server refused.
+        foreach (var holder in holders)
+        {
+            await using var readBadges = AccountSql.Command(db, "SELECT badge_ids FROM dbo.users WHERE id=@id;", tx, ("id", holder));
+            var text = await readBadges.ExecuteScalarAsync(ct) as string;
+            var list = string.IsNullOrEmpty(text) ? new List<string>() : JsonSerializer.Deserialize<List<string>>(text) ?? [];
+            list.RemoveAll(item => item == badgeId);
+            await using var update = AccountSql.Command(db, "UPDATE dbo.users SET badge_ids=@badges WHERE id=@id;", tx,
+                ("badges", JsonSerializer.Serialize(list)), ("id", holder));
+            await update.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.badges WHERE id = @id;", tx, ("id", badgeId));
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0)
             return Results.NotFound(new { code = 10040, message = "Unknown Badge" });
 
+        await StaffAlumniBadge.SyncAsync(db, tx, holders, ct);
+        await tx.CommitAsync(ct);
         return Results.NoContent();
     }
 
@@ -443,6 +488,7 @@ public static class BadgeEndpoints
         await grantCmd.ExecuteNonQueryAsync(ct);
         
         await tx.CommitAsync(ct);
+        await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
 
         events.PublishToUser(userId, "USER_UPDATE", new { id = AccountSql.Id(userId) });
         return Results.Json(new { success = true, badge_id = badgeId, user_id = AccountSql.Id(userId) });
@@ -464,6 +510,7 @@ public static class BadgeEndpoints
             ) WHERE id = @userId;
             """, null, ("badgeId", $"\"{badgeId}\""), ("userId", userId));
         await revokeCmd.ExecuteNonQueryAsync(ct);
+        await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
 
         events.PublishToUser(userId, "USER_UPDATE", new { id = AccountSql.Id(userId) });
         return Results.NoContent();

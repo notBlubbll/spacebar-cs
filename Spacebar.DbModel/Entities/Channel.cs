@@ -43,6 +43,10 @@ public class Channel
     [Column("video_quality_mode")]
     public int? VideoQualityMode { get; set; }
 
+    // Sql/0071_channel_member_parity.sql. Voice/stage region override.
+    [Column("rtc_region")]
+    public string? RtcRegion { get; set; }
+
     [Column("bitrate")]
     public int? Bitrate { get; set; }
 

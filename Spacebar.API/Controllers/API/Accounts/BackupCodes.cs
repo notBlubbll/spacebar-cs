@@ -128,23 +128,43 @@ public static partial class AccountEndpoints
         return claims is not null && claims.TryGetValue("uid", out var uid) && uid == AccountSql.Id(id);
     }
 
+    // view-backup-codes-challenge.ts only reads the caller's own email/hash: it does not require MFA to
+    // be enabled. The challenge is protected by the password plus the account's authenticated session.
+    private static async Task<(string Email, string? Hash)> LockAccount(SqlConnection db, SqlTransaction tx, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, "SELECT email,JSON_VALUE(data,'$.hash') FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND disabled=0 AND deleted=0;", tx, ("id", id));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) throw new AccountError(Error(404, 10013, "Unknown User"));
+        return (reader.IsDBNull(0) ? "" : reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+    }
+
     private static async Task<IResult> BackupChallenge(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
     {
         string? password = Text(body, "password", 72, true);
         var me = Me(http);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        var user = await LockMfaUser(db, tx, me.UserId, ct);
+        var user = await LockAccount(db, tx, me.UserId, ct);
         if (!Matches(password, user.Hash)) throw Field("password", "INVALID_PASSWORD", "Invalid password.");
-        if (string.IsNullOrEmpty(user.Email)) throw Field("email", "INVALID_EMAIL", "An email address is required.");
         string nonce = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         string regen = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         string code = RandomNumberGenerator.GetInt32(100_000_000).ToString("D8", CultureInfo.InvariantCulture);
         var ticket = new BackupEmailChallenge(me.DeviceId, user.Email, TicketHash(nonce + ":" + code), TicketHash(regen + ":" + code), DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds());
         await using var save = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.backup_challenge',JSON_QUERY(@ticket)) WHERE id=@id;", tx, ("id", me.UserId), ("ticket", JsonSerializer.Serialize(ticket)));
         await save.ExecuteNonQueryAsync(ct);
-        var mailer = await AccountMailer.Open(db, tx, config, ct);
-        await mailer.Send(user.Email, "Confirm access to Spacebar backup codes", "Your five-minute verification code is: " + code, ct);
+        // Upstream only logs when email delivery is unavailable; the nonces are still returned so the
+        // client can show the same challenge screen.
+        try
+        {
+            if (string.IsNullOrEmpty(user.Email)) throw Unavailable("Email delivery");
+            var mailer = await AccountMailer.Open(db, tx, config, ct);
+            await mailer.Send(user.Email, "Confirm access to Spacebar backup codes", "Your five-minute verification code is: " + code, ct);
+        }
+        catch (Exception e) when (e is AccountError or InvalidOperationException)
+        {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Spacebar.Accounts").LogWarning(
+                "[Email] Skipped backup codes verification delivery for user {UserId}: email delivery is unavailable ({Reason})", me.UserId, e.Message);
+        }
         await tx.CommitAsync(ct);
         return Results.Json(new { nonce, regenerate_nonce = regen });
     }
@@ -157,7 +177,7 @@ public static partial class AccountEndpoints
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, config, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        var user = await LockMfaUser(db, tx, me.UserId, ct);
+        var user = await LockAccount(db, tx, me.UserId, ct);
         await using var take = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.backup_challenge',NULL) OUTPUT JSON_QUERY(deleted.data,'$.backup_challenge') WHERE id=@id AND JSON_VALUE(data,'$.backup_challenge.Device')=@device;", tx, ("id", me.UserId), ("device", me.DeviceId));
         var ticket = await take.ExecuteScalarAsync(ct) is string json ? JsonSerializer.Deserialize<BackupEmailChallenge>(json) : null;
         if (ticket is null || ticket.Address != user.Email || ticket.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() ||

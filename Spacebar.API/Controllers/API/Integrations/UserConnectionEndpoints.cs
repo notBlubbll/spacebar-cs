@@ -139,7 +139,7 @@ internal static class UserConnectionEndpoints
 
     // now-playing.ts: last.fm only, and only after the provider is enabled and this account owns the link.
     private static async Task<IResult> NowPlaying(string connection_name, string connection_id, HttpContext http, SpacebarDatabase database,
-        IntegrationSettings settings, IHttpClientFactory clients, CancellationToken ct)
+        IntegrationSettings settings, IHttpClientFactory clients, IConfiguration configuration, CancellationToken ct)
     {
         if (connection_name != "lastfm")
             return IntegrationEndpoints.FieldError(http.Request, "provider_id", "This field must be one of (lastfm)", "BASE_TYPE_CHOICES");
@@ -161,7 +161,7 @@ internal static class UserConnectionEndpoints
         if (LastFmNowPlaying.SafeUser(username))
         {
             using var client = clients.CreateClient(ProviderHttp.ClientName);
-            track = await LastFmNowPlaying.TrackAsync(client, username, apiKey, ct);
+            track = await LastFmNowPlaying.TrackAsync(client, username, apiKey, configuration["Spacebar:Connections:lastfm:apiBase"] ?? "https://ws.audioscrobbler.com/2.0/", ct);
         }
         return Results.Json(new Dictionary<string, object?> { ["track"] = track });
     }
@@ -226,7 +226,7 @@ internal static class UserConnectionEndpoints
     private static IResult Revoked(HttpRequest request) => IntegrationEndpoints.Error(request, 400, 40012, "The connection has been revoked");
 
     private static async Task<IResult> AccessToken(string connection_name, string connection_id, HttpContext http, SpacebarDatabase database,
-        IntegrationSettings settings, IHttpClientFactory clients, TimeProvider clock, IHostApplicationLifetime lifetime, CancellationToken ct)
+        IntegrationSettings settings, IHttpClientFactory clients, TimeProvider clock, IHostApplicationLifetime lifetime, IConfiguration configuration, CancellationToken ct)
     {
         http.Response.Headers.CacheControl = "no-store";
         if (connection_name is not ("spotify" or "twitch" or "youtube"))
@@ -265,7 +265,7 @@ internal static class UserConnectionEndpoints
         // Once a refresh starts, finish storing any rotated token even if the HTTP client disconnects.
         var save = lifetime.ApplicationStopping;
         using var client = clients.CreateClient(ProviderHttp.ClientName);
-        var provider = ConnectionProviders.All[connection_name];
+        var provider = ConnectionProviders.All[connection_name].WithOverrides(configuration);
         using var request = new HttpRequestMessage(HttpMethod.Post, provider.TokenUrl);
         if (connection_name == "spotify")
         {

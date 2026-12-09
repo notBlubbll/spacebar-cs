@@ -41,10 +41,15 @@ async def join(stack,base,room,token,hz,compact=False):
     await gw.send(json.dumps({'op':2,'d':{'token':token,'properties':{'os':'test','browser':'aiortc','device':'test'}}}))
     ready=await next_frame(gw,0,'READY')
     await gw.send(json.dumps({'op':4,'d':{'guild_id':None,'channel_id':room,'self_deaf':False,'self_mute':False,'self_video':False}}))
+    # The voice-state session id is the one the voice WebSocket authenticates with; it is not
+    # the gateway READY session id. Skip a leave/channel-change for another channel.
+    while True:
+        state=await next_frame(gw,0,'VOICE_STATE_UPDATE')
+        if str(state.get('channel_id'))==str(room) and str(state.get('user_id'))==str(ready['user']['id']): break
     ticket=await next_frame(gw,0,'VOICE_SERVER_UPDATE')
     ws=await stack.enter_async_context(connect('ws://'+ticket['endpoint']+'?v=9'))
     await next_frame(ws,8)
-    await ws.send(json.dumps({'op':0,'d':{'server_id':room,'user_id':ready['user']['id'],'session_id':ready['session_id'],'token':ticket['token']}}))
+    await ws.send(json.dumps({'op':0,'d':{'server_id':room,'user_id':ready['user']['id'],'session_id':state['session_id'],'token':ticket['token']}}))
     transport=await next_frame(ws,2)
     pc=RTCPeerConnection(RTCConfiguration(iceServers=[]))
     stack.push_async_callback(pc.close)
@@ -66,7 +71,9 @@ async def join(stack,base,room,token,hz,compact=False):
         sdp='\r\n'.join(['v=0','o=- 2 2 IN IP4 0.0.0.0','s=-','t=0 0','a=group:BUNDLE 0',f'm=audio {transport["port"]} UDP/TLS/RTP/SAVPF {opus}',
                           'c=IN IP4 '+transport['ip'],'a=mid:0','a=sendrecv','a=rtcp-mux','a=setup:passive',f'a=rtpmap:{opus} opus/48000/2',f'a=ssrc:{transport["ssrc"]} cname:spacebar',*attrs,'a=end-of-candidates',''])
     await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp,type='answer'))
-    await ws.send(json.dumps({'op':3,'d':123})); assert await next_frame(ws,6)==123
+    await ws.send(json.dumps({'op':3,'d':123})); ack=await next_frame(ws,6)
+    # v>=8 answers {t: nonce} (Heartbeat.ts); older versions echo the number.
+    assert ack=={'t':123} or ack==123, ack
     return pc
 
 

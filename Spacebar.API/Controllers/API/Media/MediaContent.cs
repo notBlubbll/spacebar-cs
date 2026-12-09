@@ -175,6 +175,14 @@ internal readonly record struct MediaContent(string Mime, int? Width = null, int
             await file.ReadExactlyAsync(prefix, ctx.RequestAborted);
             file.Position = 0;
             var info = Detect(prefix);
+            // discord-oss cdn/routes/attachments.ts ?format on a video: extract a JPEG frame or
+            // answer 415. There is no native video decoder, so the failure path is the behavior.
+            if (ctx.Request.Query.ContainsKey("format") && info.Mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+                && (ctx.Request.Path.Value?.Contains("/attachments/", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                await file.DisposeAsync();
+                return Results.Text("Unable to render a preview frame", statusCode: 415);
+            }
             var h = ctx.Response.Headers;
             h.CacheControl = isPrivate ? "private, no-store" : "public, max-age=21600, immutable";
             h.XContentTypeOptions = "nosniff";

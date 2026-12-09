@@ -70,16 +70,20 @@ internal sealed class RateWindows : IDisposable
     /// user-scoped limiters (the account id, or the hashed address bucket when anonymous);
     /// <paramref name="ipExecutor"/> is the address-bucket id the onlyIp limiters always use.
     /// </summary>
-    internal async System.Threading.Tasks.ValueTask<Admission> BeginAsync(string userExecutor, string ipExecutor, string method, string label, bool bot, RateScope? route, long major, CancellationToken ct)
+    // Compatibility overload for callers that have no anonymous bucket (gateway identify).
+    internal System.Threading.Tasks.ValueTask<Admission> BeginAsync(string userExecutor, string ipExecutor, string method, string label, bool bot, RateScope? route, long major, CancellationToken ct)
+        => BeginAsync(userExecutor, ipExecutor, method, label, bot, route, major, null, ct);
+
+    internal async System.Threading.Tasks.ValueTask<Admission> BeginAsync(string userExecutor, string ipExecutor, string method, string label, bool bot, RateScope? route, long major, string? bucket, CancellationToken ct)
     {
         var result = new Admission();
         var user = new Actor(userExecutor);
         var ip = new Actor(ipExecutor);
         // RateLimit.ts: the ip bucket is onlyAnonymous and the global bucket onlyUsers; the
         // error bucket is onlyIp and applies to everyone.
-        if (userExecutor == ipExecutor) Visit(result, RateScope.Ip, ip, method, label, bot, major);
-        else Visit(result, RateScope.Global, user, method, label, bot, major);
-        if (!result.Rejected) Visit(result, RateScope.Error, ip, method, label, bot, major);
+        if (userExecutor == ipExecutor) Visit(result, RateScope.Ip, ip, method, label, bot, major, bucket);
+        else Visit(result, RateScope.Global, user, method, label, bot, major, bucket);
+        if (!result.Rejected) Visit(result, RateScope.Error, ip, method, label, bot, major, bucket);
         if (!result.Rejected && route.HasValue)
         {
             var scope = route.Value;
@@ -87,17 +91,20 @@ internal sealed class RateWindows : IDisposable
             // (anonymousRouteLimits); the detectable-executables download is one too. Every other
             // route limiter follows the user.
             var actor = scope is RateScope.Register or RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.GamesDetectable or RateScope.ErrorProxy or RateScope.Ping or RateScope.Cap ? ip : user;
-            if (Policy.Persisted(scope)) await VisitStoredAsync(result, scope, actor, method, label, bot, ct);
-            else Visit(result, scope, actor, method, label, bot, major);
+            if (Policy.Persisted(scope, bucket)) await VisitStoredAsync(result, scope, actor, method, label, bucket, bot, ct);
+            else Visit(result, scope, actor, method, label, bot, major, bucket);
         }
         return result;
     }
 
-    private void Visit(Admission result, RateScope scope, Actor actor, string method, string label, bool bot, long major)
+    private void Visit(Admission result, RateScope scope, Actor actor, string method, string label, bool bot, long major, string? bucket)
     {
-        bool resource = scope is RateScope.Guild or RateScope.Webhook or RateScope.Channel;
-        var key = new Key(scope, actor, resource ? label : "", resource ? major : 0);
-        var rule = Policy[scope];
+        // Guild/webhook/channel counters are keyed by the resource id; anonymousRouteLimits are
+        // keyed by the path shape (upstream routeBucket), so two anonymous families never share.
+        bool perRoute = scope is RateScope.Guild or RateScope.Webhook or RateScope.Channel || scope == RateScope.Anonymous;
+        string path = scope == RateScope.Anonymous ? bucket ?? label : label;
+        var key = new Key(scope, actor, perRoute ? path : "", perRoute ? major : 0);
+        var rule = Policy.Rule(scope, bucket);
         int limit = rule.Limit(method, bot);
         lock (gate)
         {
@@ -134,22 +141,23 @@ internal sealed class RateWindows : IDisposable
                 counter.Hits++;
                 consumed++;
             }
-            string name = resource ? RatePolicy.Limiter(scope) + ":" + label : RatePolicy.Limiter(scope);
+            string name = perRoute ? RatePolicy.Limiter(scope) + ":" + path : RatePolicy.Limiter(scope);
             result.Header = Header(name, limit, (int)Math.Max(0, limit - consumed), counter.Expires - now, scope is RateScope.Ip or RateScope.Global or RateScope.Error);
         }
     }
 
-    private async System.Threading.Tasks.ValueTask VisitStoredAsync(Admission result, RateScope scope, Actor actor, string method, string label, bool bot, CancellationToken ct)
+    private async System.Threading.Tasks.ValueTask VisitStoredAsync(Admission result, RateScope scope, Actor actor, string method, string label, string? bucket, bool bot, CancellationToken ct)
     {
-        var rule = Policy[scope];
+        var rule = Policy.Rule(scope, bucket);
         int limit = rule.Limit(method, bot);
         int window = (int)rule.Window.TotalSeconds;
         string limiter = RatePolicy.Limiter(scope);
-        string name = limiter;
+        string windowLabel = scope == RateScope.Anonymous ? bucket ?? label : label;
+        string name = scope == RateScope.Anonymous ? limiter + ":" + windowLabel : limiter;
         // Upstream's google-wallet entries name an explicit bucket ("age-wallet"), so start and
         // verify share one window per executor. The route label would split them into two windows,
         // so the two age buckets key their stored window on the limiter alone.
-        string key = StoredRateWindows.Key(actor.Executor, limiter, scope is RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.Identify ? "" : label);
+        string key = StoredRateWindows.Key(actor.Executor, limiter, scope is RateScope.AgeAppealStatus or RateScope.AgeWallet or RateScope.Identify ? "" : windowLabel);
         try
         {
             if (Policy.Deferred(scope))

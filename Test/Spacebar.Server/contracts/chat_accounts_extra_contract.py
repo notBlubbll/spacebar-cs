@@ -80,6 +80,13 @@ def check_contract(origin, ds):
     call('DELETE', f'{rel}/{cid}/ignore', a, status=204)
     [blocked] = call('GET', rel, a)
     assert blocked['type'] == 2 and not blocked['user_ignored']
+    # discord-oss src/api/routes/users/@me/channels.ts: group creation refuses a recipient
+    # blocked by (or blocking) the creator: "nobody can start a group with someone who blocked
+    # them or whom they blocked" -> CANNOT_MESSAGE_USER. 1:1 creation runs checkContactSpam,
+    # group creation only runs the blocked-among check.
+    refused_group = call('POST', '/users/@me/channels', a, {'recipients': [bid, cid]}, status=403)
+    assert refused_group['code'] == 50007, refused_group
+    call('DELETE', f'{rel}/{cid}', a, status=204)
 
     dm_with = '/users/@me/dms/' + bid
     assert call('GET', dm_with, a, status=404)['code'] == 10003

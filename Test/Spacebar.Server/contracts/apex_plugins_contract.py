@@ -261,9 +261,15 @@ def run_contract(origin, datasource):
     assert assignments(admin_token) == granted
     assert granted[-1] == row("2099-guild-only", 1, 8, None)
 
-    # The new keys are not part of GET /experiments (upstream getUserExperiments). The native stub stays empty.
+    # The apex keys are not part of GET /experiments: experiments.ts answers
+    # getUserExperiments(user_id), which is the one fixed user-reporting tuple
+    # [murmur(name), 0, bucket, 0, 0, -1, 0, 0], plus an empty guild list. An authenticated
+    # caller also omits the anonymous fingerprint.
     classic = call("GET", "/experiments", admin_token)
-    assert classic["assignments"] == [] and classic["guild_experiments"] == []
+    assert classic == {
+        "assignments": [[murmur3("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0]],
+        "guild_experiments": [],
+    }, classic
 
     print(f"PASS: {checks} apex experiment assignment checks")
 

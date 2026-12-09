@@ -215,6 +215,10 @@ def run_contract(origin, datasource=None):
         assert discovery["health_score"] == {"avg_nonnew_participators": 0, "avg_nonnew_communicators": 0,
                                              "num_intentful_joiners": 0, "perc_ret_w1_intentful": 0}
 
+        # ---- onboarding GET: no membership required (discord-oss onboarding.ts route({})) ----
+        onboarding = call("GET", f"/guilds/{gid}/onboarding", outsider)
+        assert onboarding["guild_id"] == gid and onboarding["prompts"] == [] and onboarding["responses"] == [], onboarding
+
         # ---- incident-actions: MANAGE_GUILD, 24h cap, stored pauses, alert-mode messages, clear ----
         if datasource:
             sql(datasource, f"UPDATE dbo.guilds SET safety_alerts_channel_id={cid} WHERE id={gid};")

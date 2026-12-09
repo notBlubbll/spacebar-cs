@@ -270,19 +270,23 @@ public sealed class GuildInsightsRollupService : BackgroundService
     private const int ActivityKeepDays = 120;
     private readonly SpacebarDatabase database;
     private readonly IConfiguration configuration;
+    private readonly JobLease leases;
     private readonly ILogger<GuildInsightsRollupService> logger;
-    private int gate;
+    // One cadence: the lease outlives a run but not the next tick, so exactly one host rolls up.
+    private TimeSpan leaseTtl = TimeSpan.FromMinutes(60);
 
-    public GuildInsightsRollupService(SpacebarDatabase database, IConfiguration configuration, ILogger<GuildInsightsRollupService> logger)
+    public GuildInsightsRollupService(SpacebarDatabase database, IConfiguration configuration, JobLease leases, ILogger<GuildInsightsRollupService> logger)
     {
         this.database = database;
         this.configuration = configuration;
+        this.leases = leases;
         this.logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var interval = TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Insights:RollupIntervalSeconds") ?? 3600));
+        leaseTtl = interval;
         var initial = TimeSpan.FromSeconds(Math.Max(0, configuration.GetValue<double?>("Spacebar:Insights:RollupInitialSeconds") ?? 15));
         using var timer = new PeriodicTimer(interval);
         try
@@ -303,10 +307,11 @@ public sealed class GuildInsightsRollupService : BackgroundService
     /// prune the activity journal. Days already in dbo.guild_insights_rollups are skipped.</summary>
     internal async Task<int> RollupPendingAsync(CancellationToken ct)
     {
-        if (Interlocked.Exchange(ref gate, 1) == 1) return 0;
-        try
-        {
-            DateTime today = DateTime.UtcNow.Date;
+        // The jobs host wraps insight-rollups in pg_try_advisory_xact_lock; the row lease is the
+        // SQL Server equivalent, so a second host skips instead of rolling the same days again.
+        await using var lease = await leases.TryAcquireAsync("insight-rollups", leaseTtl, ct);
+        if (lease is null) return 0;
+        DateTime today = DateTime.UtcNow.Date;
             DateTime first = today.AddDays(-MaxRangeDays);
             var done = new HashSet<DateTime>();
             await using (var db = await database.OpenAsync(ct))
@@ -328,10 +333,8 @@ public sealed class GuildInsightsRollupService : BackgroundService
                 await using var prune = AccountSql.Command(db, "DELETE FROM dbo.guild_insights_activity WHERE [day]<@cutoff", null, ("cutoff", today.AddDays(-ActivityKeepDays)));
                 await prune.ExecuteNonQueryAsync(ct);
             }
-            if (rolled > 0) logger.LogInformation("Rolled up {Count} guild insights day(s)", rolled);
-            return rolled;
-        }
-        finally { Interlocked.Exchange(ref gate, 0); }
+        if (rolled > 0) logger.LogInformation("Rolled up {Count} guild insights day(s)", rolled);
+        return rolled;
     }
 
     internal async Task RollupAsync(DateTime day, CancellationToken ct)

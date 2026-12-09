@@ -12,6 +12,7 @@ this test. An optional --capacity pass also checks the 100-open-event cap.
 
 import argparse
 import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -21,7 +22,7 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from disposable_host import PROJECT, disposable_host
+from disposable_host import PROJECT, disposable_host, sql
 
 
 def http(origin, method, path, token=None, body=None):
@@ -68,7 +69,7 @@ def upload(origin, path, token, data, content_type="image/png", filename="event.
         return response.status, json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else None
 
 
-def run_contract(origin, capacity=False, sweep=False):
+def run_contract(origin, capacity=False, sweep=False, datasource=None):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -155,6 +156,9 @@ def run_contract(origin, capacity=False, sweep=False):
         upload_status, uploaded = upload(origin, path + "/images", creator, png)
         checks += 1
         assert upload_status == 200 and isinstance(uploaded["id"], str) and uploaded["content_type"] == "image/png", (upload_status, uploaded)
+        # The URL is the CDN key the read route serves: content-addressed hash, same event id, byte size.
+        assert uploaded["id"] == hashlib.md5(png).hexdigest() and uploaded["size"] == len(png), uploaded
+        assert uploaded["url"].endswith(f"/guild-events/{event_id}/{uploaded['id']}"), uploaded["url"]
         assert upload(origin, path + "/images", viewer, png)[0] == 403
         assert upload(origin, path + "/images", creator, b"not an image", "text/plain", "x.txt")[0] == 400
         checks += 2
@@ -180,6 +184,15 @@ def run_contract(origin, capacity=False, sweep=False):
         cleared = call("PATCH", path, creator, {"image": None})
         assert cleared["image"] is None, cleared
         call("PATCH", path, creator, {"image": "data:text/plain;base64,bm90IGFuIGltYWdl"}, 400)
+        # The data-URI length is checked against cdn_maxAttachmentSize before any decoding, so a
+        # lowered cap rejects an otherwise valid PNG with the same 400 as an oversized upload.
+        if datasource:
+            sql(datasource, "MERGE dbo.config AS t USING (SELECT N'cdn_maxAttachmentSize' AS [key]) AS s ON t.[key]=s.[key] WHEN MATCHED THEN UPDATE SET [value]=N'1024' WHEN NOT MATCHED THEN INSERT([key],[value]) VALUES(N'cdn_maxAttachmentSize',N'1024');")
+            try:
+                oversized = "data:image/png;base64," + base64.b64encode(png).decode() + "A" * 2048
+                call("PATCH", path, creator, {"image": oversized}, 400)
+            finally:
+                sql(datasource, "DELETE dbo.config WHERE [key]=N'cdn_maxAttachmentSize';")
 
         owner_event = call("POST", base, owner, external(name="Owner event"))
         call("PATCH", base + "/" + owner_event["id"], creator, {"name": "Cannot manage another creator"}, 403)
@@ -261,6 +274,34 @@ def run_contract(origin, capacity=False, sweep=False):
         call("PATCH", path, creator, {"status": 4}, 400)
         next_item = call("PATCH", path, creator, {"status": 3})
         assert next_item["status"] == 1 and next_item["scheduled_start_time"] > item["scheduled_start_time"]
+        # step() covers every upstream frequency. The Discord client's labels map to the
+        # API's 0-based enum: daily=3, weekly=2, biweekly=2/interval 2, monthly=1, yearly=0.
+        def parse_stamp(value):
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        assert parse_stamp(next_item["scheduled_start_time"]) - parse_stamp(item["scheduled_start_time"]) == timedelta(days=1), next_item
+        recurrence_base = (datetime.now(timezone.utc) + timedelta(days=40)).replace(day=15, hour=12, minute=0, second=0, microsecond=0)
+        for label, rule, delta in [
+            ("daily", {"frequency": 3, "interval": 1}, timedelta(days=1)),
+            ("weekly", {"frequency": 2, "interval": 1}, timedelta(days=7)),
+            ("biweekly", {"frequency": 2, "interval": 2}, timedelta(days=14)),
+            ("monthly", {"frequency": 1, "interval": 1}, None),
+            ("yearly", {"frequency": 0, "interval": 1}, None),
+        ]:
+            recurring = call("POST", base, creator, external(name=f"Recurring {label}", recurrence_rule=rule,
+                scheduled_start_time=stamp(recurrence_base), scheduled_end_time=stamp(recurrence_base + timedelta(hours=1))))
+            call("PATCH", base + "/" + recurring["id"], creator, {"status": 2})
+            rolled = call("PATCH", base + "/" + recurring["id"], creator, {"status": 3})
+            before, after = parse_stamp(recurring["scheduled_start_time"]), parse_stamp(rolled["scheduled_start_time"])
+            assert rolled["status"] == 1 and after > before and after > datetime.now(timezone.utc), (label, rolled)
+            assert parse_stamp(rolled["scheduled_end_time"]) - after == timedelta(hours=1), (label, rolled)
+            if label == "monthly":
+                assert (after.year, after.month, after.day) == (before.year + (before.month == 12), before.month % 12 + 1, before.day), (label, before, after)
+            elif label == "yearly":
+                assert (after.year, after.month, after.day) == (before.year + 1, before.month, before.day), (label, before, after)
+            else:
+                assert after - before == delta, (label, before, after)
+            call("DELETE", base + "/" + recurring["id"], creator, expected=204)
+
         call("PATCH", path, creator, {"recurrence_rule": None, "status": 4})
         call("PATCH", path, creator, {"name": "Immutable"}, 400)
         call("PUT", path + "/users/@me", viewer, {}, 404)
@@ -315,5 +356,5 @@ if __name__ == "__main__":
             parser.error("Use a loopback fresh test host and explicitly pass --disposable-host")
         run_contract(args.origin.rstrip("/"), args.capacity, args.sweep)
     else:
-        with disposable_host(args.dll) as (origin, _datasource):
-            run_contract(origin, args.capacity, args.sweep)
+        with disposable_host(args.dll) as (origin, datasource):
+            run_contract(origin, args.capacity, args.sweep, datasource)

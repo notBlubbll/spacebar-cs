@@ -305,7 +305,8 @@ public static class AdminSystem
             throw new AdminAccess.Invalid("This account can't read this metric", 403);
 
         await using var db = await database.OpenAsync(ct);
-        var result = await LoadTimeseries(db, metric, range, offset, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+        long? storedBytes = metric == "attachment_bytes" ? StorageBytes(http) : null;
+        var result = await LoadTimeseries(db, metric, range, offset, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), storedBytes, ct);
         return Results.Json(result);
         });
 
@@ -316,7 +317,7 @@ public static class AdminSystem
     // and `attachments` have no such table in this port; see the notes in LoadTimeseries.
     // The aggregate is integer division of the snowflake (id / 4194304), which LINQ's shift
     // does not reproduce, so the grouped query stays a parameterized top-level batch.
-    private enum SeriesSource { Users, Messages, ActiveUsers, Guilds, Reports }
+    private enum SeriesSource { Users, Messages, ActiveUsers, Guilds, Reports, AutomodActions, AttachmentBytes }
 
     private static int[] FillBuckets(int buckets, long start, long bucketMs, IEnumerable<(long? Bucket, long Value)> rows)
     {
@@ -345,6 +346,11 @@ public static class AdminSystem
             SeriesSource.ActiveUsers => ("dbo.messages", "COUNT(DISTINCT author_id)", ""),
             SeriesSource.Messages => ("dbo.messages", "COUNT(*)", ""),
             SeriesSource.Guilds => ("dbo.guilds", "COUNT(*)", ""),
+            // Upstream reads an automod_actions table; this port's automod ledger is
+            // dbo.instance_automod_log (0004) and its ids are snowflakes.
+            SeriesSource.AutomodActions => ("dbo.instance_automod_log", "COUNT(*)", ""),
+            // Upstream attachments.size; the native attachments table has the same column.
+            SeriesSource.AttachmentBytes => ("dbo.attachments", "COALESCE(SUM(size), 0)", ""),
             _ => ("dbo.reports", "COUNT(*)", ""),
         };
         var bucket = $"({table}.id / 4194304 - @origin) / @bucketMs";
@@ -365,7 +371,25 @@ public static class AdminSystem
         new("@from", SqlDbType.DateTime2) { Value = from }, new("@to", SqlDbType.DateTime2) { Value = to },
     ];
 
-    private static async Task<object> LoadTimeseries(SqlConnection db, string metric, string range, int utcOffset, long now, CancellationToken ct)
+    private static long? StorageBytes(HttpContext http)
+    {
+        var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
+        if (configuration["STORAGE_PROVIDER"] == "s3") return null;
+        var root = Path.GetFullPath(configuration["STORAGE_LOCATION"] ?? "files",
+            http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
+        if (!Directory.Exists(root)) return 0;
+        long total = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                try { total += new FileInfo(file).Length; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return total;
+    }
+
+    private static async Task<object> LoadTimeseries(SqlConnection db, string metric, string range, int utcOffset, long now, long? storedBytes, CancellationToken ct)
     {
         var (buckets, bucketMs, bucket) = Ranges[range];
         // timeseriesWindow(): the current (utc_offset shifted) bucket plus the preceding ones.
@@ -379,7 +403,8 @@ public static class AdminSystem
         SeriesSource? source = metric switch
         {
             "accounts" => SeriesSource.Users, "messages" => SeriesSource.Messages, "active_users" => SeriesSource.ActiveUsers,
-            "servers" => SeriesSource.Guilds, "reports_opened" => SeriesSource.Reports, _ => null,
+            "servers" => SeriesSource.Guilds, "reports_opened" => SeriesSource.Reports,
+            "automod_actions" => SeriesSource.AutomodActions, "attachment_bytes" => SeriesSource.AttachmentBytes, _ => null,
         };
         int[] points;
         long total, previousTotal;
@@ -420,10 +445,7 @@ public static class AdminSystem
         }
         else
         {
-            // automod_actions (no dbo.automod_actions table in this port) and attachment_bytes (no
-            // dbo.attachments size accounting for this metric): reported as an empty series rather
-            // than a fabricated one. The audit log that does exist is instance_automod_log; it is a
-            // different ledger, so it is not substituted.
+            // reports_closed is the only metric left with its own timestamp window.
             points = new int[buckets];
             total = 0;
             previousTotal = 0;
@@ -436,8 +458,10 @@ public static class AdminSystem
             ["metric"] = metric, ["range"] = range, ["bucket"] = bucket, ["unit"] = Metrics[metric].Unit, ["utc_offset"] = utcOffset,
             ["start"] = Iso(start), ["end"] = Iso(now), ["buckets"] = bucketStarts, ["series"] = series
         };
-        // storedBytes(): storage_quota_accounts does not exist here; the key is reported as absent.
-        if (metric == "attachment_bytes") response["stored_bytes"] = null;
+        // storedBytes(): there is no storage_quota_accounts table. For the file provider the
+        // bytes actually on disk under STORAGE_LOCATION are reported; S3 has no local metadata,
+        // so the key stays null there rather than inventing a number.
+        if (metric == "attachment_bytes") response["stored_bytes"] = storedBytes;
         return response;
     }
 

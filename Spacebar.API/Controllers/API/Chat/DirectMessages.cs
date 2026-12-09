@@ -299,6 +299,18 @@ public static partial class ChatEndpoints
         r.Notify(ch,"MESSAGE_CREATE",await OneMessage(r,ch.Id,id),true);
     }
 
+    // Shared path for a system message created outside a chat HTTP route (friend accept): the
+    // same row insert, last_message_id advance, full OneMessage projection and recipient fan-out.
+    internal static async Task DmSystemMessageForUser(HttpContext http, Microsoft.Data.SqlClient.SqlConnection db,
+        long author, long channelId, int type, string content, CancellationToken ct)
+    {
+        var request = new Request(http, db, author);
+        request.Policy = await ChatPolicy.Load(request);
+        var channel = await request.FindChannel(channelId) ?? throw new ChatError(404, 10003, "Unknown Channel");
+        await DmSystemMessage(request, channel, type, content, []);
+        await request.FlushEvents();
+    }
+
     // discord-oss recipients.ts PUT/DELETE /@me. Group leave reuses ChangeRecipient; a DM close
     // keeps the row and only the caller is told (CHANNEL_DELETE). Consent 0/2 clears a request,
     // 1 stamps one if absent, anything else (including reject) only reopens the row.
@@ -343,24 +355,46 @@ public static partial class ChatEndpoints
     }
 
     // A channel read marker can move backwards (manual unread); only the caller receives MESSAGE_ACK.
-    private static Task<int> SaveReadState(Request r, long channel, long user, long? message)
+    // discord-oss ack.ts: last_message_id moves to the acked id, mention_count is reset to 0 unless
+    // the client marks the channel unread manually (then it is the supplied count, clamped at 0),
+    // flags only change when the body carries them, and badge_count is not touched by an ack.
+    private static Task<int> SaveReadState(Request r, long channel, long user, long message, int mention, long? flags)
     {
         return r.Execute("""
             UPDATE dbo.read_states WITH (UPDLOCK,HOLDLOCK) SET
-                last_message_id=COALESCE(@m,last_message_id),
-                mention_count=CASE WHEN @m IS NULL THEN mention_count+1 ELSE 0 END,
-                badge_count=CASE WHEN @m IS NULL THEN badge_count+1 ELSE 0 END
+                last_message_id=@m,
+                mention_count=@mention,
+                flags=COALESCE(@flags,flags)
             WHERE channel_id=@c AND user_id=@u;
             IF @@ROWCOUNT=0 INSERT dbo.read_states(id,user_id,channel_id,last_message_id,mention_count,read_state_type,badge_count,flags)
-                VALUES(@id,@u,@c,@m,CASE WHEN @m IS NULL THEN 1 ELSE 0 END,0,CASE WHEN @m IS NULL THEN 1 ELSE 0 END,0);
-            """,("@id",r.Next()),("@c",channel),("@u",user),("@m",message));
+                VALUES(@id,@u,@c,@m,@mention,0,0,COALESCE(@flags,0));
+            """,("@id",r.Next()),("@c",channel),("@u",user),("@m",message),("@mention",mention),("@flags",flags));
+    }
+    // Existing call sites outside this file pass either a message id (the author's own read state:
+    // upstream UserMessage.ts resets mention_count) or null (a mentioned user: upstream
+    // notifications.ts increments mention_count, and badge_count is not touched by either path).
+    private static Task<int> SaveReadState(Request r, long channel, long user, long? message)
+    {
+        if (message is long id) return SaveReadState(r, channel, user, id, 0, null);
+        return r.Execute("""
+            UPDATE dbo.read_states WITH (UPDLOCK,HOLDLOCK) SET mention_count=mention_count+1
+            WHERE channel_id=@c AND user_id=@u;
+            IF @@ROWCOUNT=0 INSERT dbo.read_states(id,user_id,channel_id,last_message_id,mention_count,read_state_type,badge_count,flags)
+                VALUES(@id,@u,@c,NULL,1,0,0,0);
+            """,("@id",r.Next()),("@c",channel),("@u",user));
     }
     private static async Task<IResult> Ack(Request r)
     {
         var ch = await r.GetChannel();
         var id = r.MessageId;
-        await SaveReadState(r,ch.Id,r.User,id);
-        r.NotifyUser(r.User,"MESSAGE_ACK",new { channel_id=Id(ch.Id),message_id=Id(id),version=3763 });
+        var body = r.Http.Request.ContentLength is null or 0 ? new JsonObject() : await r.Body();
+        bool manual = body["manual"] is JsonValue manualValue && manualValue.TryGetValue<bool>(out var marked) && marked;
+        int mention = manual ? Math.Max(0, Integer(body,"mention_count",0)) : 0;
+        long? flags = body["flags"] is JsonValue flagValue && long.TryParse(flagValue.ToJsonString(), out var rawFlags) ? rawFlags : null;
+        await SaveReadState(r,ch.Id,r.User,id,mention,flags);
+        r.NotifyUser(r.User,"MESSAGE_ACK",manual
+            ? new { channel_id=Id(ch.Id), message_id=Id(id), version=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), manual=true, mention_count=mention }
+            : new { channel_id=Id(ch.Id), message_id=Id(id), version=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
         return Results.Json(new { token=(string?)null });
     }
     private static async Task<IResult> DeleteAck(Request r)
@@ -391,7 +425,7 @@ public static partial class ChatEndpoints
         foreach (var (channel,id) in markers.OrderBy(x => x.Key))
         {
             await r.GetChannel(channel);
-            await SaveReadState(r,channel,r.User,id);
+            await SaveReadState(r,channel,r.User,id,0,null);
             r.NotifyUser(r.User,"MESSAGE_ACK",new { channel_id=Id(channel),message_id=Id(id),version=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
         }
         return Results.NoContent();

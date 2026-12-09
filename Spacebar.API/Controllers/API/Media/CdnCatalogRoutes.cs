@@ -70,7 +70,7 @@ public static class CdnCatalogRoutes
             if (file == null)
             {
                 if (id is not ("1" or "2" or "3" or "4" or "5" or "6" or "7")) return MediaContent.NotFound(ctx);
-                return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"soundboard-sounds/{id}", $"https://cdn.discordapp.com/soundboard-sounds/{id}", id);
+                return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"soundboard-sounds/{id}", CdnAssetRoutes.DiscordCdn(ctx) + "/soundboard-sounds/" + id, id);
             }
             return await ServeDetected(ctx, file);
         });

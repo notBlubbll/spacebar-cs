@@ -45,11 +45,14 @@ internal sealed class InstanceSettings(IConfiguration configuration) : IDisposab
         // Do not hydrate private mail, signing or OAuth credentials into the public instance view.
         // EF twin of the public-settings config read. [_] stays a literal underscore, same as the raw LIKE.
         string[] exact = ["api_activeVersions", "api_defaultVersion", "api_endpointPublic", "cdn_endpointPublic", "gateway_endpointPublic", "admin_endpointPublic",
-            "register_disabled", "register_dateOfBirth_required", "register_email_required", "register_password_required", "register_requireInvite",
-            "register_allowNewRegistration", "register_allowMultipleAccounts", "guild_autoJoin_canLeave", "guild_autoJoin_guilds", "email_provider", "security_statsWorldReadable"];
+            "register_disabled", "register_dateOfBirth_required", "register_dateOfBirth_minimum", "register_email_required", "register_password_required", "register_requireInvite",
+            "register_allowNewRegistration", "register_allowMultipleAccounts", "register_requireApproval", "register_requireCaptcha",
+            "register_joinReason_required", "register_joinReason_minLength", "register_joinReason_maxLength",
+            "security_captcha_enabled", "security_captcha_capMode", "security_captcha_sitekey", "security_captcha_secret", "security_captcha_instance",
+            "guild_autoJoin_canLeave", "guild_autoJoin_guilds", "email_provider", "security_statsWorldReadable"];
         await using var config = EfProtocolReads.Bound(db);
         var rows = await config.ConfigEntries.AsNoTracking().Where(c => c.Value != null && (
-            EF.Functions.Like(c.Key, "general[_]%") || EF.Functions.Like(c.Key, "limits[_]%")
+            EF.Functions.Like(c.Key, "general[_]%") || EF.Functions.Like(c.Key, "limits[_]%") || EF.Functions.Like(c.Key, "regions[_]%")
             || EF.Functions.Like(c.Key, "api_activeVersions[_]%") || EF.Functions.Like(c.Key, "guild_autoJoin_guilds[_]%")
             || exact.Contains(c.Key))).Select(c => new { c.Key, c.Value }).ToListAsync(ct);
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);

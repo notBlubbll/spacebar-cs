@@ -35,6 +35,7 @@ public static class DiscoveryIndexWorkerRegistration
 public sealed class DiscoveryIndexWorker(
     IServiceScopeFactory scopes,
     IConfiguration configuration,
+    JobLease leases,
     ILogger<DiscoveryIndexWorker> logger) : BackgroundService
 {
     private const int Batch = 500;
@@ -65,6 +66,8 @@ public sealed class DiscoveryIndexWorker(
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("discovery-index", TimeSpan.FromMinutes(10), ct);
+            if (lease is null) return;
             using var scope = scopes.CreateScope();
             var ef = scope.ServiceProvider.GetRequiredService<SpacebarDbContext>();
             bool showAll = await ShowAllGuilds(ef, ct);

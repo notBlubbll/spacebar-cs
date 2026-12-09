@@ -18,6 +18,8 @@ public static class StatusEndpoints
         // /status/history.atom is the Atom payload from statusPage.ts statusAtomFeed.
         PublicSitePages.Map(app);
         // statusMetrics.ts recordApiResponseTime. Registered here so the host pipeline is unchanged.
+        // The database and snowflake services are singletons, so they are resolved once here at startup.
+        StatusMetrics.Initialize(app.Services);
         app.Use(StatusMetrics.Observe);
         app.MapGet("/status", StatusPage);
         app.MapGet("/status/history", StatusPage);

@@ -29,13 +29,18 @@ Usage (from repo root, after a normal build):
 
 import argparse
 import base64
+import email
 import hashlib
 import json
 import os
+import re
 import socket
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
+from email import policy as email_policy
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -43,7 +48,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 import hmac
 import struct
 from websockets.sync.client import connect
@@ -114,6 +119,63 @@ def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def cbor(value) -> bytes:
+    """Minimal CTAP2 CBOR encoder for the software authenticator's attestation and COSE key."""
+    def head(major, n):
+        if n < 24: return bytes([(major << 5) | n])
+        if n < 256: return bytes([(major << 5) | 24, n])
+        if n < 65536: return bytes([(major << 5) | 25]) + n.to_bytes(2, "big")
+        return bytes([(major << 5) | 26]) + n.to_bytes(4, "big")
+    if isinstance(value, bool): return b"\xf5" if value else b"\xf4"
+    if isinstance(value, int): return head(0, value) if value >= 0 else head(1, -1 - value)
+    if isinstance(value, bytes): return head(2, len(value)) + value
+    if isinstance(value, str):
+        raw = value.encode(); return head(3, len(raw)) + raw
+    if isinstance(value, dict):
+        out = head(5, len(value))
+        for k, v in value.items(): out += cbor(k) + cbor(v)
+        return out
+    raise TypeError(type(value))
+
+
+def software_attestation(challenge_b64: str, origin: str, key, credential_id: bytes) -> str:
+    challenge = b64url_decode(challenge_b64)
+    client = json.dumps({"type": "webauthn.create", "challenge": b64url(challenge), "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
+    rp = origin.split("//", 1)[1].split(":", 1)[0]
+    numbers = key.public_key().public_numbers()
+    cose = cbor({1: 2, 3: -7, -1: 1,
+                 -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
+    auth = hashlib.sha256(rp.encode()).digest() + bytes([0x45]) + (0).to_bytes(4, "big") + bytes(16) + len(credential_id).to_bytes(2, "big") + credential_id + cose
+    attestation = cbor({"fmt": "none", "attStmt": {}, "authData": auth})
+    return json.dumps({"id": b64url(credential_id), "rawId": b64url(credential_id), "type": "public-key",
+                       "response": {"clientDataJSON": b64url(client), "attestationObject": b64url(attestation)},
+                       "clientExtensionResults": {}})
+
+
+def seed_webauthn_key(datasource, user_id, key, credential_id):
+    pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    key_id = base64.b64encode(credential_id).decode()
+    sql(datasource, f"INSERT dbo.security_keys (id,user_id,key_id,public_key,counter,name) VALUES ({int(uuid4().hex[:15], 16)},{user_id},N'{key_id}',N'{pem}',0,N'Software ES256'); "
+                    f"UPDATE dbo.users SET webauthn_enabled=1, mfa_enabled=1 WHERE id={user_id};")
+
+
+def software_assertion(challenge_b64: str, origin: str, key, credential_id: bytes, counter: int = 1, valid: bool = True) -> str:
+    """A software ES256 authenticator's assertion: the same bytes a hardware key signs, no browser."""
+    challenge = b64url_decode(challenge_b64)  # SpacebarOptions hands the client ordinary base64
+    client = json.dumps({"type": "webauthn.get", "challenge": b64url(challenge), "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
+    rp = origin.split("//", 1)[1].split(":", 1)[0]
+    auth = hashlib.sha256(rp.encode()).digest() + bytes([0x05]) + counter.to_bytes(4, "big")  # UP|UV
+    signed = auth + hashlib.sha256(client).digest()
+    signature = key.sign(signed if valid else auth + hashlib.sha256(b"not the client data").digest(), ec.ECDSA(hashes.SHA256()))
+    return json.dumps({"id": b64url(credential_id), "rawId": b64url(credential_id), "type": "public-key",
+                       "response": {"clientDataJSON": b64url(client), "authenticatorData": b64url(auth), "signature": b64url(signature)},
+                       "clientExtensionResults": {}})
+
+
 @contextmanager
 def server(dll, env, directory, origin):
     with tempfile.TemporaryFile() as log:
@@ -148,6 +210,57 @@ def server(dll, env, directory, origin):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+class SmtpStub(socketserver.StreamRequestHandler):
+    """Minimal plaintext SMTP server: enough of the conversation SmtpClient speaks."""
+    messages = []
+
+    def handle(self):
+        def reply(line):
+            self.wfile.write(line.encode() + b"\r\n")
+            self.wfile.flush()
+        reply("220 stub ESMTP")
+        collecting, lines = False, []
+        while True:
+            raw = self.rfile.readline()
+            if not raw:
+                break
+            text = raw.decode(errors="replace").rstrip("\r\n")
+            if collecting:
+                if text == ".":
+                    SmtpStub.messages.append("\n".join(lines))
+                    lines, collecting = [], False
+                    reply("250 queued")
+                else:
+                    lines.append(text[1:] if text.startswith("..") else text)
+                continue
+            command = text.upper()
+            if command.startswith(("EHLO", "HELO")):
+                self.wfile.write(b"250-stub\r\n250 HELP\r\n")
+                self.wfile.flush()
+            elif command.startswith("DATA"):
+                collecting = True
+                reply("354 end with .")
+            elif command.startswith("QUIT"):
+                reply("221 bye")
+                break
+            else:
+                reply("250 ok")
+
+
+@contextmanager
+def smtp_stub():
+    SmtpStub.messages = []
+    listener = socketserver.ThreadingTCPServer(("127.0.0.1", 0), SmtpStub)
+    listener.daemon_threads = True
+    thread = threading.Thread(target=listener.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield listener.server_address[1], SmtpStub.messages
+    finally:
+        listener.shutdown()
+        listener.server_close()
 
 
 def register(origin, label):
@@ -220,6 +333,194 @@ def run_phase(origin, datasource):
     assert already_taken["errors"]["username"]["_errors"][0]["code"] == "USERNAME_ALREADY_TAKEN", already_taken
     checks += 1
     print("PASS: POST /users/@me/pomelo claims a discriminator-less username; pomelo-attempt/claim both see the collision")
+
+    # ---- pomelo registration: humans get discriminator 0 and usernames are unique -----------
+    p_name = "AuthPomelo" + uuid4().hex[:8]
+    p_pw = "Check!9" + uuid4().hex
+    status, p_reg = http(origin, "POST", "/auth/register", body={
+        "username": p_name, "email": p_name.lower() + "@example.org", "password": p_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, p_reg
+    p_id = int(call("GET", "/auth/whoami", p_reg["token"])["id"])
+    assert sql_out(datasource, f"SELECT discriminator FROM dbo.users WHERE id={p_id};") == "0"
+    status, p_dup = http(origin, "POST", "/auth/register", body={
+        "username": p_name.upper(), "email": "other" + uuid4().hex[:8] + "@example.org", "password": p_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 400 and p_dup["errors"]["username"]["_errors"][0]["code"] == "USERNAME_ALREADY_TAKEN", p_dup
+    # Legacy tag accounts still sign in with username#discriminator after the pomelo model.
+    sql(datasource, f"UPDATE dbo.users SET discriminator=N'1234' WHERE id={p_id};")
+    status, p_legacy = http(origin, "POST", "/auth/login", body={"login": p_name + "#1234", "password": p_pw})
+    assert status == 200 and p_legacy.get("token"), p_legacy
+    checks += 1
+    print("PASS: new accounts are pomelo (discriminator 0), duplicate usernames are rejected case-insensitively, and legacy tag login still works")
+
+    # ---- WebAuthn login response shape (a real ES256 key row, no browser) --------------------
+    w_name = "AuthWeb" + uuid4().hex[:8]
+    w_pw = "Check!9" + uuid4().hex
+    status, w_reg = http(origin, "POST", "/auth/register", body={
+        "username": w_name, "email": w_name.lower() + "@example.org", "password": w_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, w_reg
+    w_token = w_reg["token"]
+    w_id = int(call("GET", "/auth/whoami", w_token)["id"])
+    w_key = ec.generate_private_key(ec.SECP256R1())
+    w_pem = w_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    w_cred = base64.b64encode(os.urandom(16)).decode()
+    sql(datasource, f"INSERT dbo.security_keys (id,user_id,key_id,public_key,counter,name) VALUES ({int(uuid4().hex[:15], 16)},{w_id},N'{w_cred}',N'{w_pem}',0,N'Contract key'); "
+                    f"UPDATE dbo.users SET webauthn_enabled=1 WHERE id={w_id};")
+    status, w_login = http(origin, "POST", "/auth/login", body={"login": w_name.lower() + "@example.org", "password": w_pw})
+    assert status == 200, w_login
+    assert set(w_login) == {"user_id", "token", "mfa", "sms", "totp", "backup", "webauthn", "ticket", "login_instance_id"}, w_login
+    assert w_login["user_id"] == str(w_id) and w_login["token"] is None and w_login["mfa"] is True and w_login["backup"] is True, w_login
+    assert isinstance(w_login["ticket"], str) and w_login["ticket"] and isinstance(w_login["login_instance_id"], str) and w_login["login_instance_id"], w_login
+    w_options = json.loads(w_login["webauthn"])["publicKey"]
+    assert w_options["challenge"] and w_options["rpId"] == "localhost", w_options
+    assert len(w_options["allowCredentials"]) == 1 and w_options["allowCredentials"][0]["type"] == "public-key" \
+        and w_options["allowCredentials"][0]["id"] == w_cred, w_options
+    checks += 1
+    print("PASS: WebAuthn login challenge carries the mfa.ts response shape and a real allowCredentials entry")
+
+    # ---- software ES256 authenticator: attestation then assertion (no browser, no hardware) ---
+    s_name = "AuthSoftware" + uuid4().hex[:8]
+    s_pw = "Check!9" + uuid4().hex
+    status, s_reg = http(origin, "POST", "/auth/register", body={
+        "username": s_name, "email": s_name.lower() + "@example.org", "password": s_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, s_reg
+    s_token = s_reg["token"]
+    s_id = int(call("GET", "/auth/whoami", s_token)["id"])
+    s_key = ec.generate_private_key(ec.SECP256R1())
+    s_cred = os.urandom(16)
+    s_origin = "http://localhost:" + origin.rsplit(":", 1)[1]
+    status, s_start = http(origin, "POST", "/users/@me/mfa/webauthn/credentials", s_token, {"password": s_pw})
+    assert status == 200 and s_start.get("ticket") and s_start.get("challenge"), s_start
+    s_options = json.loads(s_start["challenge"])["publicKey"]
+    status, s_created = http(origin, "POST", "/users/@me/mfa/webauthn/credentials", s_token, {
+        "ticket": s_start["ticket"], "name": "Software key",
+        "credential": software_attestation(s_options["challenge"], s_origin, s_key, s_cred)})
+    assert status == 200 and s_created.get("name") == "Software key", s_created
+    status, s_login = http(origin, "POST", "/auth/login", body={"login": s_name.lower() + "@example.org", "password": s_pw})
+    assert status == 200 and s_login.get("mfa") is True and s_login.get("token") is None, s_login
+    s_assert_options = json.loads(s_login["webauthn"])["publicKey"]
+    status, s_done = http(origin, "POST", "/auth/mfa/webauthn", body={"ticket": s_login["ticket"],
+        "code": software_assertion(s_assert_options["challenge"], s_origin, s_key, s_cred, counter=1)})
+    assert status == 200 and s_done.get("token"), s_done
+    assert call("GET", "/auth/whoami", s_done["token"])["id"] == str(s_id)
+    checks += 1
+    print("PASS: software ES256 authenticator registration (none attestation) and login assertion both verify end-to-end")
+
+    # ---- logout deletes the caller's push device from the body -------------------------------
+    pd_token, pd_id, _ = register(origin, "Push")
+    _, other_id, _ = register(origin, "PushOther")
+    endpoint = "https://push.example/" + uuid4().hex
+    sql(datasource, f"INSERT dbo.push_devices (id,user_id,session_id,provider,token) VALUES ({int(uuid4().hex[:15], 16)},{pd_id},NULL,N'web_push',N'{endpoint}'); "
+                    f"INSERT dbo.push_devices (id,user_id,session_id,provider,token) VALUES ({int(uuid4().hex[:15], 16)},{other_id},NULL,N'web_push',N'{endpoint}');")
+    call("POST", "/auth/logout", pd_token, {"provider": "web_push", "token": json.dumps({"endpoint": endpoint})}, expected=204)
+    assert sql_out(datasource, f"SELECT COUNT(*) FROM dbo.push_devices WHERE user_id={pd_id};") == "0"
+    assert sql_out(datasource, f"SELECT COUNT(*) FROM dbo.push_devices WHERE user_id={other_id};") == "1"
+    checks += 1
+    print("PASS: POST /auth/logout deletes the caller's push device (endpoint extracted from the subscription) and nobody else's")
+
+    # ---- /auth/verify response shape ----------------------------------------------------------
+    setting(datasource, "register_requireCaptcha", "false")
+    try:
+        v_name = "AuthVerify" + uuid4().hex[:8]
+        v_pw = "Check!9" + uuid4().hex
+        status, v_reg = http(origin, "POST", "/auth/register", body={
+            "username": v_name, "email": v_name.lower() + "@example.org", "password": v_pw,
+            "date_of_birth": "1990-01-01", "consent": True})
+        assert status == 200, v_reg
+        v_id = int(call("GET", "/auth/whoami", v_reg["token"])["id"])
+        sql(datasource, f"UPDATE dbo.users SET verified=0 WHERE id={v_id};")
+        v_link = f"{v_id}." + uuid4().hex + uuid4().hex
+        v_expires = int(time.time()) + 3600
+        sql(datasource, f"""UPDATE dbo.users SET data=JSON_MODIFY(data,'$.verify_mail',JSON_QUERY((
+            SELECT N'{hashlib.sha256(v_link.encode()).hexdigest()}' AS hash, N'{v_name.lower()}@example.org' AS email, {v_expires} AS expires
+            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER))) WHERE id={v_id};""")
+        status, first_use = http(origin, "POST", "/auth/verify", body={"token": v_link})
+        assert status == 200 and first_use["user_id"] == str(v_id) and first_use.get("token"), first_use
+        assert call("GET", "/auth/whoami", first_use["token"])["id"] == str(v_id)
+        v_link2 = f"{v_id}." + uuid4().hex + uuid4().hex
+        sql(datasource, f"""UPDATE dbo.users SET data=JSON_MODIFY(data,'$.verify_mail',JSON_QUERY((
+            SELECT N'{hashlib.sha256(v_link2.encode()).hexdigest()}' AS hash, N'{v_name.lower()}@example.org' AS email, {v_expires} AS expires
+            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER))) WHERE id={v_id};""")
+        status, already = http(origin, "POST", "/auth/verify", body={"token": v_link2})
+        assert status == 200 and already == {"user_id": str(v_id)}, already
+        checks += 1
+        print("PASS: POST /auth/verify issues a session only on first verification and only {user_id} afterwards")
+    finally:
+        setting(datasource, "register_requireCaptcha", "false")
+
+    # ---- SMTP template delivery: the password-reset mail renders and its token works --------
+    with smtp_stub() as (smtp_port, messages):
+        setting(datasource, "email_provider", json.dumps("smtp"))
+        setting(datasource, "email_smtp_host", json.dumps("127.0.0.1"))
+        setting(datasource, "email_smtp_port", json.dumps(smtp_port))
+        setting(datasource, "email_smtp_secure", json.dumps(False))
+        setting(datasource, "email_smtp_starttls", json.dumps(False))
+        setting(datasource, "email_senderAddress", json.dumps("noreply@example.org"))
+        setting(datasource, "general_instanceName", json.dumps("localhost"))
+        m_name = "AuthMail" + uuid4().hex[:8]
+        m_pw = "Check!9" + uuid4().hex
+        status, m_reg = http(origin, "POST", "/auth/register", body={
+            "username": m_name, "email": m_name.lower() + "@example.org", "password": m_pw,
+            "date_of_birth": "1990-01-01", "consent": True})
+        assert status == 200, m_reg
+        status, m_forgot = http(origin, "POST", "/auth/forgot", body={"login": m_name.lower() + "@example.org"})
+        assert status == 200 and m_forgot == {"method": "password_reset"}, m_forgot
+        deadline = time.monotonic() + 15
+        while not messages and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert messages, "SMTP template was not delivered"
+        message = email.message_from_string(messages[0], policy=email_policy.default)
+        assert "Password Reset Request" in str(message["Subject"]), message["Subject"]
+        text = message.get_body(preferencelist=("plain",)).get_content()
+        assert m_name in text and "Reset Password:" in text, text
+        mailed_token = re.search(r"#token=([0-9]+\.[0-9a-f]{64})", text).group(1)
+        m_new = "Reset!9" + uuid4().hex
+        status, m_reset = http(origin, "POST", "/auth/reset", body={"token": mailed_token, "password": m_new})
+        assert status == 200 and m_reset.get("token"), m_reset
+        status, m_login = http(origin, "POST", "/auth/login", body={"login": m_name.lower() + "@example.org", "password": m_new})
+        assert status == 200 and m_login.get("token"), m_login
+    checks += 1
+    print("PASS: SMTP template delivery renders the password-reset mail and its token completes the reset")
+
+    # ---- login lockout: per-address cap, account-wide unknown-address branch, expiry ----------
+    setting(datasource, "automod_login_maxFailedAttemptsPerAccount", "3")
+    setting(datasource, "automod_login_lockoutMinutes", "1")
+    try:
+        l_name = "AuthLock" + uuid4().hex[:8]
+        l_pw = "Check!9" + uuid4().hex
+        status, l_reg = http(origin, "POST", "/auth/register", body={
+            "username": l_name, "email": l_name.lower() + "@example.org", "password": l_pw,
+            "date_of_birth": "1990-01-01", "consent": True})
+        assert status == 200, l_reg
+        l_id = int(call("GET", "/auth/whoami", l_reg["token"])["id"])
+        for _ in range(3):
+            status, _failed = http(origin, "POST", "/auth/login", body={"login": l_name.lower() + "@example.org", "password": "wrong-password"})
+            assert status == 400, _failed
+        status, locked = http(origin, "POST", "/auth/login", body={"login": l_name.lower() + "@example.org", "password": l_pw})
+        assert status == 400 and locked["errors"]["login"]["_errors"][0]["code"] == "ACCOUNT_LOGIN_LOCKED", locked
+        # The window is real time; only its expiry is moved into the past so no test sleeps a minute.
+        sql(datasource, f"UPDATE dbo.rate_windows SET expires_at=DATEADD(second,-1,SYSUTCDATETIME()) WHERE [key] LIKE N'automod-login:{l_id}%';")
+        status, unlocked = http(origin, "POST", "/auth/login", body={"login": l_name.lower() + "@example.org", "password": l_pw})
+        assert status == 200 and unlocked.get("token"), unlocked
+        # Account-wide cap (limit x10) only locks an address that is not already known to the account.
+        sql(datasource, f"DELETE FROM dbo.rate_windows WHERE [key] LIKE N'automod-login:{l_id}%'; DELETE FROM dbo.sessions WHERE user_id={l_id};")
+        registered_ip = sql_out(datasource, f"SELECT registration_ip FROM dbo.users WHERE id={l_id};")
+        sql(datasource, f"INSERT dbo.rate_windows ([key],executor_id,hits,blocked,expires_at) VALUES (N'automod-login:{l_id}',N'{l_id}',30,1,DATEADD(minute,10,SYSUTCDATETIME()));")
+        sql(datasource, f"UPDATE dbo.users SET registration_ip=N'deadbeef' WHERE id={l_id};")
+        status, unknown = http(origin, "POST", "/auth/login", body={"login": l_name.lower() + "@example.org", "password": l_pw})
+        assert status == 400 and unknown["errors"]["login"]["_errors"][0]["code"] == "ACCOUNT_LOGIN_LOCKED", unknown
+        sql(datasource, f"UPDATE dbo.users SET registration_ip=N'{registered_ip}' WHERE id={l_id};")
+        status, known = http(origin, "POST", "/auth/login", body={"login": l_name.lower() + "@example.org", "password": l_pw})
+        assert status == 200 and known.get("token"), known
+        checks += 1
+        print("PASS: login lockout trips on the per-address cap, expires with its window, and the account-wide cap only locks unknown addresses")
+    finally:
+        sql(datasource, "DELETE FROM dbo.rate_windows WHERE [key] LIKE N'automod-login:%';")
+        setting(datasource, "automod_login_maxFailedAttemptsPerAccount", "10")
+        setting(datasource, "automod_login_lockoutMinutes", "15")
 
     # ---- self-hosted @cap.js-equivalent PoW captcha -------------------------------------------
     captcha_config = call("GET", "/auth/captcha")
@@ -381,6 +682,42 @@ def run_phase(origin, datasource):
     checks += 1
     print("PASS: POST /auth/reset with MFA returns a ticket, rejects a wrong code (60008) without burning the link, then succeeds")
 
+    # ---- password reset completes with a WebAuthn assertion (software ES256 authenticator) --
+    r_name = "AuthResetWeb" + uuid4().hex[:8]
+    r_pw = "Check!9" + uuid4().hex
+    status, r_reg = http(origin, "POST", "/auth/register", body={
+        "username": r_name, "email": r_name.lower() + "@example.org", "password": r_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, r_reg
+    r_id = int(call("GET", "/auth/whoami", r_reg["token"])["id"])
+    r_key = ec.generate_private_key(ec.SECP256R1())
+    r_cred = os.urandom(16)
+    seed_webauthn_key(datasource, r_id, r_key, r_cred)
+    r_link = f"{r_id}." + uuid4().hex + uuid4().hex
+    r_expires = int(time.time()) + 1800
+    sql(datasource, f"""UPDATE dbo.users SET data=JSON_MODIFY(data,'$.reset_mail',JSON_QUERY((
+        SELECT N'{hashlib.sha256(r_link.encode()).hexdigest()}' AS hash, N'{r_name.lower()}@example.org' AS email, {r_expires} AS expires
+        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER))) WHERE id={r_id};""")
+    r_new = "Reset!9" + uuid4().hex
+    status, r_challenge = http(origin, "POST", "/auth/reset", body={"token": r_link, "password": r_new})
+    assert status == 200 and r_challenge.get("mfa") is True and r_challenge.get("ticket") and r_challenge.get("webauthn"), r_challenge
+    r_options = json.loads(r_challenge["webauthn"])["publicKey"]
+    assert len(r_options["allowCredentials"]) == 1 and r_options["allowCredentials"][0]["type"] == "public-key" \
+        and r_options["allowCredentials"][0]["id"] == base64.b64encode(r_cred).decode(), r_options
+    status, r_bad = http(origin, "POST", "/auth/reset", body={"token": r_link, "password": r_new, "ticket": r_challenge["ticket"],
+                                                             "method": "webauthn", "code": software_assertion(r_options["challenge"], "http://localhost:" + origin.rsplit(":", 1)[1], r_key, r_cred, valid=False)})
+    assert status == 400 and r_bad["code"] == 60008, r_bad
+    status, r_retry = http(origin, "POST", "/auth/reset", body={"token": r_link, "password": r_new})
+    assert status == 200 and r_retry.get("ticket"), r_retry  # the emailed link survived the failed assertion
+    r_options = json.loads(r_retry["webauthn"])["publicKey"]
+    status, r_done = http(origin, "POST", "/auth/reset", body={"token": r_link, "password": r_new, "ticket": r_retry["ticket"],
+                                                             "method": "webauthn", "code": software_assertion(r_options["challenge"], "http://localhost:" + origin.rsplit(":", 1)[1], r_key, r_cred, counter=2)})
+    assert status == 200 and r_done.get("token"), r_done
+    status, r_login = http(origin, "POST", "/auth/login", body={"login": r_name.lower() + "@example.org", "password": r_new})
+    assert status == 200 and r_login.get("mfa") is True and r_login.get("token") is None, r_login  # new password is live; the seeded key now challenges login
+    checks += 1
+    print("PASS: POST /auth/reset with a WebAuthn-only factor issues a real assertion challenge, rejects a bad signature, and completes after a good one")
+
     # ---- instance invite claim/record + manual approval persistence ---------------------------
     setting(datasource, "register_requireInvite", "true")
     try:
@@ -398,6 +735,30 @@ def run_phase(origin, datasource):
         assert status == 200 and invited.get("token"), invited
         invite_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{invite_code}')) FROM dbo.instance_invites WHERE code=N'{invite_code}';")
         assert invite_state == "1|1", invite_state
+        # Exhausted invite: claim refuses it and neither uses nor the record changes.
+        exhausted_code = "Inv" + uuid4().hex[:10]
+        sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses) VALUES(N'{exhausted_code}',1,1);")
+        exhausted_name = "AuthExhausted" + uuid4().hex[:8]
+        status, exhausted = http(origin, "POST", "/auth/register", body={
+            "username": exhausted_name, "email": exhausted_name.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True, "instance_invite": exhausted_code})
+        assert status == 400 and exhausted["errors"]["instance_invite"]["_errors"][0]["code"] == "INVALID_INVITE", exhausted
+        exhausted_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{exhausted_code}')) FROM dbo.instance_invites WHERE code=N'{exhausted_code}';")
+        assert exhausted_state == "1|0", exhausted_state
+        # A failure after the claim releases the use (register.ts try/catch around user creation).
+        release_code = "Inv" + uuid4().hex[:10]
+        sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses) VALUES(N'{release_code}',1,0);")
+        sql(datasource, "CREATE OR ALTER TRIGGER dbo.ZircordCheckFailUserInsert ON dbo.users AFTER INSERT AS BEGIN IF EXISTS(SELECT 1 FROM inserted WHERE username LIKE N'AuthRelease%') THROW 51000, N'forced insert failure', 1; END;")
+        try:
+            rel_name = "AuthRelease" + uuid4().hex[:8]
+            status, _failed = http(origin, "POST", "/auth/register", body={
+                "username": rel_name, "email": rel_name.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+                "date_of_birth": "1990-01-01", "consent": True, "instance_invite": release_code})
+            assert status >= 500, (status, _failed)
+        finally:
+            sql(datasource, "DROP TRIGGER IF EXISTS dbo.ZircordCheckFailUserInsert;")
+        released_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{release_code}')) FROM dbo.instance_invites WHERE code=N'{release_code}';")
+        assert released_state == "0|0", released_state
     finally:
         setting(datasource, "register_requireInvite", "false")
 
@@ -419,6 +780,33 @@ def run_phase(origin, datasource):
 
     checks += 1
     print("PASS: instance invite is claimed and recorded, and manual approval persists join_status/join_reason")
+
+    # ---- register with a guild invite: valid, invalid, exhausted ------------------------------
+    owner_token, _, _ = register(origin, "InviteOwner")
+    inv_guild = call("POST", "/guilds", owner_token, {"name": "RegInvite-" + uuid4().hex[:8]}, expected=201)
+    inv_gid = inv_guild["id"]
+    inv_channel = call("POST", f"/guilds/{inv_gid}/channels", owner_token, {"name": "general", "type": 0}, expected=201)
+    inv_code = call("POST", f"/channels/{inv_channel['id']}/invites", owner_token, {"max_age": 0, "max_uses": 0}, expected=201)["code"]
+
+    def register_invited(invite):
+        invited_name = "AuthGInv" + uuid4().hex[:8]
+        return http(origin, "POST", "/auth/register", body={
+            "username": invited_name, "email": invited_name.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True, "invite": invite})
+
+    status, valid = register_invited(inv_code)
+    assert status == 200 and valid.get("token"), valid
+    valid_id = call("GET", "/auth/whoami", valid["token"])["id"]
+    call("GET", f"/guilds/{inv_gid}/members/{valid_id}", owner_token)
+    status, invalid = register_invited("NoSuchInviteCode")
+    assert status == 404 and invalid["code"] == 10006, invalid
+    exhausted_code = call("POST", f"/channels/{inv_channel['id']}/invites", owner_token, {"max_age": 0, "max_uses": 1}, expected=201)["code"]
+    status, first_use = register_invited(exhausted_code)
+    assert status == 200 and first_use.get("token"), first_use
+    status, exhausted = register_invited(exhausted_code)
+    assert status == 404 and exhausted["code"] == 10006, exhausted
+    checks += 1
+    print("PASS: register accepts a valid guild invite, joins the guild, and rejects an unknown or exhausted code with UNKNOWN_INVITE")
 
     # ---- register pride badges: catalog membership, not just shape ---------------------------
     catalog = call("GET", "/auth/pride-badges")
@@ -489,12 +877,12 @@ def run_phase(origin, datasource):
     login_d = name_d.lower() + "@example.org"
 
     not_restricted = call("POST", "/auth/appeal", body={"login": login_d, "password": pw_d})
-    assert not_restricted == {"restricted": False}, not_restricted
+    assert not_restricted["restricted"] is False and not_restricted["appeal_ticket"], not_restricted
     call("POST", "/users/@me/disable", token_d, {"password": pw_d}, expected=204)
     pending = call("POST", "/auth/appeal", body={"login": login_d, "password": pw_d})
-    assert pending == {"restricted": True, "appeal_submitted": False}, pending
+    assert pending["restricted"] is True and pending["appeal_submitted"] is False and pending["appeal_ticket"], pending
     submitted = call("POST", "/auth/appeal", body={"login": login_d, "password": pw_d, "message": "Please review my case."})
-    assert submitted == {"restricted": True, "appeal_submitted": True}, submitted
+    assert submitted["restricted"] is True and submitted["appeal_submitted"] is True and submitted["appeal_ticket"], submitted
     already = expect_error("POST", "/auth/appeal", body={"login": login_d, "password": pw_d, "message": "Please review my case."})
     assert already["errors"]["message"]["_errors"][0]["code"] == "APPEAL_ALREADY_SENT", already
     checks += 1
@@ -582,6 +970,7 @@ def main(dll):
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({
                 "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
+                "Spacebar__WebAuthn__Origin": origin.replace("127.0.0.1", "localhost"),
                 "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                 "Spacebar__Sms__DevMode": "true",
                 "Spacebar__Captcha__AssetsPath": directory,

@@ -246,7 +246,7 @@ public static partial class GuildEndpoints
 
     // ---- members search (guilds/#guild_id/members-search.ts) ----------------------------------------------
 
-    private sealed record MemberSource(string? Invite, int JoinSource, double? DmUntil);
+    private sealed record MemberSource(string? Invite, int JoinSource, double? DmUntil, long? InviterId, int? IntegrationType);
 
     private static bool InRange(double value, JsonElement? range)
     {
@@ -284,11 +284,13 @@ public static partial class GuildEndpoints
         var globalNames = (await r.Db.Rows("SELECT id,JSON_VALUE(data,'$.global_name') AS global_name FROM dbo.users WHERE id IN (SELECT id FROM dbo.members WHERE guild_id=@g)", ("g", gid)))
             .ToDictionary(x => x.Id("id"), x => x["global_name"] as string);
         // Source/incident filters (0063 columns). Upstream reads these off the Member relation.
-        var memberSources = (await r.Db.Rows("SELECT id,source_invite_code,join_source_type,unusual_dm_activity_until FROM dbo.members WHERE guild_id=@g", ("g", gid)))
+        var memberSources = (await r.Db.Rows("SELECT id,source_invite_code,join_source_type,unusual_dm_activity_until,inviter_id,integration_type FROM dbo.members WHERE guild_id=@g", ("g", gid)))
             .ToDictionary(x => x.Id("id"), x => new MemberSource(
                 x["source_invite_code"] as string,
                 x["join_source_type"] is null ? 0 : Convert.ToInt32(x["join_source_type"], CultureInfo.InvariantCulture),
-                x["unusual_dm_activity_until"] is DateTime until ? new DateTimeOffset(until).ToUnixTimeMilliseconds() : null));
+                x["unusual_dm_activity_until"] is DateTime until ? new DateTimeOffset(until).ToUnixTimeMilliseconds() : null,
+                x["inviter_id"] is null ? null : Convert.ToInt64(x["inviter_id"], CultureInfo.InvariantCulture),
+                x["integration_type"] is null ? null : Convert.ToInt32(x["integration_type"], CultureInfo.InvariantCulture)));
         // dbo.members is keyed by [index]; resolve each member's roles through that key.
         var held = new Dictionary<long, HashSet<long>>();
         foreach (var row in await r.Db.Rows("SELECT mr.[index],r.id FROM dbo.member_roles mr JOIN dbo.roles r ON r.id=mr.role_id WHERE r.guild_id=@g", ("g", gid)))
@@ -389,7 +391,8 @@ public static partial class GuildEndpoints
                 ["member"] = memberNode,
                 ["source_invite_code"] = memberSources.GetValueOrDefault(m.Id())?.Invite,
                 ["join_source_type"] = memberSources.GetValueOrDefault(m.Id())?.JoinSource ?? 0,
-                ["inviter_id"] = (string?)null, ["integration_type"] = (string?)null,
+                ["inviter_id"] = memberSources.GetValueOrDefault(m.Id())?.InviterId is long inviter ? Snow(inviter) : null,
+                ["integration_type"] = memberSources.GetValueOrDefault(m.Id())?.IntegrationType,
             });
         }
         return Results.Json(new { guild_id = Snow(gid), members = items, page_result_count = items.Count, total_result_count = sorted.Count });
@@ -466,23 +469,92 @@ public static partial class GuildEndpoints
             if (entry.Name.Length > 64 || entry.Value.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("guilds." + entry.Name[..Math.Min(64, entry.Name.Length)]);
             // Validate the override shape before touching anything (UserGuildSettingsSchema).
             Only(entry.Value, "channel_overrides", "message_notifications", "mobile_push", "mute_config", "muted", "suppress_everyone", "suppress_roles", "version", "flags", "mute_scheduled_events", "hide_muted_channels", "notify_highlights");
-            if (entry.Value.TryGetProperty("channel_overrides", out var overrides) && overrides.ValueKind == JsonValueKind.Object)
+            if (entry.Value.TryGetProperty("channel_overrides", out var overrides) && overrides.ValueKind == JsonValueKind.Object &&
+                entry.Name is not ("null" or "@me"))
                 foreach (var channel in overrides.EnumerateObject())
                 {
                     long id = Id(channel.Name, "channel_id");
-                    if (entry.Name is "null" or "@me" || await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", id), ("g", Id(entry.Name, "guilds"))) == null) throw GuildError.Channel();
+                    if (await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", id), ("g", Id(entry.Name, "guilds"))) == null) throw GuildError.Channel();
                 }
             if (entry.Name is "null" or "@me")
             {
-                // Upstream stores DM-level defaults on users.private_channel_settings; this schema has no such
-                // column, so the private-channel entry is validated and echoed with defaults, not persisted.
-                entries.Add(JsonNode.Parse(JsonSerializer.Serialize(new { guild_id = (string?)null, channel_overrides = Array.Empty<object>(), message_notifications = 3 })));
+                // users/@me/guilds/#guild_id/settings.ts:58 routes a private guild id to
+                // Member.updateGuildSettings(user, null, body), which stores users.private_channel_settings
+                // (Member.ts:609-640).
+                entries.Add(await ApplyPrivateChannelSettings(r, entry.Value));
                 continue;
             }
             var saved = await ApplyMemberSettings(r, Id(entry.Name, "guilds"), entry.Value);
             entries.Add(saved);
         }
         return Results.Json(entries);
+    }
+
+    // users/@me/guilds/#guild_id/settings.ts:12-62 with guild_id "@me"/"null".
+    private static async Task<IResult> PrivateChannelSettings(GuildRequest r)
+    {
+        if (HttpMethods.IsGet(r.Http.Request.Method))
+        {
+            var stored = await r.Db.Scalar("SELECT private_channel_settings FROM dbo.users WHERE id=@u", ("u", r.User)) as string;
+            var current = stored is null ? new JsonObject() : JsonNode.Parse(stored)?.AsObject() ?? new JsonObject();
+            return Results.Json(GatewayGuildSettings.Entry(current, null));
+        }
+        return Results.Json(await ApplyPrivateChannelSettings(r, await r.Body()));
+    }
+
+    // Member.ts:609-640 for the private-channel branch: current users.private_channel_settings
+    // merged over DefaultUserGuildSettings, channel overrides merged per channel, version bumped.
+    private static async Task<JsonNode> ApplyPrivateChannelSettings(GuildRequest r, JsonElement patch)
+    {
+        var raw = await r.Db.Scalar("SELECT private_channel_settings FROM dbo.users WHERE id=@u", ("u", r.User)) as string;
+        var settings = raw is null ? new JsonObject() : JsonNode.Parse(raw)?.AsObject() ?? new JsonObject();
+        foreach (var p in patch.EnumerateObject())
+        {
+            var v = p.Value;
+            switch (p.Name)
+            {
+                case "channel_overrides":
+                    if (v.ValueKind == JsonValueKind.Null) { settings[p.Name] = null; break; }
+                    if (v.ValueKind != JsonValueKind.Object) throw GuildError.Invalid(p.Name);
+                    var overrides = settings[p.Name] as JsonObject ?? new JsonObject();
+                    foreach (var c in v.EnumerateObject())
+                    {
+                        long id = Id(c.Name, "channel_id");
+                        // assertChannelOverridesInScope with a null guild: the channel must be a DM or
+                        // group DM the user is a recipient of.
+                        if (await r.Db.Scalar("SELECT 1 FROM dbo.channels c JOIN dbo.recipients rc ON rc.channel_id=c.id AND rc.user_id=@u WHERE c.id=@c AND c.guild_id IS NULL", ("u", r.User), ("c", id)) == null)
+                            throw GuildError.Channel();
+                        Only(c.Value, "message_notifications", "muted", "channel_id", "mute_config", "collapsed", "flags");
+                        var item = overrides[c.Name] as JsonObject ?? new JsonObject { ["message_notifications"] = 3, ["mute_config"] = null, ["muted"] = false, ["collapsed"] = false, ["flags"] = 0 };
+                        foreach (var field in c.Value.EnumerateObject())
+                        {
+                            switch (field.Name)
+                            {
+                                case "channel_id": if (field.Value.ValueKind != JsonValueKind.Null && Id(field.Value, "channel_id") != id) throw GuildError.Invalid("channel_id"); break;
+                                case "mute_config": ValidateMuteConfig(field.Value); break;
+                                case "muted": case "collapsed": Bool(field.Value, field.Name); break;
+                                default: Number(field.Value, field.Name, 0, int.MaxValue); break;
+                            }
+                            item[field.Name] = JsonNode.Parse(field.Value.GetRawText());
+                        }
+                        item["channel_id"] = Snow(id);
+                        overrides[c.Name] = item;
+                    }
+                    settings[p.Name] = overrides;
+                    continue;
+                case "guild_id": if (v.ValueKind != JsonValueKind.Null) throw GuildError.Invalid(p.Name); break;
+                case "mute_config": ValidateMuteConfig(v); break;
+                case "message_notifications": case "notify_highlights": case "flags": case "version": Number(v, p.Name, 0, int.MaxValue); break;
+                default: if (p.Name is "mobile_push" or "muted" or "suppress_everyone" or "suppress_roles" or "mute_scheduled_events" or "hide_muted_channels") Bool(v, p.Name); break;
+            }
+            settings[p.Name] = JsonNode.Parse(v.GetRawText());
+        }
+        settings["version"] = (settings["version"] is JsonValue version && version.TryGetValue<int>(out var current) ? current : 0) + 1;
+        settings["guild_id"] = null;
+        await r.Db.Write("UPDATE dbo.users SET private_channel_settings=@s WHERE id=@u", ("s", settings.ToJsonString()), ("u", r.User));
+        var entry = GatewayGuildSettings.Entry(settings, null);
+        r.Emit([r.User], "USER_GUILD_SETTINGS_UPDATE", entry);
+        return entry;
     }
 
     // Extracted from GuildMemberSettings.MemberSettings so the bulk route can reuse the exact same merge.

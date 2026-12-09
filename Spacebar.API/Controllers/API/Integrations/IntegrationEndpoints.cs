@@ -106,8 +106,8 @@ public static class IntegrationEndpoints
     {
         if (connection_name == "bluesky")
             return await BlueskyLinking.AuthorizeAsync(http, settings, states, database, instance, configuration, ct);
-        if (connection_name == "lastfm") return await LastFmNowPlaying.AuthorizeAsync(http, settings, states, ct);
-        if (connection_name == "steam") return await SteamLinking.AuthorizeAsync(http, settings, states, ct);
+        if (connection_name == "lastfm") return await LastFmNowPlaying.AuthorizeAsync(http, settings, states, configuration, ct);
+        if (connection_name == "steam") return await SteamLinking.AuthorizeAsync(http, settings, states, configuration, ct);
         // Domain/index.ts has no OAuth URL: it refuses with DOMAIN_VERIFIED_THROUGH_DNS after the
         // availability check (isConfigured is always true; third-party off forces enabled off).
         if (connection_name == "domain")
@@ -115,6 +115,7 @@ public static class IntegrationEndpoints
                 ? FieldError(http.Request, "provider_id", "Domains are connected from the Connections settings with a DNS record or a file on the website.", "DOMAIN_VERIFIED_THROUGH_DNS")
                 : DisabledProvider(http.Request);
         if (!ConnectionProviders.All.TryGetValue(connection_name, out var provider)) return UnknownProvider(http.Request);
+        provider = provider.WithOverrides(configuration);
         var options = (await settings.ConnectionsAsync(ct))[provider!.Id];
         if (!options.Available) return DisabledProvider(http.Request);
         // Bungie isConfigured() also requires its API key (Bungie/index.ts).
@@ -136,9 +137,9 @@ public static class IntegrationEndpoints
         if (connection_name == "bluesky")
             return await BlueskyLinking.CallbackAsync(http, settings, states, database, snowflakes, events, instance, configuration, ct);
         if (connection_name == "lastfm")
-            return await LastFmNowPlaying.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
+            return await LastFmNowPlaying.CallbackAsync(http, settings, states, clients, database, snowflakes, events, configuration, ct);
         if (connection_name == "steam")
-            return await SteamLinking.CallbackAsync(http, settings, states, clients, database, snowflakes, events, ct);
+            return await SteamLinking.CallbackAsync(http, settings, states, clients, database, snowflakes, events, configuration, ct);
         ConnectionProvider? provider=null;
         OAuthSettings? options=null;
         if (connection_name == "domain")
@@ -150,6 +151,7 @@ public static class IntegrationEndpoints
         else
         {
             if (!ConnectionProviders.All.TryGetValue(connection_name, out provider)) return UnknownProvider(request);
+            provider = provider!.WithOverrides(configuration);
             options = (await settings.ConnectionsAsync(ct))[provider!.Id];
             if (!options.Available) return DisabledProvider(request);
         }
@@ -174,10 +176,15 @@ public static class IntegrationEndpoints
         }
         if (body.TryGetProperty("insecure", out var insecure) && insecure.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return FieldError(request, "insecure", "Expected a boolean.");
-        if (!body.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.String || code.GetString() is not { Length: > 0 and <= 8192 } authCode)
-            return FieldError(request, "code", "An authorization code is required.");
+        // getUserId(state) runs before handleCallback, which validates (and spends) the state before
+        // it looks at the code. A missing code is then the provider's own error, not a field error.
         var grant = states.Take(provider!.Id, state.GetString()!);
         if (grant is null || grant.ClientId != options!.ClientId) return Error(request, 400, 50012, "Invalid OAuth2 state");
+        if (!body.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.String || code.GetString() is not { Length: > 0 and <= 8192 } authCode)
+        {
+            var missing = provider.MissingCode;
+            return Error(request, missing.Status, missing.Code, missing.Message);
+        }
 
         using var client = clients.CreateClient(ProviderHttp.ClientName);
         ExternalConnection connection;
@@ -205,7 +212,7 @@ public static class IntegrationEndpoints
             events.PublishToUser(grant.UserId, "USER_CONNECTIONS_UPDATE", new
             {
                 id = AccountSql.Id(id), user_id = AccountSql.Id(grant.UserId), external_id = identity.Id, type = provider!.Id, name = identity.Name,
-                friend_sync = sync.GetBoolean(), verified = identity.Verified, revoked = false, show_activity = 0,
+                friend_sync = friendSync, verified = identity.Verified, revoked = false, show_activity = 0,
                 visibility = 0, integrations = Array.Empty<string>(), metadata_visibility = 0, two_way_link = false
             });
         return Results.NoContent();

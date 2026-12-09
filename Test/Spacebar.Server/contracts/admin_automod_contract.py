@@ -30,12 +30,14 @@ Usage (from repo root, after a normal build):
 
 import argparse
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -123,6 +125,33 @@ def sql(datasource, query):
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
     return result.stdout.strip()
+
+
+@contextmanager
+def stub_http(body):
+    """A loopback HTTP stub for the scam-list refresh (only reachable with the private-network waiver)."""
+    payload = body.encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/scams.txt"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def run_contract(origin, datasource):
@@ -261,12 +290,93 @@ def run_contract(origin, datasource):
     assert call("GET", "/admin/automod/actions", admin_token)["total"] == 0, "test must not persist"
 
     # =====================================================================
+    # POST /admin/automod/test spam script -- one deterministic run per trigger
+    # =====================================================================
+    def spam(events, config=None):
+        body = {"text": "spam script", "spam": events}
+        if config is not None:
+            body["spam_config"] = config
+        return call("POST", "/admin/automod/test", admin_token, body)["spam"]
+
+    def event(index, **fields):
+        at = 1_700_000_000_000 + index * 1000
+        base = {"id": f"m{index}", "user_id": "1", "channel_id": "1", "guild_id": "1",
+                "content": "", "at": at, "account_created_at": at - 3_600_000}
+        base.update(fields)
+        return base
+
+    # everyone_spam: two unpermitted @everyone attempts (permitted pings are a separate branch).
+    runs = spam([event(0, content="@everyone one"), event(1, content="@everyone two")],
+                {"everyone": {"unpermittedLimit": 2}})
+    assert runs[0]["rule"] is None and runs[1]["rule"] == "everyone_spam", runs
+    # mention_spam: one message over the per-message limit.
+    runs = spam([event(0, content="<@1> <@2> <@3> hi")], {"mentions": {"messageLimit": 3}})
+    assert runs[0]["rule"] == "mention_spam" and runs[0]["hits"][0]["detail"]["mentions"] == 3, runs
+    # flood: three posts inside the window.
+    runs = spam([event(i, content=f"flood {i}") for i in range(3)],
+                {"flood": {"messageLimit": 3, "windowSeconds": 10, "channelLimit": 99}})
+    assert runs[2]["rule"] == "flood" and runs[2]["hits"][0]["detail"]["messages"] == 3, runs
+    # duplicate: the same substantial body in two channels.
+    runs = spam([event(0, channel_id="1", content="same body across channels"),
+                 event(1, channel_id="2", content="same body across channels")],
+                {"duplicates": {"channelLimit": 2, "minLength": 5}, "burst": {"enabled": False}})
+    assert runs[1]["rule"] == "duplicate", runs
+    # link_spam: two links from one author.
+    runs = spam([event(i, content="see https://example.com/page") for i in range(2)],
+                {"links": {"linkLimit": 2, "exemptAccountAgeDays": 0}, "burst": {"enabled": False}})
+    assert runs[1]["rule"] == "link_spam", runs
+    # new_account_burst: two new accounts post the same body in different channels.
+    runs = spam([event(0, user_id="1", channel_id="1", content="coordinated burst body"),
+                 event(1, user_id="2", channel_id="2", content="coordinated burst body")],
+                {"burst": {"accountLimit": 2, "minLength": 5, "exemptAccountAgeDays": 1},
+                 "duplicates": {"enabled": False}})
+    assert runs[1]["rule"] == "new_account_burst" and runs[1]["hits"][0]["detail"]["accounts"] == 2, runs
+    # duplicate_attachment: the same hash in two channels.
+    runs = spam([event(0, channel_id="1", content="file", attachments=["hash1"]),
+                 event(1, channel_id="2", content="file", attachments=["hash1"])],
+                {"attachments": {"channelLimit": 2, "accountLimit": 99, "exemptAccountAgeDays": 0},
+                 "burst": {"enabled": False}, "duplicates": {"enabled": False}})
+    assert runs[1]["rule"] == "duplicate_attachment", runs
+    # dm_spam: the same DM body to two recipients.
+    runs = spam([event(0, channel_id="10", dm=True, content="hello there friend"),
+                 event(1, channel_id="11", dm=True, content="hello there friend")],
+                {"dms": {"sameContentLimit": 2, "minLength": 5, "openLimit": 999, "exemptAccountAgeDays": 0},
+                 "burst": {"enabled": False}, "duplicates": {"enabled": False}})
+    assert runs[1]["rule"] == "dm_spam", runs
+    # A clean sequence and an exempt (old) account stay silent.
+    assert all(run["rule"] is None for run in spam([event(0, content="hello everyone"), event(1, content="second line")])), "benign"
+    exempt_runs = spam([event(0, content="@everyone", account_created_at=1_600_000_000_000)], {"everyone": {"exemptAccountAgeDays": 7}})
+    assert exempt_runs[0]["rule"] is None, exempt_runs
+
+    # =====================================================================
     # Scam list GET + POST refresh (no remote URL configured -> records last_error)
     # =====================================================================
     scam0 = call("GET", "/admin/automod/scam-list", admin_token)
     assert scam0["domains"] == 0 and scam0["url"] is None and scam0["error"] is None, scam0
     refreshed = call("POST", "/admin/automod/scam-list", admin_token)
     assert refreshed["domains"] == 0 and refreshed["url"] is None and refreshed["error"] is None, refreshed
+
+    # With a remote URL the refresh replaces the stored domains and advances FetchedAt. The stub is
+    # loopback, so this also proves the explicit private-network waiver is honored by this fetch.
+    with stub_http("scam-one.example\nscam-two.example\n# ignored\n") as scam_url:
+        sql(datasource, f"""
+            IF NOT EXISTS (SELECT 1 FROM dbo.instance_automod_config WHERE id = 1)
+                INSERT dbo.instance_automod_config (id, settings) VALUES (1, N'{{}}');
+            UPDATE dbo.instance_automod_config
+            SET settings = JSON_MODIFY(COALESCE(settings, N'{{}}'), '$.ScamList',
+                JSON_QUERY(N'{{"RemoteListUrl":"{scam_url}","Domains":["old.example"],"FetchedAt":"2020-01-01T00:00:00Z","LastError":null}}'))
+            WHERE id = 1;
+        """)
+        fetched = call("POST", "/admin/automod/scam-list", admin_token)
+        assert fetched["url"] == scam_url and fetched["domains"] == 2 and fetched["error"] is None, fetched
+        assert fetched["fetched_at"] and not fetched["fetched_at"].startswith("2020"), fetched
+        stored = json.loads(sql(datasource, "SELECT JSON_QUERY(settings, '$.ScamList.Domains') FROM dbo.instance_automod_config WHERE id = 1;"))
+        assert set(stored) == {"scam-one.example", "scam-two.example"}, stored
+        assert "old.example" not in stored, "the refresh replaces the previous list"
+        sql(datasource, """UPDATE dbo.instance_automod_config SET settings =
+            JSON_MODIFY(settings, '$.ScamList',
+                JSON_QUERY(N'{"RemoteListUrl":null,"Domains":[],"FetchedAt":null,"LastError":null}'))
+            WHERE id = 1;""")
 
     # =====================================================================
     # Quarantine GET + POST clear (real new account -> appears, then disappears)
@@ -487,6 +597,9 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminautomod-") as directory:
+        # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -501,7 +614,9 @@ def main(dll):
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                         "Spacebar__guild__autoJoin__enabled": "false",
-                        "Spacebar__Limits__Rate__Enabled": "false"})
+                        "Spacebar__Limits__Rate__Enabled": "false",
+                        # The scam-list stub is loopback; the waiver is honored only by that fetch path.
+                        "Spacebar__Security__allowPrivateNetworkRequests": "true"})
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with server(dll, env, directory, origin):
                 run_contract(origin, datasource)

@@ -145,6 +145,11 @@ def run_contract(origin, datasource):
     # --- sessions + logout ---
     sessions = call("GET", f"/admin/users/{target_id}/sessions", admin_token)
     assert isinstance(sessions, list) and len(sessions) >= 1, sessions
+    # E2EE-04: only a short fingerprint of the persisted IP hash is exposed, never a second copy.
+    for session in sessions:
+        assert "last_seen_ip_fingerprint" in session, session
+        fingerprint = session["last_seen_ip_fingerprint"]
+        assert fingerprint is None or (len(fingerprint) == 10 and session["last_seen_ip"] and fingerprint != session["last_seen_ip"]), session
     # A live E2EE device bound to the target's session: ending the session must revoke it
     # (upstream sessions/index.ts calls revokeStaleE2eeDevices after deleting sessions).
     logout_device = "dev-logout-" + uuid4().hex[:12]
@@ -315,6 +320,9 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-aucfg-") as directory:
+        # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

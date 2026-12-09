@@ -90,7 +90,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
 
     internal sealed record Snapshot(object Ready, object Supplemental, List<object> BotGuilds, object[] Sessions);
 
-    internal async Task<Snapshot> Ready(bool clientStateV2, string url, string? gatewaySession = null)
+    internal async Task<Snapshot> Ready(bool clientStateV2, string url, string? gatewaySession = null, long intents = -1)
     {
         var user = await AccountEndpoints.GatewayUser(db, User, true, tx, ct);
         user["rights"] = identity.Rights.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -98,6 +98,11 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         // Identify.ts:790-820 account-derived READY fields, read through the account module without
         // editing its handlers (GatewayAccountAccess.cs).
         var accountPreferences = await AccountEndpoints.GatewayAccountPreferences(db: db, tx: tx, id: User, ct: ct);
+        // Identify.ts:799-802,843-845: the private-channel settings entry is appended when the
+        // user has stored any (users.private_channel_settings, User.ts:301-302).
+        var privateRows = await Rows("SELECT private_channel_settings FROM dbo.users WHERE id=@u", ["private_channel_settings"], ("u", User));
+        var privateNode = privateRows.Count > 0 ? privateRows[0]["private_channel_settings"] : null;
+        var privateChannelSettings = privateNode is not null && privateNode.GetValueKind() == JsonValueKind.Object ? privateNode.AsObject() : null;
         List<(long Id, string Type, string Name, bool Verified, string? Metadata)> connectedAccounts;
         await using (var ef = EfGatewayReads.Bound(db, tx))
             connectedAccounts = await EfAccountReads.ConnectedAccounts(ef, User, ct);
@@ -197,6 +202,9 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
                 guildSettings.Add(entry);
             }
 
+            // Identify.ts:843-845 appends the private-channel entry after the per-guild entries.
+            if (privateChannelSettings != null) guildSettings.Add(GatewayGuildSettings.Entry(privateChannelSettings, null));
+
             // Identify.ts guild loop: experiments are attached before the client-state-v2 property copy,
             // so both the flat guild and properties carry them. A guild with nothing assigned omits the key.
             if (AdminUsersAndConfig.GuildExperiments(guildGrants, gid) is { } guildExperiments)
@@ -212,7 +220,10 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             guild["channels"] = rooms; guild["threads"] = threads; guild["voice_states"] = voices;
             // Identify.ts:437,600: guild presences are omitted for the prioritized payload and for
             // bots without the presences intent (bots are filtered again in the dispatch path).
-            var guildPresences = bot ? new List<JsonObject>() : await GuildPresences(gid);
+            // Identify.ts:379: a bot only loads guild sessions/presences when it has the
+            // GUILD_PRESENCES intent; a user always does.
+            var guildPresences = bot && intents >= 0 && (intents & GatewayIntents.GuildPresences) == 0
+                ? new List<JsonObject>() : await GuildPresences(gid);
             mergedPresenceGuilds.Add(guildPresences.Select(item => {
                 var entry = item.DeepClone().AsObject();
                 entry["user_id"] = entry["user"]?["id"]?.DeepClone();

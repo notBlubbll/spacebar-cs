@@ -221,6 +221,8 @@ internal sealed partial class GatewayState
         if (op == 15)
         {
             // Legacy range request: either a LazyRequest-shaped body or {channel_id, ranges}.
+            // unverified: the reference has no op-15 handler - Constants.ts:17 names it Lobby_Connect
+            // and opcodes/index.ts maps no handler for it - so this native alias is an inference.
             if (GatewayInput.Property(data, "channels").ValueKind != JsonValueKind.Undefined) { await Lazy(guild, data, send, events, sub); return; }
             var channelValue = GatewayInput.Property(data, "channel_id");
             var rangesValue = GatewayInput.Property(data, "ranges");
@@ -336,6 +338,11 @@ private async Task RequestMembers(long guild, JsonElement data, int threshold, F
     private async Task Lazy(long guild, JsonElement data, Func<string,object,Task> send, SpacebarEvents events, SpacebarEvents.Subscription sub)
     {
         if (!await CanViewGuild(guild)) return;
+        // ThreadSync.ts:500-501: a thread list request and per-thread member lists are handled
+        // before the channel/member ranges (they are separate dispatches, not list ops).
+        if (GatewayInput.Property(data, "threads").ValueKind == JsonValueKind.True) await SyncThreadList(guild, send, sub);
+        var threadMemberLists = GatewayInput.Property(data, "thread_member_lists");
+        if (threadMemberLists.ValueKind == JsonValueKind.Array) await SendThreadMemberLists(guild, threadMemberLists, send);
         var requested = GatewayInput.Property(data, "members");
         if (requested.ValueKind == JsonValueKind.Array && requested.GetArrayLength() > 0)
         {

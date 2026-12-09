@@ -328,11 +328,20 @@ def main(dll):
             public_point, public_b64, private_b64 = generate_vapid_keypair()
             enabled_env = dict(base_env)
             enabled_env.update({
+                "Spacebar__externalRequests__thirdParty": "true",
                 "Spacebar__Security__WebPush__Enabled": "true",
                 "Spacebar__Security__WebPush__VapidPublicKey": public_b64,
                 "Spacebar__Security__WebPush__VapidPrivateKey": private_b64,
                 "Spacebar__Security__WebPush__Subject": "mailto:push-contract@example.org",
             })
+            # Phase 2: VAPID keys present but externalRequests.thirdParty off. Upstream gates both
+            # the capability probe and delivery on thirdParty, so this must still be a no-op.
+            gated_env = dict(enabled_env)
+            gated_env["Spacebar__externalRequests__thirdParty"] = "false"
+            with server(dll, gated_env, directory, origin):
+                phase_disabled(origin)
+
+            # Phase 3: thirdParty on, so the same keys become usable.
             with server(dll, enabled_env, directory, origin):
                 phase_enabled(origin, public_point, public_b64, token, user_id)
         finally:

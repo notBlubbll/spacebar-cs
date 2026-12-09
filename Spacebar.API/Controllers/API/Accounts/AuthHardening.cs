@@ -464,17 +464,103 @@ public static partial class AccountEndpoints
 
     // ---- POST /auth/appeal -----------------------------------------------------------------------
 
+    private sealed record AppealSubject(long Id, string Username, string? Hash, bool Disabled, string? JoinStatus,
+        DateTime? SuspendedUntil, int? Standing, long Flags, DateTime? AgeUntil, bool MfaEnabled, string? TotpSecret);
+
+    private static async Task<IResult?> StartAppealMfa(SqlConnection db, SqlTransaction tx, long id, HttpContext http, CancellationToken ct)
+    {
+        bool totp; int keys;
+        await using (var factors = AccountSql.Command(db, """
+            SELECT CASE WHEN mfa_enabled=1 AND totp_secret IS NOT NULL THEN 1 ELSE 0 END,
+              (SELECT COUNT(*) FROM dbo.security_keys WHERE user_id=@id)
+            FROM dbo.users WHERE id=@id;
+            """, tx, ("id", id)))
+        await using (var reader = await factors.ExecuteReaderAsync(ct))
+        {
+            await reader.ReadAsync(ct);
+            totp = reader.GetInt32(0) == 1; keys = reader.GetInt32(1);
+        }
+        // loginMfaResponse returns null when there is neither TOTP nor a security key (SMS alone is not enough).
+        if (!totp && keys == 0) return null;
+        string minted = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) + "." + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(40));
+        string? webauthn = null;
+        if (keys > 0)
+        {
+            var rp = WebAuthnParty.From(http);
+            using var store = new WebAuthnStore(db, tx, id, ct);
+            using var manager = store.Manager(http);
+            var options = await rp.Handler(manager).MakeRequestOptionsAsync(AccountSql.Id(id), http);
+            webauthn = SpacebarOptions(options.RequestOptionsJson, false);
+            await SaveWebAuthnState(db, tx, id, rp, options.AssertionState, null, ct, minted);
+        }
+        else
+        {
+            await using var stamp = AccountSql.Command(db, "UPDATE dbo.users SET totp_last_ticket=@ticket WHERE id=@id;", tx, ("ticket", TicketHash(minted)), ("id", id));
+            await stamp.ExecuteNonQueryAsync(ct);
+        }
+        // appeal.ts returns exactly mfa/ticket/totp/backup/webauthn (no sms).
+        return Results.Json(new { mfa = true, ticket = minted, totp, backup = true, webauthn });
+    }
+
+    // Returns null when the ticket verified; otherwise the exact MFA error to send.
+    private static async Task<IResult?> VerifyAppealMfa(SqlConnection db, SqlTransaction tx, long id, string ticket, string method,
+        string? code, HttpContext http, CancellationToken ct)
+    {
+        var invalidTicket = Error(400, 60006, "Invalid two-factor auth ticket");
+        var invalidCode = Error(400, 60008, "Invalid two-factor code");
+        var pieces = ticket.Split('.');
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (pieces.Length != 2 || pieces[1].Length != 80 || !long.TryParse(pieces[0], NumberStyles.None, CultureInfo.InvariantCulture, out long issued)
+            || issued > now || issued < now - 300) return invalidTicket;
+        if (method == "webauthn")
+        {
+            var rp = WebAuthnParty.From(http);
+            var state = await TakeWebAuthnState(db, tx, id, ticket, rp, null, false, http, ct);
+            if (state is null) return invalidTicket;
+            if (code is not null && WebAuthnCredential.Parse(code, false) is { } assertion)
+            {
+                using var store = new WebAuthnStore(db, tx, id, ct);
+                if (await store.LoadAssertionKey(assertion))
+                {
+                    using var manager = store.Manager(http);
+                    var result = await rp.Handler(manager).PerformAssertionAsync(new PasskeyAssertionContext {
+                        AssertionState = state, CredentialJson = assertion.Json.ToJsonString(), HttpContext = http
+                    });
+                    if (result.Succeeded && result.User == AccountSql.Id(id))
+                    {
+                        await store.SaveAssertion(result.Passkey);
+                        return null;
+                    }
+                }
+            }
+            return invalidCode;
+        }
+        string? secret = null;
+        await using (var consume = AccountSql.Command(db, """
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret FROM dbo.users u
+            WHERE id=@id AND totp_last_ticket=@ticket AND mfa_enabled=1 AND disabled=0 AND deleted=0;
+            """, tx, ("id", id), ("ticket", TicketHash(ticket))))
+            secret = await consume.ExecuteScalarAsync(ct) as string;
+        if (secret is null) return invalidTicket;
+        if (code is null || !await UseFactor(db, tx, id, secret, code, now, ct)) return invalidCode;
+        return null;
+    }
+
     private static async Task<IResult> SubmitAppeal(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, IConfiguration configuration, CancellationToken ct)
     {
         var login = Text(body, "login", 254, true)!.Trim();
         var password = Text(body, "password", 72, true)!;
         var message = Text(body, "message", 1000);
+        var ticket = Text(body, "ticket", 4096);
+        var method = Text(body, "method", 32) ?? "totp";
+        var code = Text(body, "code", 65536);
+        var appealTicket = Text(body, "appeal_ticket", 4096);
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, configuration, ct);
-        long id = 0; string? hash = null; bool disabled = false;
-        await using (var lookup = AccountSql.Command(db, "SELECT id,JSON_VALUE(data,'$.hash'),disabled FROM dbo.users WHERE email=@login OR phone=@login;", null, ("login", login)))
+        long id = 0; string? hash = null;
+        await using (var lookup = AccountSql.Command(db, "SELECT id,JSON_VALUE(data,'$.hash') FROM dbo.users WHERE email=@login OR phone=@login;", null, ("login", login)))
         await using (var reader = await lookup.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct)) { id = reader.GetInt64(0); hash = reader.IsDBNull(1) ? null : reader.GetString(1); disabled = reader.GetBoolean(2); }
+            if (await reader.ReadAsync(ct)) { id = reader.GetInt64(0); hash = reader.IsDBNull(1) ? null : reader.GetString(1); }
         var ipHash = IpIdentity.Hash(configuration, Ip(http));
         if (id != 0) await AssertLoginNotLocked(db, id, ipHash, policy, ct);
         if (!Matches(password, hash))
@@ -483,26 +569,90 @@ public static partial class AccountEndpoints
             return InvalidLogin();
         }
         if (id != 0) await ClearFailedLogins(db, id, ipHash, ct);
-        // appeal.ts: an age restriction is its own suspended state when automod has not disabled the account.
-        // A disabled account keeps the existing appeal_submitted response, including when it is also age-restricted.
-        if (!disabled)
-        {
-            if (string.IsNullOrEmpty(message?.Trim()) && await AgeVerification.AgeRestrictedAppeal(db, id, configuration, ct) is { } age)
-                return age;
-            return Results.Json(new { restricted = false });
-        }
-        var text = message?.Trim();
-        if (string.IsNullOrEmpty(text)) return Results.Json(new { restricted = true, appeal_submitted = false });
+
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using var upsert = AccountSql.Command(db, """
-            MERGE dbo.account_appeals WITH (HOLDLOCK) AS target USING (SELECT @id AS user_id) AS source ON target.user_id=source.user_id
-            WHEN MATCHED AND target.message<>@message THEN UPDATE SET message=@message, created_at=SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (id,user_id,message,created_at) VALUES (@newId,@id,@message,SYSUTCDATETIME());
-            """, tx, ("id", id), ("newId", snowflakes.Next()), ("message", text));
-        int rows = await upsert.ExecuteNonQueryAsync(ct);
+        AppealSubject subject;
+        await using (var read = AccountSql.Command(db, """
+            SELECT u.id,u.username,JSON_VALUE(u.data,'$.hash'),u.disabled,s.join_status,s.suspended_until,u.account_standing,u.flags,
+              u.age_restricted_until,u.mfa_enabled,u.totp_secret
+            FROM dbo.users u WITH (UPDLOCK,HOLDLOCK) LEFT JOIN dbo.automod_user_state s ON s.user_id=u.id WHERE u.id=@id;
+            """, tx, ("id", id)))
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return InvalidLogin();
+            subject = new(reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : AccountSql.Utc(reader.GetValue(5)).UtcDateTime,
+                reader.IsDBNull(6) ? null : reader.GetInt32(6), reader.GetInt64(7),
+                reader.IsDBNull(8) ? null : AccountSql.Utc(reader.GetValue(8)).UtcDateTime, reader.GetBoolean(9), reader.IsDBNull(10) ? null : reader.GetString(10));
+        }
+
+        var ticketSecret = await SignedTicket.Secret(db, tx, "security_accountTicketKey", ct);
+        bool appealVerified = false;
+        if (appealTicket is not null && SignedTicket.Read(ticketSecret, "appeal", appealTicket) is { } claims
+            && claims.TryGetValue("uid", out var claimedUser) && claimedUser == AccountSql.Id(id)) appealVerified = true;
+        if (!appealVerified)
+        {
+            if (ticket is not null)
+            {
+                var mfa = await VerifyAppealMfa(db, tx, id, ticket, method, code, http, ct);
+                if (mfa is not null) { await tx.CommitAsync(ct); return mfa; }
+            }
+            else if (await StartAppealMfa(db, tx, id, http, ct) is { } challenge)
+            {
+                await tx.CommitAsync(ct);
+                return challenge;
+            }
+        }
+        string issuedAppealTicket = appealVerified && appealTicket is not null
+            ? appealTicket
+            : SignedTicket.Issue(ticketSecret, "appeal", new() { ["uid"] = AccountSql.Id(id) }, TimeSpan.FromMinutes(30));
+
+        var now = DateTime.UtcNow;
+        bool ageActive = subject.AgeUntil is { } age && age > now;
+        bool suspended = subject.SuspendedUntil is { } until && until > now;
+        bool held = subject.JoinStatus == "pending";
+        string? restriction = subject.Disabled ? "disabled" : held ? "held" : suspended ? "suspended" : null;
+        var text = message?.Trim();
+        if (message is not null && string.IsNullOrEmpty(text))
+            throw Field("message", "BASE_TYPE_REQUIRED", "Write a message for the moderators.");
+        if (text is null)
+        {
+            // appeal.ts: the age appeal branch runs after the MFA gate and only while automod has
+            // not restricted the account. AgeVerification opens its own transaction, so this one
+            // must be committed before handing over.
+            await tx.CommitAsync(ct);
+            if (restriction is null && ageActive && await AgeVerification.AgeRestrictedAppeal(db, id, configuration, ct) is { } ageResult)
+                return ageResult;
+            return Results.Json(new { restricted = restriction is not null, appeal_submitted = false, appeal_ticket = issuedAppealTicket });
+        }
+        if (restriction is null)
+        {
+            await tx.CommitAsync(ct);
+            return Results.Json(new { restricted = false, appeal_submitted = false, appeal_ticket = issuedAppealTicket });
+        }
+        string reason = restriction switch
+        {
+            "held" => "New accounts on this instance wait for a moderator to approve them.",
+            "suspended" => "A moderator suspended this account.",
+            _ => "A moderator disabled this account."
+        };
+        try
+        {
+            // appeal.ts submitAppeal -> AutomodAppeal; the admin queue reads dbo.automod_appeals.
+            await using var insert = AccountSql.Command(db, """
+                INSERT dbo.automod_appeals (id,user_id,username,restriction,action_id,[rule],reason,message,status)
+                VALUES (@newId,@id,@username,@restriction,NULL,NULL,@reason,@message,N'pending');
+                """, tx, ("newId", snowflakes.Next()), ("id", id), ("username", subject.Username), ("restriction", restriction),
+                ("reason", reason), ("message", text[..Math.Min(text.Length, 1000)]));
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+        catch (SqlException e) when (e.Number is 2601 or 2627)
+        {
+            await tx.CommitAsync(ct);
+            throw Field("message", "APPEAL_ALREADY_SENT", "You already sent an appeal for this. A moderator will look at it.");
+        }
         await tx.CommitAsync(ct);
-        if (rows == 0) throw Field("message", "APPEAL_ALREADY_SENT", "You already sent an appeal for this. A moderator will look at it.");
-        return Results.Json(new { restricted = true, appeal_submitted = true });
+        return Results.Json(new { restricted = true, appeal_submitted = true, appeal_ticket = issuedAppealTicket });
     }
 
     // ---- GET /auth/captcha, GET /auth/cap/{asset}, POST /auth/cap/(":context/")(challenge|redeem) -

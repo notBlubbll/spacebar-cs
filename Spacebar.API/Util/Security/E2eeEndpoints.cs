@@ -186,7 +186,7 @@ public static class E2eeEndpoints
     // Ed25519 (RFC 8032), not Ed25519ph. ECDsa.Create rejects a 32-byte OKP key on this runtime
     // (it requires Q.Y), so verification uses libsodium. Checked against a signature Node's
     // crypto.verify accepts for the same public key and message.
-    private static bool VerifyEd25519(string publicKey, string message, string signature)
+    internal static bool VerifyEd25519(string publicKey, string message, string signature)
     {
         var pubBytes = DecodeKey(publicKey, 32);
         var sigBytes = DecodeKey(signature, 64);
@@ -819,8 +819,12 @@ public static class E2eeEndpoints
     // Recovery (Escrow) Endpoints
     // ========================================================================
 
+    // discord-oss e2eeRecovery.ts + routes/users/@me/e2ee/backup/escrow.ts. The master key is
+    // E2EE_RECOVERY_MASTER_KEY (64 hex or 32-byte base64url); without it the routes stay
+    // unavailable instead of silently storing a secret no one can open.
     private static async Task<IResult> GetRecoveryStatus(HttpContext http)
     {
+        if (!E2eeRecovery.Configured) return Results.Json(new { ready = false });
         var userId = UserId(http);
         await using var db = await OpenDb(http);
 
@@ -837,8 +841,12 @@ public static class E2eeEndpoints
                  BackupIdentityKey = b == null ? null : b.IdentityKey,
                  BackupPublicKey = b == null ? null : b.BackupPublicKey,
                  BackupVersion = b == null ? (int?)null : b.Version,
+                 WrappedIdentity = b == null ? null : b.WrappedIdentity,
+                 WrappedBackupKey = b == null ? null : b.WrappedBackupKey,
+                 BackupKeySignature = b == null ? null : b.BackupKeySignature,
                  RecoveryIdentityKey = r == null ? null : r.IdentityKey,
-                 RecoveryBackupKey = r == null ? null : r.BackupPublicKey
+                 RecoveryBackupKey = r == null ? null : r.BackupPublicKey,
+                 RecoverySecret = r == null ? null : r.EncryptedSecret
              }).FirstOrDefaultAsync(http.RequestAborted));
         if (row is null)
             return Results.Json(new { ready = false });
@@ -850,7 +858,13 @@ public static class E2eeEndpoints
         var recoveryIdentityKey = row.RecoveryIdentityKey;
         var recoveryBackupKey = row.RecoveryBackupKey;
 
-        if (backupIdentityKey != identityKey || recoveryIdentityKey != identityKey || recoveryBackupKey != backupPublicKey)
+        if (backupIdentityKey != identityKey || recoveryIdentityKey != identityKey || recoveryBackupKey != backupPublicKey
+            || row.RecoverySecret is null)
+            return Results.Json(new { ready = false });
+
+        var secret = E2eeRecovery.Open(userId, identityKey, backupPublicKey!, row.RecoverySecret);
+        if (secret is null || !E2eeRecovery.ValidateBackupSecret(userId, identityKey, backupPublicKey!,
+                row.WrappedIdentity!, row.WrappedBackupKey!, row.BackupKeySignature!, secret))
             return Results.Json(new { ready = false });
 
         return Results.Json(new
@@ -864,14 +878,103 @@ public static class E2eeEndpoints
 
     private static async Task<IResult> UploadRecoverySecret(HttpContext http)
     {
-        // Simplified recovery upload - full implementation requires server-side key management
-        return Results.Json(new { code = 90004, message = "Server-side recovery is not configured" }, statusCode: 400);
+        var userId = UserId(http);
+        var body = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body, cancellationToken: http.RequestAborted);
+
+        var identityKey = body.TryGetProperty("identity_key", out var ik) ? ik.GetString() : null;
+        var version = body.TryGetProperty("backup_version", out var v) && v.TryGetInt32(out var parsedVersion) ? parsedVersion : 0;
+        var deviceId = body.TryGetProperty("device_id", out var did) ? did.GetString() : null;
+        var backupSecret = body.TryGetProperty("backup_secret", out var bs) ? bs.GetString() : null;
+        var signature = body.TryGetProperty("signature", out var sig) ? sig.GetString() : null;
+
+        if (DecodeKey(backupSecret, 32) == null || version < 1 || string.IsNullOrEmpty(deviceId))
+            throw InvalidBackup();
+        if (!E2eeRecovery.Configured) throw Unsupported();
+
+        await using var db = await OpenDb(http);
+
+        var identity = await EfAdminReads.Read(db, null, ctx => ctx.E2eeIdentities.AsNoTracking()
+            .Where(i => i.UserId == userId).Select(i => i.PublicKey).FirstOrDefaultAsync(http.RequestAborted));
+        var backup = await EfAdminReads.Read(db, null, ctx => ctx.E2eeBackups.AsNoTracking()
+            .Where(b => b.UserId == userId)
+            .Select(b => new { b.IdentityKey, b.BackupPublicKey, b.Version, b.WrappedIdentity, b.WrappedBackupKey, b.BackupKeySignature })
+            .FirstOrDefaultAsync(http.RequestAborted));
+        if (identity is null || backup is null) throw NoBackup();
+        if (identity != identityKey || backup.IdentityKey != identity || backup.Version != version) throw BackupConflict();
+
+        var device = await EfAdminReads.Read(db, null, ctx => ctx.E2eeDevices.AsNoTracking()
+            .Where(d => d.Id == deviceId && d.UserId == userId)
+            .Select(d => new { d.Status, d.SessionId, d.SigningKey, d.IdentitySignature })
+            .FirstOrDefaultAsync(http.RequestAborted));
+        if (device is null || device.Status != "active" || device.SessionId != SessionId(http)) throw UnknownDevice();
+        if (string.IsNullOrEmpty(device.IdentitySignature)
+            || !VerifyEd25519(identity, DeviceMessage(userId, deviceId!, device.SigningKey), device.IdentitySignature))
+            throw InvalidSignature();
+        if (!VerifyEd25519(identity, E2eeRecovery.RecoveryProof(userId, identityKey!, version, deviceId!, backupSecret!), signature))
+            throw InvalidSignature();
+        if (!E2eeRecovery.ValidateBackupSecret(userId, identity, backup.BackupPublicKey, backup.WrappedIdentity,
+                backup.WrappedBackupKey, backup.BackupKeySignature, backupSecret!))
+            throw InvalidBackup();
+
+        var sealedSecret = E2eeRecovery.Seal(userId, identity, backup.BackupPublicKey, backupSecret!) ?? throw Unsupported();
+        var updatedAt = DateTime.UtcNow;
+        await EfAdminReads.Write(db, null, async ctx =>
+        {
+            var row = await ctx.E2eeRecoveries.FirstOrDefaultAsync(r => r.UserId == userId, http.RequestAborted);
+            if (row is null)
+            {
+                ctx.E2eeRecoveries.Add(new Data.Entities.E2eeRecovery
+                {
+                    UserId = userId, IdentityKey = identity, BackupPublicKey = backup.BackupPublicKey,
+                    BackupVersion = version, EncryptedSecret = sealedSecret, UpdatedAt = updatedAt
+                });
+            }
+            else
+            {
+                row.IdentityKey = identity;
+                row.BackupPublicKey = backup.BackupPublicKey;
+                row.BackupVersion = version;
+                row.EncryptedSecret = sealedSecret;
+                row.UpdatedAt = updatedAt;
+            }
+            return await ctx.SaveChangesAsync(http.RequestAborted);
+        });
+        return Results.StatusCode(204);
     }
 
     private static async Task<IResult> RecoverWithPassword(HttpContext http)
     {
-        // Simplified recovery - full implementation requires server-side key management
-        return Results.Json(new { code = 90004, message = "Server-side recovery is not configured" }, statusCode: 400);
+        var userId = UserId(http);
+        var body = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body, cancellationToken: http.RequestAborted);
+        var password = body.TryGetProperty("password", out var p) ? p.GetString() : null;
+        if (string.IsNullOrEmpty(password)) throw PasswordMismatch();
+        if (!E2eeRecovery.Configured) throw Unsupported();
+
+        await using var db = await OpenDb(http);
+        var data = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Data).FirstOrDefaultAsync(http.RequestAborted));
+        var hash = OfficialCommunications.UserDataText(data, "hash");
+        if (string.IsNullOrEmpty(hash) || !BCrypt.Net.BCrypt.Verify(password, hash)) throw PasswordMismatch();
+
+        var row = await EfAdminReads.Read(db, null, ctx =>
+            (from i in ctx.E2eeIdentities.AsNoTracking()
+             join b in ctx.E2eeBackups.AsNoTracking() on i.UserId equals b.UserId
+             join r in ctx.E2eeRecoveries.AsNoTracking() on i.UserId equals r.UserId
+             where i.UserId == userId
+             select new
+             {
+                 IdentityKey = i.PublicKey,
+                 BackupIdentityKey = b.IdentityKey, b.BackupPublicKey, b.WrappedIdentity, b.WrappedBackupKey, b.BackupKeySignature,
+                 RecoveryIdentityKey = r.IdentityKey, RecoveryBackupKey = r.BackupPublicKey, RecoverySecret = r.EncryptedSecret
+             }).FirstOrDefaultAsync(http.RequestAborted));
+        if (row is null) throw NoBackup();
+        if (row.IdentityKey != row.RecoveryIdentityKey || row.BackupIdentityKey != row.RecoveryIdentityKey
+            || row.BackupPublicKey != row.RecoveryBackupKey) throw BackupConflict();
+
+        var secret = E2eeRecovery.Open(userId, row.IdentityKey, row.BackupPublicKey, row.RecoverySecret) ?? throw InvalidBackup();
+        if (!E2eeRecovery.ValidateBackupSecret(userId, row.IdentityKey, row.BackupPublicKey,
+                row.WrappedIdentity, row.WrappedBackupKey, row.BackupKeySignature, secret))
+            throw InvalidBackup();
+        return Results.Json(new { backup_secret = secret });
     }
 
     // ========================================================================
@@ -1245,7 +1348,7 @@ public static class E2eeEndpoints
     // Channel.ensureDefaultPrivateEncryption, which — unlike the explicit PUT enable path — does
     // NOT gate on recipients having active devices, but DOES notify every recipient via
     // CHANNEL_E2EE_UPDATE the moment it actually flips (not on a no-op/race-lost call).
-    private static async Task<DateTime?> EnsureDefaultPrivateEncryption(HttpContext http, SqlConnection db, long channelId, int type, DateTime? current, List<long> members, long actorUserId, CancellationToken ct)
+    internal static async Task<DateTime?> EnsureDefaultPrivateEncryption(HttpContext http, SqlConnection db, long channelId, int type, DateTime? current, List<long> members, long actorUserId, CancellationToken ct)
     {
         if (current != null || !IsE2eeChannelType(type)) return current;
 

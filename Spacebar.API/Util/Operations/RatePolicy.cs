@@ -21,11 +21,17 @@ internal sealed class RatePolicy
     internal bool Enabled { get; }
     internal int Capacity { get; }
     private readonly Dictionary<RateScope, RateRule> rules = [];
+    // The upstream anonymousRouteLimits table, keyed by the method+path shape that upstream's
+    // routeBucket() would produce. Each path is its own bucket, so these never share a counter.
+    private readonly Dictionary<string, RateRule> anonymous = new(StringComparer.Ordinal);
     internal RateRule this[RateScope scope] => rules[scope];
+    internal RateRule Rule(RateScope scope, string? bucket) =>
+        scope == RateScope.Anonymous && bucket is not null && anonymous.TryGetValue(bucket, out var rule) ? rule : rules[scope];
 
     // Upstream moves a limiter's window into SQL once it reaches one minute (PersistedWindow,
     // src/api/middlewares/RateLimit.ts:41), and charges a registration only once it completed
     // successfully (success: true, RateLimit.ts:208). Everything else stays in memory.
+    internal bool Persisted(RateScope scope, string? bucket) => scope == RateScope.Anonymous ? Rule(scope, bucket).Persisted : Persisted(scope);
     internal bool Persisted(RateScope scope) => scope switch
     {
         RateScope.UserProfile or RateScope.Expression or RateScope.Report or RateScope.Stream
@@ -55,7 +61,9 @@ internal sealed class RatePolicy
         RateScope.Phone => "phone", RateScope.AgeAppealStatus => "age-appeal-status", RateScope.AgeWallet => "age-wallet",
         RateScope.GamesDetectable => "games/detectable/executables", RateScope.ErrorProxy => "error-reporting-proxy",
         RateScope.Ping => "ping", RateScope.Cap => "auth/cap",
-        RateScope.Capacity => "capacity", _ => scope.ToString()
+        RateScope.E2eeChannel => "e2ee_channel", RateScope.E2eeEmbeds => "e2ee_embeds",
+        RateScope.E2eeKeysQuery => "e2ee_keys_query", RateScope.E2eeSoundmoji => "e2ee_soundmoji",
+        RateScope.Anonymous => "anonymous", RateScope.Capacity => "capacity", _ => scope.ToString()
     };
 
     internal RatePolicy(IConfiguration config)
@@ -101,6 +109,37 @@ internal sealed class RatePolicy
         Add(RateScope.Ping, "Routes:Ping", 60, 30);
         // discord-oss anonymousRouteLimits: /auth/cap, onlyIp, 60 requests / 30s.
         Add(RateScope.Cap, "Routes:Cap", 60, 30);
+        // discord-oss e2eeRateLimit: e2ee_channel 10/60 on the channel PUT,
+        // e2ee_embeds 30/60, e2ee_keys_query e2eeLimits().keyQueriesPerMinute (60)/60,
+        // e2ee_soundmoji 60/60 (src/api/routes/e2ee/**, channels/#channel_id/e2ee.ts).
+        Add(RateScope.E2eeChannel, "Routes:E2eeChannel", 10, 60);
+        Add(RateScope.E2eeEmbeds, "Routes:E2eeEmbeds", 30, 60);
+        Add(RateScope.E2eeKeysQuery, "Routes:E2eeKeysQuery", 60, 60);
+        Add(RateScope.E2eeSoundmoji, "Routes:E2eeSoundmoji", 60, 60);
+        // discord-oss anonymousRouteLimits (RateLimit.ts): the full table, one bucket per path
+        // shape. Windows of a minute or more go through the stored windows like any other limiter.
+        Anonymous("POST auth/captcha", 15, 30);
+        Anonymous("POST auth/fingerprint", 15, 30);
+        Anonymous("POST auth/location-metadata", 15, 30);
+        Anonymous("GET apex/experiments", 15, 30);
+        Anonymous("POST auth/password/validate", 30, 30);
+        Anonymous("GET unique-username", 30, 30);
+        Anonymous("GET data-packages", 10, 60);
+        Anonymous("GET oembed", 15, 30);
+        Anonymous("POST science/track", 30, 30);
+        Anonymous("GET auth/pride-badges", 30, 60);
+        Anonymous("GET auth/instance-invite", 30, 60);
+        Anonymous("GET invites/:code", 30, 30);
+        Anonymous("GET connections", 30, 30);
+        Anonymous("GET guilds/templates/:code", 15, 30);
+        Anonymous("guild-widget", 30, 30);
+        Anonymous("GET status/policies", 30, 30);
+
+        void Anonymous(string bucket, int count, int seconds)
+        {
+            if (count < 1 || seconds is < 1 or > 31536000) throw new InvalidDataException($"Invalid anonymous limit {bucket}.");
+            anonymous.Add(bucket, new(count, TimeSpan.FromSeconds(seconds), null, null, null));
+        }
 
         void Add(RateScope scope, string name, int count, int seconds, int? bot = null, int? get = null, int? modify = null)
         {

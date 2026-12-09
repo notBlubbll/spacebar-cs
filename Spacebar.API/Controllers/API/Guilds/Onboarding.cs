@@ -77,7 +77,9 @@ public static class OnboardingEndpoints
     private static async Task<IResult> GetOnboarding(GuildRequest r)
     {
         long gid = r.Guild;
-        await r.Authority(gid);
+        // discord-oss onboarding.ts GET has no permission middleware: any caller that can see the
+        // guild gets the onboarding document (a non-member just has empty responses).
+        if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", gid)) == null) throw GuildError.Guild();
         Data.Entities.GuildOnboarding? guildRow;
         Data.Entities.GuildOnboardingResponse? responseRow;
         await using (var ctx = GuildEfWrites.Bound(r))

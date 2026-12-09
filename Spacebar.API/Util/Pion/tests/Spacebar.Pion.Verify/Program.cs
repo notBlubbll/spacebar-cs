@@ -11,7 +11,10 @@
 //   {"cmd":"publish","clientId":"...","trackType":"audio","audioSsrc":123} -> {"ok":true}
 //   {"cmd":"subscribe","clientId":"...","publisherUserId":"u2","trackType":"audio"} -> {"ssrc":123}
 //   {"cmd":"unsubscribe", same shape as subscribe} -> {"ok":true}
+//   {"cmd":"moderate","clientId":"...","blockAudio":true,"blockVideo":false,"deaf":false} -> {"ok":true}
 //   {"cmd":"waitConnected","clientId":"...","timeoutMs":5000} -> {"connected":true}
+//   {"cmd":"producing","clientId":"...","trackType":"audio"} -> {"producing":true}
+//   {"cmd":"clients","room":"r1"} -> {"userIds":["u1","u2"]}
 //   {"cmd":"state"} -> {"ipcState":"Connected"}
 //   {"cmd":"leave","clientId":"..."} -> {"ok":true}
 // Unsolicited output: {"event":"connected","clientId":"..."}
@@ -98,6 +101,17 @@ while ((line = await Console.In.ReadLineAsync(cts.Token)) is not null)
                 reply["ok"] = true;
                 break;
             }
+            case "moderate":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var moderation = new PionModeration(
+                    (bool?)request["blockAudio"] ?? false,
+                    (bool?)request["blockVideo"] ?? false,
+                    (bool?)request["deaf"] ?? false);
+                await adapter.ModerateAsync(client, moderation, cts.Token);
+                reply["ok"] = true;
+                break;
+            }
             case "waitConnected":
             {
                 var client = clients[(string)request["clientId"]!];
@@ -107,6 +121,17 @@ while ((line = await Console.In.ReadLineAsync(cts.Token)) is not null)
                 catch (OperationCanceledException) { reply["connected"] = false; }
                 break;
             }
+            case "producing":
+            {
+                var client = clients[(string)request["clientId"]!];
+                var type = (string)request["trackType"]! == "audio" ? PionTrackType.Audio : PionTrackType.Video;
+                reply["producing"] = adapter.IsProducing(client, type);
+                break;
+            }
+            case "clients":
+                reply["userIds"] = new JsonArray(adapter.ClientsInRoom((string)request["room"]!)
+                    .Select(c => (JsonNode?)JsonValue.Create(c.UserId)).ToArray());
+                break;
             case "state":
                 reply["ipcState"] = ipc.State.ToString();
                 break;

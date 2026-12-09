@@ -187,7 +187,9 @@ public static partial class CommunityEndpoints
         await r.GuildPermission(r.Guild,Ban);
         await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
         // Single-statement DELETE over the shared connection; rowcount gates the Unknown Ban error.
-        if (await ctx.Bans.Where(b => b.GuildId == r.Guild && b.UserId == target && (b.ExecutorId == null || b.ExecutorId != b.UserId))
+        // discord-oss bans.ts DELETE finds the row by (guild_id,user_id) and deletes it; there is
+        // no self-ban/executor filter on the unban path.
+        if (await ctx.Bans.Where(b => b.GuildId == r.Guild && b.UserId == target)
             .ExecuteDeleteAsync(r.Ct)==0) throw Missing(10026,"Ban");
         var user = (await EfCommunityReads.PublicUsers(ctx, [target], r.Ct)).Single();
         await r.Audit(r.Guild,target,23);

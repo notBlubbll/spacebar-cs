@@ -31,10 +31,24 @@ internal static class HpkeBase
 
     static HpkeBase()
     {
-        var opened = Open(Raw(NodePrivate, 32)!, Raw(NodeEnc, 32)!, Raw(NodeWrapped, null)!, NodeInfo, NodeAad);
+        var privateKey = Raw(NodePrivate, 32)!;
+        var enc = Raw(NodeEnc, 32)!;
+        var wrapped = Raw(NodeWrapped, null)!;
+        var opened = Open(privateKey, enc, wrapped, NodeInfo, NodeAad);
         var got = opened is null ? "" : Convert.ToBase64String(opened).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         if (got != NodePlaintext)
             throw new InvalidOperationException("HPKE opener rejected the Node @hpke/core vector.");
+
+        // Deterministic accept/reject checks for the AEAD tag and sizes: the same vector with
+        // one tag bit flipped, and the ciphertext one byte short, must never open.
+        var tampered = (byte[])wrapped.Clone();
+        tampered[^1] ^= 0x01;
+        if (Open(privateKey, enc, tampered, NodeInfo, NodeAad) is not null)
+            throw new InvalidOperationException("HPKE opener accepted a tampered AEAD tag.");
+        if (Open(privateKey, enc, wrapped[..^1], NodeInfo, NodeAad) is not null)
+            throw new InvalidOperationException("HPKE opener accepted a truncated ciphertext.");
+        if (Open(privateKey, enc[..^1], wrapped, NodeInfo, NodeAad) is not null)
+            throw new InvalidOperationException("HPKE opener accepted a short enc key.");
     }
 
     /// <summary>
@@ -59,6 +73,8 @@ internal static class HpkeBase
         }
         catch (CryptographicException) { return null; }
         catch (ArgumentException) { return null; }
+        // NSec reports a malformed raw key blob as FormatException, not ArgumentException.
+        catch (FormatException) { return null; }
     }
 
     /// <summary>
@@ -79,6 +95,7 @@ internal static class HpkeBase
         }
         catch (CryptographicException) { return false; }
         catch (ArgumentException) { return false; }
+        catch (FormatException) { return false; }
     }
 
     private static byte[] ExtractAndExpand(byte[] dh, byte[] kemContext)

@@ -13,7 +13,8 @@ internal static class UserClientEndpoints
         services.AddSingleton<CountryLookup>();
         services.AddHttpClient("spacebar-ipdata", client =>
         {
-            client.BaseAddress = new Uri("https://eu-api.ipdata.co/");
+            // The base address comes from Spacebar:Security:IpDataBaseUrl at request time (see
+            // CountryLookup), defaulting to the real host in ScreeningProviders.
             client.Timeout = TimeSpan.FromSeconds(10);
             client.MaxResponseContentBufferSize = 128 * 1024;
         }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }).RemoveAllLoggers();
@@ -21,6 +22,7 @@ internal static class UserClientEndpoints
 
     internal static void MapUserClient(this WebApplication app)
     {
+        ScreeningProviders.Configure(app.Configuration);
         var users = app.MapGroup("/api/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         // /collectibles-purchases is the real list in Community/CollectiblePurchases.cs.
         foreach (var path in new[] { "/activities/statistics/applications", "/applications/{applicationId}/entitlements", "/billing/subscriptions", "/entitlements/gifts", "/library" })
@@ -71,7 +73,7 @@ internal sealed class CountryLookup(IConfiguration configuration, IHttpClientFac
             try
             {
                 var address = Uri.EscapeDataString(ip.ToString());
-                using var response = await client.GetAsync($"{address}?api-key={Uri.EscapeDataString(key)}", ct);
+                using var response = await client.GetAsync(new Uri(ScreeningProviders.IpData, $"{address}?api-key={Uri.EscapeDataString(key)}"), ct);
                 if (!response.IsSuccessStatusCode) return Results.StatusCode(502);
                 var payload = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
                 country = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("country_code", out var code) && code.ValueKind == JsonValueKind.String ? code.GetString() : null;

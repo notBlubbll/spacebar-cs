@@ -150,6 +150,13 @@ def sqlcmd(instance, statement):
     run("sqlcmd", "-S", server, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "30", "-Q", statement)
 
 
+def scalar(instance, query):
+    server = instance if instance.lower().startswith("(localdb)") else "(localdb)\\" + instance
+    result = subprocess.run(["sqlcmd", "-S", server, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + query],
+                            capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
 def unix_publish(folder, frames):
     """Send length-prefixed JSON frames to every unix socket in the transport directory."""
     wire = bytearray()
@@ -329,6 +336,7 @@ def run_contract(dll):
             assert joined["id"] == gid, joined
             # Narrow the @everyone role to a fixed non-moderator grant (replication_smoke's literal).
             sqlcmd(instance, f"UPDATE dbo.roles SET permissions='{EVERYONE_BITS}' WHERE id={int(gid)};")
+            channel = call(origin_a, "POST", f"/guilds/{gid}/channels", owner, {"name": "read-state", "type": 0}, expected=201)["id"]
             checks += 1
             print("PASS: registered users, one guild, member self-joined, @everyone narrowed to non-moderator bits")
 
@@ -371,6 +379,45 @@ def run_contract(dll):
                 assert ma.recv() == {"op": 11, "d": {}}
                 checks += 1
                 print("PASS: MANAGE_GUILD-gated event withheld from the plain member, sent to the owner; session still alive")
+
+                # ---- (2b) read-state arithmetic on ack: discord-oss ack.ts resets mention_count
+                # unless the client marks the channel unread manually, only changes flags when the
+                # body carries them, and never touches badge_count. MESSAGE_ACK goes to the caller. --
+                def ack_frame(channel_id, seconds=15):
+                    deadline = time.monotonic() + seconds
+                    while time.monotonic() < deadline:
+                        frame = ma.recv(timeout=max(0.5, deadline - time.monotonic()))
+                        data = frame.get("d") or {}
+                        if frame.get("t") == "MESSAGE_ACK" and str(data.get("channel_id")) == str(channel_id):
+                            return data
+                    raise AssertionError("no MESSAGE_ACK for the acked channel")
+
+                message = call(origin_a, "POST", f"/channels/{channel}/messages", owner, {"content": "read me"}, expected=200)["id"]
+                sqlcmd(instance, f"IF EXISTS (SELECT 1 FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)}) "
+                                 f"UPDATE dbo.read_states SET mention_count=3, badge_count=5, flags=0 WHERE channel_id={int(channel)} AND user_id={int(member_id)}; "
+                                 f"ELSE INSERT dbo.read_states(id,user_id,channel_id,last_message_id,mention_count,read_state_type,badge_count,flags) "
+                                 f"VALUES(900000000000000010,{int(member_id)},{int(channel)},NULL,3,0,5,0);")
+                call(origin_a, "POST", f"/channels/{channel}/messages/{message}/ack", member, {}, expected=200)
+                plain_ack = ack_frame(channel)
+                assert isinstance(plain_ack.get("version"), int) and plain_ack["version"] > 0 and "manual" not in plain_ack, plain_ack
+                assert scalar(instance, f"SELECT mention_count FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "0"
+                assert scalar(instance, f"SELECT badge_count FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "5"
+                assert scalar(instance, f"SELECT last_message_id FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == str(message)
+                checks += 1
+                print("PASS: a normal ack resets mention_count, advances last_message_id and leaves badge_count alone")
+
+                call(origin_a, "POST", f"/channels/{channel}/messages/{message}/ack", member, {"manual": True, "mention_count": 9, "flags": 2}, expected=200)
+                manual_ack = ack_frame(channel)
+                assert manual_ack.get("manual") is True and manual_ack.get("mention_count") == 9, manual_ack
+                assert scalar(instance, f"SELECT mention_count FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "9"
+                assert scalar(instance, f"SELECT flags FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "2"
+                assert scalar(instance, f"SELECT badge_count FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "5"
+                call(origin_a, "POST", f"/channels/{channel}/messages/{message}/ack", member, {"manual": True, "mention_count": -4}, expected=200)
+                clamped = ack_frame(channel)
+                assert clamped.get("manual") is True and clamped.get("mention_count") == 0, clamped
+                assert scalar(instance, f"SELECT mention_count FROM dbo.read_states WHERE channel_id={int(channel)} AND user_id={int(member_id)};") == "0"
+                checks += 1
+                print("PASS: a manual ack stores and echoes the supplied mention count (clamped at 0) and updates flags")
 
             # ---- (3) RATE_LIMITED: two full-list op-8 requests on one socket inside 30s. ----
             with connect(wsurl, compression=None) as mod, connect(wsurl, compression=None) as plain:
@@ -437,6 +484,36 @@ def run_contract(dll):
                 sr.expect_close(4006)
             checks += 1
             print("PASS: SB_SESSION_REMOVE deleted on process 1 closed the identified socket on process 2 (shared EVENT_SOCKET_PATH)")
+
+            # ---- (6) cross-host device locks: two live sockets for the same device on two hosts;
+            # closing one must not mark the device offline or revoke the other (the SQL application
+            # lock is exclusive only once every host released its shared lease).
+            locked, locked_id = register(origin_a, "Locked")
+            device = device_of(locked)
+            with connect(origin_b.replace("http:", "ws:") + "/gateway?v=9&encoding=json", compression=None) as lb, \
+                 connect(origin_a.replace("http:", "ws:") + "/gateway?v=9&encoding=json", compression=None) as la:
+                sb, sa = Socket(lb), Socket(la)
+                sb.identify(locked)
+                sa.identify(locked)
+                sa.ws.close()
+                time.sleep(2)
+                sb.send(1, None)
+                # Dispatches may be queued ahead of the heartbeat ack; the surviving socket is
+                # disturbed only if it closes or never acks.
+                deadline = time.monotonic() + 10
+                while True:
+                    frame = sb.recv(timeout=max(0.5, deadline - time.monotonic()))
+                    if frame.get("op") == 11:
+                        assert frame == {"op": 11, "d": {}}, frame
+                        break
+                    assert time.monotonic() < deadline, frame
+                query = subprocess.run(
+                    ["sqlcmd", "-S", "(localdb)\\" + instance, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-Q",
+                     f"SET NOCOUNT ON; SELECT status FROM dbo.sessions WHERE user_id={int(locked_id)} AND session_id=N'{device}';"],
+                    capture_output=True, text=True, check=True)
+                assert query.stdout.strip() != "offline", query.stdout
+            checks += 1
+            print("PASS: closing a socket on host 1 did not mark the same device offline while host 2 still held it")
 
     print(f"PASS: gateway_delivery_contract completed {checks} checks")
 

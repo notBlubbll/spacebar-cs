@@ -62,7 +62,7 @@ public static partial class AccountEndpoints
         bool inviteRequired = !registrationGrant && policy.Get("register_requireInvite",false);
         if (inviteRequired && string.IsNullOrEmpty(instanceInvite))
             throw InstanceInviteError("INVITE_ONLY","This instance is invite-only. Open the invite link a member sent you to sign up.");
-        if (!string.IsNullOrEmpty(Text(body,"invite"))) throw Unavailable("Registration with a guild invitation");
+        var guildInvite = Text(body,"invite",64)?.Trim();
         var fp = Text(body,"fingerprint",256) ?? Fingerprint(http);
         bool multiple = registrationGrant || policy.Get("register_allowMultipleAccounts",true);
         if (!multiple && string.IsNullOrWhiteSpace(fp)) throw Field("fingerprint","BASE_TYPE_REQUIRED","A fingerprint is required.");
@@ -71,17 +71,21 @@ public static partial class AccountEndpoints
             SELECT CASE
               WHEN EXISTS(SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp OR fingerprint=@requestFp)) THEN 1
               WHEN EXISTS(SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE email=@email) THEN 2
+              WHEN EXISTS(SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE bot=0 AND LOWER(username)=LOWER(@name)) THEN 4
               WHEN @multiple=0 AND EXISTS(SELECT 1 FROM dbo.users u CROSS APPLY OPENJSON(u.fingerprints) f WHERE f.[value]=@fp) THEN 2
               WHEN @limitEnabled=1 AND (SELECT COUNT_BIG(*) FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE created_at>DATEADD(millisecond,-@window,SYSUTCDATETIME())) >= @limit THEN 3
               ELSE 0 END;
-            """,tx,("email",email),("multiple",multiple),("fp",fp),("requestFp",Fingerprint(http)),("ip",Ip(http)),("ipHash",IpIdentity.Hash(configuration,Ip(http))),("limitEnabled",!registrationGrant && policy.Get("limits_absoluteRate_register_enabled",true)),("window",policy.Get("limits_absoluteRate_register_window",3600000)),("limit",policy.Get("limits_absoluteRate_register_limit",25)));
+            """,tx,("email",email),("name",username),("multiple",multiple),("fp",fp),("requestFp",Fingerprint(http)),("ip",Ip(http)),("ipHash",IpIdentity.Hash(configuration,Ip(http))),("limitEnabled",!registrationGrant && policy.Get("limits_absoluteRate_register_enabled",true)),("window",policy.Get("limits_absoluteRate_register_window",3600000)),("limit",policy.Get("limits_absoluteRate_register_limit",25)));
         switch ((int)(await checks.ExecuteScalarAsync(ct))!)
         {
             case 1: return Error(403,0,"Registration is unavailable.");
             case 2: throw Field("email","EMAIL_ALREADY_REGISTERED","Email is already registered.");
             case 3: throw Field("username","TOO_MANY_REGISTRATIONS","Too many registrations. Try again later.");
+            case 4: throw Field("username","USERNAME_ALREADY_TAKEN","Username is unavailable. Try adding numbers, letters, underscores _ , or periods.");
         }
-        string discriminator = await NewDiscriminator(db,tx,username,policy.Get("register_incrementingDiscriminators",false),ct);
+        // User.register: human accounts are pomelo, discriminator "0"; only bots generate a tag.
+        // Legacy 4-digit accounts keep working because login matches username#tag (or email/phone).
+        const string discriminator = "0";
         long id = snowflakes.Next();
         int settingsIndex = await CreateSettings(db,tx,ct);
         // Use SQL UTC for both the validity cutoff and the initial device's issue time.
@@ -132,6 +136,24 @@ public static partial class AccountEndpoints
             await tx.CommitAsync(ct);
             throw Field(reasonField,"ACCOUNT_PENDING_APPROVAL","Your account was created. A moderator needs to approve it before you can log in, so try logging in later.");
         }
+        // register.ts:436-446: after the account exists, accept the guild invite unless the guild has
+        // paused invites. The invite is resolved first so a bad/exhausted code never claims a use.
+        GuildRequest? inviteJoin = null;
+        if (!string.IsNullOrEmpty(guildInvite))
+        {
+            var target = await ResolveGuildInvite(db, tx, guildInvite, ct)
+                ?? throw new AccountError(Error(404, 10006, "Unknown Invite"));
+            if (target.Expired)
+            {
+                await using var drop = AccountSql.Command(db, "DELETE dbo.invites WHERE code=@code;", tx, ("code", target.Code));
+                await drop.ExecuteNonQueryAsync(ct);
+                throw new AccountError(Error(404, 10006, "Unknown Invite"));
+            }
+            inviteJoin = new GuildRequest(http, new GuildStore(db, tx, ct), id, snowflakes);
+            await GuildEndpoints.JoinByInvite(inviteJoin, target.Guild, target.Code);
+            await using var used = AccountSql.Command(db, "UPDATE dbo.invites SET uses=uses+1 WHERE code=@code;", tx, ("code", target.Code));
+            await used.ExecuteNonQueryAsync(ct);
+        }
         if (email is not null && !policy.Get("defaults_user_verified",true))
         {
             var mailer = await AccountMailer.Open(db, tx, configuration, ct);
@@ -149,6 +171,9 @@ public static partial class AccountEndpoints
             result = Results.Json(new { token });
         }
         await tx.CommitAsync(ct);
+        if (inviteJoin is not null)
+            foreach (var (recipient, eventName, eventData) in inviteJoin.Events)
+                http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(recipient, eventName, eventData);
         var stopping = http.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
         try { await GuildEndpoints.AutoJoinRegisteredAsync(http, id, false, stopping); }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -220,6 +245,31 @@ public static partial class AccountEndpoints
     {
         await using var release = AccountSql.Command(db, "UPDATE dbo.instance_invites SET uses=uses-1 WHERE code=@code AND uses>0;", tx, ("code", code));
         await release.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed record GuildInviteTarget(string Code, long Guild, long? Inviter, bool Expired);
+
+    // Invite.resolveCode: exact code first, then a lowercase vanity URL. Invite.joinGuild deletes an
+    // expired/exhausted invite and throws UNKNOWN_INVITE.
+    private static async Task<GuildInviteTarget?> ResolveGuildInvite(SqlConnection db, SqlTransaction tx, string code, CancellationToken ct)
+    {
+        async Task<GuildInviteTarget?> Find(string value, bool vanity)
+        {
+            await using var cmd = AccountSql.Command(db, """
+                SELECT code,guild_id,inviter_id,
+                  CASE WHEN expires_at IS NOT NULL AND expires_at<=SYSUTCDATETIME() THEN 1
+                       WHEN max_uses<>0 AND uses>=max_uses THEN 1 ELSE 0 END
+                FROM dbo.invites WITH (UPDLOCK,HOLDLOCK)
+                WHERE code=@code AND (@vanity=0 OR vanity_url=1);
+                """, tx, ("code", value), ("vanity", vanity));
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) return null;
+            return new(reader.GetString(0), reader.IsDBNull(1) ? 0 : reader.GetInt64(1),
+                reader.IsDBNull(2) ? null : reader.GetInt64(2), reader.GetInt32(3) == 1);
+        }
+        var target = await Find(code, false);
+        if (target is null && code.ToLowerInvariant() is var lower && lower != code) target = await Find(lower, true);
+        return target;
     }
 
     private static readonly ConcurrentDictionary<string, DateTimeOffset> BlockedRegistrationIps = new(StringComparer.Ordinal);
@@ -297,22 +347,6 @@ public static partial class AccountEndpoints
                 return $"IPData.co ASN {number} is blocked";
         }
         return null;
-    }
-
-    private static async Task<string> NewDiscriminator(SqlConnection db, SqlTransaction tx, string username, bool increment, CancellationToken ct)
-    {
-        await using var cmd = AccountSql.Command(db,"SELECT discriminator FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE username=@name;",tx,("name",username));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        var used = new HashSet<int>();
-        while (await reader.ReadAsync(ct)) if (int.TryParse(reader.GetString(0),out int tag)) used.Add(tag);
-        int start = increment ? used.DefaultIfEmpty(0).Max() + 1 : RandomNumberGenerator.GetInt32(1,10000);
-        for (var i=0; i<9999; i++)
-        {
-            var tag = increment ? start + i : (start - 1 + i) % 9999 + 1;
-            if (tag > 9999) break;
-            if (!used.Contains(tag)) return tag.ToString("D4",CultureInfo.InvariantCulture);
-        }
-        throw Field("username","USERNAME_TOO_MANY_USERS","Too many users have this username.");
     }
 
     private static async Task<IResult> Login(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration configuration, CancellationToken ct)

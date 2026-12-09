@@ -29,6 +29,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from accounts_apps_extra_contract import make_stub
+
 
 PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 MIGRATION = PROJECT.parent / "Spacebar.DbModel" / "Sql" / "0032_ip_identity.sql"
@@ -77,7 +79,7 @@ def field_code(body, name):
     return body["errors"][name]["_errors"][0]
 
 
-def run_contract(origin, datasource, secret):
+def run_contract(origin, datasource, secret, screen_received, screen_lock):
     checks = 0
     loopback = ip_hash(secret, "127.0.0.1")
 
@@ -319,6 +321,46 @@ def run_contract(origin, datasource, secret):
     unknown_effect = call("PATCH", "/users/@me/profile", token, {"profile_effect_id": "999999999999999999"}, expected=400)
     assert field_code(unknown_effect, "profile_effect_id")["code"] == "50057", unknown_effect
 
+    # The fixture shop catalogue (AvatarDecorations.cs) is a shop-only list; profile SKU
+    # resolution reads dbo.store_items (upstream Collectibles.item), so a fixture SKU is
+    # purchasable but never accepted as a nameplate.
+    shop = call("GET", "/collectibles-shop", token)
+    fixture_sku = next(item["sku_id"] for block in shop["shop_blocks"] for item in block["items"] if item["type"] == "nameplate")
+    assert call("POST", "/collectibles-shop/purchase", token, {"sku_id": fixture_sku})["success"] is True
+    assert any(row["sku_id"] == fixture_sku for row in call("GET", "/users/@me/collectibles", token)["collectibles"])
+    fixture_rejected = call("PATCH", "/users/@me", token, {"nameplate_sku_id": fixture_sku}, expected=400)
+    assert field_code(fixture_rejected, "nameplate_sku_id")["code"] == "50057", fixture_rejected
+    assert call("PATCH", "/users/@me", token, {"nameplate_sku_id": str(nameplate)})["collectibles"]["nameplate"]["sku_id"] == str(nameplate)
+
+    # Public user projection carries the system flag (PublicUserProjection), and a bot
+    # profile carries its application summary (#user_id/profile.ts profileApplication).
+    assert call("GET", f"/users/{user_id}", token)["system"] is False
+    sql(datasource, f"UPDATE dbo.users SET [system]=1 WHERE id={user_id};")
+    try:
+        assert call("GET", f"/users/{user_id}", token)["system"] is True
+        assert call("GET", "/users/@me", token)["system"] is True
+    finally:
+        sql(datasource, f"UPDATE dbo.users SET [system]=0 WHERE id={user_id};")
+
+    bot_app = 943000000000000010
+    sql(datasource, f"""
+        UPDATE dbo.users SET bot=1 WHERE id={user_id};
+        INSERT dbo.applications (id,name,hook,bot_public,bot_require_code_grant,verify_key,flags,owner_id,bot_user_id,install_params,custom_install_url)
+        VALUES ({bot_app},N'Contract Bot',0,1,0,N'contract-key',64,{user_id},{user_id},N'{{"scopes":["bot"],"permissions":"0"}}',N'https://example.test/install');
+        """)
+    try:
+        bot_profile = call("GET", f"/users/{user_id}/profile", token)
+        application = bot_profile["application"]
+        assert application["id"] == str(bot_app) and application["flags"] == 64 and application["verified"] is False, application
+        assert application["popular_application_command_ids"] == [] and application["storefront_available"] is False, application
+        assert application["custom_install_url"] == "https://example.test/install", application
+        assert application["install_params"] == {"scopes": ["bot"], "permissions": "0"}, application
+        assert application["integration_types_config"]["0"]["oauth2_install_params"] == {"scopes": ["bot"], "permissions": "0"}, application
+        assert application["integration_types_config"]["1"]["oauth2_install_params"] == {"scopes": ["applications.commands"], "permissions": "0"}, application
+    finally:
+        sql(datasource, f"UPDATE dbo.users SET bot=0 WHERE id={user_id};")
+        sql(datasource, f"DELETE dbo.applications WHERE id={bot_app};")
+
     # Legacy settings GET overlays the proto document.
     call("PATCH", "/users/@me/settings", token, {"afk_timeout": 120})
     assert call("GET", "/users/@me/settings", token)["afk_timeout"] == 120
@@ -344,6 +386,21 @@ def run_contract(origin, datasource, secret):
     assert "token" in rotated and "newToken" not in rotated, rotated.keys()
     assert call("GET", "/auth/whoami", rotated["token"])["id"]
 
+    # Registration screening is skipped while externalRequests.thirdParty is off (the host
+    # below never enables it), even with the provider flags and keys configured.
+    sql(datasource, """
+        MERGE dbo.config AS t USING (SELECT N'register_enableAbuseIpDb' AS [key]) AS s ON t.[key]=s.[key]
+          WHEN MATCHED THEN UPDATE SET [value]=N'true' WHEN NOT MATCHED THEN INSERT([key],[value]) VALUES(N'register_enableAbuseIpDb',N'true');
+        MERGE dbo.config AS t USING (SELECT N'security_abuseIpDbApiKey' AS [key]) AS s ON t.[key]=s.[key]
+          WHEN MATCHED THEN UPDATE SET [value]=N'\"abuse-key\"' WHEN NOT MATCHED THEN INSERT([key],[value]) VALUES(N'security_abuseIpDbApiKey',N'\"abuse-key\"');
+        """)
+    with screen_lock:
+        before = len(screen_received)
+    register("ScreenOff")
+    with screen_lock:
+        assert len(screen_received) == before, screen_received
+    checks += 1
+
     print(f"PASS: {checks} ip-identity and profile-widget checks")
 
 
@@ -351,6 +408,7 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     secret = secrets.token_urlsafe(32)
+    screen_port, screen_received, screen_lock, screen_stop, _screen_state = make_stub()
     with tempfile.TemporaryDirectory(prefix="spacebar-ip-") as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
@@ -369,6 +427,7 @@ def main(dll):
                 "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                 "Spacebar__guild__autoJoin__enabled": "false",
                 "Spacebar__Security__IpHashSecret": secret,
+                "Spacebar__Security__AbuseIpDbBaseUrl": "http://127.0.0.1:" + str(screen_port),
                 "Spacebar__Limits__Rate__Enabled": "false",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
@@ -390,7 +449,7 @@ def main(dll):
                     if not ready:
                         log.seek(0)
                         raise RuntimeError("Native host did not become ready:\n" + log.read().decode(errors="replace"))
-                    run_contract(origin, datasource, secret)
+                    run_contract(origin, datasource, secret, screen_received, screen_lock)
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -400,6 +459,7 @@ def main(dll):
                             process.kill()
                             process.wait()
         finally:
+            screen_stop()
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
 

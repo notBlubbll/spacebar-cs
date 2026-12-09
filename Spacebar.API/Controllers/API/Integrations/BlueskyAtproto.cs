@@ -203,6 +203,37 @@ internal static class BlueskyAtproto
     // private and loopback addresses unless the operator waived that, and never follows redirects.
     internal static IAtprotoNetwork Live(bool allowPrivate) => new LiveNetwork(allowPrivate);
 
+    // Contract network: every absolute URL is sent to one loopback origin with the original host
+    // kept as the first path segment (https://pds.test/x -> {origin}/pds.test/x). Only used when
+    // Spacebar:Connections:bluesky:networkOrigin is set; the default stays Live.
+    internal static IAtprotoNetwork Stub(string origin) => new StubNetwork(origin);
+
+    private sealed class StubNetwork(string origin) : IAtprotoNetwork
+    {
+        public Task<IReadOnlyList<string>> ResolveTxtAsync(string hostname, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
+
+        public async Task<AtprotoResponse?> FetchAsync(string url, HttpMethod method, IReadOnlyDictionary<string, string>? headers, string? body, CancellationToken ct)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+            using var client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
+                { Timeout = TimeSpan.FromSeconds(10) };
+            using var request = new HttpRequestMessage(method, origin.TrimEnd('/') + "/" + uri.Host + uri.PathAndQuery);
+            if (headers is not null)
+                foreach (var (name, value) in headers)
+                    if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) continue;
+                    else if (!request.Headers.TryAddWithoutValidation(name, value)) return null;
+            if (body is not null) request.Content = new StringContent(body, Encoding.UTF8, "application/x-www-form-urlencoded");
+            try
+            {
+                using var response = await client.SendAsync(request, ct);
+                var text = await response.Content.ReadAsStringAsync(ct);
+                var nonce = response.Headers.TryGetValues("DPoP-Nonce", out var values) ? values.FirstOrDefault() : null;
+                return new((int)response.StatusCode, text, nonce);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested) { return null; }
+        }
+    }
+
     private sealed class LiveNetwork(bool allowPrivate) : IAtprotoNetwork
     {
         public async Task<IReadOnlyList<string>> ResolveTxtAsync(string hostname, CancellationToken ct)

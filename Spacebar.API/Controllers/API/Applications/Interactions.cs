@@ -118,6 +118,7 @@ public static partial class ApplicationEndpoints
     private static async Task<IResult> StartInteraction(Request r, InteractionRegistry registry)
     {
         var body = await r.Body();
+        InteractionRequestErrors(body);
         GuildInput.Only(body,"type","application_id","guild_id","channel_id","message_id","message_flags","session_id","data","files","nonce","analytics_location","section_name","source");
         var type = body.TryGetProperty("type", out var t) ? GuildInput.Number(t,"type",1,5) : throw GuildError.Invalid("type");
         long? guild = body.TryGetProperty("guild_id", out var g) && g.ValueKind != JsonValueKind.Null ? GuildInput.Id(g,"guild_id") : null;
@@ -200,7 +201,7 @@ public static partial class ApplicationEndpoints
                 throw new GuildError(404,10062,"Unknown interaction");
             var custom = RequiredText(data,"custom_id",1,100);
             var submitted = data.TryGetProperty("components",out var comps) && comps.ValueKind==JsonValueKind.Array ? comps : EmptyElements;
-            payload["data"] = NormalizeModalSubmission(submitted, JsonSerializer.Deserialize<JsonElement>(storedModal), custom);
+            payload["data"] = await NormalizeModalSubmission(r, scope, submitted, JsonSerializer.Deserialize<JsonElement>(storedModal), custom);
             if (triggering.SourceMessageId is long source) payload["message"] = await InteractionMessage(r, scope, source, true);
             name = custom;
         }
@@ -283,7 +284,7 @@ public static partial class ApplicationEndpoints
 
     // interactions/index.ts modal-submit branch: match each submitted component to its definition in
     // order, carry over the definition id, validate required/min/max, and reject duplicate custom_ids.
-    private static Dictionary<string, object?> NormalizeModalSubmission(JsonElement submitted, JsonElement defined, string customId)
+    private static async Task<Dictionary<string, object?>> NormalizeModalSubmission(Request r, InteractionContext c, JsonElement submitted, JsonElement defined, string customId)
     {
         var definitions = new List<JsonElement>();
         void Collect(JsonElement nodes)
@@ -313,6 +314,9 @@ public static partial class ApplicationEndpoints
         Walk(submitted);
 
         var output = new List<Dictionary<string, object?>>();
+        // interactions/index.ts:268 -> buildResolved(entities, ...): entity select values in a
+        // modal submission resolve with the same projection and access checks as command options.
+        var resolved = new ResolvedOptions();
         foreach (var definition in definitions)
         {
             if (!definition.TryGetProperty("custom_id", out var key) || key.ValueKind != JsonValueKind.String) continue;
@@ -342,12 +346,92 @@ public static partial class ApplicationEndpoints
                     values.EnumerateArray().Select(x => x.GetString()).Distinct().Count() != values.GetArrayLength())
                     throw GuildError.Invalid($"components.{cid}.values");
                 entry["values"] = values;
+                int? entity = kind switch { 5 => 6, 6 => 8, 7 => 9, 8 => 7, _ => null };
+                if (entity is int entityKind)
+                    foreach (var value in values.EnumerateArray())
+                        if (long.TryParse(value.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out var entityId))
+                            try { await ResolveOption(r, c, entityKind, entityId, resolved); }
+                            catch (GuildError) { } // buildResolved filters entities the requester cannot see or that are not members
             }
             else if (has && node.TryGetProperty("value", out var single)) entry["value"] = single;
             else if (has && node.TryGetProperty("values", out var many)) entry["values"] = many;
             output.Add(entry);
         }
-        return new Dictionary<string, object?> { ["custom_id"] = customId, ["components"] = output };
+        var data = new Dictionary<string, object?> { ["custom_id"] = customId, ["components"] = output };
+        if (resolved.Count > 0) data["resolved"] = resolved;
+        return data;
+    }
+
+    // FieldCaps.ts:142 interactionRequestErrors: the request-wide length and nesting caps applied
+    // before an interaction is stored. Only string values are measured (numbers pass, as upstream).
+    private static void InteractionRequestErrors(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object) return;
+        string? error = null;
+        void Text(JsonElement value, int maximum, string field)
+        {
+            if (value.ValueKind == JsonValueKind.String && value.GetString()!.Length > maximum) error ??= field;
+        }
+        void Field(JsonElement parent, string name, int maximum, string field)
+        {
+            if (parent.TryGetProperty(name, out var value)) Text(value, maximum, field);
+        }
+        void List(JsonElement value, int maximum, string field, Action<JsonElement,int> each)
+        {
+            if (value.ValueKind != JsonValueKind.Array) return;
+            if (value.GetArrayLength() > maximum) error ??= field;
+            int index = 0;
+            foreach (var item in value.EnumerateArray())
+            {
+                if (index >= maximum) break;
+                each(item, index++);
+            }
+        }
+        Field(body, "nonce", 25, "nonce");
+        Field(body, "session_id", 128, "session_id");
+        foreach (var key in new[] { "application_id", "channel_id", "guild_id", "message_id" }) Field(body, key, 64, key);
+        foreach (var key in new[] { "analytics_location", "section_name", "source" }) Field(body, key, 100, key);
+        if (!body.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object) { if (error != null) throw GuildError.Invalid(error); return; }
+        foreach (var key in new[] { "id", "target_id", "version" }) Field(data, key, 64, "data." + key);
+        Field(data, "name", 100, "data.name");
+        Field(data, "custom_id", 100, "data.custom_id");
+        if (data.TryGetProperty("values", out var values))
+            List(values, 25, "data.values", (value, index) => Text(value, 100, $"data.values[{index}]"));
+        if (data.TryGetProperty("attachments", out var attachments))
+            List(attachments, 25, "data.attachments", (attachment, index) => {
+                if (attachment.ValueKind != JsonValueKind.Object) return;
+                foreach (var key in new[] { "id", "filename", "uploaded_filename" })
+                    Field(attachment, key, key == "id" ? 64 : 1024, $"data.attachments[{index}].{key}");
+            });
+        void Options(JsonElement value, string field, int depth)
+        {
+            if (value.ValueKind == JsonValueKind.Undefined) return;
+            if (depth > 3) { error ??= field; return; }
+            List(value, 25, field, (option, index) => {
+                if (option.ValueKind != JsonValueKind.Object) return;
+                Field(option, "name", 32, $"{field}[{index}].name");
+                Field(option, "value", 6000, $"{field}[{index}].value");
+                if (option.TryGetProperty("options", out var nested)) Options(nested, $"{field}[{index}].options", depth + 1);
+            });
+        }
+        if (data.TryGetProperty("options", out var options)) Options(options, "data.options", 1);
+        int count = 0;
+        void Submitted(JsonElement nodes, string field, int depth)
+        {
+            List(nodes, 5, field, (node, index) => {
+                string path = $"{field}[{index}]";
+                if (node.ValueKind != JsonValueKind.Object) return;
+                if (++count > 25 || depth > 3) { error ??= "data.components"; return; }
+                Field(node, "custom_id", 100, path + ".custom_id");
+                Field(node, "value", 4000, path + ".value");
+                if (node.TryGetProperty("values", out var nodeValues))
+                    List(nodeValues, 25, path + ".values", (value, valueIndex) => Text(value, 100, $"{path}.values[{valueIndex}]"));
+                if (node.TryGetProperty("components", out var children)) Submitted(children, path + ".components", depth + 1);
+                if (node.TryGetProperty("component", out var single)) Submitted(single, path + ".component", depth + 1);
+            });
+        }
+        if (data.TryGetProperty("components", out var components)) Submitted(components, "data.components", 1);
+        if (error != null) throw GuildError.Invalid(error);
     }
 
     // e9d908f findMessageComponent: skip a disabled node and everything under it, then walk

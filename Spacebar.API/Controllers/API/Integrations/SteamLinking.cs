@@ -10,7 +10,12 @@ namespace Spacebar.Server;
 
 internal static class SteamLinking
 {
-    private const string OpenIdEndpoint = "https://steamcommunity.com/openid/login";
+    private const string DefaultOpenIdEndpoint = "https://steamcommunity.com/openid/login";
+    private const string DefaultPlayerSummaries = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/";
+    private const string DefaultProfileXml = "https://steamcommunity.com/profiles/";
+    private static string OpenIdEndpoint(IConfiguration configuration) => configuration["Spacebar:Connections:steam:openIdEndpoint"] ?? DefaultOpenIdEndpoint;
+    private static string PlayerSummaries(IConfiguration configuration) => configuration["Spacebar:Connections:steam:playerSummariesUrl"] ?? DefaultPlayerSummaries;
+    private static string ProfileXml(IConfiguration configuration) => configuration["Spacebar:Connections:steam:profileXmlBase"] ?? DefaultProfileXml;
     private const string OpenIdNs = "http://specs.openid.net/auth/2.0";
     private const string IdentifierSelect = OpenIdNs + "/identifier_select";
     private const long NonceLifetimeMs = 10 * 60 * 1000;
@@ -24,7 +29,7 @@ internal static class SteamLinking
         return await settings.ConnectionOriginAsync(ct) is not (null, _);
     }
 
-    internal static async Task<IResult> AuthorizeAsync(HttpContext http, IntegrationSettings settings, ConnectionState states, CancellationToken ct)
+    internal static async Task<IResult> AuthorizeAsync(HttpContext http, IntegrationSettings settings, ConnectionState states, IConfiguration configuration, CancellationToken ct)
     {
         if (!await AvailableAsync(settings, ct)) return IntegrationEndpoints.DisabledProvider(http.Request);
         var (origin, _) = await settings.ConnectionOriginAsync(ct);
@@ -35,11 +40,11 @@ internal static class SteamLinking
         if (state is null) return IntegrationEndpoints.Error(http.Request, 429, 0, "Too many pending connection requests.");
         var returnTo = QueryHelpers.AddQueryString(redirect, "state", state);
         http.Response.Headers.CacheControl = "no-store";
-        return Results.Ok(new { url = LoginUrl(returnTo, origin) });
+        return Results.Ok(new { url = LoginUrl(returnTo, origin, OpenIdEndpoint(configuration)) });
     }
 
     internal static async Task<IResult> CallbackAsync(HttpContext http, IntegrationSettings settings, ConnectionState states,
-        IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, CancellationToken ct)
+        IHttpClientFactory clients, SpacebarDatabase database, SpacebarSnowflake snowflakes, SpacebarEvents events, IConfiguration configuration, CancellationToken ct)
     {
         var request = http.Request;
         if (!await AvailableAsync(settings, ct)) return IntegrationEndpoints.DisabledProvider(request);
@@ -56,12 +61,12 @@ internal static class SteamLinking
         var state = stateEl.GetString()!;
         var grant = states.Take("steam", state);
         if (grant is null) return IntegrationEndpoints.Error(request, 400, 50012, "Invalid OAuth2 state");
-        var steamId = SteamIdFromAssertion(openid, grant.RedirectUri, state);
+        var steamId = SteamIdFromAssertion(openid, grant.RedirectUri, state, OpenIdEndpoint(configuration));
         if (steamId is null)
             return IntegrationEndpoints.Error(request, 400, 0, "Steam: the sign in response was incomplete or expired. Try connecting again.");
 
         using var client = clients.CreateClient(ProviderHttp.ClientName);
-        using var check = new HttpRequestMessage(HttpMethod.Post, OpenIdEndpoint) { Content = new FormUrlEncodedContent(CheckAuthenticationBody(openid)) };
+        using var check = new HttpRequestMessage(HttpMethod.Post, OpenIdEndpoint(configuration)) { Content = new FormUrlEncodedContent(CheckAuthenticationBody(openid)) };
         try
         {
             using var response = await client.SendAsync(check, ct);
@@ -74,21 +79,21 @@ internal static class SteamLinking
         }
 
         var apiKey = (await settings.ConnectionsAsync(ct))["steam"].ApiKey;
-        var name = await PersonaNameAsync(client, steamId, apiKey, ct);
+        var name = await PersonaNameAsync(client, steamId, apiKey, configuration, ct);
         return await StoreAsync(database, snowflakes, events, grant.UserId, steamId, name, ct);
     }
 
     // openid.ts steamLoginUrl.
-    private static string LoginUrl(string returnTo, string realm) => QueryHelpers.AddQueryString(OpenIdEndpoint, new Dictionary<string, string?>
+    private static string LoginUrl(string returnTo, string realm, string endpoint) => QueryHelpers.AddQueryString(endpoint, new Dictionary<string, string?>
     {
         ["openid.ns"] = OpenIdNs, ["openid.mode"] = "checkid_setup", ["openid.return_to"] = returnTo,
         ["openid.realm"] = realm, ["openid.identity"] = IdentifierSelect, ["openid.claimed_id"] = IdentifierSelect,
     });
 
     // openid.ts steamIdFromAssertion: claimed id, signed fields, return_to (same origin/path and state) and a fresh nonce.
-    private static string? SteamIdFromAssertion(Dictionary<string, string> p, string redirectUri, string state)
+    private static string? SteamIdFromAssertion(Dictionary<string, string> p, string redirectUri, string state, string openIdEndpoint)
     {
-        if (p.GetValueOrDefault("openid.ns") != OpenIdNs || p.GetValueOrDefault("openid.mode") != "id_res" || p.GetValueOrDefault("openid.op_endpoint") != OpenIdEndpoint) return null;
+        if (p.GetValueOrDefault("openid.ns") != OpenIdNs || p.GetValueOrDefault("openid.mode") != "id_res" || p.GetValueOrDefault("openid.op_endpoint") != openIdEndpoint) return null;
         var claimed = p.GetValueOrDefault("openid.claimed_id");
         var match = claimed is null ? Match.Empty : ClaimedId.Match(claimed);
         if (!match.Success || p.GetValueOrDefault("openid.identity") != claimed) return null;
@@ -116,13 +121,13 @@ internal static class SteamLinking
         text.Split('\n').Any(line => line.Trim() == "is_valid:true");
 
     // Steam/index.ts personaName: the Web API (with a key), then the profile XML, then the id.
-    private static async Task<string> PersonaNameAsync(HttpClient client, string steamId, string? apiKey, CancellationToken ct)
+    private static async Task<string> PersonaNameAsync(HttpClient client, string steamId, string? apiKey, IConfiguration configuration, CancellationToken ct)
     {
         if (!string.IsNullOrEmpty(apiKey))
         {
             try
             {
-                var url = QueryHelpers.AddQueryString("https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/",
+                var url = QueryHelpers.AddQueryString(PlayerSummaries(configuration),
                     new Dictionary<string, string?> { ["key"] = apiKey, ["steamids"] = steamId });
                 using var response = await client.GetAsync(url, ct);
                 if (response.IsSuccessStatusCode)
@@ -139,7 +144,7 @@ internal static class SteamLinking
         }
         try
         {
-            using var response = await client.GetAsync("https://steamcommunity.com/profiles/" + steamId + "/?xml=1", ct);
+            using var response = await client.GetAsync(ProfileXml(configuration) + steamId + "/?xml=1", ct);
             if (response.IsSuccessStatusCode)
             {
                 var match = Regex.Match(await response.Content.ReadAsStringAsync(ct), @"<steamID>\s*(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))\s*</steamID>");

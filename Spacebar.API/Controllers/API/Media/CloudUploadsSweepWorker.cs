@@ -29,6 +29,7 @@ public static class CloudUploadsSweepWorkerRegistration
 
 public sealed class CloudUploadsSweepWorker(
     IConfiguration configuration,
+    JobLease leases,
     IHostEnvironment environment,
     IServiceScopeFactory scopes,
     ILogger<CloudUploadsSweepWorker> logger) : BackgroundService
@@ -60,6 +61,8 @@ public sealed class CloudUploadsSweepWorker(
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("cloud-uploads", TimeSpan.FromMinutes(5), ct);
+            if (lease is null) return;
             var store = new MediaStore(configuration, environment.ContentRootPath);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long cutoff = Math.Max(0, now - TtlMilliseconds - SnowflakeEpoch) << 22;

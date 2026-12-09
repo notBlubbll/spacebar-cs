@@ -46,7 +46,9 @@ public static partial class GuildEndpoints
 
     private const string MemberSelect = $"""
         SELECT TOP(@limit) m.id,m.guild_id,m.nick,m.joined_at,m.pending,m.deaf,m.mute,m.premium_since,m.avatar,m.banner,m.bio,
-            m.theme_colors,m.pronouns,m.communication_disabled_until,m.flags,
+            m.theme_colors,m.pronouns,m.communication_disabled_until,m.unusual_dm_activity_until,m.flags,
+            JSON_QUERY(m.avatar_decoration_data) AS avatar_decoration_data,JSON_QUERY(m.collectibles) AS collectibles,
+            JSON_QUERY(m.display_name_styles) AS display_name_styles,
             (SELECT {UserFields} FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) AS [user],
             (SELECT CONCAT('[',STRING_AGG(CONVERT(nvarchar(max),CONCAT('"',r.id,'"')),',') WITHIN GROUP(ORDER BY r.position,r.id),']')
                FROM dbo.roles r JOIN dbo.member_roles mr ON mr.role_id=r.id WHERE mr.[index]=m.[index] AND r.guild_id=m.guild_id) AS roles
@@ -106,16 +108,16 @@ public static partial class GuildEndpoints
         return json == null ? fallback : JsonSerializer.Deserialize<T>(json) ?? fallback;
     }
 
-    private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null)
+    private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null, long? inviter = null)
     {
         await r.Db.Write("""
-            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings,source_invite_code,join_source_type)
+            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings,source_invite_code,join_source_type,inviter_id)
               SELECT @u,id,SYSUTCDATETIME(),0,0,0,N'',0,
                 JSON_MODIFY(N'{"guild_id":null,"mute_config":null,"mute_scheduled_events":false,"flags":0,"hide_muted_channels":false,"notify_highlights":0,"channel_overrides":{},"message_notifications":1,"mobile_push":true,"muted":false,"suppress_everyone":false,"suppress_roles":false,"version":0}',
-                   '$.message_notifications',COALESCE(default_message_notifications,1)),@invite,@source FROM dbo.guilds WHERE id=@g;
+                   '$.message_notifications',COALESCE(default_message_notifications,1)),@invite,@source,@inviter FROM dbo.guilds WHERE id=@g;
             INSERT dbo.member_roles([index],role_id) SELECT [index],@g FROM dbo.members WHERE guild_id=@g AND id=@u;
             UPDATE dbo.guilds SET member_count=COALESCE(member_count,0)+1 WHERE id=@g
-            """, ("g", gid), ("u", r.User), ("invite", inviteCode), ("source", joinSource));
+            """, ("g", gid), ("u", r.User), ("invite", inviteCode), ("source", joinSource), ("inviter", inviter));
         // discord-oss Member.addToGuild ends with GuildInsights.recordJoin(guild_id, source).
         await RecordInsightJoin(r.Db, gid, inviteCode, joinSource);
         // discord-oss safety.ts recordGuildJoin runs on the member-join path (join/DM raid
@@ -126,7 +128,7 @@ public static partial class GuildEndpoints
                 .Select(u => (DateTime?)u.CreatedAt).FirstOrDefaultAsync(r.Http.RequestAborted);
             if (accountCreatedAt is DateTime created)
                 await r.Http.RequestServices.GetRequiredService<RaidProtection>()
-                    .OnGuildJoinAsync(gid, r.User, created, r.Db.Connection, r.Http.RequestAborted, inviteCode);
+                    .OnGuildJoinAsync(gid, r.User, created, r.Db.Connection, r.Http.RequestAborted, inviteCode, r.Db.Transaction);
         }
     }
 
@@ -166,11 +168,38 @@ public static partial class GuildEndpoints
         if (already) return Results.Json(await LoadGuild(r, gid, true));
         if (json == null || !JsonSerializer.Deserialize<List<string>>(json)!.Contains("DISCOVERABLE")) throw GuildError.Guild();
         if (banned) throw new GuildError(403, 40007, "The user is banned from this guild");
+        // discord-oss members/#member_id/index.ts:459: ?lurker=true is a temporary preview -- a
+        // GUILD_CREATE with no members and joined_at null, and no membership row.
+        if (r.Http.Request.Query["lurker"].ToString() == "true") return await LurkerPreview(r, gid);
         if (full) throw new GuildError(403, 30019, "Maximum number of guild members reached");
         await CheckGuildLimit(r);
         // discord-oss members/#member_id/index.ts:93 records join_source_type 1 for a @me join.
         await AddMember(r, gid, null, 1);
         return Results.Json(await JoinedGuild(r, gid));
+    }
+
+    private static async Task<IResult> LurkerPreview(GuildRequest r, long gid)
+    {
+        var guild = (await r.Db.Rows("SELECT " + GuildFields + " FROM dbo.guilds g WHERE g.id=@g", ("g", gid))).SingleOrDefault() ?? throw GuildError.Guild();
+        ApplyBoostPerks(guild);
+        var channels = await VisibleChannels(r, gid);
+        guild["channels"] = channels.Where(x => x.Int("type") is not (10 or 11 or 12)).ToList();
+        guild["threads"] = channels.Where(x => x.Int("type") is 10 or 11 or 12).ToList();
+        guild["roles"] = await RoleRows(r, gid);
+        guild["emojis"] = await r.Db.Rows("SELECT id,name,animated,available,managed,require_colons,roles FROM dbo.emojis WHERE guild_id=@g ORDER BY id", ("g", gid));
+        guild["stickers"] = await r.Db.Rows("SELECT id,name,description,tags,available,pack_id,guild_id,user_id,type,format_type FROM dbo.stickers WHERE guild_id=@g ORDER BY id", ("g", gid));
+        guild["approximate_presence_count"] = await r.Db.Scalar("SELECT presence_count FROM dbo.guilds WHERE id=@g", ("g", gid)) ?? 0;
+        // ReadyGuildDTO for a lurker: no members, joined_at null and empty live collections.
+        guild["members"] = Array.Empty<object>();
+        guild["joined_at"] = null;
+        guild["guild_hashes"] = new { };
+        guild["guild_scheduled_events"] = Array.Empty<object>();
+        guild["presences"] = Array.Empty<object>();
+        guild["stage_instances"] = Array.Empty<object>();
+        guild["embedded_activities"] = Array.Empty<object>();
+        guild["voice_states"] = Array.Empty<object>();
+        r.Emit([r.User], "GUILD_CREATE", guild);
+        return Results.Json(guild);
     }
 
     private static async Task<GuildAuthority> TargetMember(GuildRequest r, long gid, long member, GuildAuthority auth, bool canBeSelf = false)
@@ -318,6 +347,10 @@ public static partial class GuildEndpoints
         if (voiceChannel != null && (body.TryGetProperty("mute", out _) || body.TryGetProperty("deaf", out _)) && !moving)
             await PublishVoiceChange(r, gid, member, voiceChannel.Value);
         if (moving) await MoveVoiceMember(r, gid, member, move);
+        // discord-oss members/#member_id/index.ts:352: a timeout disconnects the member from
+        // voice (VoiceChannels.move(..., null)) unless an explicit channel move was requested.
+        else if (fields.TryGetValue("communication_disabled_until", out var timeoutValue) && timeoutValue is DateTime)
+            await MoveVoiceMember(r, gid, member, null);
         return Results.Json(updated);
     }
 

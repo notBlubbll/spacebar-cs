@@ -144,13 +144,14 @@ public static class AdminInstanceIntegrations
                 if (property.Name is not ("enabled" or "values" or "clear")) throw new AdminAccess.Invalid("Invalid connection settings");
             if (body.TryGetProperty("enabled", out var enabled) && enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new AdminAccess.Invalid("Invalid connection setting");
+            var editable = EditableFields(connectionId);
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
             if (body.TryGetProperty("values", out var rawValues))
             {
                 if (rawValues.ValueKind != JsonValueKind.Object) throw new AdminAccess.Invalid("Invalid connection settings");
                 foreach (var property in rawValues.EnumerateObject())
                 {
-                    if (property.Name is not ("clientId" or "clientSecret") || property.Value.ValueKind != JsonValueKind.String
+                    if (!editable.Contains(property.Name) || property.Value.ValueKind != JsonValueKind.String
                         || property.Value.GetString() is not { Length: <= 512 } text || text.Any(char.IsWhiteSpace))
                         throw new AdminAccess.Invalid($"Invalid value for {property.Name}");
                     if (text.Length > 0) values[property.Name] = text;
@@ -162,7 +163,7 @@ public static class AdminInstanceIntegrations
                 if (rawClear.ValueKind != JsonValueKind.Array) throw new AdminAccess.Invalid("Invalid connection settings");
                 foreach (var item in rawClear.EnumerateArray())
                 {
-                    if (item.ValueKind != JsonValueKind.String || item.GetString() is not ("clientId" or "clientSecret"))
+                    if (item.ValueKind != JsonValueKind.String || !editable.Contains(item.GetString()!))
                         throw new AdminAccess.Invalid("Invalid connection settings");
                     clear.Add(item.GetString()!);
                 }
@@ -172,9 +173,12 @@ public static class AdminInstanceIntegrations
             foreach (var field in clear) stored[field] = null;
             foreach (var (field, value) in values) stored[field] = value;
             if (enabled.ValueKind is JsonValueKind.True or JsonValueKind.False) stored["enabled"] = enabled.GetBoolean() ? "true" : "false";
-            if (stored.GetValueOrDefault("enabled") == "true" && (string.IsNullOrEmpty(stored.GetValueOrDefault("clientId")) || string.IsNullOrEmpty(stored.GetValueOrDefault("clientSecret"))))
-                throw new AdminAccess.Invalid($"Add clientId and clientSecret before turning {Names[connectionId]} on");
-            foreach (var field in new[] { "enabled", "clientId", "clientSecret" })
+            // Connection.requiredSettings: clientId/clientSecret when the provider has them, plus
+            // Bungie's API key; Steam needs none (its isConfigured is only the public origin).
+            var missing = RequiredFields(connectionId).Where(field => string.IsNullOrEmpty(stored.GetValueOrDefault(field))).ToArray();
+            if (stored.GetValueOrDefault("enabled") == "true" && missing.Length > 0)
+                throw new AdminAccess.Invalid($"Add {string.Join(" and ", missing)} before turning {Names[connectionId]} on");
+            foreach (var field in new[] { "enabled", "clientId", "clientSecret", "apiKey" })
                 if (stored.ContainsKey(field))
                     await Upsert(db, "dbo.connection_config", connectionId + "_" + field, stored[field] is null ? "null" : field == "enabled" ? stored[field]! : JsonSerializer.Serialize(stored[field]), ct);
             return Results.Json(await Describe(database, settings, connectionId, ct));
@@ -211,8 +215,24 @@ public static class AdminInstanceIntegrations
         var row = await ConnectionRow(db, id, ct);
         var clientId = row.GetValueOrDefault("clientId");
         var secret = row.GetValueOrDefault("clientSecret");
+        var apiKey = row.GetValueOrDefault("apiKey");
         var enabled = row.GetValueOrDefault("enabled") == "true";
-        var configured = !string.IsNullOrEmpty(clientId) && !string.IsNullOrEmpty(secret);
+        // Provider.isConfigured: Steam only needs a public origin, Bungie also needs its API key,
+        // every generic OAuth provider needs a client id and secret.
+        var (origin, _) = await settings.ConnectionOriginAsync(ct);
+        var configured = id switch
+        {
+            "steam" => origin is not null,
+            "bungie" => !string.IsNullOrEmpty(clientId) && !string.IsNullOrEmpty(secret) && !string.IsNullOrEmpty(apiKey),
+            _ => !string.IsNullOrEmpty(clientId) && !string.IsNullOrEmpty(secret),
+        };
+        var fields = new List<object>();
+        if (HasClientCredentials(id))
+        {
+            fields.Add(new { name = "clientId", secret = false, set = !string.IsNullOrEmpty(clientId), value = clientId });
+            fields.Add(new { name = "clientSecret", secret = true, set = !string.IsNullOrEmpty(secret) });
+        }
+        if (HasApiKey(id)) fields.Add(new { name = "apiKey", secret = true, set = !string.IsNullOrEmpty(apiKey) });
         return new
         {
             id,
@@ -223,13 +243,23 @@ public static class AdminInstanceIntegrations
             callback_url = await settings.RedirectUriAsync(id, ct),
             link_url = await settings.RedirectUriAsync(id, ct),
             setup_url = (string?)null,
-            fields = new object[]
-            {
-                new { name = "clientId", secret = false, set = !string.IsNullOrEmpty(clientId), value = clientId },
-                new { name = "clientSecret", secret = true, set = !string.IsNullOrEmpty(secret) },
-            },
+            fields,
         };
     }
+
+    // Connection.settings keys, minus enabled: Steam stores only an API key, Bungie both
+    // credentials and a key, every other provider the client pair.
+    private static bool HasClientCredentials(string id) => id != "steam";
+    private static bool HasApiKey(string id) => id is "bungie" or "steam";
+    private static string[] EditableFields(string id) =>
+        (HasClientCredentials(id) ? new[] { "clientId", "clientSecret" } : Array.Empty<string>())
+        .Concat(HasApiKey(id) ? new[] { "apiKey" } : Array.Empty<string>()).ToArray();
+    private static string[] RequiredFields(string id) => id switch
+    {
+        "steam" => [],
+        "bungie" => ["clientId", "clientSecret", "apiKey"],
+        _ => ["clientId", "clientSecret"],
+    };
 
     private const string Invalid = "\u0000";
 
@@ -252,7 +282,7 @@ public static class AdminInstanceIntegrations
     {
         var rows = await Rows(db, "dbo.connection_config", ct);
         var result = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var field in new[] { "enabled", "clientId", "clientSecret" })
+        foreach (var field in new[] { "enabled", "clientId", "clientSecret", "apiKey" })
             if (rows.TryGetValue(id + "_" + field, out var value)) result[field] = value;
         return result;
     }

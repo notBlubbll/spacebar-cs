@@ -57,8 +57,11 @@ internal static class StatusMetrics
         try { await next(http); }
         finally
         {
+            // statusMetrics.ts hooks res.on("finish"): an aborted request never finishes, so its
+            // elapsed time is not recorded.
             var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            if (ms >= 0 && ms < 60_000) Observe(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ms);
+            if (!http.RequestAborted.IsCancellationRequested && ms >= 0 && ms < 60_000)
+                Observe(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ms);
         }
     }
 
@@ -220,14 +223,22 @@ internal static class StatusMetrics
         internal static SpacebarSnowflake? Snowflakes { get; private set; }
         internal static SpacebarDatabase? Database => database;
 
+        internal static void Initialize(IServiceProvider services)
+        {
+            database ??= services.GetService<SpacebarDatabase>();
+            Snowflakes ??= services.GetService<SpacebarSnowflake>();
+        }
+
         internal static void Seen(HttpContext http)
         {
-            database ??= http.RequestServices.GetService<SpacebarDatabase>();
-            Snowflakes ??= http.RequestServices.GetService<SpacebarSnowflake>();
+            if (database is null || Snowflakes is null) Initialize(http.RequestServices);
         }
     }
 
     internal static void Bind(HttpContext http) => App.Seen(http);
+
+    /// <summary>Resolved once from the host's services when the status routes are mapped, not per request.</summary>
+    internal static void Initialize(IServiceProvider services) => App.Initialize(services);
 
     /// <summary>Reservoir sample matching ResponseTimeBucket: every request counts, at most 2000 samples.</summary>
     private sealed class Bucket(long start)

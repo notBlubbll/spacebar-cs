@@ -32,10 +32,11 @@ platforms for the real upstream SFU (see Pion/README.md "Platform boundaries").
 #>
 param(
     [string]$GoRoot,                 # path to an extracted Go SDK (contains bin/go.exe); downloaded if omitted
+    [string]$GoVersion = 'go1.27.5',  # pinned Go SDK release, so a run is reproducible
     [switch]$SkipEndToEndAudio        # skip Tier 2 even if Python/aiortc are available
 )
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path   # Server/Spacebar.Server
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path   # Spacebar.API/Util
 $work = Join-Path ([IO.Path]::GetTempPath()) ('pion-verify-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $work | Out-Null
 $created = @{ processes = @() }
@@ -74,7 +75,10 @@ try {
     Step 'Fetching the pinned upstream Pion Go SFU source and applying the one documented fixture patch'
     if (-not $GoRoot) {
         $goIndex = Invoke-RestMethod -Uri 'https://go.dev/dl/?mode=json'
-        $goFile = $goIndex[0].files | Where-Object { $_.os -eq 'windows' -and $_.arch -eq 'amd64' -and $_.kind -eq 'archive' } | Select-Object -First 1
+        $release = $goIndex | Where-Object { $_.version -eq $GoVersion } | Select-Object -First 1
+        if (-not $release) { throw "Pinned Go SDK $GoVersion was not found in the go.dev release index." }
+        $goFile = $release.files | Where-Object { $_.os -eq 'windows' -and $_.arch -eq 'amd64' -and $_.kind -eq 'archive' } | Select-Object -First 1
+        if (-not $goFile) { throw "Pinned Go SDK $GoVersion has no windows/amd64 archive." }
         $zip = Join-Path $work $goFile.filename
         curl.exe --fail --silent --show-error --location ('https://go.dev/dl/' + $goFile.filename) --output $zip
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $goFile.sha256) { throw 'Go toolchain checksum mismatch.' }
@@ -181,6 +185,25 @@ try {
     Check ($null -eq $sub.ssrc) 'Expected a null ssrc: no real media session exists yet in this tier.'
     Write-Output 'PASS: subscribe correctly reports no publisher yet (matches upstream: Go only knows a track once a real remote one actually connects).'
 
+    $pub = Call @{ cmd = 'publish'; clientId = $joinA.clientId; trackType = 'audio'; audioSsrc = 4242 }
+    Check ($pub.ok) 'publish did not succeed.'
+    $prod = Call @{ cmd = 'producing'; clientId = $joinA.clientId; trackType = 'audio' }
+    Check ($prod.producing) 'The adapter did not record the published audio track.'
+    Write-Output 'PASS: publish (audio ssrc) is recorded and sent over the real IPC transport.'
+
+    $mod = Call @{ cmd = 'moderate'; clientId = $joinA.clientId; blockAudio = $true; blockVideo = $false; deaf = $false }
+    Check ($mod.ok) 'moderate did not succeed.'
+    Write-Output 'PASS: moderate (blockAudio) is accepted by the real Go SFU.'
+
+    $streamA = Call @{ cmd = 'join'; room = 'stream-room-a'; user = 'streamUser'; type = 'stream' }
+    $streamB = Call @{ cmd = 'join'; room = 'stream-room-b'; user = 'streamUser'; type = 'stream' }
+    $roomA = Call @{ cmd = 'clients'; room = 'stream-room-a' }
+    $roomB = Call @{ cmd = 'clients'; room = 'stream-room-b' }
+    Check (($roomA.userIds -contains 'streamUser') -and ($roomB.userIds -contains 'streamUser')) 'Go Live stream rooms did not keep one user in several rooms.'
+    Write-Output 'PASS: Go Live stream rooms allow one user in several rooms simultaneously.'
+    Call @{ cmd = 'leave'; clientId = $streamA.clientId } | Out-Null
+    Call @{ cmd = 'leave'; clientId = $streamB.clientId } | Out-Null
+
     Call @{ cmd = 'leave'; clientId = $joinA.clientId } | Out-Null
     Call @{ cmd = 'leave'; clientId = $joinB.clientId } | Out-Null
     Write-Output 'PASS: leave lifecycle.'
@@ -214,20 +237,23 @@ try {
     else {
         Step 'TIER 2: genuine end-to-end multi-party audio (real aiortc <-> real Pion Go SFU)'
         $python = Get-Command py -ErrorAction SilentlyContinue
-        $pyOk = $false
+        $pyVersion = $null
         if ($python) {
-            & py -3.14 -c "import aiortc, av, numpy" 2>$null
-            $pyOk = $LASTEXITCODE -eq 0
+            # Any CPython 3.10+ with the fixture packages works; prefer the newest installed.
+            foreach ($candidate in '3.15', '3.14', '3.13', '3.12', '3.11', '3.10') {
+                & py "-$candidate" -c "import aiortc, av, numpy" 2>$null
+                if ($LASTEXITCODE -eq 0) { $pyVersion = $candidate; break }
+            }
         }
-        if (-not $pyOk) {
-            Write-Output 'TIER 2 SKIPPED: Python 3.14 with aiortc/av/numpy was not found on this machine. Tier 1 above is the full evidence produced by this run; see README.md "What each tier actually proves".'
+        if ($null -eq $pyVersion) {
+            Write-Output 'TIER 2 SKIPPED: no Python 3.10+ with aiortc/av/numpy was found on this machine. Tier 1 above is the full evidence produced by this run; see README.md "What each tier actually proves".'
         }
         else {
             $env:PION_FIXTURE_SOCKET = Join-Path $work 'tier2.sock'
             $sfu3 = Start-Sfu 53501 $env:PION_FIXTURE_SOCKET
             $created.processes += $sfu3
             Start-Sleep -Seconds 2
-            & py -3.14 (Join-Path $PSScriptRoot 'interop_audio.py') $harnessExe $env:PION_FIXTURE_SOCKET '127.0.0.1' 53501
+            & py "-$pyVersion" (Join-Path $PSScriptRoot 'interop_audio.py') $harnessExe $env:PION_FIXTURE_SOCKET '127.0.0.1' 53501
             if ($LASTEXITCODE -ne 0) { throw 'Tier 2 end-to-end audio interop failed.' }
             Stop-Proc $sfu3
         }

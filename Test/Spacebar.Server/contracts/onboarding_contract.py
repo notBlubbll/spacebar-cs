@@ -76,8 +76,9 @@ def run_contract(origin):
         }
 
     try:
-        # Outsiders (non-members) cannot even read onboarding config; members can.
-        call("GET", base, outsider, expected=403)
+        # Upstream onboarding.ts uses route({}) (authentication only), so non-members can read it.
+        outsider_view = call("GET", base, outsider)
+        assert outsider_view["guild_id"] == gid and outsider_view["enabled"] is False, outsider_view
         empty = call("GET", base, member)
         assert empty["enabled"] is False and empty["prompts"] == [] and empty["responses"] == [], empty
         assert empty["guild_id"] == gid and empty["below_requirements"] is False

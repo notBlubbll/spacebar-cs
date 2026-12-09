@@ -28,7 +28,7 @@ public static class MessagePurgeWorkerRegistration
     internal static void Register(WebApplication app) => SweepHosting.Start<MessagePurgeWorker>(app);
 }
 
-public sealed class MessagePurgeWorker(SpacebarDatabase database, ILogger<MessagePurgeWorker> logger) : BackgroundService
+public sealed class MessagePurgeWorker(SpacebarDatabase database, JobLease leases, ILogger<MessagePurgeWorker> logger) : BackgroundService
 {
     private const int Batch = 500;
     private static readonly TimeSpan Slice = TimeSpan.FromSeconds(10);
@@ -57,6 +57,8 @@ public sealed class MessagePurgeWorker(SpacebarDatabase database, ILogger<Messag
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("message-purge", TimeSpan.FromMinutes(1), ct);
+            if (lease is null) return;
             await using var db = await database.OpenAsync(ct);
             if (!await SweepSchema.Ensure(db, logger, "dbo.message_purges", """
                 CREATE TABLE dbo.message_purges (

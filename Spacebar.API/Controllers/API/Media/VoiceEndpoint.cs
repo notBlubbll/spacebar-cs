@@ -589,7 +589,15 @@ internal sealed partial class VoiceEndpoint
     /// subscription is announced with a VIDEO frame carrying the outgoing (subscriber-specific) ssrcs.</summary>
     private async Task SubscribeToProducers(VoiceSession client, CancellationToken ct)
     {
-        if (pion is null || client.PionClient is not { } me || !me.WebrtcConnected) return;
+        if (pion is null || client.PionClient is not { } me) return;
+        // Identify.ts awaits the SFU's "connected" event before subscribeToProducers: a peer that
+        // has completed SELECT_PROTOCOL but not yet ICE/DTLS cannot be subscribed. Wait for it
+        // (bounded) instead of silently skipping, so a late connection still gets its subscriptions.
+        if (!me.WebrtcConnected)
+        {
+            try { await me.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10), ct); }
+            catch (Exception e) when (e is TimeoutException or OperationCanceledException) { return; }
+        }
         foreach (var publisher in MediaRoom(client))
         {
             if (publisher.UserId == client.UserId || publisher.PionClient is not { } them) continue;
@@ -650,13 +658,18 @@ internal sealed partial class VoiceEndpoint
         bool wantsAudio = audioSsrc != 0;
         bool wantsVideo = videoSsrc != 0 && best?.Active == true && client.Moderation?.Video != true;
 
-        // Before the transport is up nothing can be published yet; a producer that wants to send is
-        // retried from the "connected" announcement (Announce -> SubscribeToProducers).
+        // Before the transport is up nothing can be published yet. Wait (bounded) for the SFU's
+        // "connected" event rather than dropping the publish intent; the same await upstream does
+        // before subscribing. If it never connects, acknowledge the sink and give up as before.
         if (client.PionClient is { } pc && !pc.WebrtcConnected)
         {
             if (!wantsAudio && !wantsVideo) return;
-            await Send(client, 15, new { any = 100 }, ct);
-            return;
+            try { await pc.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10), ct); }
+            catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+            {
+                await Send(client, 15, new { any = 100 }, ct);
+                return;
+            }
         }
         await Send(client, 15, new { any = 100 }, ct);
 

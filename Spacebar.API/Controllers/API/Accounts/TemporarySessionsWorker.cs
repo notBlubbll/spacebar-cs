@@ -22,7 +22,7 @@ public static class TemporarySessionsWorkerRegistration
     internal static void Register(WebApplication app) => SweepHosting.Start<TemporarySessionsWorker>(app);
 }
 
-public sealed class TemporarySessionsWorker(SpacebarDatabase database, ILogger<TemporarySessionsWorker> logger) : BackgroundService
+public sealed class TemporarySessionsWorker(SpacebarDatabase database, JobLease leases, ILogger<TemporarySessionsWorker> logger) : BackgroundService
 {
     private const int Batch = 500;
     private static readonly DateTime Epoch = new(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -49,6 +49,8 @@ public sealed class TemporarySessionsWorker(SpacebarDatabase database, ILogger<T
         if (Interlocked.Exchange(ref gate, 1) == 1) return;
         try
         {
+            await using var lease = await leases.TryAcquireAsync("temporary-sessions", TimeSpan.FromMinutes(5), ct);
+            if (lease is null) return;
             await using var db = await database.OpenAsync(ct);
             var until = DateTime.UtcNow + TimeSpan.FromSeconds(5);
             if (DateTime.UtcNow >= until) return;

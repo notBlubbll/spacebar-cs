@@ -220,6 +220,16 @@ def run_contract(origin, datasource):
         call("GET", f"/guilds/{gid}/requests/@me", third, expected=404)
         call("GET", f"/join-requests/{third_request_id}", owner, expected=404)
 
+        # An omitted form_fields on the non-apply path falls back to the stored member-verification
+        # fields (discord-oss requests/@me.ts form_responses: body.form_fields ?? ... ?? []).
+        call("POST", "/invites/" + plain_invite["code"], second)
+        # Built in T-SQL via CHAR(34): sqlcmd -Q mangles JSON double quotes on Windows.
+        sql(datasource, "UPDATE dbo.guilds SET member_verification = N'{' + CHAR(34) + N'form_fields' + CHAR(34) + N':[{' "
+                        "+ CHAR(34) + N'response' + CHAR(34) + N':' + CHAR(34) + N'stored' + CHAR(34) + N'}]}' "
+                        f"WHERE id={plain_gid};")
+        fallback = call("PUT", f"/guilds/{plain_gid}/requests/@me", second, {})
+        assert fallback["form_responses"] == [{"response": "stored"}], fallback
+
         print(f"PASS: {checks} join-request HTTP checks (apply gating, submit/reset/reject/approve, "
               "moderator list/bulk, global lookup, interview channel, withdraw, non-apply regression)")
     finally:
@@ -233,6 +243,10 @@ def main(dll):
     with tempfile.TemporaryDirectory(prefix="spacebar-joinreq-") as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
+            # LocalDB runs under a UAC-filtered token: the Administrators ACE inherited by a
+            # Python-created temp directory is deny-only for it, so the MDF/LOG files cannot be
+            # created there. Grant the interactive user explicit full control first.
+            run("icacls", directory, "/grant", os.environ.get("USERNAME", "Administrator") + ":F")
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "

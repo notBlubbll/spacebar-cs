@@ -40,13 +40,21 @@ public static class MediaEndpoints
             foreach (var kind in new[] { "avatars", "banners" })
                 MapImage(routes, store, "/guilds/{guild}/users/{id}/" + kind, kind, false, guild: true);
             routes.MapMethods("/badge-icons/{id}", ReadMethods, async (HttpContext ctx, string id) => {
-                // Upstream badge-icons.ts serves <icon>.png only (the bundled art folder is not shipped here).
+                // badge-icons.ts: void-badge art from the public assets folder comes before the id pattern.
+                if (BadgeArt.Void(ctx, id) is { } voidArt) return ServeArt(ctx, voidArt.Data, voidArt.Mime);
                 if (!Regex.IsMatch(id, "^[A-Za-z0-9_-]+\\.png$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
+                // Nitro tier art is a content-asset; upstream answers a 302 to it (setCacheControl is route-level).
+                if (BadgeArt.Nitro(ctx, id) is { } nitroArt)
+                {
+                    ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
+                    return Results.Redirect((await CdnPolicy.Load(ctx)).Endpoint(ctx) + "/content-assets/" + nitroArt, permanent: false);
+                }
                 var stored = await store.OpenAsync($"badge-icons/{id}", false, ctx.RequestAborted);
                 if (stored != null) return await MediaContent.Serve(ctx, stored);
-                // A 32-hex hash is Discord's own badge art: fetch it once and cache it like the other CDN assets.
+                // Bundled badge art ships under assets/badge-icons; only then does a 32-hex id go upstream.
+                if (BadgeArt.Bundled(ctx, id) is { } bundled) return ServeArt(ctx, bundled.Data, bundled.Mime);
                 if (!Regex.IsMatch(id, "^[0-9a-f]{32}\\.png$", RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
-                return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"badge-icons-upstream/{id}", $"https://cdn.discordapp.com/badge-icons/{id}", id);
+                return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"badge-icons-upstream/{id}", CdnAssetRoutes.DiscordCdn(ctx) + "/badge-icons/" + id, id);
             });
             // Custom instance badges: clients always request <icon>.png whatever the real format (upstream badge-icons POST).
             routes.MapPost("/badge-icons", (Func<HttpContext, Task<IResult>>)(ctx => SaveBadge(ctx, store)));
@@ -172,14 +180,42 @@ public static class MediaEndpoints
             if (file == null && category == "stickers" && !guild) return await StandardSticker(ctx, store, key);
             return await MediaContent.Serve(ctx, file);
         }));
-        if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, async (HttpContext ctx, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
+        if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, async (HttpContext ctx, string hash) =>
+            category == "avatars" && !guild
+                ? await Avatar(ctx, store, hash)
+                : await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
         // Upstream avatars.ts also serves /:user_id/archived/:avatar_id/:hash from the same objects.
-        if (category == "avatars" && !guild) routes.MapMethods(route + "/archived/{avatarId}/{hash}", ReadMethods, async (HttpContext ctx, string avatarId, string hash) => await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
+        if (category == "avatars" && !guild) routes.MapMethods(route + "/archived/{avatarId}/{hash}", ReadMethods, async (HttpContext ctx, string avatarId, string hash) => await Avatar(ctx, store, hash));
         routes.MapDelete(flat ? route : route + "/{hash}", async (HttpContext ctx) => {
             if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);
             await store.DeleteAsync(flat ? Key(ctx) : ObjectKey(ctx, (string)ctx.Request.RouteValues["hash"]!),ctx.RequestAborted);
             return Results.Ok(new { success = true });
         });
+    }
+
+    // The badge route's setCacheControl middleware applies to bundled/void art as well as stored files.
+    private static IResult ServeArt(HttpContext ctx, byte[] data, string mime)
+    {
+        ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
+        return Results.Bytes(data, mime);
+    }
+
+    // avatars.ts CLIENT_WUMPUS_USER_ID: the client's own wumpus avatar falls back to default avatar 0
+    // (the bundled default-avatars/0.png, or the generated SVG) when no uploaded art exists.
+    private const string WumpusUserId = "47835198259242069";
+
+    private static async Task<IResult> Avatar(HttpContext ctx, MediaStore store, string hash)
+    {
+        string id = Original((string)ctx.Request.RouteValues["id"]!);
+        var file = await store.OpenAsync($"avatars/{id}/{Original(hash)}", false, ctx.RequestAborted);
+        if (file != null) return await MediaContent.Serve(ctx, file);
+        if (id != WumpusUserId) return await MediaContent.Serve(ctx, null);
+        var stream = typeof(MediaEndpoints).Assembly.GetManifestResourceStream("Spacebar.Media." + Avatars[0] + ".png");
+        if (stream == null) return await MediaContent.Serve(ctx, null);
+        ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        ctx.Response.Headers.ContentSecurityPolicy = MediaContent.CdnContentSecurityPolicy;
+        return Results.Stream(stream, "image/png");
     }
 
     // discord-oss stickers.ts fetchStandardSticker: only a STANDARD sticker row is proxied, with the
@@ -194,7 +230,7 @@ public static class MediaEndpoints
             .Select(s => s.FormatType).FirstOrDefaultAsync(ctx.RequestAborted);
         if (format == 0) return MediaContent.NotFound(ctx);
         string extension = format switch { 3 => "json", 4 => "gif", _ => "png" };
-        return await CdnAssetRoutes.UpstreamAsset(ctx, store, key, "https://cdn.discordapp.com/stickers/" + id + "." + extension, id + "." + extension);
+        return await CdnAssetRoutes.UpstreamAsset(ctx, store, key, CdnAssetRoutes.DiscordCdn(ctx) + "/stickers/" + id + "." + extension, id + "." + extension);
     }
 
     private static async Task<IResult> SaveImage(HttpContext ctx, MediaStore store, string key, bool hashed, string category, string? kind = null)

@@ -441,7 +441,10 @@ def run_contract(origin, datasource):
         assert len(group_invite["code"]) == 8 and group_invite["channel"]["id"] == group["id"] and group_invite["inviter"]["id"] == owner_id, group_invite
         call("POST", f"/channels/{group['id']}/invites", outsider, expected=404)
         joined_group = call("POST", "/invites/" + group_invite["code"], outsider)
-        assert joined_group["channel_id"] == group["id"], joined_group
+        assert joined_group["channel"]["id"] == group["id"] and joined_group["new_member"] is True, joined_group
+        assert joined_group["approximate_member_count"] >= 3, joined_group
+        group_messages = call("GET", f"/channels/{group['id']}/messages", outsider)
+        assert any(message["type"] == 1 for message in group_messages), [m["type"] for m in group_messages]
         sql(datasource, f"DELETE dbo.recipients WHERE channel_id={group['id']} AND user_id={outsider_id};")
 
         # ---- part 5: templates (hydrated guild + template settings) ---------------------------------
@@ -474,7 +477,80 @@ def run_contract(origin, datasource):
         call("PUT", f"/guilds/{gid}/bans/{stranger_id}", owner, {}, expected=204)  # already banned: no-op
         call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=204)
         call("GET", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
+        # bans.ts DELETE finds the row and deletes it; a self-executed ban row is not filtered out.
+        sql(datasource, f"INSERT dbo.bans(id,guild_id,user_id,executor_id,reason) VALUES (770000000000000001,{gid},{stranger_id},{stranger_id},N'self');")
+        call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=204)
+        call("GET", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
         call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
+        # ---- subagent batch: rtc_region, lurker preview, invite JSON, role positions, projection ----
+        # channels.rtc_region is a voice/stage-only string column (migration 0071).
+        voice_region = call("POST", f"/guilds/{gid}/channels", owner, {"name": "region", "type": 2, "rtc_region": "us-east"}, expected=201)
+        assert voice_region["rtc_region"] == "us-east", voice_region.get("rtc_region")
+        changed = call("PATCH", f"/channels/{voice_region['id']}", owner, {"rtc_region": "eu-west"})
+        assert changed["rtc_region"] == "eu-west", changed.get("rtc_region")
+        cleared = call("PATCH", f"/channels/{voice_region['id']}", owner, {"rtc_region": None})
+        assert cleared["rtc_region"] is None, cleared.get("rtc_region")
+        text_region = call("PATCH", f"/channels/{cid}", owner, {"rtc_region": "eu-west"})
+        assert "rtc_region" not in text_region or text_region["rtc_region"] is None, text_region.get("rtc_region")
+
+        # Member projection carries upstream's PublicMemberProjection fields.
+        projected = call("GET", f"/guilds/{gid}/members/{member_id}", owner)
+        for key in ("unusual_dm_activity_until", "avatar_decoration_data", "collectibles", "display_name_styles"):
+            assert key in projected, (key, projected.keys())
+
+        # Role create shifts EVERY non-@everyone role; delete leaves the gap.
+        before_positions = {row["id"]: row["position"] for row in call("GET", f"/guilds/{gid}/roles", owner)}
+        fresh_role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Shifted", "position": 1}, expected=200)
+        after_positions = {row["id"]: row["position"] for row in call("GET", f"/guilds/{gid}/roles", owner)}
+        for role_id, position in before_positions.items():
+            if role_id == gid:
+                assert after_positions[role_id] == position, ("everyone moved", role_id, position, after_positions[role_id])
+            else:
+                assert after_positions[role_id] == position + 1, ("role not shifted", role_id, position, after_positions[role_id])
+        call("DELETE", f"/guilds/{gid}/roles/{fresh_role['id']}", owner, expected=204)
+        kept = {row["id"]: row["position"] for row in call("GET", f"/guilds/{gid}/roles", owner)}
+        for role_id, position in after_positions.items():
+            if role_id == fresh_role["id"]:
+                assert role_id not in kept
+            else:
+                assert kept[role_id] == position, ("delete renumbered", role_id, position, kept[role_id])
+
+        # Timeout disconnects voice (VoiceChannels.move(..., null)).
+        sql(datasource, f"INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress) "
+                        f"VALUES (9002,{member_id},{voice_region['id']},{gid},N's2',0,0,0,0,0,0,0);")
+        timeout_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        timed_out = call("PATCH", f"/guilds/{gid}/members/{member_id}", owner, {"communication_disabled_until": timeout_at})
+        assert timed_out["communication_disabled_until"] is not None, timed_out
+        sql(datasource, "IF EXISTS(SELECT 1 FROM dbo.voice_states WHERE id=9002 AND channel_id IS NOT NULL) THROW 51000,'timeout did not disconnect voice',1;")
+        sql(datasource, "DELETE dbo.voice_states WHERE id=9002;")
+
+        # Onboarding GET needs no membership.
+        onboarding = call("GET", f"/guilds/{gid}/onboarding", stranger)
+        assert onboarding["guild_id"] == gid and onboarding["prompts"] == [], onboarding
+
+        # Guild invite join answers the public invite JSON key set, not the raw row.
+        rejoin = call("POST", "/invites/" + member_invite, member)
+        assert rejoin["new_member"] is False, rejoin
+        assert {"code", "type", "guild_id", "flags", "expires_at", "approximate_member_count", "is_nickname_changeable",
+                "new_member", "show_verification_form", "roles", "channel", "guild", "profile", "inviter"} <= set(rejoin), rejoin.keys()
+
+        # Raid pause refuses a non-member's join until it expires.
+        sql(datasource, f"MERGE dbo.guild_raid_state AS t USING (SELECT {gid} guild_id) AS s ON t.guild_id=s.guild_id "
+                        "WHEN MATCHED THEN UPDATE SET invites_paused_until=DATEADD(hour,1,SYSUTCDATETIME()) "
+                        "WHEN NOT MATCHED THEN INSERT (guild_id,invites_paused_until) VALUES (s.guild_id,DATEADD(hour,1,SYSUTCDATETIME()));")
+        raider, raider_id, _, _ = register("Raider")
+        paused = call("POST", "/invites/" + member_invite, raider, expected=403)
+        assert paused["message"] == "Invites to this server are paused.", paused
+        sql(datasource, f"UPDATE dbo.guild_raid_state SET invites_paused_until=DATEADD(hour,-1,SYSUTCDATETIME()) WHERE guild_id={gid};")
+        call("POST", "/invites/" + member_invite, raider)
+        call("DELETE", f"/guilds/{gid}/members/{raider_id}", owner, expected=204)
+
+        # Lurker preview: no membership row, joined_at null in the HTTP preview payload.
+        sql(datasource, f"UPDATE dbo.guilds SET features=N'[' + CHAR(34) + N'DISCOVERABLE' + CHAR(34) + N']' WHERE id={gid};")
+        lurker, lurker_id, _, _ = register("Lurker")
+        preview = call("PUT", f"/guilds/{gid}/members/@me?lurker=true", lurker)
+        assert preview["joined_at"] is None and preview["members"] == [], (preview.get("joined_at"), preview.get("members"))
+        call("GET", f"/guilds/{gid}/members/{lurker_id}", owner, expected=404)
         print(f"PASS: {checks} guild depth HTTP checks (widget PNG/JSON/shield, integrations, 13 analytics "
               "reports, guild/member/role/channel/theme/verification/invite/template/discovery round-trips)")
     finally:

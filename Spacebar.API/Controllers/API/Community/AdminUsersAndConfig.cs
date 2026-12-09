@@ -147,6 +147,8 @@ public static class AdminUsersAndConfig
             created_at = (DateTime?)s.CreatedAt,
             last_seen = s.LastSeen,
             last_seen_ip = s.LastSeenIp,
+            // IpHash.ts ipFingerprint: first 10 digest characters, never the full persisted hash.
+            last_seen_ip_fingerprint = IpIdentity.Fingerprint(s.LastSeenIp),
             last_seen_location = s.LastSeenLocation,
             nickname = s.SessionNickname
         }).ToList();

@@ -14,8 +14,12 @@ touches a shared database. Run from the repo root after building:
   python Test/Spacebar.Server/contracts/channel_extras_contract.py --dll <Spacebar.Server.dll>
 """
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from accounts_apps_extra_contract import register
 from calls_search_contract import http, sql, sql_scalar
@@ -84,6 +88,18 @@ def contract(origin, datasource):
                      "users_seen_ever": member_count, "subscribers_gained_since_last_post": 0,
                      "subscribers_lost_since_last_post": 0}, stats
     expect("GET", f"/channels/{text_id}/follower-stats", outsider, None, 403)
+    # CH-08: a crossposted announcement is delivered as the follower webhook's message in the
+    # destination channel.
+    posted = call("POST", f"/channels/{news_id}/messages", owner, {"content": "crosspost me"})
+    call("POST", f"/channels/{news_id}/messages/{posted['id']}/crosspost", owner)
+    delivered = call("GET", f"/channels/{text_id}/messages", owner)
+    assert any(m["content"] == "crosspost me" and m.get("webhook_id") == followed["webhook_id"] for m in delivered), delivered
+
+    # rtc_region is a voice/stage channel column (migration 0071), stored and cleared on PATCH.
+    voice = call("POST", f"/guilds/{gid}/channels", owner, {"name": "voice-region", "type": 2, "rtc_region": "us-east"}, expected=201)
+    assert voice["rtc_region"] == "us-east", voice.get("rtc_region")
+    assert call("PATCH", f"/channels/{voice['id']}", owner, {"rtc_region": "eu-west"})["rtc_region"] == "eu-west"
+    assert call("PATCH", f"/channels/{voice['id']}", owner, {"rtc_region": None})["rtc_region"] is None
 
     # greet: exactly one sticker is required before anything else is validated.
     bad = call("POST", f"/channels/{text_id}/greet", owner, {"sticker_ids": []}, expected=400)
@@ -217,9 +233,88 @@ def contract(origin, datasource):
     print(f"PASS: {checks} channel-extras HTTP checks")
 
 
+def raw_http(origin, method, path, token=None, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = token
+    request = Request(origin + "/api/v9" + path, data=data, method=method, headers=headers)
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        return response.status, {k.lower(): v for k, v in response.headers.items()}, (json.loads(raw) if raw else None)
+
+
+# Every shared bucket is raised out of the way so only the four discord-oss e2eeRateLimit
+# buckets (src/api/routes/e2ee/**, channels/#channel_id/e2ee.ts) can reject. The E2EE windows
+# are shortened so the contract can observe a reset without waiting a real minute.
+def rate_env():
+    env = {"Spacebar__Limits__Rate__Enabled": "true"}
+    for name in ("Ip", "Global", "Error"):
+        env[f"Spacebar__Limits__Rate__{name}__Count"] = "1000000"
+    for name in ("Guild", "GuildCreate", "Webhook", "Channel", "User", "UserProfile", "Invite",
+                 "Application", "Expression", "Interaction", "Oauth2", "Report", "ReadState",
+                 "Stream", "Connection", "DomainConnection", "Attachment", "InstanceInvite",
+                 "Login", "Register", "Phone", "Identify", "AgeAppealStatus", "AgeWallet",
+                 "GamesDetectable", "ErrorProxy", "Ping", "Cap", "Anonymous",
+                 "Auth__Login", "Auth__Register", "Auth__Phone"):
+        for field in ("Count", "GET", "MODIFY", "Bot"):
+            env[f"Spacebar__Limits__Rate__Routes__{name}__{field}"] = "1000000"
+    for name, count, window in (("E2eeChannel", 10, 300), ("E2eeEmbeds", 30, 5),
+                               ("E2eeKeysQuery", 60, 30), ("E2eeSoundmoji", 60, 5)):
+        env[f"Spacebar__Limits__Rate__Routes__{name}__Count"] = str(count)
+        env[f"Spacebar__Limits__Rate__Routes__{name}__Window"] = str(window)
+    return env
+
+
+def rate_contract(origin, datasource):
+    checks = 0
+    user, _, _ = register(origin, "ChExRate")
+    peer, peer_id, _ = register(origin, "ChExPeer")
+    dm_id = http(origin, "POST", "/users/@me/channels", user, {"recipients": [peer_id]})[1]["id"]
+
+    def exhaust(method, path, body, count, bucket, reset=False):
+        nonlocal checks
+        def one():
+            return raw_http(origin, method, path, user, body)
+        status, headers, payload = one()
+        assert status == 200, (method, path, status, payload)
+        assert headers.get("x-ratelimit-bucket") == bucket, (bucket, headers)
+        assert headers.get("x-ratelimit-limit") == str(count), headers
+        for _ in range(count - 1):
+            status, headers, payload = one()
+            assert status == 200, (method, path, status, payload)
+        status, headers, payload = one()
+        assert status == 429, (method, path, status, payload)
+        assert isinstance(payload, dict) and payload.get("retry_after") is not None, payload
+        assert payload.get("global") is False, payload
+        assert headers.get("x-ratelimit-remaining") == "0" and headers.get("retry-after"), headers
+        checks += 1
+        if reset:
+            time.sleep(float(payload["retry_after"]) + 1)
+            status, headers, payload = one()
+            assert status == 200, ("window did not reset", status, payload)
+            checks += 1
+
+    # Upstream counts: e2ee_channel 10/60, e2ee_embeds 30/60,
+    # e2ee_keys_query e2eeLimits().keyQueriesPerMinute (60)/60, e2ee_soundmoji 60/60.
+    exhaust("PUT", f"/channels/{dm_id}/e2ee", {"enabled": True}, 10, "e2ee_channel")
+    exhaust("POST", "/e2ee/keys/query", {"user_ids": []}, 60, "e2ee_keys_query")
+    exhaust("POST", "/e2ee/soundmoji", {}, 60, "e2ee_soundmoji")
+    # Short window: after the 429 the same call is admitted again once it passes.
+    exhaust("POST", "/e2ee/embeds", {}, 30, "e2ee_embeds", reset=True)
+    print(f"PASS: {checks} E2EE rate-limit checks (429 and window reset)")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path,
                         default=Path(__file__).absolute().parents[3] / "Spacebar.API" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll")
-    with disposable_host(parser.parse_args().dll.absolute()) as host:
+    dll = parser.parse_args().dll.absolute()
+    with disposable_host(dll) as host:
         contract(*host)
+    with disposable_host(dll, extra_env=rate_env()) as host:
+        rate_contract(*host)

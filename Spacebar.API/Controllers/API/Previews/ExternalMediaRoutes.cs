@@ -174,6 +174,11 @@ internal sealed class ExternalMediaProxy : IDisposable
                 if (!response.IsSuccessStatusCode) return Results.Text($"Media proxy responded with {status}", statusCode: status);
                 string mime = response.Content.Headers.ContentType?.MediaType ?? "";
                 if (!(external ? ProxiedMedia : KlipyMedia).IsMatch(mime)) return Results.Text("Unsupported media type", statusCode: 415);
+                // discord-oss ExternalProxy.ts ?format: a video is turned into a JPEG frame; with no
+                // decoder wired the extraction always fails, so match its failure path exactly.
+                // Images keep flowing through the normal proxy.
+                if (http.Request.Query.ContainsKey("format") && mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase))
+                    return Results.Text("Unable to render a preview frame", statusCode: 415);
                 int max = external ? ExternalMaxSize : KlipyMaxSize;
                 if (response.Content.Headers.ContentLength > max) return Results.Text("Media response too large", statusCode: 413);
                 if (head)

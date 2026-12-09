@@ -48,7 +48,7 @@ public static partial class ApplicationEndpoints
         if (i.Type == 3 && (source?["components"] is not JsonElement components || !FindComponent(components,i.Name,i.CommandType).HasValue)) throw GuildError.Invalid("Component was removed or disabled");
         // Autocomplete interactions do not emit INTERACTION_SUCCESS; every other callback does.
         if (type != 8) r.Guild.Emit([i.User],"INTERACTION_SUCCESS",new { id=Snow(i.Id), nonce=i.Nonce??"" });
-        long? responseMessage = null; bool responseEphemeral = false; bool responseLoading = false; GuildRow? resourceMessage = null;
+        long? responseMessage = null; bool responseEphemeral = false; bool responseLoading = false; GuildRow? resourceMessage = null; List<object>? autocomplete = null;
         if (type is 4 or 5 or 7)
         {
             var data = body.TryGetProperty("data",out var d) ? d : JsonSerializer.SerializeToElement(new { });
@@ -58,7 +58,7 @@ public static partial class ApplicationEndpoints
             registry.Response(i.Id, responseMessage, responseEphemeral, responseLoading);
         }
         else if (type == 6 && i.Message is long deferred) { registry.Response(i.Id, deferred, false, false); responseMessage = deferred; }
-        else if (type == 8) await AutocompleteResult(r, i, body);
+        else if (type == 8) autocomplete = await AutocompleteResult(r, i, body);
         else if (type == 9) await ModalResponse(r, i, body, registry);
         else if (type == 12) await LaunchActivityResponse(r, i);
         if (r.Http.Request.Query["with_response"].ToString() == "true")
@@ -66,7 +66,8 @@ public static partial class ApplicationEndpoints
             {
                 interaction = new { id = Snow(i.Id), type = i.Type, response_message_id = responseMessage is long rm ? Snow(rm) : null,
                     response_message_loading = responseLoading, response_message_ephemeral = responseEphemeral },
-                resource = new { type, message = resourceMessage },
+                // Interaction.ts:487: the autocomplete result is the resource of a with_response callback.
+                resource = autocomplete != null ? (object)new { type, choices = autocomplete } : new { type, message = resourceMessage },
             });
         // Types 1, 2, 3 and 6 only acknowledge. The callback capability is consumed at commit.
         return Results.NoContent();
@@ -82,12 +83,19 @@ public static partial class ApplicationEndpoints
         if ((c.BotBits & send) == 0 || c.Room["thread_metadata"] is JsonElement meta && meta.ValueKind==JsonValueKind.Object &&
             (meta.TryGetProperty("archived",out var a) && a.ValueKind==JsonValueKind.True || meta.TryGetProperty("locked",out var l) && l.ValueKind==JsonValueKind.True)) throw GuildError.Denied();
         if (!await EfApplicationReads.BotRightsUsable(r.Http, c.Bot, r.Ct)) throw GuildError.Denied();
-        bool hasAttachmentsSpec = data.TryGetProperty("attachments", out var attachmentsSpec) && attachmentsSpec.ValueKind != JsonValueKind.Null;
-        if (hasAttachmentsSpec && (attachmentsSpec.ValueKind != JsonValueKind.Array || attachmentsSpec.GetArrayLength() > 10)) throw GuildError.Invalid("attachments");
         JsonElement? pollSpec = data.TryGetProperty("poll", out var pollValue) && pollValue.ValueKind != JsonValueKind.Null ? pollValue : null;
         if (pollSpec is JsonElement spec && (edit || spec.ValueKind != JsonValueKind.Object)) throw GuildError.Invalid("poll");
         var messageId = edit ? i.Message!.Value : r.Next();
-        var uploaded = await UploadedAttachments(r, c.Channel, uploads, hasAttachmentsSpec ? attachmentsSpec : null);
+        // Message.ts processMessageOptionAttachments: data.attachments references keep or remove the
+        // existing rows (upload indices resolve to the new files, [] clears them, omitted keeps all).
+        var oldFiles = new List<GuildRow>();
+        if (edit)
+        {
+            await using var files = EfApplicationReads.Bound(r.Connection, r.Transaction);
+            oldFiles = (await files.Attachments.AsNoTracking().Where(a => a.MessageId == messageId).Select(a => new { a.Id, a.Filename }).ToListAsync(r.Ct))
+                .Select(a => EfGuildReads.Row(("id", (object?)a.Id), ("filename", (object?)a.Filename))).ToList();
+        }
+        var (uploaded, kept) = await InteractionAttachments(r, messageId, c.Channel, oldFiles, data, uploads);
         var flags = data.TryGetProperty("flags",out var f) ? GuildInput.Number(f,"flags",0,int.MaxValue) : edit ? source!.Int("flags") : 0;
         if ((flags & ~(4|64|4096|32768)) != 0 || edit && ((flags ^ source!.Int("flags")) & 64) != 0) throw GuildError.Invalid("flags");
         if (type==5) flags=(flags & 64)|128;
@@ -104,15 +112,9 @@ public static partial class ApplicationEndpoints
         var embeds=ArrayData("embeds",await r.Setting("limits_message_maxEmbeds",20));
         var components=ArrayData("components",40);
         if (embeds.GetArrayLength()>0 && (c.BotBits & (1UL<<14))==0) throw GuildError.Denied();
-        bool hasAttachment = false;
-        if (edit)
-        {
-            await using var files = EfApplicationReads.Bound(r.Connection, r.Transaction);
-            hasAttachment = await files.Attachments.AsNoTracking().AnyAsync(a => a.MessageId == messageId, r.Ct);
-        }
         // A poll is created only on the initial message; upstream refuses one during an edit.
         string? pollJson = pollSpec is JsonElement pollInput ? BuildPoll(pollInput) : null;
-        if (type!=5 && string.IsNullOrWhiteSpace(content) && embeds.GetArrayLength()==0 && components.GetArrayLength()==0 && uploaded.Count==0 && pollJson==null && (!edit || !hasAttachment)) throw new GuildError(400,50006,"Cannot send an empty message");
+        if (type!=5 && string.IsNullOrWhiteSpace(content) && embeds.GetArrayLength()==0 && components.GetArrayLength()==0 && uploaded.Count==0 && pollJson==null && (!edit || kept==0)) throw new GuildError(400,50006,"Cannot send an empty message");
         if (!edit && await r.Setting("limits_absoluteRate_sendMessage_enabled",true))
         {
             // Retained raw: the window is DATEADD(..., SYSUTCDATETIME()), the server clock, not DateTime.UtcNow.
@@ -277,7 +279,7 @@ public static partial class ApplicationEndpoints
 
     // InteractionCallbackType.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT (interactions/#interaction_id/#interaction_token/callback.ts
     // -> Interaction.ts processInteractionCallback case 8).
-    private static async Task AutocompleteResult(Request r, Invocation i, JsonElement body)
+    private static async Task<List<object>> AutocompleteResult(Request r, Invocation i, JsonElement body)
     {
         var data = body.TryGetProperty("data",out var d) && d.ValueKind==JsonValueKind.Object ? d : throw GuildError.Invalid("data");
         GuildInput.Only(data,"choices");
@@ -307,6 +309,7 @@ public static partial class ApplicationEndpoints
         }
         // Queued on the request so it is published only after the transaction commits.
         r.Guild.Emit([i.User], "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE", new { nonce = i.Nonce, choices = output });
+        return output;
     }
 
     // InteractionCallbackType.MODAL (Interaction.ts processInteractionCallback case 9).

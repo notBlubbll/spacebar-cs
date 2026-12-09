@@ -14,6 +14,8 @@ public static class SpacebarOperations
         // Every process sharing the database shares the stored windows; the secret makes the
         // anonymous executor ids match across them (ClientAddress.Secret).
         services.TryAddSingleton<StoredRateWindows>(sp => new(sp.GetRequiredService<SpacebarDatabase>()));
+        // Cross-process background-job leases (0072_job_leases.sql): one owner per job cadence.
+        services.TryAddSingleton<JobLease>();
         services.TryAddSingleton<RateWindows>(sp => new(new RatePolicy(
             sp.GetService<InstanceSettings>()?.PublicSettings ?? sp.GetRequiredService<IConfiguration>()),
             sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<StoredRateWindows>()));
@@ -77,7 +79,7 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
                 ct.ThrowIfCancellationRequested();
                 if (user?.Exempt != true)
                 {
-                    var (scope, major) = OperationRoutes.Classify(http.Request.Path, method);
+                    var (scope, major, bucket) = OperationRoutes.Classify(http.Request.Path, method);
                     // The client address is the request's own address, never Connection.RemoteIpAddress:
                     // a forwarded header is honoured only from a trusted proxy or Cloudflare, and IPv6
                     // clients share one /64 bucket (Operations/ClientAddress.cs).
@@ -85,7 +87,7 @@ internal sealed class OperationsMiddleware(OperationRoutes routes, OperationMetr
                     var secret = ClientAddress.Secret(configuration);
                     var ipExecutor = ClientAddress.Executor(address, secret);
                     var executor = user is { } identified ? identified.UserId.ToString(CultureInfo.InvariantCulture) : ipExecutor;
-                    admission = await windows.BeginAsync(executor, ipExecutor, method, label, user?.Bot == true, scope, major, ct);
+                    admission = await windows.BeginAsync(executor, ipExecutor, method, label, user?.Bot == true, scope, major, bucket, ct);
                     if (ct.CanBeCanceled)
                         cancellation = ct.Register(() => windows.Finish(admission, null));
                     var header = admission.Header;

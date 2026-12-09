@@ -13,6 +13,11 @@
 // an MLS *client*: tree hashing, HPKE welcome encryption and per-epoch key derivation are done by
 // the clients. Upstream does not verify commit signatures either (readCommitMessage is structural),
 // so parity holds; see "Where DAVE handling stops" in the findings file.
+//
+// External dependency for real media interop: discord/libdave (its MLS client and frame
+// encryptor) on top of mlspp (HashRatchet / epoch exporter). Upstream gateway source has no
+// such dependency: src/webrtc/dave/DaveSession.ts:4 imports only ./Mls, Mls.ts:143-179 is the
+// ExternalSender, and package.json lists @spacebarchat/pion-webrtc (line 61) but no mlspp/libdave.
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Security.Cryptography;

@@ -146,6 +146,11 @@ public class User
     [Column("account_preferences")]
     public string? AccountPreferences { get; set; }
 
+    // Added by Database/0068_private_channel_settings.sql. DM/private-channel UserGuildSettings
+    // blob (discord-oss User.ts:301-302); NULL until the user writes private settings.
+    [Column("private_channel_settings")]
+    public string? PrivateChannelSettings { get; set; }
+
     // Added by Database/0019_chat_accounts_extra.sql. JSON array of recent avatars;
     // NULL until the gallery records one.
     [Column("recent_avatars")]

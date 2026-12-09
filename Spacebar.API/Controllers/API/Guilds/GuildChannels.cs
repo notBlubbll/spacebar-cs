@@ -26,7 +26,7 @@ public static partial class GuildEndpoints
     private const string ChannelColumns = """
         SELECT c.id,c.guild_id,c.parent_id,c.name,c.type,c.icon,c.owner_id,c.last_message_id,c.last_pin_timestamp,c.topic,c.nsfw,
             c.flags,c.bitrate,c.user_limit,c.rate_limit_per_user,c.default_thread_rate_limit_per_user,c.permission_overwrites,
-            c.default_auto_archive_duration,c.video_quality_mode,c.thread_metadata,c.applied_tags,c.member_count,c.message_count,c.total_message_sent,c.status,c.application_id,
+            c.default_auto_archive_duration,c.video_quality_mode,c.rtc_region,c.thread_metadata,c.applied_tags,c.member_count,c.message_count,c.total_message_sent,c.status,c.application_id,
             ISNULL(o.position,-1) AS position
         """;
 
@@ -157,7 +157,7 @@ public static partial class GuildEndpoints
 
     private static async Task<Dictionary<string, object?>> ChannelFields(GuildRequest r, long gid, long id, int type, JsonElement body, ulong bits, bool creating)
     {
-        Only(body, "name", "type", "topic", "nsfw", "bitrate", "user_limit", "rate_limit_per_user", "default_thread_rate_limit_per_user", "parent_id",
+        Only(body, "name", "type", "topic", "nsfw", "bitrate", "user_limit", "rtc_region", "rate_limit_per_user", "default_thread_rate_limit_per_user", "parent_id",
             "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags", "application_id", "icon");
         var fields = new Dictionary<string, object?>();
         if (body.TryGetProperty("default_reaction_emoji", out var reaction))
@@ -260,6 +260,9 @@ public static partial class GuildEndpoints
                     fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null
                         : await AccountEndpoints.SaveGuildImage(r.Http, "channel-icons", id, v, r.Http.RequestAborted);
                     break;
+                case "rtc_region":
+                    // Voice region override; null clears it. Only voice/stage channels keep it.
+                    fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null : String(v, prop.Name, 1, 32); break;
                 case "topic": fields[prop.Name] = v.ValueKind == JsonValueKind.Null || (v.ValueKind == JsonValueKind.String && v.GetString() == "") ? null : String(v, prop.Name, 0, await Setting(r, "limits_channel_maxTopic", 1024)); break;
                 default:
                     int max = prop.Name switch { "rate_limit_per_user" or "default_thread_rate_limit_per_user" => 21600, "video_quality_mode" => 2, _ => int.MaxValue };
@@ -308,6 +311,9 @@ public static partial class GuildEndpoints
         if (channel["guild_id"] == null)
         {
             int dmType = channel.Int("type");
+            // discord-oss #channel_id/index.ts:416,423-430: a group-DM name/icon change posts a
+            // system message after the private channel update.
+            string? beforeName = channel["name"] as string, beforeIcon = channel["icon"] as string;
             if (dmType is not (1 or 3)) throw GuildError.Denied();
             Only(body, "name", "icon", "owner");
             var dmFields = new Dictionary<string, object?>();
@@ -330,6 +336,12 @@ public static partial class GuildEndpoints
             await r.Db.Update("channels", dmFields, "id=@c", ("c", id));
             var data = await ChannelRow(r, id);
             r.Emit(await Recipients(r, id), "CHANNEL_UPDATE", data);
+            if (dmType == 3)
+            {
+                string? afterName = data["name"] as string;
+                if (afterName != beforeName) await GroupDmSystemMessage(r, id, 4, afterName ?? "", []);
+                if ((data["icon"] as string) != beforeIcon) await GroupDmSystemMessage(r, id, 5, "", []);
+            }
             return Results.Json(data);
         }
         long gid = channel.Id("guild_id");
@@ -351,6 +363,7 @@ public static partial class GuildEndpoints
             fields.Remove("bitrate");
             fields.Remove("user_limit");
             fields.Remove("video_quality_mode");
+            fields.Remove("rtc_region");
         }
         var aclBefore = type == 4 && body.TryGetProperty("permission_overwrites", out _) ? await StoredAcl(r, id) : null;
         await r.Db.Update("channels", fields, "id=@c AND guild_id=@g", ("g", gid), ("c", id));
@@ -365,6 +378,24 @@ public static partial class GuildEndpoints
         var result = await EmitChannel(r, gid, id, "CHANNEL_UPDATE", before);
         if (aclBefore != null) await SyncCategoryChildren(r, gid, id, aclBefore);
         return Results.Json(result);
+    }
+
+    // Channel.sendSystemMessage for a group DM, from the guild channel surface. Discord's
+    // message types are 4 (name change) and 5 (icon change); the row is fanned out to recipients.
+    private static async Task GroupDmSystemMessage(GuildRequest r, long channel, int type, string content, long[] mentions)
+    {
+        long id = r.Next();
+        var author = await PublicUser(r, r.User);
+        var timestamp = DateTime.UtcNow;
+        await r.Db.Write("""
+            INSERT dbo.messages(id,channel_id,guild_id,author_id,type,content,embeds,reactions,tts,mention_everyone,[timestamp])
+            VALUES(@id,@c,NULL,@u,@type,@content,N'[]',N'[]',0,0,@ts);
+            UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@id THEN last_message_id ELSE @id END WHERE id=@c;
+            """, ("id", id), ("c", channel), ("u", r.User), ("type", type), ("content", content), ("ts", timestamp));
+        foreach (long mention in mentions) await r.Db.Write("INSERT dbo.message_user_mentions(message_id,user_id) VALUES(@m,@u)", ("m", id), ("u", mention));
+        r.Emit(await Recipients(r, channel), "MESSAGE_CREATE", new { id = Snow(id), channel_id = Snow(channel), guild_id = (string?)null, author,
+            content, timestamp, edited_timestamp = (string?)null, tts = false, mention_everyone = false, mentions = mentions.Select(Snow).ToArray(),
+            attachments = Array.Empty<object>(), embeds = Array.Empty<object>(), reactions = Array.Empty<object>(), pinned = false, type, flags = 0 });
     }
 
     // AclKey canonicalises an overwrite set the way discord-oss categorySync.overwriteKey does:

@@ -431,8 +431,26 @@ public static partial class AccountEndpoints
         });
     }
 
+    // User.theme_colors is a numeric array upstream (TypeORM int4[]); this schema stores its JSON text.
+    // Normalise both a JSON array cell and a double-encoded JSON string before publishing presence.
+    private static object? ThemeColorArray(object? value) => value switch
+    {
+        null => null,
+        JsonElement { ValueKind: JsonValueKind.Array } array => array.EnumerateArray().Select(x => x.GetInt32()).ToArray(),
+        JsonElement { ValueKind: JsonValueKind.String } text => ParseThemeColors(text.GetString()),
+        string text => ParseThemeColors(text),
+        _ => value
+    };
+
+    private static int[]? ParseThemeColors(string? text)
+    {
+        if (text is null) return null;
+        try { return JsonSerializer.Deserialize<int[]>(text); }
+        catch (JsonException) { return []; }
+    }
+
     // Pinned broadcastPresence: the user's own public presence to friends and open-DM peers (GatewayMembers.PresenceAudience).
-    private static async Task BroadcastPresence(SqlConnection db,SpacebarEvents gateway,long user,CancellationToken ct)
+    internal static async Task BroadcastPresence(SqlConnection db,SpacebarEvents gateway,long user,CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db,$"""
             SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags,u.accent_color,u.banner,u.bio,u.bot,
@@ -460,7 +478,7 @@ public static partial class AccountEndpoints
             ["user"] = new Dictionary<string,object?> {
                 ["id"]=row["id"], ["username"]=row["username"], ["discriminator"]=row["discriminator"], ["avatar"]=row["avatar"],
                 ["public_flags"]=row["public_flags"], ["accent_color"]=row["accent_color"], ["banner"]=row["banner"], ["bio"]=row["bio"], ["bot"]=row["bot"],
-                ["premium_since"]=row["premium_since"], ["premium_type"]=row["premium_type"], ["theme_colors"]=row["theme_colors"], ["pronouns"]=row["pronouns"],
+                ["premium_since"]=row["premium_since"], ["premium_type"]=row["premium_type"], ["theme_colors"]=ThemeColorArray(row["theme_colors"]), ["pronouns"]=row["pronouns"],
                 ["badge_ids"]=row["badge_ids"], ["avatar_decoration_data"]=row["avatar_decoration_data"], ["display_name_styles"]=row["display_name_styles"],
                 ["collectibles"]=row["collectibles"], ["primary_guild"]=row["primary_guild"] },
             ["status"] = status,

@@ -231,6 +231,7 @@ def run_contract(origin, datasource):
     secret = "JBSWY3DPEHPK3PXP"
     enabled = call("POST", "/users/@me/mfa/totp/enable", token, {"password": password, "secret": secret, "code": totp(secret)})
     token = enabled["token"]
+    backup_code = enabled["backup_codes"][0]["code"]
     status, login = http(origin, "POST", "/auth/login", body={"login": name.lower() + "@example.org", "password": password})
     assert status == 200 and login.get("mfa") is True and login.get("ticket"), (status, login)
     ticket = login["ticket"]
@@ -262,24 +263,82 @@ def run_contract(origin, datasource):
         challenge = call("POST", "/auth/verify/view-backup-codes-challenge", token, {"password": password})
         assert challenge["nonce"] and challenge["regenerate_nonce"] and challenge["nonce"] != challenge["regenerate_nonce"], challenge
         assert MailSink.received, "backup-codes challenge did not deliver email"
+        mailed = MailSink.received[-1][1].decode()
+        key = re.search(r"verification code is: (\d{8})", mailed).group(1)
+        verified = call("POST", "/users/@me/mfa/codes-verification", token, {"nonce": challenge["nonce"], "key": key, "regenerate": False})
+        assert isinstance(verified["backup_codes"], list) and verified["backup_codes"], verified
+        assert all(set(row) == {"user_id", "code", "consumed"} for row in verified["backup_codes"]), verified
+    # Upstream returns the nonces for any authenticated user and only logs when mail is unavailable.
+    plain_token, _, _, plain_password = register("Plain")
+    setting(datasource, "email_provider", json.dumps("none"))
+    plain_challenge = call("POST", "/auth/verify/view-backup-codes-challenge", plain_token, {"password": plain_password})
+    assert plain_challenge["nonce"] and plain_challenge["regenerate_nonce"], plain_challenge
     wrong = expect_error("POST", "/auth/verify/view-backup-codes-challenge", token, {"password": "wrong-password"})
     assert wrong["errors"]["password"]["_errors"][0]["code"] == "INVALID_PASSWORD", wrong
     unauthenticated = expect_error("POST", "/auth/verify/view-backup-codes-challenge", None, {"password": password})
     assert unauthenticated["code"] == 40001, unauthenticated
     print("PASS: POST /auth/verify/view-backup-codes-challenge issues nonce/regenerate_nonce, mails a key, and gates password + auth")
 
-    # ---- appeal intake ------------------------------------------------------------------------
-    token_a, _, name_a, password_a = register("Appeal")
+    # ---- appeal intake, MFA ticket dance and moderator queue ----------------------------------
+    token_a, id_a, name_a, password_a = register("Appeal")
+    age_login = name_a.lower() + "@example.org"
+    # appeal.ts: an active minimum-age restriction is its own suspended state while the account is
+    # not disabled; the response also carries a signed appeal ticket for the age queue.
+    sql(datasource, f"UPDATE dbo.users SET age_restricted_until=DATEADD(day,30,SYSUTCDATETIME()) WHERE email=N'{age_login}';")
+    age = call("POST", "/auth/appeal", body={"login": age_login, "password": password_a})
+    assert age["restricted"] is True and age["restriction"] == "suspended" \
+        and age["reason"] == "This account has an active minimum age violation." and age["appeal_ticket"], age
+    sql(datasource, f"UPDATE dbo.users SET age_restricted_until=NULL WHERE email=N'{age_login}';")
+
+    # The MFA-enabled account from the TOTP section must present a factor before the appeal is
+    # accepted (appeal.ts loginMfaResponse -> verifyMfaMethod -> appeal_ticket).
+    mfa_login = name.lower() + "@example.org"
+    challenge = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password})
+    assert set(challenge) == {"mfa", "ticket", "totp", "backup", "webauthn"}, challenge
+    assert challenge["mfa"] is True and challenge["totp"] is True and challenge["backup"] is True and challenge["webauthn"] is None, challenge
+    malformed = expect_error("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "ticket": "not-a-ticket", "method": "totp", "code": "000000"})
+    assert malformed["code"] == 60006, malformed
+    wrong_code = expect_error("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "ticket": challenge["ticket"], "method": "totp", "code": "000000"})
+    assert wrong_code["code"] == 60008, wrong_code
+    spent = expect_error("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "ticket": challenge["ticket"], "method": "totp", "code": totp(secret)})
+    assert spent["code"] == 60006, spent
+    # TOTP enrolment already consumed the current 30 s step; upstream's last_totp_step replay
+    # guard is correct, so reset the marker for the next successful TOTP step in this test.
+    sql(datasource, f"UPDATE dbo.users SET data=JSON_MODIFY(data,'$.last_totp_step',NULL) WHERE id={user_id};")
+    fresh = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password})
+    verified = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "ticket": fresh["ticket"], "method": "totp", "code": totp(secret)})
+    assert verified["restricted"] is False and verified["appeal_ticket"], verified
+    skipped = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "appeal_ticket": verified["appeal_ticket"]})
+    assert skipped["restricted"] is False and skipped["appeal_ticket"] == verified["appeal_ticket"], skipped
+    # The same MFA gate precedes the age-appeal branch.
+    sql(datasource, f"UPDATE dbo.users SET age_restricted_until=DATEADD(day,30,SYSUTCDATETIME()) WHERE email=N'{mfa_login}';")
+    age_challenge = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password})
+    assert age_challenge["mfa"] is True and age_challenge["ticket"], age_challenge
+    age_after_mfa = call("POST", "/auth/appeal", body={"login": mfa_login, "password": password, "ticket": age_challenge["ticket"], "method": "backup", "code": backup_code})
+    assert age_after_mfa["restricted"] is True and age_after_mfa["restriction"] == "suspended" and age_after_mfa["appeal_ticket"], age_after_mfa
+    sql(datasource, f"UPDATE dbo.users SET age_restricted_until=NULL WHERE email=N'{mfa_login}';")
+
     call("POST", "/users/@me/disable", token_a, {"password": password_a}, expected=204)
     pending = call("POST", "/auth/appeal", body={"login": name_a.lower() + "@example.org", "password": password_a})
-    assert pending == {"restricted": True, "appeal_submitted": False}, pending
+    assert pending["restricted"] is True and pending["appeal_submitted"] is False and pending["appeal_ticket"], pending
     submitted = call("POST", "/auth/appeal", body={"login": name_a.lower() + "@example.org", "password": password_a, "message": "Please review my case."})
-    assert submitted == {"restricted": True, "appeal_submitted": True}, submitted
+    assert submitted["restricted"] is True and submitted["appeal_submitted"] is True and submitted["appeal_ticket"], submitted
+    queued = sql_out(datasource, f"SELECT CONCAT(COUNT(*),'|',MAX(message)) FROM dbo.automod_appeals WHERE user_id={id_a};")
+    assert queued == "1|Please review my case.", queued  # the moderator decision queue persists one appeal
     already = expect_error("POST", "/auth/appeal", body={"login": name_a.lower() + "@example.org", "password": password_a, "message": "Please review my case."})
     assert already["errors"]["message"]["_errors"][0]["code"] == "APPEAL_ALREADY_SENT", already
     wrong_login = expect_error("POST", "/auth/appeal", body={"login": name_a.lower() + "@example.org", "password": "wrong-password"})
     assert wrong_login["errors"]["password"]["_errors"][0]["code"] == "INVALID_LOGIN", wrong_login
-    print("PASS: POST /auth/appeal intake (pending / submitted / duplicate / wrong password)")
+
+    # The decision queue GET exposes the row and POST {decision} resolves it.
+    staff_token, staff_id, _, _ = register("AppealStaff")
+    sql(datasource, f"UPDATE dbo.users SET rights = {(1 << 51) | (1 << 52) | (1 << 53)} WHERE id={staff_id};")
+    queue = call("GET", "/admin/automod/appeals?status=pending", staff_token)
+    queued_appeal = next(a for a in queue["appeals"] if a["user_id"] == str(id_a))
+    assert queued_appeal["restriction"] == "disabled" and queued_appeal["message"] == "Please review my case." and queued_appeal["status"] == "pending", queued_appeal
+    call("POST", f"/admin/automod/appeals/{queued_appeal['id']}", staff_token, {"decision": "deny"}, expected=204)
+    assert sql_out(datasource, f"SELECT status FROM dbo.automod_appeals WHERE user_id={id_a};") == "denied"
+    print("PASS: POST /auth/appeal MFA ticket dance (challenge, 60006 malformed, 60008 wrong code, spent ticket, TOTP success, appeal_ticket reuse, age branch) and admin queue decision")
 
     print(f"PASS: auth_extras_contract completed {checks} checks")
 

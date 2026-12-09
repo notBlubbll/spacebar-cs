@@ -16,6 +16,29 @@ internal sealed record ConnectionProvider(string Id, string AuthorizeUrl, string
     bool AuthorizeScope = true, bool AuthorizeRedirect = true,
     bool TokenRedirect = true, bool TokenClientId = true, bool BasicTokenAuth = false)
 {
+    // Endpoint overrides for local integration contracts. Unset keys keep the pinned upstream URLs.
+    internal ConnectionProvider WithOverrides(IConfiguration configuration)
+    {
+        string? Get(string key) => configuration[$"Spacebar:Connections:{Id}:{key}"];
+        return this with
+        {
+            AuthorizeUrl = Get("authorizeUrl") ?? AuthorizeUrl,
+            TokenUrl = Get("tokenUrl") ?? TokenUrl,
+            ProfileUrl = Get("profileUrl") ?? ProfileUrl,
+        };
+    }
+
+    // handleCallback's missing-code branch differs per provider in discord-oss: a plain
+    // Error("No code provided") for most, GENERAL_ERROR for Twitter, and providerFailure for
+    // Bungie/Roblox. The generic route used to answer one shape for all of them.
+    internal (int Status, int Code, string Message) MissingCode => Id switch
+    {
+        "twitter" => (400, 0, "General error (such as a malformed request body, amongst other things)"),
+        "bungie" => (400, 0, "Bungie.net: the sign in was cancelled."),
+        "roblox" => (400, 0, "Roblox: the sign in was cancelled."),
+        _ => (500, 0, "No code provided"),
+    };
+
     internal string AuthorizationUrl(string state, ConnectionGrant grant)
     {
         var query = new Dictionary<string, string?> { ["client_id"] = grant.ClientId, ["state"] = state };
