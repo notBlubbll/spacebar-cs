@@ -129,34 +129,44 @@ internal sealed class IntegrationSettings(SpacebarDatabase database, IConfigurat
         return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
     }
 
-    internal async Task<string?> KlipyKeyAsync(CancellationToken ct)
+    // IntegrationConfiguration.GifIntegrationConfiguration: the master switch, the preferred
+    // provider, and per-provider enabled/apiKey/apiKeyPath. baseUrl is a native-only override used
+    // by the local-stub contract; it is never stored in the database or returned by admin.
+    internal async Task<GifSettings> GifSettingsAsync(CancellationToken ct)
     {
-        const string prefix = "Spacebar:Integrations:Gifs:Klipy:";
-        if (bool.TryParse(configuration[prefix + "enabled"], out var configured) && !configured) return null;
-        var rows = await ReadSettingsAsync("""
-            SELECT [key],[value] FROM dbo.config WHERE [key] IN
-            (N'integrations_gifs_enabled',N'integrations_gifs_klipy_enabled',N'integrations_gifs_klipy_apiKey',N'integrations_gifs_klipy_apiKeyPath')
-            """, ct);
-        // Master switch (admin /api/admin/gifs). Absent keeps the previous klipy-only behaviour.
-        var master = configuration["Spacebar:Integrations:Gifs:enabled"] ?? rows.GetValueOrDefault("integrations_gifs_enabled");
-        if (master is not null && (!bool.TryParse(master, out var masterOn) || !masterOn)) return null;
-        string? Get(string key) => configuration[prefix + key] ?? rows.GetValueOrDefault("integrations_gifs_klipy_" + key);
-        if (!bool.TryParse(Get("enabled"), out var enabled) || !enabled) return null;
-        var key = Get("apiKey");
-        if (string.IsNullOrWhiteSpace(key) && Get("apiKeyPath") is { Length: > 0 } path)
+        var rows = await ReadSettingsAsync("SELECT [key],[value] FROM dbo.config WHERE [key] LIKE N'integrations[_]gifs[_]%'", ct);
+        string? Leaf(string suffix) => configuration["Spacebar:Integrations:Gifs:" + suffix.Replace('_', ':')] ?? rows.GetValueOrDefault("integrations_gifs_" + suffix);
+        bool? Flag(string suffix) => bool.TryParse(Leaf(suffix), out var on) ? on : null;
+        GifProviderConfig Provider(string id) => new(id, Flag(id + "_enabled") ?? true, Leaf(id + "_apiKey"), Leaf(id + "_apiKeyPath"),
+            configuration["Spacebar:Integrations:Gifs:" + id + ":baseUrl"]);
+        return new(Flag("enabled") ?? true, Leaf("defaultProvider") is { Length: > 0 } name ? name : "klipy", Provider("klipy"), Provider("tenor"));
+    }
+
+    // The key a provider would initialise with: apiKey wins, otherwise apiKeyPath. Klipy's key is an
+    // opaque path segment on api.klipy.com, so it keeps the path-safe validation; Tenor only needs
+    // a non-empty key.
+    internal async Task<string?> GifKeyAsync(GifProviderConfig provider, CancellationToken ct)
+    {
+        var key = provider.ApiKey;
+        if (string.IsNullOrWhiteSpace(key) && provider.ApiKeyPath is { Length: > 0 } path)
         {
             try
             {
-                using var file = File.OpenText(path);
-                var buffer = new char[512];
-                var length = await file.ReadBlockAsync(buffer.AsMemory(), ct);
+                // Bounded: a key file is a few dozen characters; anything near the cap is rejected.
+                await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(file);
+                var buffer = new char[513];
+                var length = await reader.ReadBlockAsync(buffer.AsMemory(), ct);
                 if (length == buffer.Length) return null;
                 key = new string(buffer, 0, length).Trim();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
         }
-        // The key is an opaque path segment on api.klipy.com; never allow path traversal or delimiters.
-        return key is { Length: > 0 and <= 256 } && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && key is not ("." or "..") ? key : null;
+        if (string.IsNullOrWhiteSpace(key)) return null;
+        key = key.Trim();
+        if (provider.Id == "klipy")
+            return key.Length <= 256 && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && key is not ("." or "..") ? key : null;
+        return key.Length <= 512 ? key : null;
     }
 
     private async Task<Dictionary<string, string?>> ReadSettingsAsync(string sql, CancellationToken ct)

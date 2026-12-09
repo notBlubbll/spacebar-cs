@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-using System.Text.Json;
 using System.Threading.Channels;
 
 namespace Spacebar.Server;
@@ -25,11 +24,17 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
     private int gap;
     private string? mode;
     private Uri? broker;
+    private string? token;
     private string? directory;
 
     public override async Task StartAsync(CancellationToken ct)
     {
-        mode = config["Spacebar:Events:Mode"] ?? config["EVENT_TRANSMISSION"] ?? "local";
+        var configured = config["EventTransmission:Mode"] ?? config["Spacebar:Events:Mode"] ?? config["EVENT_TRANSMISSION"];
+        var brokerUrl = config["EventTransmission:BrokerUrl"] ?? config["Spacebar:Events:BrokerUrl"] ?? config["EVENT_BROKER_URL"];
+        token = config["EventTransmission:Token"] ?? config["SPACEBAR_BROKER_TOKEN"];
+        mode = configured?.Trim().ToLowerInvariant();
+        if (mode is null or "") mode = string.IsNullOrWhiteSpace(brokerUrl) ? "local" : "native";
+        if (mode is "inprocess") mode = "local";
         // The guild-audience fan-out (SpacebarEvents.DeliverToGuildMembers) resolves its members from
         // SQL in every mode, including local: it is assigned before any early return so PublishToGuild
         // always has its factory. Upstream's "process" transmission is the in-process emitter, which
@@ -46,19 +51,12 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(directory) & UnixFileMode.OtherWrite) != 0)
                 throw new InvalidOperationException("The IPC directory must not be writable by unrelated users.");
         }
-        else if (mode is "rabbitmq-single" or "rabbitmq-legacy")
+        else if (mode is "native" or "native-legacy")
         {
-            var host = config["Spacebar:RabbitMQ:Host"] ?? config["RABBITMQ_HOST"];
-            if (host == null)
-            {
-                await using var db = await database.OpenAsync(ct);
-                await using var ef = EfGatewayReads.Bound(db);
-                if (await EfGatewayReads.RabbitHost(ef, ct) is string raw) host = JsonSerializer.Deserialize<string>(raw);
-            }
-            if (!Uri.TryCreate(host,UriKind.Absolute,out broker) || broker.Scheme is not ("amqp" or "amqps"))
-                throw new InvalidOperationException("RabbitMQ replication requires an amqp/amqps RabbitMQ host URI.");
+            if (!Uri.TryCreate(brokerUrl, UriKind.Absolute, out broker) || broker.Scheme is not ("ws" or "wss"))
+                throw new InvalidOperationException("Native broker replication requires an absolute ws:// or wss:// EventTransmission:BrokerUrl.");
         }
-        else throw new InvalidOperationException("Unsupported event transmission mode: use local, process, unix, rabbitmq-single, or rabbitmq-legacy.");
+        else throw new InvalidOperationException("Unsupported event transmission mode: use inprocess, unix, native, or native-legacy.");
 
         await base.StartAsync(ct);
         await firstLink.Task.WaitAsync(ct); // Never accept HTTP traffic on a purportedly replicated host before its subscription exists.
@@ -86,8 +84,8 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             try
             {
                 await using IGatewayEventLink link = mode == "unix" ? new UnixEventLink(directory!, router.Receive, events.SignalGap, source, log)
-                    : mode == "rabbitmq-legacy" ? new LegacyRabbitEventLink(broker!, database, events, router.Receive, log)
-                    : new RabbitEventLink(broker!,router.Receive);
+                    : mode == "native-legacy" ? new NativeLegacyEventLink(broker!, token, database, events, router.Receive, log)
+                    : new NativeBrokerEventLink(broker!, token, router.Receive, log);
                 await link.Open(stoppingToken);
                 started = true; delay = 250;
                 firstLink.TrySetResult();
@@ -100,9 +98,9 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
                         if (pending == null)
                         {
                             var ready = outgoing.Reader.WaitToReadAsync(reads.Token).AsTask();
-                            if (link is LegacyRabbitEventLink legacy)
+                            if (link is NativeLegacyEventLink legacy)
                             {
-                                // Legacy per-id Rabbit subscriptions are not pushed by the broker:
+                                // Legacy per-id subscriptions are not pushed by the broker:
                                 // wake the loop on a short tick so the subscribed id set can be
                                 // re-read (on open, on user-set change, on the ~12s cadence) even
                                 // while no event is being published.
@@ -128,7 +126,7 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception error)
             {
-                // AMQP exceptions can embed a URI. Log no credentials or event bodies.
+                // Transport exceptions can embed a URI. Log no credentials or event bodies.
                 log.LogWarning("Gateway replication {Mode} connection failed ({Type}).", mode,error.GetType().Name);
                 if (!started) { firstLink.TrySetException(new InvalidOperationException("Could not establish the configured gateway event transport.")); return; }
                 events.SignalGap(); Interlocked.Exchange(ref gap,1);

@@ -1,133 +1,118 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // GIF wire formats: Copyright (C) Spacebar and Spacebar Contributors.
+// discord-oss e9d908f3 src/integrations/gifs/providers/KlipyGifProvider.ts
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Extensions.Caching.Memory;
 
 namespace Spacebar.Server;
 
-internal sealed record KlipyGif(string Id, string Title, string Url, string Src, [property: JsonPropertyName("gif_src")] string GifSrc, int Width, int Height, string Preview);
-internal sealed record KlipyCategory(string Name, string Src);
-
-internal sealed class KlipyGifs(IntegrationSettings settings, IHttpClientFactory clients) : IDisposable
+internal sealed class KlipyGifProvider(IHttpClientFactory clients) : IGifProvider
 {
-    private static readonly string[] MediaFormats = ["gif", "mediumgif", "tinygif", "nanogif", "mp4", "loopedmp4", "tinymp4", "nanomp4", "webm", "tinywebm", "nanowebm"];
-    private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = 64 });
+    private static readonly TimeSpan TrendingCategoriesCache = TimeSpan.FromHours(24);
+    private static readonly TimeSpan TrendingGifsCache = TimeSpan.FromHours(1);
+    private readonly GifCacheMap<IReadOnlyList<GifCategory>> categories = new();
+    private readonly GifCacheMap<IReadOnlyList<GifEntry>> gifs = new();
 
-    internal async Task<IResult> DiscoverAsync(CancellationToken ct)
+    public bool SupportsSuggest => false;
+
+    // Admin re-init builds a fresh provider upstream, which starts with empty caches.
+    internal void Reset()
     {
-        var providers = new Dictionary<string, object>();
-        if (await settings.KlipyKeyAsync(ct) is not null) providers.Add("klipy", new { available = true });
-        return Results.Ok(new { providers });
+        categories.Clear();
+        gifs.Clear();
     }
 
-    internal async Task<IResult> ResultsAsync(string operation, HttpRequest request, CancellationToken ct)
+    public async Task<IReadOnlyList<GifEntry>> SearchAsync(GifRequest request, string q, int? limit, string? mediaFormat, string? locale, CancellationToken ct)
     {
-        string? Param(string name) => request.Query.TryGetValue(name, out var values) ? values.ToString() : null;
-        // src/api/util/utility/inputCaps.ts GIF_QUERY_LIMITS: q 200, locale 16, media_format 32, provider 32.
-        var search = Param("q");
-        if (operation == "search" && search is null)
-            return IntegrationEndpoints.FieldError(request, "q", "This field is required.", "BASE_TYPE_REQUIRED");
-        foreach (var (field, max) in new[] { ("q", 200), ("locale", 16), ("media_format", 32), ("provider", 32) })
-            if (Param(field) is { Length: > 0 } text && text.Length > max)
-                return IntegrationEndpoints.FieldError(request, field, $"Must be {max} or fewer in length.", "BASE_TYPE_BAD_LENGTH");
-        if (Param("media_format") is { } format && !MediaFormats.Contains(format, StringComparer.Ordinal))
-            return IntegrationEndpoints.FieldError(request, "media_format", "Unknown GIF media format.", "BASE_TYPE_CHOICES");
-        // GifRequest.gifLimit: floor(Number(value)), then 1..50 (a zero or non-number is the maximum).
-        var limit = 50;
-        if (Param("limit") is { } count)
-        {
-            if (!double.TryParse(count, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed))
-                return IntegrationEndpoints.FieldError(request, "limit", "Expected a number.");
-            limit = (int)Math.Clamp((int)Math.Floor(parsed) is var floored && floored != 0 ? floored : 50, 1, 50);
-        }
-        var locale = Param("locale") ?? "en";
-        if ((Param("provider") ?? "klipy") is not ("klipy" or "tenor") || await settings.KlipyKeyAsync(ct) is not { } key)
-            return operation == "search"
-                ? Results.Json(new { message = "This GIF provider is not configured. Ask the instance administrator to enable it." }, statusCode: 503)
-                : Results.Json(new { message = "This GIF provider is not configured." }, statusCode: 503);
-
+        var format = mediaFormat ?? "gif";
+        var language = locale ?? "en";
+        var perPage = GifJson.Limit(limit, 50);
+        var uri = QueryHelpers.AddQueryString(request.BaseUrl + "/api/v1/" + Uri.EscapeDataString(request.ApiKey) + "/gifs/search",
+            new Dictionary<string, string?> { ["q"] = q, ["locale"] = language, ["per_page"] = perPage.ToString(CultureInfo.InvariantCulture) });
         using var client = clients.CreateClient(ProviderHttp.ClientName);
-        try
+        var data = await GifJson.GetAsync(client, uri, "Klipy", ct);
+        return Convert(data, format, perPage);
+    }
+
+    public async Task<IReadOnlyList<GifEntry>> TrendingGifsAsync(GifRequest request, string? mediaFormat, string? locale, CancellationToken ct)
+    {
+        var format = mediaFormat;
+        var cacheKey = request.ApiKey + "|" + (string.IsNullOrEmpty(locale) ? "en" : locale) + ":" + (string.IsNullOrEmpty(mediaFormat) ? "gif" : mediaFormat);
+        return await gifs.GetOrUpdateAsync(cacheKey, TrendingGifsCache, async () =>
         {
-            if (operation == "search")
+            var uri = QueryHelpers.AddQueryString(request.BaseUrl + "/api/v1/" + Uri.EscapeDataString(request.ApiKey) + "/gifs/trending",
+                new Dictionary<string, string?> { ["locale"] = string.IsNullOrEmpty(locale) ? "en" : locale, ["per_page"] = "50" });
+            using var client = clients.CreateClient(ProviderHttp.ClientName);
+            var data = await GifJson.GetAsync(client, uri, "Klipy", ct);
+            return Convert(data, format, 50);
+        });
+    }
+
+    public async Task<IReadOnlyList<GifCategory>> TrendingCategoriesAsync(GifRequest request, string? locale, CancellationToken ct)
+    {
+        var cacheKey = request.ApiKey + "|" + (string.IsNullOrEmpty(locale) ? "en" : locale);
+        return await categories.GetOrUpdateAsync(cacheKey, TrendingCategoriesCache, async () =>
+        {
+            var uri = QueryHelpers.AddQueryString(request.BaseUrl + "/api/v1/" + Uri.EscapeDataString(request.ApiKey) + "/gifs/categories",
+                "locale", string.IsNullOrEmpty(locale) ? "en" : locale);
+            using var client = clients.CreateClient(ProviderHttp.ClientName);
+            var data = await GifJson.GetAsync(client, uri, "Klipy", ct);
+            if (!GifJson.Truthy(data.Optional("result")))
+                throw new GifProviderException("Invalid Klipy response");
+            var list = data.Optional("data").Optional("categories");
+            if (list is not { ValueKind: JsonValueKind.Array } array) throw new GifProviderException("Invalid Klipy response");
+            var result = new List<GifCategory>();
+            foreach (var x in array.EnumerateArray())
             {
-                var result = await FetchAsync(client, key, "search", locale, search, ct);
-                return Results.Ok(Gifs(result).Take(limit));
+                var name = x.TextOrNull("query");
+                var src = x.TextOrNull("preview_url", 2048);
+                if (!GifJson.Text(name) || !GifJson.Url(src)) throw new GifProviderException("Invalid Klipy category");
+                result.Add(new GifCategory(name!, src!));
+                if (result.Count == 100) break;
             }
-            var gifs = CachedTrendingAsync(client, key, locale, ct);
-            if (operation == "trending-gifs") return Results.Ok((await gifs).Take(limit));
-            var categories = CachedCategoriesAsync(client, key, locale, ct);
-            await Task.WhenAll(gifs, categories);
-            // trending.ts has no limit query parameter: the provider applies its own cap.
-            return Results.Ok(new { categories = await categories, gifs = await gifs });
-        }
-        catch (ProviderResponseException)
+            return result;
+        });
+    }
+
+    public Task<IReadOnlyList<string>> SuggestAsync(GifRequest request, string q, int limit, string? locale, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<string>>([]);
+
+    private static IReadOnlyList<GifEntry> Convert(JsonElement data, string? mediaFormat, int limit)
+    {
+        if (!GifJson.Truthy(data.Optional("result"))) throw new GifProviderException("Invalid Klipy response");
+        var list = data.Optional("data").Optional("data");
+        if (list is not { ValueKind: JsonValueKind.Array } array) throw new GifProviderException("Invalid Klipy response");
+        var result = new List<GifEntry>();
+        foreach (var item in array.EnumerateArray())
         {
-            return operation == "search"
-                ? Results.Json(new { message = "The GIF provider could not complete the search. Try again or choose another provider." }, statusCode: 502)
-                : Results.Json(new { message = "The GIF provider is temporarily unavailable." }, statusCode: 502);
+            if (result.Count == limit) break;
+            result.Add(ConvertItem(item, mediaFormat));
         }
+        return result;
     }
 
-    private async Task<KlipyGif[]> CachedTrendingAsync(HttpClient client, string key, string locale, CancellationToken ct)
+    private static GifEntry ConvertItem(JsonElement item, string? mediaFormat)
     {
-        var cacheKey = ("trending", key, locale);
-        if (cache.TryGetValue(cacheKey, out KlipyGif[]? value) && value is not null) return value;
-        var result = Gifs(await FetchAsync(client, key, "trending", locale, null, ct));
-        return cache.Set(cacheKey, result, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1) });
+        var format = mediaFormat == "tinywebp" ? "webp" : mediaFormat == "webm" ? "webm" : mediaFormat == "gif" ? "gif" : "mp4";
+        if (item.ValueKind != JsonValueKind.Object) throw new GifProviderException("Invalid Klipy media");
+        var idElement = item.Optional("id");
+        if (idElement is not { ValueKind: JsonValueKind.Number } id || !id.TryGetInt64(out var number) || number < 0 || number > 9007199254740991)
+            throw new GifProviderException("Invalid Klipy media");
+        var title = item.TextOrNull("title", 512);
+        var slug = item.TextOrNull("slug");
+        if (title is null || slug is null) throw new GifProviderException("Invalid Klipy media");
+        if (item.Optional("file") is not { ValueKind: JsonValueKind.Object } file) throw new GifProviderException("Invalid Klipy media");
+        var media = file.Optional("sm") ?? file.Optional("md") ?? file.Optional("hd");
+        var gif = file.Optional("hd").Optional("gif") ?? media.Optional("gif");
+        var selected = media.Optional(format) ?? media.Optional("mp4") ?? gif;
+        var gifUrl = gif.Optional("url") is { ValueKind: JsonValueKind.String } g ? g.GetString() : null;
+        var selectedUrl = selected.Optional("url") is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+        var width = selected.IntOrNull("width");
+        var height = selected.IntOrNull("height");
+        if (!GifJson.Url(gifUrl) || !GifJson.Url(selectedUrl) || !GifJson.Dimension(width ?? 0) || !GifJson.Dimension(height ?? 0))
+            throw new GifProviderException("Invalid Klipy media");
+        return new GifEntry(number.ToString(CultureInfo.InvariantCulture), title!, "https://klipy.com/gifs/" + slug,
+            selectedUrl!, gifUrl!, width!.Value, height!.Value, gifUrl!);
     }
-
-    private async Task<KlipyCategory[]> CachedCategoriesAsync(HttpClient client, string key, string locale, CancellationToken ct)
-    {
-        var cacheKey = ("categories", key, locale);
-        if (cache.TryGetValue(cacheKey, out KlipyCategory[]? value) && value is not null) return value;
-        var result = ArrayField(await FetchAsync(client, key, "categories", locale, null, ct), "categories")
-            .Select(x => new KlipyCategory(x.Text("query"), MediaUrl(x, "preview_url"))).ToArray();
-        return cache.Set(cacheKey, result, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromDays(1) });
-    }
-
-    private static async Task<JsonElement> FetchAsync(HttpClient client, string key, string endpoint, string locale, string? search, CancellationToken ct)
-    {
-        var uri = QueryHelpers.AddQueryString($"https://api.klipy.com/api/v1/{Uri.EscapeDataString(key)}/gifs/{endpoint}", "locale", locale);
-        if (search is not null) uri = QueryHelpers.AddQueryString(uri, "q", search);
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        var response = await ProviderHttp.ReadAsync(client, request, ct);
-        if (response.Field("result").ValueKind != JsonValueKind.True) throw new ProviderResponseException();
-        return response.Field("data");
-    }
-
-    private static JsonElement.ArrayEnumerator ArrayField(JsonElement obj, string field)
-    {
-        var list = obj.Field(field);
-        return list.ValueKind == JsonValueKind.Array ? list.EnumerateArray() : throw new ProviderResponseException();
-    }
-
-    private static KlipyGif[] Gifs(JsonElement data) => ArrayField(data, "data").Select(item =>
-    {
-        var hd = item.Field("file").Field("hd");
-        var gif = hd.Field("gif");
-        var preview = MediaUrl(gif, "url");
-        var title = item.Field("title");
-        var slug = item.Text("slug", 1024);
-        if (title.ValueKind != JsonValueKind.String || slug is "." or "..") throw new ProviderResponseException();
-        return new KlipyGif(item.Identifier("id"), title.GetString()!, "https://klipy.com/gifs/" + Uri.EscapeDataString(slug),
-            MediaUrl(hd.Field("mp4"), "url"), preview, Dimension(gif, "width"), Dimension(gif, "height"), preview);
-    }).ToArray();
-
-    private static int Dimension(JsonElement obj, string field)
-    {
-        var value = obj.Field(field);
-        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var n) && n >= 0 ? n : throw new ProviderResponseException();
-    }
-
-    private static string MediaUrl(JsonElement obj, string field)
-    {
-        var text = obj.Text(field, 4096);
-        return Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0 ? text : throw new ProviderResponseException();
-    }
-
-    public void Dispose() => cache.Dispose();
 }

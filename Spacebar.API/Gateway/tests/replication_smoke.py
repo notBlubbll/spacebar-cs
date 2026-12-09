@@ -1,10 +1,10 @@
 """Two-host isolation + upstream envelope interoperability, against disposable SQL and IPC infrastructure.
 
     python replication_smoke.py path/to/Spacebar.Server.dll unix
-    python replication_smoke.py path/to/Spacebar.Server.dll rabbitmq-single path/to/rabbitmq-server.bat
+    python replication_smoke.py path/to/Spacebar.Server.dll native path/to/Spacebar.Broker.dll
 
 Windows: same requirements as gateway_smoke.py, plus pwsh for an independent AF_UNIX sender on Windows Python;
-RabbitMQ test additionally needs pika, a portable RabbitMQ distribution, and ERLANG_HOME.
+the native mode starts the in-repo Spacebar.Broker (no RabbitMQ, Erlang or pika).
 """
 import base64
 import contextlib
@@ -32,50 +32,40 @@ def port():
         return s.getsockname()[1]
 
 
-class Rabbit:
-    def __init__(self, server, root):
-        self.server = server
+class NativeBroker:
+    def __init__(self, dll, root):
+        self.dll = dll
         self.root = root
         self.port = port()
-        self.epmd = port()
-        self.env = dict(os.environ, RABBITMQ_BASE=str(root), RABBITMQ_NODENAME='gwtest' + uuid.uuid4().hex[:8] + '@localhost',
-                        RABBITMQ_DIST_PORT=str(port()), ERL_EPMD_PORT=str(self.epmd), ERL_EPMD_ADDRESS='127.0.0.1',
-                        RABBITMQ_CONFIG_FILE=str(root / 'rabbitmq.conf'), RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS='+S 2:2 -kernel inet_dist_use_interface {127,0,0,1}',
-                        USERPROFILE=str(root), HOMEDRIVE=root.drive, HOMEPATH=str(root)[len(root.drive):])
-        self.env.setdefault('ERLANG_HOME', r'C:\Program Files\Erlang OTP')
-        (root / 'rabbitmq.conf').write_text(f'listeners.tcp.1 = 127.0.0.1:{self.port}\n', encoding='ascii')
-        self.uri = f'amqp://guest:guest@127.0.0.1:{self.port}/%2f'
-        self.server_proc = None
-        self.client = None
+        self.uri = f'ws://127.0.0.1:{self.port}/events'
+        self.origin = f'http://127.0.0.1:{self.port}'
+        self.proc = None
+        self.output = None
 
     def start(self):
-        import pika
-        self.output = open(self.root / 'console.log', 'a+')
-        self.server_proc = subprocess.Popen(['cmd', '/d', '/c', str(self.server)], env=self.env, cwd=self.root, stdout=self.output, stderr=self.output)
-        until = time.monotonic() + 100
-        while time.monotonic() < until and self.server_proc.poll() is None:
+        self.output = open(self.root / 'broker.log', 'a+')
+        self.proc = subprocess.Popen(['dotnet', str(self.dll), '--urls', self.origin], cwd=self.root,
+                                    stdout=self.output, stderr=self.output)
+        until = time.monotonic() + 60
+        while time.monotonic() < until and self.proc.poll() is None:
             try:
-                self.client = pika.BlockingConnection(pika.URLParameters(self.uri))
-                self.channel = self.client.channel()
-                self.channel.exchange_declare(exchange='-', exchange_type='fanout', durable=False)
-                return
-            except pika.exceptions.AMQPConnectionError: time.sleep(.15)
+                with urllib.request.urlopen(self.origin + '/healthz', timeout=1): return
+            except OSError: time.sleep(.15)
         self.output.flush(); self.output.seek(0)
-        raise RuntimeError('RabbitMQ did not boot:\n' + self.output.read()[-6000:])
+        raise RuntimeError('Spacebar.Broker did not boot:\n' + self.output.read()[-6000:])
 
     def publish(self, frames):
-        for obj in frames:
-            self.channel.basic_publish(exchange='-', routing_key='', body=json.dumps(obj).encode())
+        with connect(self.uri) as ws:
+            for obj in frames:
+                raw = json.dumps(obj).encode()
+                topic = b'-'
+                ws.send(bytes([3]) + struct.pack('>H', len(topic)) + topic + struct.pack('>I', 0)
+                        + struct.pack('>I', len(raw)) + raw)
 
     def stop(self):
-        if self.client and self.client.is_open: self.client.close()
-        if self.server_proc and self.server_proc.poll() is None:
-            # This exact process tree is the private foreground test node, not a service or a pre-existing broker.
-            subprocess.run(['taskkill','/PID',str(self.server_proc.pid),'/T','/F'],capture_output=True)
-            self.server_proc.wait(timeout=20)
-        self.output.close()
-        epmd = next(Path(self.env['ERLANG_HOME']).glob('erts-*/bin/epmd.exe'), None)
-        if epmd: subprocess.run([str(epmd),'-port',str(self.epmd),'-kill'],env=self.env,capture_output=True)
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate(); self.proc.wait(timeout=20)
+        if self.output: self.output.close()
 
 
 @contextlib.contextmanager
@@ -155,10 +145,10 @@ def envelope(name,data,**keys):
     return {'id':target,'event':dict(event=name,data=data,**keys)}
 
 
-def exercise(dll, mode, folder, rabbit):
+def exercise(dll, mode, folder, broker):
     config = {'EVENT_TRANSMISSION':mode, 'EVENT_SOCKET_PATH':str(folder), 'Spacebar__SnowflakeNode':'1'}
-    if rabbit: config['Spacebar__RabbitMQ__Host']=rabbit.uri
-    publish = rabbit.publish if rabbit else lambda frames: unix_publish(folder,frames)
+    if broker: config['EventTransmission__BrokerUrl']=broker.uri
+    publish = broker.publish if broker else lambda frames: unix_publish(folder,frames)
     info={}
     with instance(dll,config,info) as a, second_host(dll,info) as b, contextlib.ExitStack() as stack:
         def reg(name):
@@ -239,8 +229,8 @@ def exercise(dll, mode, folder, rabbit):
         try: remote.recv(timeout=5); raise AssertionError('Device still connected')
         except ConnectionClosed: pass
         send(local,1,None); take_until(local,lambda e:e['op']==11)
-        if rabbit:
-            rabbit.stop(); rabbit.start()
+        if broker:
+            broker.stop(); broker.start()
             try:
                 while True: peer.recv(timeout=8)
             except ConnectionClosed: pass
@@ -255,16 +245,16 @@ def exercise(dll, mode, folder, rabbit):
                     break
                 except (ConnectionClosed,TimeoutError):
                     if time.monotonic()>until: raise
-        print('PASS', mode, 'two hosts, committed HTTP dispatch, presence, device ticket/control, upstream scoped routing, ACL, transaction dedup and isolation' + (', broker restart' if rabbit else ''))
+        print('PASS', mode, 'two hosts, committed HTTP dispatch, presence, device ticket/control, upstream scoped routing, ACL, transaction dedup and isolation' + (', broker restart' if broker else ''))
 
 
 if __name__=='__main__':
     dll=Path(sys.argv[1]).resolve(); mode=sys.argv[2]
-    assert mode in ('unix','rabbitmq-single')
+    assert mode in ('unix','native')
     with tempfile.TemporaryDirectory() as temp:
-        root=Path(temp); rabbit=None
+        root=Path(temp); broker=None
         try:
-            if mode=='rabbitmq-single': rabbit=Rabbit(Path(sys.argv[3]).resolve(),root); rabbit.start()
-            exercise(dll,mode,root,rabbit)
+            if mode=='native': broker=NativeBroker(Path(sys.argv[3]).resolve(),root); broker.start()
+            exercise(dll,mode,root,broker)
         finally:
-            if rabbit: rabbit.stop()
+            if broker: broker.stop()

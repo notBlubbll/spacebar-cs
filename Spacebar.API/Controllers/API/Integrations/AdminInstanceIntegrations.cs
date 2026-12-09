@@ -4,9 +4,9 @@
 //
 // Secrets (API keys, client secrets) are written only to dbo.config / dbo.connection_config
 // from the request body and are never returned. The response reports set: true/false.
-// Tenor has no fetch implementation in this port; its enabled/key_set flags are stored and
-// reported, and it is omitted from `providers` (GifProviderManager only lists a provider
-// after init succeeds).
+// Both Klipy and Tenor are listed in `providers` only once they are enabled and their key
+// resolves (GifProviderManager). A configured apiKeyPath counts for key_set even if it cannot
+// be read, exactly like the upstream `!!(apiKey || apiKeyPath)`.
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
@@ -33,10 +33,10 @@ public static class AdminInstanceIntegrations
         connections.MapPatch("/{connectionId}", (Delegate)PatchConnection).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
     }
 
-    private static async Task<IResult> GetGifs(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
-        Results.Json(await GifSettings(database, configuration, ct));
+    private static async Task<IResult> GetGifs(GifProviderManager manager, CancellationToken ct) =>
+        Results.Json(await GifSettings(manager, ct));
 
-    private static async Task<IResult> PatchGifs(JsonElement body, SpacebarDatabase database, IConfiguration configuration, CancellationToken ct) =>
+    private static async Task<IResult> PatchGifs(JsonElement body, SpacebarDatabase database, GifProviderManager manager, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
         {
             if (body.ValueKind != JsonValueKind.Object) throw new AdminAccess.Invalid("Invalid GIF settings");
@@ -69,7 +69,8 @@ public static class AdminInstanceIntegrations
                 if (section.TryGetProperty("apiKey", out var key) && key.GetString() is { Length: > 0 } text)
                     await Upsert(db, "dbo.config", prefix + "apiKey", JsonSerializer.Serialize(text), ct);
             }
-            return Results.Json(await GifSettings(database, configuration, ct));
+            manager.Reset();
+            return Results.Json(await GifSettings(manager, ct));
         });
 
     private static void ValidateProvider(JsonElement section)
@@ -88,24 +89,16 @@ public static class AdminInstanceIntegrations
             throw new AdminAccess.Invalid("Invalid API key setting");
     }
 
-    private static async Task<object> GifSettings(SpacebarDatabase database, IConfiguration configuration, CancellationToken ct)
+    private static async Task<object> GifSettings(GifProviderManager manager, CancellationToken ct)
     {
-        await using var db = await database.OpenAsync(ct);
-        var rows = await Rows(db, "dbo.config", ct);
-        string? Leaf(string key) => configuration["Spacebar:Integrations:Gifs:" + key.Replace('_', ':')] ?? rows.GetValueOrDefault("integrations_gifs_" + key);
-        bool On(string? value) => bool.TryParse(value, out var parsed) && parsed;
-        var enabled = On(Leaf("enabled"));
-        var klipyKey = !string.IsNullOrEmpty(Leaf("klipy_apiKey")) || !string.IsNullOrEmpty(Leaf("klipy_apiKeyPath"));
-        var tenorKey = !string.IsNullOrEmpty(Leaf("tenor_apiKey")) || !string.IsNullOrEmpty(Leaf("tenor_apiKeyPath"));
-        var providers = new Dictionary<string, object>();
-        if (enabled && On(Leaf("klipy_enabled")) && klipyKey) providers["klipy"] = new { available = true };
+        var config = await manager.SettingsAsync(ct);
         return new
         {
-            enabled,
-            defaultProvider = Leaf("defaultProvider") ?? "klipy",
-            klipy = new { enabled = On(Leaf("klipy_enabled")), key_set = klipyKey },
-            tenor = new { enabled = On(Leaf("tenor_enabled")), key_set = tenorKey },
-            providers,
+            enabled = config.Enabled,
+            defaultProvider = config.DefaultProvider,
+            klipy = new { enabled = config.Klipy.Enabled, key_set = config.Klipy.KeySet },
+            tenor = new { enabled = config.Tenor.Enabled, key_set = config.Tenor.KeySet },
+            providers = await manager.ProvidersAsync(ct),
         };
     }
 

@@ -1,7 +1,8 @@
 """Exercise real HTTP, SQL, gateway tickets and WebRTC audio against an isolated database.
 
 Windows: dotnet build Server/Spacebar.Server; python Server/Spacebar.Server/Media/tests/verify.py
-Requires LocalDB 2025, sqlcmd, OpenSSL and .NET 11. Voice checks also use aiortc, numpy and websockets.
+Requires LocalDB 2025, sqlcmd, OpenSSL and .NET 11. Voice checks also use aiortc, av, numpy and websockets;
+--video-only runs just the two-peer media check with an aiortc video track.
 """
 import base64
 import argparse
@@ -10,6 +11,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -68,7 +70,15 @@ def test(root, options):
                WRTC_PUBLIC_IP='127.0.0.1', WRTC_PORT_MIN=str(port(socket.SOCK_DGRAM)), Logging__LogLevel__Default='Warning')
     # Generate the temporary signing key rather than importing any user's key.
     keypath = root/'account.key'
-    subprocess.run(['openssl','ecparam','-name','secp521r1','-genkey','-noout','-out',str(keypath)], check=True)
+    if shutil.which('openssl'):
+        subprocess.run(['openssl','ecparam','-name','secp521r1','-genkey','-noout','-out',str(keypath)], check=True)
+    else:
+        # Same P-521 key in PEM when the OpenSSL CLI is not on PATH (cryptography is already a
+        # voice-contract dependency).
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        keypath.write_bytes(ec.generate_private_key(ec.SECP521R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     env['Spacebar__Auth__PrivateKeyPath'] = str(keypath)
     sql('CREATE DATABASE [' + db + ']')
     p = emulator = None
@@ -94,8 +104,10 @@ def test(root, options):
         auth={'Authorization':tokens[0]}
         dm=json.loads(request(base+'/api/v9/users/@me/channels',method='POST',headers=auth,data={'recipients':[ids[1]]})[0])['id']
         if not options.skip_voice:
-            subprocess.run([sys.executable,str(Path(__file__).with_name('audio_call.py')),base.replace('http:','ws:'),dm],input=json.dumps(tokens),text=True,check=True,timeout=90)
-        if options.voice_only: return
+            command=[sys.executable,str(Path(__file__).with_name('audio_call.py')),base.replace('http:','ws:'),dm]
+            if options.video_only: command.append('--video')
+            subprocess.run(command,input=json.dumps(tokens),text=True,check=True,timeout=120)
+        if options.voice_only or options.video_only: return
         sql(f"DELETE dbo.config WHERE [key] IN ('security_requestSignature','security_cdnSignatureKey','security_cdnSignUrls','security_cdnSignatureIncludeIp','security_cdnSignatureIncludeUserAgent'); INSERT dbo.config ([key],[value]) VALUES ('security_requestSignature','\"{key}\"'),('security_cdnSignatureKey','\"{key}\"'),('security_cdnSignUrls','true'),('security_cdnSignatureIncludeIp','false'),('security_cdnSignatureIncludeUserAgent','false')",db)
         png, hdr = request(base+'/cdn/embed/avatars/0.png')
         assert hdr['Content-Type']=='image/png' and png.startswith(b'\x89PNG')
@@ -178,6 +190,7 @@ if __name__ == '__main__':
     group=parser.add_mutually_exclusive_group()
     group.add_argument('--skip-voice',action='store_true')
     group.add_argument('--voice-only',action='store_true')
+    group.add_argument('--video-only',action='store_true',help='run only the aiortc two-peer media check, with a video track')
     parser.add_argument('--s3rver',metavar='PATH',help='Path to s3rver 3.7.1 bin/s3rver.js; exercise the S3 backend against a temporary local bucket')
     parser.add_argument('--dll',metavar='PATH',help='Built Spacebar.Server.dll (default: the project bin/Debug output)')
     with tempfile.TemporaryDirectory(prefix='spacebar-media-',ignore_cleanup_errors=True) as directory:

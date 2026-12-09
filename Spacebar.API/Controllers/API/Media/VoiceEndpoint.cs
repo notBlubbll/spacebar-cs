@@ -369,13 +369,10 @@ internal sealed partial class VoiceEndpoint
         }
     }
 
-    private VoiceEndpoint()
-    {
-        voiceDave = new DaveFacade(this);
-        // Proves the libdave Opus frame codec (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips
-        // before any client connects. The key is local: it is not an MLS epoch exporter output.
-        DaveMediaCryptor.SelfCheck();
-    }
+    // There is deliberately no server-side DAVE media cryptor: the SFU relays E2EE frames and the
+    // gateway only brokers MLS (external sender). A real client derives media keys from its own
+    // libdave/mlspp epoch exporter; the server never sees them.
+    private VoiceEndpoint() => voiceDave = new DaveFacade(this);
 
     private static async Task SendRaw(WebSocket ws, int op, object d, CancellationToken ct)
     {
@@ -455,7 +452,7 @@ internal sealed partial class VoiceEndpoint
             foreach (var _ in requested.EnumerateArray())
                 streams.Add(new { ssrc = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue), rtx_ssrc = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue), type = "video" });
         // The SSRC the client sends on: its own for WebRTC, the server-generated one for UDP.
-        candidate.IncomingSsrc = candidate.PionClient is not null ? audioSsrc : candidate.TwoPeer?.Ssrc ?? audioSsrc;
+        candidate.IncomingSsrc = candidate.PionClient is not null ? audioSsrc : candidate.TwoPeer?.AudioSsrc ?? audioSsrc;
         if (candidate.PionClient is { } ready) ready.Incoming = new PionSsrcs(Audio: audioSsrc);
         await Send(candidate, 2, new { ssrc = candidate.IncomingSsrc, ip = transport.PublicIp.ToString(), port = transport.Port,
             modes = NativeVoiceModes, experiments = Array.Empty<string>(), streams }, ct);
@@ -496,6 +493,7 @@ internal sealed partial class VoiceEndpoint
         string protocol = d.GetProperty("protocol").GetString() ?? "";
         var codecsList = new List<PionCodec>();
         PionCodec? opus = null, h264 = null;
+        var videoCodecs = new List<RtcAudioPeer.VideoCodec>();
         if (d.TryGetProperty("codecs", out var codecs) && codecs.ValueKind == JsonValueKind.Array)
             foreach (var codec in codecs.EnumerateArray())
             {
@@ -504,7 +502,9 @@ internal sealed partial class VoiceEndpoint
                 int? rtx = codec.TryGetProperty("rtx_payload_type", out var rtxEl) && rtxEl.ValueKind == JsonValueKind.Number ? rtxEl.GetInt32() : null;
                 codecsList.Add(new(name, pt, rtx));
                 if (name.Equals("opus", StringComparison.OrdinalIgnoreCase)) opus ??= new(name, pt, rtx);
-                if (name.Equals("H264", StringComparison.OrdinalIgnoreCase)) h264 ??= new(name, pt, rtx);
+                else if (name.Equals("H264", StringComparison.OrdinalIgnoreCase)) { h264 ??= new(name, pt, rtx); videoCodecs.Add(new(name, pt)); }
+                else if (name.Equals("VP8", StringComparison.OrdinalIgnoreCase) || name.Equals("VP9", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("H265", StringComparison.OrdinalIgnoreCase) || name.Equals("AV1", StringComparison.OrdinalIgnoreCase)) videoCodecs.Add(new(name, pt));
             }
         client.DaveVersion = Math.Min(client.MaxDaveVersion, DaveProtocolVersion);
 
@@ -532,11 +532,13 @@ internal sealed partial class VoiceEndpoint
             }
             else
             {
-                string answer = await client.TwoPeer!.Answer(offerSdp, opus?.PayloadType, transport.PublicIp, transport.Port, ct);
-                // The two-peer answer has no video codec, but the negotiated DAVE version is still
-                // reported (0 when the client did not ask). Upstream only emits this on the SFU path
-                // because that path is the only one with a media client to join a DaveSession.
-                await Send(client, 4, new { sdp = answer, media_session_id = credentials.Session, audio_codec = "opus", dave_protocol_version = client.DaveVersion }, ct);
+                string answer = await client.TwoPeer!.Answer(offerSdp, opus?.PayloadType, videoCodecs, transport.PublicIp, transport.Port, ct);
+                // Upstream SelectProtocol.ts:31-37 reports the SFU's selected video codec. The
+                // two-peer relay has no SFU to select one, so report the codec list it advertised
+                // (null when the client offered no video). DAVE is reported whether or not the
+                // client asked (0 = not negotiated).
+                await Send(client, 4, new { sdp = answer, media_session_id = credentials.Session, audio_codec = "opus",
+                    video_codec = client.TwoPeer.VideoCodecName, dave_protocol_version = client.DaveVersion }, ct);
             }
             client.VoiceProtocol = "webrtc";
         }
@@ -569,6 +571,10 @@ internal sealed partial class VoiceEndpoint
         }
         // Identify.ts: once the transport is up, subscribe to the producers already in the room.
         await SubscribeToProducers(client, ct);
+        // Two-peer equivalent: a late joiner learns the partner's already-publishing video on
+        // its own relay SSRCs. The partner needs no update: its outgoing track is already open.
+        if (client.TwoPeer is { HasVideo: true } && Other(client) is { TwoPeer: { SendingVideo: true } } partner)
+            await SendVideoUpdateTwoPeer(client, partner, ct);
         if (client.DaveVersion > 0) await voiceDave.Join(client);
     }
 
@@ -650,6 +656,22 @@ internal sealed partial class VoiceEndpoint
             await Send(subscriber, 5, new { user_id = publisher.UserId.ToString(), speaking = publisher.Speaking, ssrc = ssrcs.Audio }, ct);
     }
 
+    /// <summary>Two-peer VIDEO announcement. The subscriber receives the publisher's stream on the
+    /// subscriber peer's outgoing SSRCs because the relay rewrites every packet to them, so both
+    /// ssrc fields belong to the subscriber's peer, not the publisher's. Upstream Video.ts:139-153
+    /// announces the subscriber-specific SSRCs from getOutgoingStreamSSRCsForUser the same way.</summary>
+    private async Task SendVideoUpdateTwoPeer(VoiceSession subscriber, VoiceSession publisher, CancellationToken ct)
+    {
+        if (subscriber.TwoPeer is not { } sub) return;
+        // The publisher may have emitted its only keyframe before this subscriber arrived.
+        publisher.TwoPeer?.RequestKeyframe();
+        object stream = publisher.VideoStream is { } described ? described.ToJson(sub.VideoSsrc, 0)
+            : new { type = "video", rid = "100", ssrc = sub.VideoSsrc, active = true, quality = 100, rtx_ssrc = 0,
+                max_bitrate = 2500000, max_framerate = 30, max_resolution = new { type = "fixed", width = 1280, height = 720 } };
+        await Send(subscriber, 12, new { user_id = publisher.UserId.ToString(), audio_ssrc = sub.AudioSsrc,
+            video_ssrc = sub.VideoSsrc, rtx_ssrc = 0, streams = new[] { stream } }, ct);
+    }
+
     private async Task Video(VoiceSession client, JsonElement d, CancellationToken ct)
     {
         if (d.ValueKind != JsonValueKind.Object) throw new Closed(4002,"Invalid voice payload");
@@ -708,8 +730,20 @@ internal sealed partial class VoiceEndpoint
             return;
         }
 
-        // Two-peer path: libdatachannel carries one Opus audio track; video cannot be relayed.
-        if (videoSsrc != 0) throw new Closed(4012,"Video is unsupported");
+        // Two-peer path: relay between the two libdatachannel peers when both legs negotiated a
+        // video m-line. A video ssrc without an active stream descriptor is not a publish attempt
+        // (Video.ts:47 wantsToProduceVideo = video_ssrc !== 0 && stream?.active), so ignore it.
+        // A real publish with no video transport on the fallback keeps the explicit 4012.
+        if (client.TwoPeer is not { } self) return;
+        if (videoSsrc == 0) { self.SendingVideo = false; return; }
+        if (!wantsVideo) return;
+        var other = Other(client);
+        if (!self.HasVideo || other?.TwoPeer is not { HasVideo: true } partnerPeer)
+            throw new Closed(4012,"Video is unsupported");
+        client.VideoStream = best;
+        self.SendingVideo = true;
+        await SendVideoUpdateTwoPeer(other, client, ct);
+        if (partnerPeer.SendingVideo) await SendVideoUpdateTwoPeer(client, other, ct);
     }
 
     /// <summary>subscribeRoom: every other member not yet subscribed to this publisher's track.</summary>

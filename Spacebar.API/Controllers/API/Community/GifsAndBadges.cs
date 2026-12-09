@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// discord-oss e9d908f3 GIF autocomplete, oEmbed and one profile badge.
-//   GET /api/gifs/providers
-//   GET /api/gifs/suggest
-//   GET /api/gifs/trending-search
+// discord-oss e9d908f3 oEmbed and one profile badge.
 //   GET /api/oembed                         authentication: "never"
 //   GET /api/users/{user_id}/badges/{badge_id}
 //   GET /api/content-inventory/users/@me/similar-games/{game_id}
-// Klipy, the only native GIF provider, has no suggest() (Tenor does). With no configured provider both
-// suggest and trending-search are the upstream empty result. unverified: a live Klipy category call is
-// only attempted when a key is configured; this host's contract runs without one.
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -19,47 +13,9 @@ public static partial class CommunityEndpoints
 {
     private static void MapGifsAndBadges(RouteGroupBuilder api)
     {
-        Route(api, "GET", "/gifs/providers", GifProviders);
-        Route(api, "GET", "/gifs/suggest", GifSuggest);
-        Route(api, "GET", "/gifs/trending-search", GifTrendingSearch);
         Route(api, "GET", "/oembed", OEmbed, anonymous: true);
         Route(api, "GET", "/users/{user_id}/badges/{badge_id}", UserBadge);
         Route(api, "GET", "/content-inventory/users/@me/similar-games/{game_id}", SimilarGames);
-    }
-
-    // providers.ts: defaultProvider falls back to the configured name when no provider is initialised.
-    // Native only initialises Klipy, and only when IntegrationSettings can resolve a key.
-    private static async Task<IResult> GifProviders(Request r)
-    {
-        var settings = r.Http.RequestServices.GetRequiredService<IntegrationSettings>();
-        var key = await settings.KlipyKeyAsync(r.Ct);
-        var configured = r.Http.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Integrations:Gifs:defaultProvider"];
-        var available = key != null;
-        var providers = new Dictionary<string, object>();
-        if (available) providers["klipy"] = new { available = true };
-        // No initialised provider: the configured name (or "klipy"). Otherwise the first available one.
-        var chosen = available ? "klipy" : string.IsNullOrEmpty(configured) ? "klipy" : configured;
-        return Results.Json(new { defaultProvider = chosen, providers });
-    }
-
-    // suggest.ts: length caps, then [] when there is no query or the resolved provider has no suggest().
-    // Klipy implements none, and Tenor is not configured on this host, so the body is [].
-    private static async Task<IResult> GifSuggest(Request r)
-    {
-        if (GifLengths(r) is { } error) return error;
-        _ = await GifProvider(r);
-        var query = (r.Query("q") ?? "").Trim();
-        return Results.Json(query.Length == 0 ? Array.Empty<string>() : Array.Empty<string>());
-    }
-
-    // trending-search.ts: category names, sliced to limit (default 5). No provider means [].
-    private static async Task<IResult> GifTrendingSearch(Request r)
-    {
-        if (GifLengths(r) is { } error) return error;
-        if (await GifProvider(r) is null) return Results.Json(Array.Empty<string>());
-        var limit = GifLimit(r.Query("limit"), 5);
-        var names = await KlipyCategoryNames(r);
-        return Results.Json(names.Take(limit).ToArray());
     }
 
     // oembed.ts: authentication never. The target host must be this instance. An invite path uses the
@@ -262,41 +218,4 @@ public static partial class CommunityEndpoints
         return Results.Json(new { similar_games = scored.OrderByDescending(x => x.Score).Take(6).Select(x => x.Id).ToArray() });
     }
 
-    private static IResult? GifLengths(Request r) =>
-        QueryTooLong(r, "q", 200) ?? QueryTooLong(r, "locale", 16) ?? QueryTooLong(r, "media_format", 32) ?? QueryTooLong(r, "provider", 32);
-
-    // GifProviderManager.findProvider: an unknown id falls back to the default. No key means no provider.
-    private static async Task<string?> GifProvider(Request r)
-    {
-        var key = await r.Http.RequestServices.GetRequiredService<IntegrationSettings>().KlipyKeyAsync(r.Ct);
-        if (key == null) return null;
-        // Only Klipy initialises on this host. findProvider falls back to that default for an
-        // unknown id, and for Tenor when Tenor itself never started.
-        _ = r.Query("provider");
-        return "klipy";
-    }
-
-    private static int GifLimit(string? text, int fallback)
-    {
-        var number = double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && parsed != 0 ? parsed : fallback;
-        return (int)Math.Max(number, 0);
-    }
-
-    // Klipy getTrendingCategories, reduced to the names trending-search returns. Failures are [].
-    private static async Task<string[]> KlipyCategoryNames(Request r)
-    {
-        var key = await r.Http.RequestServices.GetRequiredService<IntegrationSettings>().KlipyKeyAsync(r.Ct);
-        if (key == null) return [];
-        var locale = r.Query("locale") ?? "en";
-        try
-        {
-            var factory = r.Http.RequestServices.GetRequiredService<IHttpClientFactory>();
-            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.klipy.com/api/v1/" + Uri.EscapeDataString(key) + "/gifs/categories?locale=" + Uri.EscapeDataString(locale));
-            var body = await ProviderHttp.ReadAsync(factory.CreateClient(ProviderHttp.ClientName), request, r.Ct);
-            if (!body.TryGetProperty("result", out var ok) || ok.ValueKind != JsonValueKind.True) return [];
-            if (!body.TryGetProperty("data", out var data) || !data.TryGetProperty("categories", out var categories) || categories.ValueKind != JsonValueKind.Array) return [];
-            return categories.EnumerateArray().Select(x => x.TryGetProperty("query", out var name) ? name.GetString() : null).OfType<string>().Take(100).ToArray();
-        }
-        catch (Exception e) when (e is HttpRequestException or JsonException or ProviderResponseException or TaskCanceledException) { return []; }
-    }
 }

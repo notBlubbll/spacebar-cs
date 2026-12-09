@@ -15,11 +15,15 @@ src/webrtc/** into Server/Spacebar.Server/Media/Voice*.cs:
     PROPOSALS (27) exactly where upstream does, the external sender package (25) arrives after
     SELECT_PROTOCOL when dave_protocol_version > 0, opcode 23 (transition ready) and 31 (invalid
     commit welcome) are accepted, and a malformed key package is a decode error (4002).
-    Two peers that both negotiate dave_protocol_version exchange signed add proposals, a
-    structural commit is announced (29) with a welcome (30), and both sides receive opcode 22
-    once they report ready. Opcode 16 also reports the negotiated dave_protocol_version.
-    A local AES-128-GCM/8-byte-tag frame (libdave Opus layout, magic 0xFAFA) round-trips; this
-    is not a libdave MLS exporter, so a real client cannot decrypt it (marked unverified).
+    Two peers that both negotiate dave_protocol_version exchange signed add proposals (the
+    gateway's P-256 signature is verified against opcode 25), invalid commits (missing
+    welcome, duplicate refs, wrong epoch, unknown refs) are refused, and a structural commit
+    is announced (29) with a welcome (30) before both sides receive opcode 22 once ready.
+    After the transition a rotated key package yields remove+re-add proposals in epoch 1, and
+    a remove+re-add commit executes the second transition. Opcode 16 also reports the
+    negotiated dave_protocol_version. A local AES-128-GCM/8-byte-tag frame (libdave Opus
+    layout, magic 0xFAFA) round-trips; this is not a libdave MLS exporter, so a real client
+    cannot decrypt it (marked unverified).
   - binary frames on opcodes that take text are ignored (upstream: only 26/28 read a binary d).
   - Go Live stream admission: a stream ticket is redeemed once; a second Identify with the same
     ticket is refused.
@@ -28,7 +32,8 @@ src/webrtc/** into Server/Spacebar.Server/Media/Voice*.cs:
 
 The Pion SFU signalling/media path is covered separately by Util/Pion/tests/Verify.ps1 (a
 disposable Go fixture and NDJSON harness); this script runs the two-peer (libdatachannel) path and
-asserts the video paths reachable on it (MEDIA_SINK_WANTS ack, video refused with 4012).
+asserts the video paths reachable on it (MEDIA_SINK_WANTS ack, video-codec negotiation, and
+4012 when no video transport or second peer can receive the publish).
 
 Uses its own disposable "ZircordCheck<random>" LocalDB instance; never touches a real/shared
 database, and never writes a password or connection string anywhere but this ephemeral instance's
@@ -269,6 +274,39 @@ def vrecv(ws, op=None, timeout=15, binary=False):
     raise AssertionError(f"Timed out waiting for voice opcode {op}")
 
 
+def expect_no_op(ws, op, duration=0.6, binary=False):
+    """Reads for a short window and fails if the given opcode arrives; other frames are drained."""
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        try:
+            message = ws.recv(timeout=max(0.05, deadline - time.monotonic()))
+        except TimeoutError:
+            return
+        if isinstance(message, bytes):
+            if binary:
+                _, got = struct.unpack("!HB", message[:3])
+                assert got != op, f"unexpected binary opcode {op}: {message[:16].hex()}"
+        else:
+            parsed = json.loads(message)
+            assert parsed.get("op") != op, f"unexpected opcode {op}: {parsed}"
+
+
+def vrecv_until(ws, until_op, forbidden_op, timeout=10, forbidden_binary=True):
+    """Reads text frames until until_op and fails if forbidden_op is seen first (binary or text)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        message = ws.recv(timeout=max(0.5, deadline - time.monotonic()))
+        if isinstance(message, bytes):
+            _, got = struct.unpack("!HB", message[:3])
+            assert not (forbidden_binary and got == forbidden_op), f"unexpected binary opcode {forbidden_op} before {until_op}"
+            continue
+        parsed = json.loads(message)
+        if parsed.get("op") == until_op:
+            return parsed
+        assert parsed.get("op") != forbidden_op, f"unexpected opcode {forbidden_op} before {until_op}"
+    raise AssertionError(f"Timed out waiting for voice opcode {until_op}")
+
+
 def vexpect_close(ws, code, timeout=15):
     """Reads until the socket closes; asserts the server's close code.
 
@@ -298,16 +336,128 @@ def tls_opaque(data):
     return struct.pack("!I", len(data) | 0x80000000) + data
 
 
-def build_key_package(user_id, cipher_suite=2, identity_user=None):
-    """A structurally valid MLS 1.0 KeyPackage: version, cipher_suite, extensions, leaf_node, payload.
-    The native gateway parses (never verifies) it, exactly as upstream's readKeyPackage does."""
+def build_key_package(user_id, cipher_suite=2, identity_user=None, marker=b"\x01" * 32,
+                      not_before=0, not_after=(1 << 64) - 1):
+    """A structurally valid MLS 1.0 KeyPackage (RFC 9420): version, cipher_suite, init_key, leaf_node
+    (key_package source with a Lifetime), extensions and signature. The native gateway parses it
+    structurally; it does not verify the signature."""
     identity = struct.pack("!Q", identity_user if identity_user is not None else user_id)
     credential = struct.pack("!H", 1) + tls_opaque(identity)
-    leaf_node = tls_opaque(b"\x00" * 32) + tls_opaque(b"\x01" * 32) + credential
-    for _ in range(5):
-        leaf_node += tls_opaque(b"\x02" * 16)
-    leaf_node += b"\x02" + tls_opaque(b"\x03" * 32) + tls_opaque(b"\x04" * 32)
-    return struct.pack("!HH", 1, cipher_suite) + tls_opaque(b"\x05" * 8) + leaf_node + tls_opaque(b"\x06" * 8) + tls_opaque(b"\x07" * 8)
+    capabilities = b"".join(tls_opaque(bytes([i + 2]) * 16) for i in range(5))
+    leaf_node = (tls_opaque(b"\x00" * 32) + tls_opaque(marker) + credential + capabilities
+                 + b"\x01" + struct.pack("!QQ", not_before, not_after)
+                 + tls_opaque(b"\x04" * 32) + tls_opaque(b"\x07" * 32))
+    return (struct.pack("!HH", 1, cipher_suite) + tls_opaque(b"\x05" * 8) + leaf_node
+            + tls_opaque(b"\x06" * 8) + tls_opaque(b"\x07" * 8))
+
+
+class TlsReader:
+    """The TLS presentation-language reader used by the MLS structures (big-endian, varint opaque)."""
+
+    def __init__(self, data):
+        self.data = data
+        self.i = 0
+
+    @property
+    def remaining(self):
+        return len(self.data) - self.i
+
+    def take(self, n):
+        assert 0 <= n <= self.remaining, (n, self.remaining)
+        out = self.data[self.i:self.i + n]
+        self.i += n
+        return out
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return struct.unpack("!H", self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack("!I", self.take(4))[0]
+
+    def u64(self):
+        return struct.unpack("!Q", self.take(8))[0]
+
+    def varint(self):
+        prefix = self.data[self.i] >> 6
+        if prefix == 0:
+            return self.u8() & 0x3F
+        if prefix == 1:
+            return self.u16() & 0x3FFF
+        if prefix == 2:
+            return self.u32() & 0x3FFFFFFF
+        raise AssertionError("invalid MLS varint prefix")
+
+    def opaque(self):
+        return self.take(self.varint())
+
+
+def read_external_proposal(reader, key_packages=()):
+    """Parses one gateway external proposal MLSMessage and returns its fields plus raw bytes.
+    An Add proposal embeds the exact KeyPackage the member sent on opcode 26."""
+    start = reader.i
+    version, wire = reader.u16(), reader.u16()
+    assert version == 1 and wire == 1, (version, wire)
+    content_start = reader.i
+    group_id = reader.opaque()
+    epoch = reader.u64()
+    sender_type = reader.u8()
+    sender_index = reader.u32() if sender_type in (1, 2) else None
+    reader.opaque()  # authenticated_data
+    assert reader.u8() == 2, "expected a Proposal content type"
+    proposal_type = reader.u16()
+    if proposal_type == 1:
+        body = next((kp for kp in key_packages if reader.data[reader.i:reader.i + len(kp)] == kp), None)
+        assert body is not None, "add proposal does not embed the expected key package"
+        reader.take(len(body))
+    elif proposal_type == 3:
+        body = reader.u32()
+    else:
+        raise AssertionError(f"unexpected external proposal type {proposal_type}")
+    tbs_end = reader.i
+    auth = reader.opaque()
+    return {"raw": reader.data[start:reader.i], "group_id": group_id, "epoch": epoch,
+            "sender_type": sender_type, "sender_index": sender_index,
+            "proposal_type": proposal_type, "body": body, "auth": auth,
+            "tbs": reader.data[start:tbs_end]}
+
+
+def proposal_vector(blob, key_packages=()):
+    """The messages inside an append (operation 0) MLS_PROPOSALS payload."""
+    assert blob[0] == 0, blob[:4]
+    outer = TlsReader(blob[1:])
+    inner = outer.opaque()
+    assert outer.remaining == 0
+    reader, messages = TlsReader(inner), []
+    while reader.remaining:
+        messages.append(read_external_proposal(reader, key_packages))
+    return messages
+
+
+def proposal_ref(message):
+    """ref = SHA-256(opaque(label) || opaque(wire || content || auth)); auth is included."""
+    import hashlib
+    return hashlib.sha256(tls_opaque(b"MLS 1.0 Proposal Reference") + tls_opaque(message[2:])).digest()
+
+
+def verify_proposal_signature(proposal, package):
+    """Verifies the gateway's raw r||s P-256 signature over FramedContentTBS and returns its identity."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    reader = TlsReader(package)
+    point = reader.opaque()
+    assert point[0] == 4 and len(point) == 65, point[:4]
+    assert reader.u16() == 1
+    identity = reader.opaque()
+    public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+    auth = proposal["auth"]
+    assert len(auth) == 64, len(auth)
+    signature = encode_dss_signature(int.from_bytes(auth[:32], "big"), int.from_bytes(auth[32:], "big"))
+    signed = tls_opaque(b"MLS 1.0 FramedContentTBS") + tls_opaque(proposal["tbs"])
+    public.verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+    return identity
 
 
 def build_commit(group_id, epoch, sender_index, proposal_refs):
@@ -664,7 +814,16 @@ def run_contract(origin, datasource):
         assert package[69] == len(b"spacebar-voice-gateway") and package[70:] == b"spacebar-voice-gateway", package[69:]
         checks += 1
         print("PASS: max_secure_frames_version negotiates dave_protocol_version 1 and opcode 25 carries the external sender")
-        clamped.close()
+
+        # A key-package leaf with a finite Lifetime violates the DAVE maximum-span requirement.
+        clamped.send(bytes([26]) + build_key_package(alice_id, not_after=12345))
+        vexpect_close(clamped, 4002)
+        checks += 1
+        print("PASS: a key package with a finite lifetime closes with 4002")
+        try:
+            clamped.close()
+        except Exception:
+            pass
         time.sleep(0.3)
 
         # Two members. Each SELECT_PROTOCOL joins the DAVE group (opcode 25). Key packages are then
@@ -680,58 +839,63 @@ def run_contract(origin, datasource):
             videntify(alice_ws, alice_ticket, max_dave_protocol_version=1)
             videntify(bob_ws, bob_ticket, max_dave_protocol_version=1)
             select(alice_ws, 1)
-            vrecv(alice_ws, 25, binary=True)
+            _, _, alice_sender = vrecv(alice_ws, 25, binary=True)
             select(bob_ws, 1)
             # Bob's select announces him to Alice (opcodes 11/18/20) before his own sender package.
-            vrecv(bob_ws, 25, binary=True)
+            _, _, bob_sender = vrecv(bob_ws, 25, binary=True)
+            assert alice_sender == bob_sender, "the external sender is per gateway process, not per group"
             # One package at a time. The socket loop is ordered per connection, so Alice's
             # heartbeat ack means her key package has been stored before Bob's is proposed.
-            alice_ws.send(bytes([26]) + build_key_package(alice_id))
+            alice_kp = build_key_package(alice_id)
+            bob_kp = build_key_package(bob_id)
+            alice_ws.send(bytes([26]) + alice_kp)
             frame(alice_ws, 3, 61)
             assert vrecv(alice_ws, 6)["d"] == {"t": 61}
-            bob_ws.send(bytes([26]) + build_key_package(bob_id))
+            bob_ws.send(bytes([26]) + bob_kp)
             _, _, alice_proposals = vrecv(alice_ws, 27, binary=True, timeout=10)
             _, _, bob_proposals = vrecv(bob_ws, 27, binary=True, timeout=10)
             assert alice_proposals[:1] == b"\x00" and bob_proposals[:1] == b"\x00", (alice_proposals[:4], bob_proposals[:4])
+
+            # The gateway is the MLS external sender: parse its signed add proposal and verify it
+            # against the public key from opcode 25 (raw r||s P-256 over FramedContentTBS).
+            alice_messages = proposal_vector(alice_proposals, [bob_kp])
+            assert len(alice_messages) == 1, len(alice_messages)
+            add = alice_messages[0]
+            group_id = add["group_id"]
+            assert group_id == int(voice_channel).to_bytes(8, "big"), group_id.hex()
+            assert add["epoch"] == 0 and add["sender_type"] == 2 and add["sender_index"] == 0, add
+            assert add["proposal_type"] == 1 and add["body"] == bob_kp
+            assert verify_proposal_signature(add, alice_sender) == b"spacebar-voice-gateway"
+            alice_ref = proposal_ref(add["raw"])
             checks += 1
-            print("PASS: two DAVE members receive MLS_PROPOSALS (27) for each other's key package")
+            print("PASS: external add proposal carries the group/epoch/external-sender fields and a valid P-256 signature")
 
-            # The proposal message is everything inside the TLS vector after the append tag.
-            def proposal_message(blob):
-                assert blob[0] == 0, blob[:4]
-                # vector = opaque(concat(messages)). A key package pushes this past a 1-byte varint.
-                first = blob[1]
-                prefix = first >> 6
-                if prefix == 0:
-                    length, start = first & 0x3F, 2
-                elif prefix == 1:
-                    length, start = int.from_bytes(blob[1:3], "big") & 0x3FFF, 3
-                else:
-                    length, start = int.from_bytes(blob[1:5], "big") & 0x3FFFFFFF, 5
-                assert start + length == len(blob), (start, length, len(blob))
-                return blob[start:]
+            # Invalid commits are refused, not announced: a missing welcome for an add, duplicate
+            # references, a wrong epoch, and a reference the gateway never issued.
+            def refused(label, payload):
+                nonlocal checks
+                alice_ws.send(bytes([28]) + payload)
+                frame(alice_ws, 3, int(time.time() * 1000))
+                vrecv_until(alice_ws, 6, 29)
+                expect_no_op(bob_ws, 30, 0.3, binary=True)
+                checks += 1
+                print(f"PASS: {label} is refused without announcing a transition")
+            refused("a commit that adds a member without a welcome", build_commit(group_id, 0, 0, [alice_ref]))
+            refused("a commit with duplicate proposal references", build_commit(group_id, 0, 0, [alice_ref, alice_ref]) + b"welcome-for-bob")
+            refused("a commit for the wrong epoch", build_commit(group_id, 9, 0, [alice_ref]) + b"welcome-for-bob")
+            refused("a commit referencing an unknown proposal", build_commit(group_id, 0, 0, [b"\x00" * 32]) + b"welcome-for-bob")
 
-            def proposal_ref(message):
-                # message = u16 version || u16 wire || content || opaque(signature)
-                # ref = SHA-256(opaque(label) || opaque(wire || content || auth)), auth included.
-                import hashlib
-                body = message[2:]  # drop the version; wire format is the next two bytes and stays
-                return hashlib.sha256(tls_opaque(b"MLS 1.0 Proposal Reference") + tls_opaque(body)).digest()
-
-            alice_message = proposal_message(alice_proposals)
-            # Group id is the first opaque inside the framed content (after version + wire format).
-            # u64(channel) is 8 bytes, so its opaque length is a 1-byte varint.
-            group_length = alice_message[4]
-            assert group_length < 0x40, group_length
-            group_id = alice_message[5:5 + group_length]
-            assert group_length == 8 and int.from_bytes(group_id, "big") == int(voice_channel), group_id.hex()
-            commit = build_commit(group_id, 0, 0, [proposal_ref(alice_message)]) + b"welcome-for-bob"
-            alice_ws.send(bytes([28]) + commit)
+            welcome = b"welcome-for-bob"
+            commit = build_commit(group_id, 0, 0, [alice_ref])
+            alice_ws.send(bytes([28]) + commit + welcome)
             _, _, announced = vrecv(alice_ws, 29, binary=True, timeout=10)
             _, _, welcomed = vrecv(bob_ws, 30, binary=True, timeout=10)
             transition = int.from_bytes(announced[:2], "big")
+            assert announced[2:] == commit, (announced[2:][:8], commit[:8])
             assert int.from_bytes(welcomed[:2], "big") == transition, (announced[:2], welcomed[:2])
-            assert welcomed[2:] == b"welcome-for-bob", welcomed[2:]
+            assert welcomed[2:] == welcome, welcomed[2:]
+            # Execute (22) waits for every member's ready (23), or the 3 s transition timeout.
+            expect_no_op(alice_ws, 22, 0.5)
             checks += 1
             print(f"PASS: commit is announced (29) to the committer and the welcome (30) to the added member, transition {transition}")
 
@@ -742,6 +906,49 @@ def run_contract(origin, datasource):
             assert alice_exec["d"]["transition_id"] == transition and bob_exec["d"]["transition_id"] == transition, (alice_exec, bob_exec)
             checks += 1
             print("PASS: both members reporting opcode 23 execute the transition (opcode 22)")
+
+            # A member that rotates its key package is removed and re-added: the gateway proposes
+            # remove(leaf 1) plus a new add, both in the new epoch (1), and signs both.
+            new_bob_kp = build_key_package(bob_id, marker=b"\x0a" * 32)
+            bob_ws.send(bytes([26]) + new_bob_kp)
+            _, _, alice_proposals2 = vrecv(alice_ws, 27, binary=True, timeout=10)
+            _, _, bob_proposals2 = vrecv(bob_ws, 27, binary=True, timeout=10)
+            assert bob_proposals2 == alice_proposals2
+            messages2 = proposal_vector(alice_proposals2, [new_bob_kp])
+            assert len(messages2) == 2, [m["proposal_type"] for m in messages2]
+            remove = next(m for m in messages2 if m["proposal_type"] == 3)
+            re_add = next(m for m in messages2 if m["proposal_type"] == 1)
+            assert remove["epoch"] == 1 and re_add["epoch"] == 1, (remove["epoch"], re_add["epoch"])
+            assert remove["body"] == 1, remove["body"]
+            assert re_add["body"] == new_bob_kp
+            verify_proposal_signature(remove, alice_sender)
+            verify_proposal_signature(re_add, alice_sender)
+            checks += 1
+            print("PASS: after a commit the gateway proposes remove(leaf 1) and re-add in epoch 1")
+
+            # Opcode 31 for a transition that already executed must not remove the member.
+            frame(bob_ws, 31, {"transition_id": transition})
+            frame(bob_ws, 3, 64)
+            assert vrecv(bob_ws, 6)["d"] == {"t": 64}
+            expect_no_op(alice_ws, 27, 0.6, binary=True)
+            checks += 1
+            print("PASS: opcode 31 for an already executed transition is a no-op")
+
+            welcome2 = b"welcome-for-bob-2"
+            commit2 = build_commit(group_id, 1, 0, [proposal_ref(remove["raw"]), proposal_ref(re_add["raw"])])
+            alice_ws.send(bytes([28]) + commit2 + welcome2)
+            _, _, announced2 = vrecv(alice_ws, 29, binary=True, timeout=10)
+            _, _, welcomed2 = vrecv(bob_ws, 30, binary=True, timeout=10)
+            transition2 = int.from_bytes(announced2[:2], "big")
+            assert transition2 != transition, (transition, transition2)
+            assert announced2[2:] == commit2
+            assert int.from_bytes(welcomed2[:2], "big") == transition2 and welcomed2[2:] == welcome2
+            frame(alice_ws, 23, {"transition_id": transition2})
+            frame(bob_ws, 23, {"transition_id": transition2})
+            assert vrecv(alice_ws, 22)["d"]["transition_id"] == transition2
+            assert vrecv(bob_ws, 22)["d"]["transition_id"] == transition2
+            checks += 1
+            print("PASS: a remove+re-add commit advances the epoch and executes the second transition")
 
             # One member left: the sole member is told to prepare a fresh epoch (24) and a
             # transition (21) before the group is re-proposed (DaveSession.reset, upstream
@@ -766,7 +973,7 @@ def run_contract(origin, datasource):
             print("PASS: the last member leaving resets the group (opcode 24 prepare epoch, opcode 21 transition 0)")
 
             # A commit for a different group, once the session exists, is a decode error.
-            alice_ws.send(bytes([28]) + build_commit(b"\x00" * 8, 1, 0, [proposal_ref(alice_message)]))
+            alice_ws.send(bytes([28]) + build_commit(b"\x00" * 8, 1, 0, [alice_ref]))
             vexpect_close(alice_ws, 4002)
             checks += 1
             print("PASS: a commit for another MLS group closes with 4002")
@@ -853,6 +1060,11 @@ def run_contract(origin, datasource):
             print("PASS: the stream ticket is released when the viewer disconnects")
 
         # --- 6. Video on the two-peer path ------------------------------------------------------------
+        # Upstream discord-oss has no two-peer media path: every publish/subscribe goes through the
+        # SFU (src/webrtc/opcodes/Video.ts:107-127, src/webrtc/util/MediaServer.ts:22,43-49). The
+        # native fallback relays video only when both legs negotiated a video m-line and a partner
+        # exists; otherwise it keeps the explicit 4012. The SFU path does accept video, as its
+        # Tier 1 harness asserts (Util/Pion/tests/Verify.ps1 selectedVideoCodec == 'H264').
         ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
         ws3, _ = voice_connect(origin)
         videntify(ws3, ticket)
@@ -861,10 +1073,40 @@ def run_contract(origin, datasource):
         assert ack["d"] == {"any": 100}, ack
         checks += 1
         print("PASS: opcode 12 VIDEO (audio only) is acknowledged with MEDIA_SINK_WANTS {any:100}")
+        # Video.ts:47 only publishes when the client sends an active stream descriptor; a bare
+        # video ssrc is not a publish, so the session stays open (upstream never closes here).
         frame(ws3, 12, {"audio_ssrc": 1, "video_ssrc": 1234, "rtx_ssrc": 1235, "streams": []})
+        assert vrecv(ws3, 15)["d"] == {"any": 100}
+        frame(ws3, 3, 41)
+        assert vrecv(ws3, 6)["d"] == {"t": 41}
+        checks += 1
+        print("PASS: a video ssrc without an active stream descriptor is not a publish (socket stays open)")
+        # An actual publish with no negotiated video transport (this compact select offered no
+        # video codec) is refused with 4012 after the MEDIA_SINK_WANTS ack.
+        frame(ws3, 12, {"audio_ssrc": 1, "video_ssrc": 1234, "rtx_ssrc": 1235,
+                        "streams": [{"type": "video", "rid": "100", "ssrc": 1234, "active": True, "quality": 100}]})
         vexpect_close(ws3, 4012)
         checks += 1
-        print("PASS: VIDEO with a video ssrc on the two-peer path closes with 4012 (video unsupported there)")
+        print("PASS: an active video publish on the two-peer path without a video transport closes with 4012")
+        # A video codec in SELECT_PROTOCOL is accepted (the answer advertises it), so the refusal is
+        # specific to the publish/relay leg, not an inability to parse a video-capable select.
+        ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
+        ws4, _ = voice_connect(origin)
+        videntify(ws4, ticket)
+        frame(ws4, 1, {"protocol": "webrtc", "sdp": offer,
+                       "codecs": [{"name": "opus", "payload_type": 111}, {"name": "H264", "payload_type": 102}]})
+        description = vrecv(ws4, 4)
+        assert description["d"]["audio_codec"] == "opus" and description["d"]["video_codec"] == "H264", description
+        frame(ws4, 12, {"audio_ssrc": 1, "video_ssrc": 1234, "rtx_ssrc": 0,
+                        "streams": [{"type": "video", "rid": "100", "ssrc": 1234, "active": True, "quality": 100}]})
+        vexpect_close(ws4, 4012)
+        checks += 1
+        print("PASS: SELECT_PROTOCOL accepts a video codec; VIDEO still closes 4012 with no second peer to relay to")
+        # The intentional split: two-peer refuses, the SFU harness asserts acceptance.
+        sfu_harness = (Path(__file__).absolute().parents[3] / "Spacebar.API" / "Util" / "Pion" / "tests" / "Verify.ps1").read_text(encoding="utf-8")
+        assert "selectedVideoCodec -eq 'H264'" in sfu_harness, "SFU video acceptance assertion moved"
+        checks += 1
+        print("PASS: the SFU verification harness asserts video (H264) is accepted there")
 
         # --- 6b. Stage: suppression is persisted, broadcast and applied to the voice session -----
         stage = call("POST", f"/guilds/{gid}/channels", alice, {"name": "stage", "type": 2}, expected=201)["id"]
@@ -907,13 +1149,13 @@ def run_contract(origin, datasource):
         assert cleared.get("suppress") is False, cleared
         checks += 1
         print("PASS: clearing stage suppression is persisted and broadcast (suppress=false)")
-        # unverified: the media effects of suppression are SFU-only. Upstream
-        # src/webrtc/opcodes/Identify.ts:103-115 computes moderate() {mute: mute||suppress,
-        # deaf, video: (stage&&suppress)||!STREAM} and hands it to the media server, and
-        # src/webrtc/opcodes/Speaking.ts:30 relays speaking as 0 when muted. On the two-peer path
-        # VoiceEndpoint.RelaySpeaking has no outgoing ssrc (that mapping is Pion-only), and a video
-        # ssrc is refused with 4012 because libdatachannel carries one Opus audio m-line, so neither
-        # effect can be observed here. The suppression state and the live session are asserted above.
+        # unverified: the media effects of suppression are not observable in this signalling
+        # contract. Upstream src/webrtc/opcodes/Identify.ts:103-115 computes moderate()
+        # {mute: mute||suppress, deaf, video: (stage&&suppress)||!STREAM} and hands it to the
+        # media server; Speaking.ts:30 relays speaking as 0 when muted. Native maps the same flags
+        # onto RtcAudioPeer.MaySend/MayHear (gating audio and relayed video) and Pion moderate().
+        # The flags and the live session are asserted above; proving the media effect needs two
+        # real peers (Media/tests/verify.py) or the Pion SFU.
         print("unverified: stage suppression media effects (speaking relayed as 0, video blocked) need the Pion SFU; upstream Identify.ts:103-115, Speaking.ts:30")
 
     # --- 7. A never-answered DM call stops ringing after RING_TIMEOUT (60 s) ---------------------------

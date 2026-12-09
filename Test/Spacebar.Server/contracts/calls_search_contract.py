@@ -51,18 +51,24 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+DATABASE = "SpacebarTest"
+
+
 @contextmanager
 def disposable_host(dll):
     """A fresh ZircordCheck<random> LocalDB instance + a freshly built host, same shape as smoke.py."""
+    global DATABASE
+    # LocalDB stores files in a shared default directory, so a crashed earlier run can leave
+    # SpacebarTest.mdf behind; a per-run name keeps concurrent and aborted runs independent.
+    DATABASE = "SpacebarTest" + uuid4().hex[:8]
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-calls-") as directory:
         run("sqllocaldb", "create", instance, "-s")
         try:
-            path = str(Path(directory)).replace("'", "''")
-            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
-                f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
-                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+            # Let SQL Server choose the data files: its service account can write its own
+            # instance directory but not an arbitrary caller temp directory.
+            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", f"CREATE DATABASE [{DATABASE}];")
             with socket_module.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
@@ -74,7 +80,7 @@ def disposable_host(dll):
             env.update({
                 "ASPNETCORE_URLS": origin,
                 "Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
-                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
+                "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog={DATABASE};Integrated Security=true;TrustServerCertificate=true",
                 "Spacebar__Auth__PrivateKeyPath": str(key_path),
                 "Spacebar__register__defaultRights": "875069521787905",
                 "Spacebar__Voice__Enabled": "true",
@@ -108,19 +114,24 @@ def disposable_host(dll):
                         server.kill()
                         server.wait()
         finally:
+            # Drop the database before deleting the instance: deleting the instance alone can
+            # leave its .mdf/.ldf in the shared default data directory.
+            subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-Q",
+                            f"IF DB_ID(N'{DATABASE}') IS NOT NULL BEGIN ALTER DATABASE [{DATABASE}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{DATABASE}]; END"],
+                           check=False, capture_output=True)
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
 
 
 def sql(datasource, query):
-    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query],
+    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", DATABASE, "-E", "-C", "-I", "-b", "-Q", query],
                             capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"sqlcmd failed ({result.returncode}):\n{result.stdout}\n{result.stderr}\nQuery: {query}")
 
 
 def sql_scalar(datasource, query):
-    out = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-W", "-Q", query],
+    out = subprocess.run(["sqlcmd", "-S", datasource, "-d", DATABASE, "-E", "-C", "-I", "-b", "-h", "-1", "-W", "-Q", query],
                          check=True, capture_output=True, text=True).stdout.strip()
     return None if out.upper() == "NULL" or out == "" else out
 

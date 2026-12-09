@@ -87,22 +87,24 @@ internal static class Mls
     internal const byte ContentTypeProposal = 2, ContentTypeCommit = 3;
     internal const ushort ProposalTypeAdd = 1, ProposalTypeRemove = 3;
 
-    internal sealed record KeyPackage(byte[] Raw, ushort CipherSuite, byte[] Identity, byte[] SignatureKey);
+    internal sealed record KeyPackage(byte[] Raw, ushort CipherSuite, byte[] Identity, byte[] SignatureKey, byte LeafSource, ulong NotBefore, ulong NotAfter);
 
-    private static (byte[] signatureKey, byte[] identity) ReadLeafNode(MlsReader reader)
+    private static (byte[] signatureKey, byte[] identity, byte source, ulong notBefore, ulong notAfter) ReadLeafNode(MlsReader reader)
     {
         reader.Opaque();
         var signatureKey = reader.Opaque().ToArray();
         if (reader.U16() != 1) throw new InvalidDataException("Unsupported MLS credential type");
         var identity = reader.Opaque().ToArray();
+        // Capabilities: versions, cipher_suites, extensions, proposals, credentials.
         for (int i = 0; i < 5; i++) reader.Opaque();
         byte source = reader.U8();
-        if (source == 1) reader.Bytes(16);
-        else if (source == 3) reader.Opaque();
+        ulong notBefore = 0, notAfter = 0;
+        if (source == 1) { notBefore = reader.U64(); notAfter = reader.U64(); } // Lifetime
+        else if (source == 3) reader.Opaque(); // parent_hash
         else if (source != 2) throw new InvalidDataException("Invalid leaf node source " + source);
-        reader.Opaque();
-        reader.Opaque();
-        return (signatureKey, identity);
+        reader.Opaque(); // extensions
+        reader.Opaque(); // signature
+        return (signatureKey, identity, source, notBefore, notAfter);
     }
 
     private static KeyPackage ReadKeyPackage(MlsReader reader)
@@ -111,10 +113,10 @@ internal static class Mls
         if (reader.U16() != MlsVersion10) throw new InvalidDataException("Unsupported MLS version");
         var cipherSuite = reader.U16();
         reader.Opaque();
-        var (signatureKey, identity) = ReadLeafNode(reader);
+        var (signatureKey, identity, source, notBefore, notAfter) = ReadLeafNode(reader);
         reader.Opaque();
         reader.Opaque();
-        return new(reader.Since(start), cipherSuite, identity, signatureKey);
+        return new(reader.Since(start), cipherSuite, identity, signatureKey, source, notBefore, notAfter);
     }
 
     /// <summary>parseKeyPackageMessage: a bare KeyPackage or a framed one (version+wire-format header).</summary>
@@ -163,6 +165,39 @@ internal static class Mls
     private static byte[] RefHash(string label, byte[] value) => SHA256.HashData(MlsTls.Concat(MlsTls.Opaque(label), MlsTls.Opaque(value)));
     internal static byte[] KeyPackageRef(byte[] keyPackage) => RefHash("MLS 1.0 KeyPackage Reference", keyPackage);
     internal static byte[] ProposalRef(byte[] wireFormat, byte[] content, byte[] auth) => RefHash("MLS 1.0 Proposal Reference", MlsTls.Concat(wireFormat, content, auth));
+
+    /// <summary>Splits an MLS Welcome into the targeted subset each welcomed member needs: the same
+    /// encrypted group info and only that member's EncryptedGroupSecrets (matched by KeyPackageRef).
+    /// Falls back to the whole welcome for a single recipient or bytes that are not a parseable
+    /// multi-recipient Welcome, so a test stub or an unexpected encoding is never dropped.</summary>
+    internal static Dictionary<string, byte[]> SplitWelcome(byte[] welcome, IReadOnlyDictionary<string, byte[]> keyPackages)
+    {
+        var whole = keyPackages.Keys.ToDictionary(user => user, _ => welcome, StringComparer.Ordinal);
+        try
+        {
+            var reader = new MlsReader(welcome);
+            var version = reader.U16();
+            var cipherSuite = reader.U16();
+            if (version != MlsVersion10) return whole;
+            var secrets = reader.Opaque();
+            var groupInfo = reader.Opaque().ToArray();
+            if (reader.Remaining != 0) return whole;
+            var byRef = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (user, package) in keyPackages) byRef[Convert.ToHexString(KeyPackageRef(package))] = user;
+            var secretsReader = new MlsReader(secrets);
+            var split = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            while (secretsReader.Remaining > 0)
+            {
+                int start = secretsReader.Offset;
+                var reference = secretsReader.Opaque();
+                secretsReader.Opaque();
+                if (!byRef.TryGetValue(Convert.ToHexString(reference.Span), out var user)) return whole;
+                split[user] = MlsTls.Concat(MlsTls.U16(version), MlsTls.U16(cipherSuite), MlsTls.Vector(secretsReader.Since(start)), MlsTls.Opaque(groupInfo));
+            }
+            return split.Count == keyPackages.Count && split.Count > 1 ? split : whole;
+        }
+        catch (InvalidDataException) { return whole; }
+    }
 }
 
 /// <summary>Port of ExternalSender (Mls.ts): the gateway's own P-256 identity, which signs every
@@ -296,6 +331,11 @@ internal sealed partial class VoiceEndpoint
         {
             var keyPackage = Mls.ParseKeyPackageMessage(data);
             if (keyPackage.CipherSuite != Mls.CipherSuiteP256Aes128GcmSha256P256) throw new InvalidDataException($"Unexpected ciphersuite {keyPackage.CipherSuite}");
+            // The key package lifetime must span the maximum allowed time (RFC 9420 / DAVE). A
+            // leaf parsed with a non-key-package source is tolerated structurally, as upstream's
+            // readKeyPackage does not reject it either.
+            if (keyPackage.LeafSource == 1 && (keyPackage.NotBefore != 0 || keyPackage.NotAfter != ulong.MaxValue))
+                throw new InvalidDataException("Key package lifetime must span the maximum allowed time");
             string userId = socket.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (keyPackage.Identity.Length != 8 || BinaryPrimitives.ReadUInt64BigEndian(keyPackage.Identity).ToString(System.Globalization.CultureInfo.InvariantCulture) != userId)
                 throw new InvalidDataException("Key package identity does not match the authenticated user");
@@ -364,24 +404,40 @@ internal sealed partial class VoiceEndpoint
             if (!commit.GroupId.AsSpan().SequenceEqual(GroupId)) throw new InvalidDataException("Commit is for another group");
             if (commit.Epoch != epoch) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} for epoch {commit.Epoch}, current epoch is {epoch}"); return; }
             if (commit.SenderType != Mls.SenderTypeMember) throw new InvalidDataException("Commit sender must be a member");
-            if (established ? leaves[commit.SenderIndex] != userId : commit.SenderIndex != 0)
+            if (!established)
+            {
+                if (commit.SenderIndex != 0) throw new InvalidDataException("Commit sender does not match the authenticated user");
+            }
+            else if (commit.SenderIndex < 0 || commit.SenderIndex >= leaves.Count || leaves[commit.SenderIndex] != userId)
                 throw new InvalidDataException("Commit sender does not match the authenticated user");
             if (commit.InlineProposals > 0) throw new InvalidDataException("Commit contains inline proposals");
             if (!established && leaves.Count == 0 && !keyPackages.ContainsKey(userId)) throw new InvalidDataException("Committer has no pending group");
 
+            // Voice Gateway Commit Validity (DAVE protocol): one or more references, no duplicates,
+            // only proposals issued in this epoch, every unrevoked proposal referenced, and a
+            // welcome whenever the commit adds members. Invalid commits are refused, not broadcast.
+            if (commit.ProposalRefs.Length == 0) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} with no proposal references"); return; }
+            if (commit.ProposalRefs.Select(Convert.ToHexString).Distinct(StringComparer.Ordinal).Count() != commit.ProposalRefs.Length)
+            { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} with duplicate proposal references"); return; }
             var applied = commit.ProposalRefs.Select(reference => proposals.FirstOrDefault(p => p.Reference.AsSpan().SequenceEqual(reference))).ToArray();
-            if (applied.Length == 0 || applied.Any(p => p is null)) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} with unknown proposals"); return; }
+            if (applied.Any(p => p is null)) { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} with unknown proposals"); return; }
+            if (proposals.Any(p => p.SentTo.Contains(userId) && !commit.ProposalRefs.Any(reference => p.Reference.AsSpan().SequenceEqual(reference))))
+            { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} that omits unrevoked proposals"); return; }
+            if (applied.Any(p => p is { IsAdd: true }) && welcome.Length == 0)
+            { Console.Error.WriteLine($"[DAVE/{RoomId}] ignoring commit from {userId} that adds members without a welcome"); return; }
+
             var previousMembers = established ? Members() : [userId];
             var nextLeaves = established ? new List<string?>(this.leaves) : [userId];
             foreach (var p in applied) if (p is { IsAdd: false }) nextLeaves[p.Leaf!.Value] = null;
             var added = new List<string>();
+            var addedKeyPackages = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             foreach (var p in applied)
             {
                 if (p is not { IsAdd: true }) continue;
                 int blank = nextLeaves.IndexOf(null);
                 if (blank == -1) nextLeaves.Add(p.UserId); else nextLeaves[blank] = p.UserId;
                 added.Add(p.UserId);
-                keyPackages.Remove(p.UserId);
+                if (keyPackages.Remove(p.UserId, out var addedPackage)) addedKeyPackages[p.UserId] = addedPackage;
             }
             while (nextLeaves.Count > 0 && nextLeaves[^1] is null) nextLeaves.RemoveAt(nextLeaves.Count - 1);
             if (!established) keyPackages.Remove(userId);
@@ -393,7 +449,14 @@ internal sealed partial class VoiceEndpoint
             transitions[transitionId] = [.. Members()];
             _ = ExecuteAfter(transitionId, TransitionTimeoutMs);
             await Broadcast(previousMembers.Where(id => sockets.ContainsKey(id) && !added.Contains(id)), MlsTls.Concat(MlsTls.U16((ushort)transitionId), commit.Raw), 29);
-            if (welcome.Length > 0) await Broadcast(added, MlsTls.Concat(MlsTls.U16((ushort)transitionId), welcome), 30);
+            if (welcome.Length > 0)
+            {
+                // A Welcome carries one group-info blob plus one encrypted secret per new member.
+                // Send each welcomed member only its own secret (whole welcome as a safe fallback).
+                var targeted = addedKeyPackages.Count == added.Count ? Mls.SplitWelcome(welcome, addedKeyPackages) : null;
+                foreach (var addedUser in added)
+                    await Send(addedUser, 30, MlsTls.Concat(MlsTls.U16((ushort)transitionId), targeted?.GetValueOrDefault(addedUser) ?? welcome));
+            }
             await Update();
         }
 
@@ -409,15 +472,20 @@ internal sealed partial class VoiceEndpoint
         /// drop its key package and, in an established group, propose its removal.</summary>
         internal async Task OnInvalidCommitWelcome(string userId, int transitionId)
         {
+            // Only a transition this gateway announced can be reported invalid; a stale or unknown
+            // id is a no-op (it must not remove the member's key package).
+            if (!transitions.TryGetValue(transitionId, out var waiting) || !waiting.Remove(userId)) return;
+            FlushTransitions();
             keyPackages.Remove(userId);
             if (!established) return;
             int leaf = leaves.IndexOf(userId);
             if (leaf < 0) return;
             if (proposals.Any(p => !p.IsAdd && p.Leaf == leaf)) return;
             var (message, reference) = ExternalSender.Remove(GroupId, epoch, leaf);
-            var proposal = new MlsPendingProposal(reference, message, userId, false, leaf, []);
+            var recipients = Members().Where(id => id != userId).ToArray();
+            var proposal = new MlsPendingProposal(reference, message, userId, false, leaf, [.. recipients]);
             proposals.Add(proposal);
-            await Broadcast(Members().Where(id => id != userId).ToArray(), EncodeAppend([proposal]));
+            await Broadcast(recipients, EncodeAppend([proposal]));
         }
 
         private void FlushTransitions()

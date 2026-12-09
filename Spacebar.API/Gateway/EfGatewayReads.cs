@@ -328,9 +328,6 @@ internal static class EfGatewayReads
     internal static Task<bool> IsMember(SpacebarDbContext ctx, CancellationToken ct, long guildId, long userId) =>
         ctx.Members.AsNoTracking().AnyAsync(m => m.GuildId == guildId && m.Id == userId, ct);
 
-    // RabbitMQ host from config (was SELECT [value] FROM dbo.config WHERE [key]=N'rabbitmq_host').
-    internal static Task<string?> RabbitHost(SpacebarDbContext ctx, CancellationToken ct) => ConfigValue(ctx, ct, "rabbitmq_host");
-
     // AudienceRule thread fallback (was SELECT type,parent_id FROM dbo.channels WHERE id=@c AND guild_id=@g).
     internal static async Task<(int Type, long? ParentId)?> ChannelParent(SpacebarDbContext ctx, CancellationToken ct, long channelId, long guildId)
     {

@@ -16,7 +16,7 @@ public static class IntegrationEndpoints
         services.AddSingleton<ConnectionState>();
         services.AddSingleton<IntegrationSettings>();
         services.AddHostedService<IntegrationDefaults>();
-        services.AddSingleton<KlipyGifs>();
+        services.AddSingleton<GifProviderManager>();
         services.AddHttpClient(ProviderHttp.ClientName, client =>
         {
             client.Timeout = TimeSpan.FromSeconds(15);
@@ -40,10 +40,16 @@ public static class IntegrationEndpoints
         app.MapPost("/api/connections/{connection_name}/{connection_id}/refresh", () => Results.NoContent())
             .AddEndpointFilter(InstanceEndpoints.RequireSession);
 
-        foreach (var operation in new[] { "search", "trending", "trending-gifs" })
-            app.MapGet("/api/gifs/" + operation, (KlipyGifs gifs, HttpRequest request, CancellationToken ct) => gifs.ResultsAsync(operation, request, ct))
-                .AddEndpointFilter(InstanceEndpoints.RequireSession);
-        app.MapGet("/_spacebar/api/v1/integrations/gif", (KlipyGifs gifs, CancellationToken ct) => gifs.DiscoverAsync(ct));
+        // Discord-compatible GIF surface (discord-oss src/api/routes/gifs): every route needs a session
+        // except the Spacebar-only provider discovery.
+        var gifs = app.MapGroup("/api/gifs").AddEndpointFilter(InstanceEndpoints.RequireSession);
+        gifs.MapGet("/providers", (GifProviderManager manager, CancellationToken ct) => GifApi.ProvidersAsync(manager, ct));
+        gifs.MapGet("/search", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.SearchAsync(manager, request, ct));
+        gifs.MapGet("/suggest", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.SuggestAsync(manager, request, ct));
+        gifs.MapGet("/trending", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingAsync(manager, request, ct));
+        gifs.MapGet("/trending-gifs", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingGifsAsync(manager, request, ct));
+        gifs.MapGet("/trending-search", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingSearchAsync(manager, request, ct));
+        app.MapGet("/_spacebar/api/v1/integrations/gif", (GifProviderManager manager, CancellationToken ct) => GifApi.DiscoveryAsync(manager, ct));
         AdminInstanceIntegrations.Map(app);
     }
 
