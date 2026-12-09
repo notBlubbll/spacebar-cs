@@ -20,8 +20,8 @@ internal static class StubCosmetics
         Fixture("/quests/get-decisions", """{"request_id":null,"decisions":[]}""");
         Fixture("/promotions", "[]");
         Fixture("/users/@me/outbound-promotions/codes", "[]");
-        Fixture("/users/@me/entitlements", "[]");
-        Fixture("/guilds/{guildId}/entitlements", "[]");
+        // /users/@me/entitlements and /guilds/{guild_id}/entitlements read the native
+        // dbo.entitlements table in Community/Entitlements.cs.
         Fixture("/users/@me/guilds/premium/subscriptions", "[]");
         Fixture("/users/@me/program-rewards", """{"rewards":[]}""");
         Fixture("/users/@me/survey", """{"survey":null}""");
@@ -67,8 +67,9 @@ internal static class StubCosmetics
         subscriptions.MapGet("/trials", () => Array.Empty<object>());
 
         app.MapMethods("/api/connections/{name}/callback/session-handoff", ["GET", "POST"], () => (IResult)new GuildError(404, 10020, "Unknown session"));
-        app.MapGet("/api/incidents/unresolved.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, false, ct));
-        app.MapGet("/api/scheduled-maintenances/active.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, true, ct));
+        app.MapGet("/api/incidents/unresolved.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.Incidents, ct));
+        app.MapGet("/api/scheduled-maintenances/active.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.ActiveMaintenance, ct));
+        app.MapGet("/api/scheduled-maintenances/upcoming.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.UpcomingMaintenance, ct));
         // routes_toplevel/error-reporting-proxy/web.ts: authentication never, empty 200. The IP bucket is ErrorProxy.
         app.MapPost("/error-reporting-proxy/web", () => Results.StatusCode(200));
     }
@@ -117,7 +118,12 @@ internal static class StubCosmetics
 
     private static string? Iso(DateTime? date) => date?.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
-    private static async Task<IResult> Status(SpacebarDbContext db, InstanceSettings cfg, bool maintenance, CancellationToken ct)
+    // incidents/unresolved.json, scheduled-maintenances/{active,upcoming}.json all project the
+    // status summary, each keeping one slice: open non-maintenance incidents, maintenance that has
+    // started, and maintenance still scheduled.
+    private enum StatusFeed { Incidents, ActiveMaintenance, UpcomingMaintenance }
+
+    private static async Task<IResult> Status(SpacebarDbContext db, InstanceSettings cfg, StatusFeed feed, CancellationToken ct)
     {
         var components = await db.StatusComponents.AsNoTracking().OrderBy(c => c.Position).ThenBy(c => c.Id).ToListAsync(ct);
         var open = await db.StatusIncidents.AsNoTracking().Where(i => i.Status != "resolved" && i.Status != "completed").OrderByDescending(i => i.CreatedAt).ToListAsync(ct);
@@ -125,8 +131,13 @@ internal static class StubCosmetics
         var recent = await db.StatusIncidents.AsNoTracking().Where(i => (i.Status == "resolved" || i.Status == "completed") && i.CreatedAt > cutoff)
             .OrderByDescending(i => i.CreatedAt).Take(100).Select(i => i.UpdatedAt).ToListAsync(ct);
         var updated = recent.Concat(open.Select(i => i.UpdatedAt)).Concat(components.Select(c => c.UpdatedAt)).DefaultIfEmpty(DateTime.UnixEpoch).Max();
-        var page = new { id = cfg.Id, name = cfg.Name, url = cfg.Get("FrontPage"), updated_at = Iso(updated) };
-        var entries = open.Where(i => maintenance ? i.Impact == "maintenance" && i.Status != "scheduled" : i.Impact != "maintenance").Select(i =>
+        var page = new { id = cfg.Id, name = cfg.Name, url = cfg.Get("FrontPage") ?? cfg.PublicOrigin, updated_at = Iso(updated) };
+        var entries = open.Where(i => feed switch
+        {
+            StatusFeed.Incidents => i.Impact != "maintenance",
+            StatusFeed.ActiveMaintenance => i.Impact == "maintenance" && i.Status != "scheduled",
+            _ => i.Impact == "maintenance" && i.Status == "scheduled",
+        }).Select(i =>
         {
             var ids = JsonSerializer.Deserialize<HashSet<string>>(i.ComponentIds) ?? [];
             return new { id = i.Id, name = i.Name, status = i.Status, impact = i.Impact, created_at = Iso(i.CreatedAt), updated_at = Iso(i.UpdatedAt),
@@ -134,6 +145,6 @@ internal static class StubCosmetics
                 components = components.Where(c => ids.Contains(c.Id)).Select(c => new { id = c.Id, name = c.Name, description = c.Description, status = c.Status, position = c.Position, group_id = c.GroupId, updated_at = Iso(c.UpdatedAt) }),
                 incident_updates = (JsonSerializer.Deserialize<JsonElement[]>(i.Updates) ?? []).OrderByDescending(u => u.GetProperty("created_at").GetString(), StringComparer.Ordinal) };
         });
-        return Results.Json(new Dictionary<string, object> { ["page"] = page, [maintenance ? "scheduled_maintenances" : "incidents"] = entries });
+        return Results.Json(new Dictionary<string, object> { ["page"] = page, [feed == StatusFeed.Incidents ? "incidents" : "scheduled_maintenances"] = entries });
     }
 }

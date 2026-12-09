@@ -1,12 +1,24 @@
-# Background jobs and sweeps: discord-oss `e9d908f3` -> `spacebar-cs-snapshot`
+# Background jobs and sweeps: discord-oss `5ca66ac3` / `e9d908f3` -> `spacebar-cs-snapshot`
 
 Subagent slice: worker/sweep registration under `Spacebar.API/Util/Operations/`, `Controllers/Admin/StatusMetrics.cs`,
 `Gateway/PresenceSweep.cs`, and new worker files. No route handler owned by another worker was edited.
 
-Reference tree: `D:\Users\Administrator\AppData\Local\Temp\opencode\discord-oss` (the full tree named in
-`.opencode-findings/unverified-parity-round2.md`). The pinned commit `5ca66ac3` is not resolvable in any local
-checkout (`git cat-file` fails in the snapshot; the temp tree has no `.git`), so pin-vs-`e9d908f3` deltas could
-not be diffed. Each job below was compared against `e9d908f3`.
+## Reference and pin resolution (JOB-01)
+
+- Pin `5ca66ac39edc4083cf2c20243ae1d5972e2a2577` is **resolvable**: fetched from `origin`
+  (`https://github.com/wypiek/discord-oss.git`) into `...\Temp\opencode\discord-oss-full`; `git cat-file -t` = `commit`.
+  It is dated 2026-11-27, "Merge pull request #82 from wypiek/feat/client-current".
+- `e9d908f3d373fe4b18621e6862300739814c600c` is the newer snapshot (2026-12-04, "Merge pull request #86 from
+  wypiek/codex/fix-admin-user-deletion") used by the rest of the parity work. The local clone is shallow, so the two
+  are unrelated roots to `git merge-base`; they are compared as trees.
+- `git diff --stat 5ca66ac3 e9d908f3` = **97 files, +3516 / -107**, almost all e9d-era features (age verification,
+  app channels, guild rooms, client plugins). Of the job/sweep sources below only four differ: `RateLimit.ts`,
+  `ScheduledMessages.ts`, `Token.ts` and the new `GuildRooms.ts`. The other **21 job sources are byte-identical**
+  between the pin and `e9d908f3`, so their audit against `e9d908f3` carries over to the pin unchanged.
+- All **77** native `.cs` files whose comments cite `5ca66ac3` were scanned; where their cited upstream sources
+  differ between pin and e9d, native already tracks the newer e9d behaviour (for example `Invites.cs`
+  `with_activity`, `AgeVerification.cs` `wallet_age_underage`, `StandingAndAppeals.cs` age restriction,
+  `GuildRooms.cs`). None of the pin-cited job files regressed against the pin.
 
 ## Per-job audit
 
@@ -15,13 +27,13 @@ Cadence is the worker-host cadence from `workers/api/src/jobs.ts` (authoritative
 
 | Job | Upstream file:line | Native file:line | Cadence / batch / gate | Status |
 | --- | --- | --- | --- | --- |
-| scheduled-messages | `src/api/util/handlers/ScheduledMessages.ts:171` (jobs.ts:32) | `Controllers/API/Chat/ScheduledMessages.cs:212,227` | 15 s in-process; host 1 min, 10 s slice; due rows only | PORTED |
+| scheduled-messages | `src/api/util/handlers/ScheduledMessages.ts:171` (jobs.ts:32) | `Controllers/API/Chat/ScheduledMessages.cs:212,227` | 15 s in-process; host 1 min, 10 s slice; due rows only. e9d adds `attachmentCount` to the send; `dbo.scheduled_messages` has no payload/attachments column, so not applicable natively | PORTED |
 | scheduled-events | `src/database/voice/ScheduledEvents.ts:184,230` (jobs.ts:33) | `Controllers/API/Community/ScheduledEventsLifecycle.cs:132,136` | 30 s default; host 1 min, 5 s slice | PORTED |
 | poll-expiry | `src/api/util/utility/polls.ts:248` (jobs.ts:34) | `Controllers/API/Chat/Polls.cs:207` | 5 s in-process; host 1 min, 5 s slice | PORTED |
-| announcement-delivery | `src/api/util/utility/announcementDelivery.ts:160,177` (jobs.ts:35) | `Controllers/Admin/OfficialDeliveryWorker.cs:21,60,72` | 5 s tick (or wake), batch 16, concurrency 4, 10 min lease + 30 s heartbeat, 10 attempts, backoff 5 s -> 5 min | PORTED |
+| announcement-delivery | `src/api/util/utility/announcementDelivery.ts:160,177` (jobs.ts:35) | `Controllers/Admin/OfficialDeliveryWorker.cs:21,60,72` | 5 s tick (or wake), batch 16, concurrency 4, 10 min lease, 10 attempts, backoff 5 s -> 5 min. Upstream renews the lease every 30 s while delivering; native does not (sweeps are serialized in-process and a delivery is short - see remaining notes) | PORTED |
 | thread-archiver | `src/api/util/handlers/Thread.ts:224,274` (jobs.ts:36) | `Controllers/API/Chat/ThreadArchiver.cs:35` | 10 s initial, 60 s; scan batch 500; skip PINNED; archive when idle >= auto_archive_duration (default 4320 min); claim-update then THREAD_UPDATE | PORTED |
 | message-purge | `src/api/util/handlers/MessagePurge.ts:39,58` (jobs.ts:37) | `Controllers/API/Chat/MessagePurgeWorker.cs:31,41` | 5 s initial, 60 s; 500/batch, 10 s slice; queue row bumped while a full batch remains, else dropped; hourly `guild_entity_deletes` prune at 30 d horizon | PORTED |
-| rate-limit-prune | `src/api/middlewares/RateLimit.ts:48,66` (jobs.ts:38) | `Util/Operations/RateLimitPruneWorker.cs:28,34`; `RateWindows.cs:55` | 60 s (host 5 s slice). The jobs host prunes unconditionally; only the API's own timer is inside the `limits.rate.enabled` branch (`RateLimit.ts:296`). Native worker now prunes both `dbo.rate_windows` and legacy `dbo.rate_limits` regardless of `Spacebar:Limits:Rate:Enabled`; `RateWindows` still prunes lazily when enabled | PORTED |
+| rate-limit-prune | `src/api/middlewares/RateLimit.ts:48,66` (jobs.ts:38) | `Util/Operations/RateLimitPruneWorker.cs:28,34`; `RateWindows.cs:55` | 60 s (host 5 s slice). The jobs host prunes unconditionally; only the API's own timer is inside the `limits.rate.enabled` branch (`RateLimit.ts:296`). Native worker prunes both `dbo.rate_windows` and legacy `dbo.rate_limits` regardless of `Spacebar:Limits:Rate:Enabled`; `RateWindows` still prunes lazily when enabled. Pin->e9d only changed per-route safety-hub limits, not `pruneRateLimits` | PORTED |
 | attachment-files | `src/api/util/handlers/AttachmentFiles.ts:56,67` (jobs.ts:39) | `Controllers/API/Media/AttachmentFilesSweepWorker.cs:33,44` | 10 s initial, host 1 min (API 30 s); batch 200, 30 s grace; lease `attachment-files`; deletes only when no `attachments`/`attachment_holds` row (id and legacy channel/message/filename); queue row dropped on success, `created_at` bumped on failure | PORTED |
 | image-files | `src/api/util/handlers/ImageFiles.ts:101,112` (jobs.ts:40) | `Controllers/API/Media/ImageFilesSweepWorker.cs:34,46` | 10 s initial, host 1 min (API 30 s); batch 200, 30 s grace; lease `image-files`; 14 reference patterns; unknown path kept; queue row dropped on success, bumped on failure | PORTED |
 | temporary-sessions | `src/api/util/handlers/Instance.ts:9,27` (jobs.ts:41) | `Controllers/API/Accounts/TemporarySessionsWorker.cs:25,33` | 5 min; 500/batch, 5 s slice; `last_seen` = epoch and `created_at` < 1 h; `UPDLOCK, ROWLOCK` | PORTED |
@@ -35,11 +47,11 @@ Cadence is the worker-host cadence from `workers/api/src/jobs.ts` (authoritative
 | scam-list refresh | `src/api/util/utility/scamGuard.ts:85,94` | `Controllers/Admin/ScamListRefresh.cs:34,46` | 60 s tick; refresh when URL changes or due, `max(15, remoteListRefreshMinutes or 360)` min; 20 s timeout, 8 MiB cap, public-address only | PORTED |
 | status sampling | `src/api/util/utility/statusMetrics.ts:99,114` | `Controllers/Admin/StatusMetrics.cs:40,89,141` | 5 min buckets; 60 s rotation; 2000-sample reservoir; day/week/month aggregation; 32 d retention, hourly prune; untimed `/status /science /metrics /track` (only `/api` routes are timed, matching the API-router mount) | PORTED (rotation timer and idle-flush observation added) |
 | voice AFK mover | `src/webrtc/util/AfkMover.ts:10` | `Controllers/API/Media/VoiceMaintenance.cs:51,57` | 15 s; guild voice, not ended/resumed/speaking/producing video; move after `afk_timeout`, reset activity first | PORTED |
-| stream-time sampler | `src/webrtc/util/StreamTimeSampler.ts:36` | `Controllers/API/Media/VoiceMaintenance.cs:101,105` | 60 s; credit owner only when another viewer watches; native keeps seconds in-process while `dbo.user_activity_stats.streaming_seconds` exists (`UserActivityStat.cs:14`) | PORTED, persistence gap outside slice |
+| stream-time sampler | `src/webrtc/util/StreamTimeSampler.ts:36` | `Controllers/API/Media/VoiceMaintenance.cs:101,105` | 60 s; credit owner only when another viewer watches; native keeps the in-process tally and persists `dbo.user_activity_stats.streaming_seconds` for consenting users (`UserActivityStat.cs:14`) | PORTED |
 | stage empty timer | `src/database/voice/StageInstances.ts:8,44` | `Controllers/API/Media/StageInstances.cs:259,263` | Upstream per-channel 5 min `setTimeout` when no speakers; native 15 s sweep of empty stages | PORTED, different mechanism |
-| guild-room cache expiry | `src/database/voice/GuildRooms.ts:34` | `Controllers/API/Guilds/GuildRooms.cs` (`RoomLifetime` 1 h) | In-memory room keep-alive | OUT OF SLICE, not re-audited |
-| push dispatcher | `src/api/util/utility/webPush.ts:85` | `Controllers/API/Community/PushDispatcher.cs:55` | 10 s poll over mentions; VAPID-gated | OUT OF SLICE, see gaps |
-| token file check / collectibles refresh | `src/util/util/Token.ts:426`, `src/util/util/Collectibles.ts:403` | not audited in this slice | 60 s / catalog TTL | OUT OF SLICE |
+| guild-room cache expiry | `src/database/voice/GuildRooms.ts:34` (new in e9d; absent at the pin) | `Controllers/API/Guilds/GuildRooms.cs` (`RoomLifetime` 1 h) | In-memory room keep-alive | OUT OF SLICE, not re-audited |
+| push dispatcher | `src/api/util/utility/webPush.ts:85` | `Controllers/API/Community/PushDispatcher.cs:55` | 10 s poll over mentions; VAPID-gated on `enabled && externalRequests.thirdParty` (`VapidSettings.Read`, `WebPushDevices.cs:328-344`); RFC 8188 aes128gcm payload encryption and ES256 VAPID signing are implemented in the same file (`WebPushPayload`, `VapidToken`). Its header comment still says encryption is not implemented - stale comment, not behaviour | PORTED |
+| token file check / collectibles refresh | `src/util/util/Token.ts:426`, `src/util/util/Collectibles.ts:403` | not audited in this slice | 60 s / catalog TTL. e9d adds `age_restricted_until` to the token select and sign-in block; native already implements it (`AgeVerification.cs`, `0031_latest_parity.sql`) | OUT OF SLICE |
 
 ## Round 2 (gating gaps)
 
@@ -96,18 +108,90 @@ An earlier rebuild failed while concurrent subagents had `AccountRecovery.cs`, `
 `GuildClientRemainder.cs` mid-edit; after they settled the solution built cleanly and all three contracts were
 re-run against the rebuilt DLL with the status-metrics and rollup changes in place.
 
+Pin-resolution pass (JOB-01, 2026-12-09): no code was changed and no contract was re-run; the only changes are
+to this finding and `.opencode-findings/unverified-register.md` (copied to `docs/parity/`).
+
+## Round 3 (jobs closure, 2026-12-09)
+
+Pin (JOB-01): `5ca66ac3` is resolvable in `...\Temp\opencode\discord-oss-full`. Diffing
+`workers/api/src/jobs.ts` and every job source cited above between `5ca66ac3` and `e9d908f3` gives
+two changed files and no job-list change:
+  * `src/api/middlewares/RateLimit.ts` - safety-hub age-verification exemptions and their anonymous
+    limits (the prune body is identical);
+  * `src/api/util/handlers/ScheduledMessages.ts` - one `attachmentCount` argument on the send path
+    (native scheduled messages carry no payload attachments, see the cloud-uploads row).
+No job was added, removed or re-cadenced at the pin, so the per-job table above holds for both trees.
+
+Media queue producers: `Util/Operations/SweepProducers.cs`, ensured by the attachment and image sweep
+workers, installs the upstream-equivalent triggers - AFTER DELETE on `attachments` and
+`attachment_holds`, and one UPDATE/DELETE trigger per image column in upstream's IMAGES list plus
+`users.recent_avatars`. The contract deletes a real attachment and replaces a real avatar, follows the
+queued path and asserts the files are swept while the current avatar is kept. Known difference: SQL
+Server does not fire triggers for foreign-key cascades, so an attachment removed by the message cascade
+is not queued; that path needs `Spacebar.DbModel/Sql/0002_delete_actions.sql` (parent-owned).
+
+Announcement lease renewal: `OfficialDeliveryWorker` renews `next_retry_at` on a separate connection
+every `Spacebar:Announcements:DeliveryHeartbeatSeconds` (default 30 s) against a
+`DeliveryLeaseSeconds` claim (default 600 s), mirroring the heartbeat in `announcementDelivery.ts`.
+The contract holds a TABLOCKX on `messages`, lets a delivery block past the initial 3 s lease, and
+asserts the token and attempt count do not change and the lease is still in the future; after the lock
+releases the announcement is delivered exactly once.
+
+Contracts (artifacts `...\artifacts\jobs3`, disposable `ZircordCheck*`):
+`background_sweeps_contract.py` **PASS: 24** (was 16). New observations: attachment producer, image
+producer (old file removed, current kept), scam-list refresh from a loopback stub (official host
+filtered, `FetchedAt` set), announcement lease not taken over, heartbeat renewed, delivered once.
+
+Other contracts re-run against the same DLL: `voice_powerups_contract.py` **PASS: 64**,
+`admin_surface_contract.py` **PASS: 254** (47 routes), `gateway_delivery_contract.py` **PASS: 9**
+(with the pyfix `PYTHONPATH` for the LocalDB temp-directory ACL), route coverage
+`--strict --mounted` **359/359** and `--strict --discord-oss` **849/849**.
+`scheduled_events_contract.py` initially failed at line 129 on guild visibility
+(outsider 404/10007 vs 403); after concurrent guild edits settled it passes 116 checks.
+
+## Trigger/OUTPUT regression fix (2026-12-09)
+
+The queue-producer triggers made SQL Server reject every `OUTPUT` without `INTO` that targets a
+triggered table (error 334). Fixed without dropping producer coverage:
+
+- `Spacebar.DbModel/SpacebarDbContext.SchemaGapClosure.cs`: six more `HasTrigger` annotations
+  (Attachment, Member, Role, Application, Webhook, GuildScheduledEvent), so EF's SaveChanges uses
+  `OUTPUT ... INTO` on those tables.
+- 18 raw statements converted to `DECLARE @out TABLE(...); ... OUTPUT ... INTO @out ...; SELECT ... FROM @out;`:
+  AccountRecovery 4, AuthHardening 4, Authentication 1, TotpManagement 1, StandingAndAppeals 1,
+  WebAuthnEndpoints 1, BackupCodes 1, ThreadsMembers 1, MessageWrites 1, BotsAndAuthorization 2.
+  (The two E2eeEndpoints channel statements were already converted by another worker.)
+- `Util/Operations/SweepProducers.cs`: every `image_file_deletes` insert is now
+  `SELECT ... FROM (SELECT DISTINCT ...) candidate WHERE NOT EXISTS (...)`, so two triggers or an
+  UPDATE+DELETE cannot insert the same path twice (duplicate `pk_image_file_deletes`).
+
+Re-run against the same DLL: `background_sweeps` **PASS: 24**, `scheduled_events` **PASS: 116**,
+`admin_users_config` **PASS: 63**, `ip_identity` **PASS: 93**, `cdn` **PASS: 176**,
+`chat_depth` **PASS: 89**, `user_safety` **PASS: 97**, route coverage **359/359** and **849/849**.
+`guild_depth` gets past `/mfa/finish` (the error-334 site) and now fails only at line 571: an
+MFA-level guild kick without a second factor returns 204 where the contract expects 403/60003.
+That is a Guilds permission-gate difference in another worker's area, not a jobs/trigger change.
+
 ## Remaining `unverified:`
 
-- `unverified:` pin `5ca66ac3` is not locally resolvable, so jobs whose native comments cite the pin (official delivery,
-  status metrics, push dispatcher, voice maintenance) were compared against `e9d908f3` only.
+- Pin `5ca66ac3` is **resolved** (JOB-01): fetched into `...\Temp\opencode\discord-oss-full`, `git cat-file -t` =
+  `commit`. Every job source cited here was re-compared against that tree; the four named jobs (official delivery,
+  status metrics, push dispatcher, voice maintenance) have byte-identical sources at the pin and `e9d908f3`.
 - `unverified:` cross-process job leases. Native workers use an in-process gate; upstream uses `job_leases` /
   `pg_try_advisory_xact_lock` per job. Multi-host double-work was not exercised.
 - `unverified:` the exact 60-minute rollup default (the contract overrides it to 2 s) and the multi-host lease for
   rollups (upstream's jobs host wraps the run in an advisory lock; native uses an in-process gate).
-- `unverified:` stream-time badge persistence: the sampler runs but keeps seconds in-process; `VoiceMaintenance.cs`
-  is outside this round's owned files. The game-time sampler's `user_activity_stats` write is not contract-asserted either.
-- `unverified:` scam-list refresh network fetch (external URL was not contacted).
+- Stream-time badge persistence is resolved (register JOB-04): `VoiceStreamTimeSampler` now writes
+  `dbo.user_activity_stats.streaming_seconds` for consenting users and `voice_powerups_contract.py` asserts it. The
+  game-time sampler's `user_activity_stats` write is still not contract-asserted.
+- Scam-list refresh is resolved (register JOB-05): the contract serves the list from a loopback stub and
+  asserts the parsed domains, the official-host filter and `FetchedAt`.
 - `unverified:` presence broadcast fan-out details (the gateway behavior contract was not in this slice's run set).
-- `unverified:` push dispatcher payload encryption and its `externalRequests.thirdParty` / `security.webPush.enabled`
-  gate versus VAPID-key gating (file outside this slice).
+- Push dispatcher payload encryption and gating are resolved (register JOB-07): `PushDispatcher.cs` implements
+  aes128gcm encryption + ES256 VAPID, and `VapidSettings.Read` gates on `externalRequests.thirdParty` and
+  `security.webPush.enabled`; `web_push_contract.py` covers it. Its header comment claiming encryption is absent is stale.
 - Rate-limit prune gating is resolved: the jobs host prunes unconditionally and the contract asserts both tables are pruned with rate limiting disabled. The API's own timer remains enabled-gated, as upstream.
+- Announcement lease renewal is resolved: the worker renews every 30 s (configurable) and the contract
+  asserts no takeover past the initial lease. Remaining differences: one delivery at a time (upstream
+  runs four) and the cross-process leases for the scheduled-messages, poll-expiry and thread-archiver
+  jobs (`jobs.ts` wraps each in an advisory lock; native runs them unleased in every host).

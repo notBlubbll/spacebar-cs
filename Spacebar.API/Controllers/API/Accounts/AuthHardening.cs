@@ -260,11 +260,13 @@ public static partial class AccountEndpoints
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var consume = AccountSql.Command(db, """
-            UPDATE u SET data=JSON_MODIFY(data,'$.handoff',NULL) OUTPUT inserted.id FROM dbo.users u
+            DECLARE @out TABLE (id bigint);
+            UPDATE u SET data=JSON_MODIFY(data,'$.handoff',NULL) OUTPUT inserted.id INTO @out FROM dbo.users u
             WHERE id=@id AND JSON_VALUE(data,'$.handoff.hash') COLLATE Latin1_General_100_BIN2=@hash
               AND JSON_VALUE(data,'$.handoff.kh') COLLATE Latin1_General_100_BIN2=@kh
               AND TRY_CONVERT(datetime2,JSON_VALUE(data,'$.handoff.expires'))>SYSUTCDATETIME()
               AND disabled=0 AND deleted=0;
+            SELECT id FROM @out;
             """, tx, ("id", id), ("hash", TicketHash(token)), ("kh", kh));
         if (await consume.ExecuteScalarAsync(ct) is not long) { await tx.CommitAsync(ct); return invalid; }
         var sessionToken = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
@@ -352,11 +354,13 @@ public static partial class AccountEndpoints
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         long id; string? codeHash; DateTime? expires;
         await using (var consume = AccountSql.Command(db, """
+            DECLARE @out TABLE (id bigint, code_hash nvarchar(max), expires datetime2);
             UPDATE u SET totp_last_ticket=NULL, data=JSON_MODIFY(data,'$.sms_login_code',NULL)
-            OUTPUT inserted.id, JSON_VALUE(deleted.data,'$.sms_login_code.hash'), TRY_CONVERT(datetime2,JSON_VALUE(deleted.data,'$.sms_login_code.expires'))
+            OUTPUT inserted.id, JSON_VALUE(deleted.data,'$.sms_login_code.hash'), TRY_CONVERT(datetime2,JSON_VALUE(deleted.data,'$.sms_login_code.expires')) INTO @out
             FROM dbo.users u WHERE totp_last_ticket=@hash AND mfa_enabled=1 AND disabled=0 AND deleted=0
               AND JSON_VALUE(data,'$.sms_mfa_enabled')=N'true' AND (@verification=0 OR verified=1)
               AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            SELECT id, code_hash, expires FROM @out;
             """, tx, ("hash", TicketHash(ticket)), ("verification", policy.Get("login_requireVerification", false)), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(configuration, Ip(http))), ("fp", Fingerprint(http))))
         await using (var reader = await consume.ExecuteReaderAsync(ct))
         {
@@ -402,12 +406,14 @@ public static partial class AccountEndpoints
         }
         var expectedHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(phone + code)));
         await using var verify = AccountSql.Command(db, """
+            DECLARE @out TABLE (id bigint);
             UPDATE u SET mfa_enabled=1, phone=@phone, data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_pending',NULL),'$.sms_mfa_enabled',CAST(1 AS bit))
-            OUTPUT inserted.id FROM dbo.users u
+            OUTPUT inserted.id INTO @out FROM dbo.users u
             WHERE id=@id AND mfa_enabled=0 AND webauthn_enabled=0 AND disabled=0 AND deleted=0
               AND JSON_VALUE(data,'$.sms_pending.phone') COLLATE Latin1_General_100_BIN2=@phone
               AND JSON_VALUE(data,'$.sms_pending.hash') COLLATE Latin1_General_100_BIN2=@hash
               AND TRY_CONVERT(datetime2,JSON_VALUE(data,'$.sms_pending.expires'))>SYSUTCDATETIME();
+            SELECT id FROM @out;
             """, tx, ("id", me.UserId), ("phone", phone), ("hash", expectedHash));
         if (await verify.ExecuteScalarAsync(ct) is not long) { await tx.CommitAsync(ct); return Error(400, 60008, "Invalid two-factor code."); }
         // Single-statement delete on the caller's connection and transaction.
@@ -537,8 +543,10 @@ public static partial class AccountEndpoints
         }
         string? secret = null;
         await using (var consume = AccountSql.Command(db, """
-            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret FROM dbo.users u
+            DECLARE @out TABLE (totp_secret nvarchar(max));
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret INTO @out FROM dbo.users u
             WHERE id=@id AND totp_last_ticket=@ticket AND mfa_enabled=1 AND disabled=0 AND deleted=0;
+            SELECT totp_secret FROM @out;
             """, tx, ("id", id), ("ticket", TicketHash(ticket))))
             secret = await consume.ExecuteScalarAsync(ct) as string;
         if (secret is null) return invalidTicket;

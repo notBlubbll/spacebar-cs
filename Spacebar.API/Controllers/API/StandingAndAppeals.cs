@@ -261,8 +261,10 @@ internal static class StandingAndAppeals
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         string? secret; bool totp;
         await using (var consume = AccountSql.Command(db, """
-            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret,inserted.mfa_enabled FROM dbo.users u
+            DECLARE @out TABLE (totp_secret nvarchar(max), mfa_enabled bit);
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret,inserted.mfa_enabled INTO @out FROM dbo.users u
             WHERE u.totp_last_ticket=@ticket AND u.id=@id AND u.disabled=0 AND u.deleted=0;
+            SELECT totp_secret, mfa_enabled FROM @out;
             """, tx, ("ticket", TicketHash(ticket)), ("id", user)))
         await using (var reader = await consume.ExecuteReaderAsync(ct))
         {

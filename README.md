@@ -16,9 +16,9 @@ T-SQL, with behavior parity against **discord-oss**.
 | --- | --- |
 | discord-oss method+path pairs | **849 / 849** |
 | Spacebar mounted routes | **359 / 359** |
-| Contract scripts | **56 / 56** green |
+| Contract scripts | **59 / 59** green |
 | Duplicate route registrations | **0** |
-| Unverified register | **0 open** — 105 closed, 18 documented differences, 17 external/deployment |
+| Unverified register | **0 open** — 119 closed, 15 documented differences, 12 external/deployment |
 
 Every closed fix is listed in [`docs/parity/discord-oss-fixes.md`](docs/parity/discord-oss-fixes.md),
 with per-area evidence under [`docs/parity/findings/`](docs/parity/findings/). The consolidated status is

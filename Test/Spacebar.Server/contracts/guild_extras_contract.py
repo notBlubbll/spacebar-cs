@@ -242,10 +242,32 @@ def run_contract(origin, datasource=None):
             messages = call("GET", f"/channels/{cid}/messages?limit=50", owner)
             assert any(m["type"] == 37 and m["content"] == "" for m in messages), messages[:3]
 
+        # ---- kick on an MFA-level guild needs a second factor (members/#member_id/index.ts:520) ----
+        if datasource:
+            sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid};")
+            kick = call("DELETE", f"/guilds/{gid}/members/{member_id}", owner, expected=403)
+            assert kick["code"] == 60003, kick
+            sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid};")
+
         # ---- shield.svg: anonymous SVG once the widget is enabled ----
         call("PATCH", f"/guilds/{gid}/widget", owner, {"enabled": True})
         svg = call("GET", f"/guilds/{gid}/shield.svg", expected=200)
         assert isinstance(svg, str) and "<svg" in svg and "online" in svg
+
+        # ---- MFA gate: elevated guild operations need a second factor when mfa_level != 0 ----
+        if datasource:
+            sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid};")
+            for method, path, body in (
+                ("PATCH", f"/channels/{cid}", {"name": "mfa-denied"}),
+                ("PATCH", f"/guilds/{gid}/roles/{role_id}", {"name": "MFA denied"}),
+                ("PATCH", f"/guilds/{gid}", {"name": "MFA denied"}),
+            ):
+                refused = call(method, path, owner, body, expected=403)
+                assert refused["code"] == 60003, (method, path, refused)
+            sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={owner_id};")
+            call("PATCH", f"/channels/{cid}", owner, {"name": "mfa-allowed"})
+            sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid};")
+            sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
     finally:
         call("DELETE", f"/guilds/{gid}", owner, expected=204)
 

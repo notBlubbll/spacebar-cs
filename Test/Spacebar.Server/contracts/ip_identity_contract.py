@@ -321,11 +321,11 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock):
     unknown_effect = call("PATCH", "/users/@me/profile", token, {"profile_effect_id": "999999999999999999"}, expected=400)
     assert field_code(unknown_effect, "profile_effect_id")["code"] == "50057", unknown_effect
 
-    # The fixture shop catalogue (AvatarDecorations.cs) is a shop-only list; profile SKU
-    # resolution reads dbo.store_items (upstream Collectibles.item), so a fixture SKU is
+    # The fixture shop catalogue (AvatarDecorations.cs) is a shop-only list behind the native
+    # purchase route; GET /collectibles-shop itself is the upstream catalog projection now. Profile
+    # SKU resolution reads dbo.store_items (upstream Collectibles.item), so a fixture SKU is
     # purchasable but never accepted as a nameplate.
-    shop = call("GET", "/collectibles-shop", token)
-    fixture_sku = next(item["sku_id"] for block in shop["shop_blocks"] for item in block["items"] if item["type"] == "nameplate")
+    fixture_sku = "nameplate_gold"
     assert call("POST", "/collectibles-shop/purchase", token, {"sku_id": fixture_sku})["success"] is True
     assert any(row["sku_id"] == fixture_sku for row in call("GET", "/users/@me/collectibles", token)["collectibles"])
     fixture_rejected = call("PATCH", "/users/@me", token, {"nameplate_sku_id": fixture_sku}, expected=400)

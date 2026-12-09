@@ -116,6 +116,37 @@ def run_contract(origin, datasource):
     invite = call("POST", f"/channels/{channel['id']}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)
     code = invite["code"]
 
+    # ---- member-verification form definition + join-request response validation ----
+    # discord-oss GuildMemberVerificationFormField / GuildMemberVerificationModifySchema
+    # (src/schemas/api/guilds/GuildManagement.ts:197-232) bound by
+    # src/api/routes/guilds/#guild_id/member-verification.ts:42, and validateFormResponses
+    # (src/api/util/utility/joinRequests.ts:95-126) for the PUT .../requests/@me answers.
+    form_fields = [
+        {"field_type": "TERMS", "label": "Rules", "required": True},
+        {"field_type": "PARAGRAPH", "label": "Why", "required": True},
+        {"field_type": "MULTIPLE_CHOICE", "label": "Pick", "required": True, "choices": ["a", "b"]},
+        {"field_type": "TEXT_INPUT", "label": "Optional", "required": False},
+    ]
+    valid_responses = [
+        {"field_type": "TERMS", "label": "Rules", "response": True},
+        {"field_type": "PARAGRAPH", "label": "Why", "response": "  because  "},
+        {"field_type": "MULTIPLE_CHOICE", "label": "Pick", "response": 1},
+        {"field_type": "TEXT_INPUT", "label": "Optional", "response": "   "},
+    ]
+    form = call("PATCH", f"/guilds/{gid}/member-verification", owner,
+                {"enabled": True, "description": "Apply here", "form_fields": form_fields})
+    assert len(form["form_fields"]) == 4 and form["description"] == "Apply here", form
+    assert call("GET", f"/guilds/{gid}/member-verification", applicant)["form_fields"][0]["field_type"] == "TERMS"
+
+    # Definition schema: required properties, maxItems 5, item lengths and additionalProperties.
+    missing_required = {k: v for k, v in form_fields[0].items() if k != "required"}
+    call("PATCH", f"/guilds/{gid}/member-verification", owner, {"form_fields": [missing_required]}, expected=400)
+    call("PATCH", f"/guilds/{gid}/member-verification", owner, {"form_fields": form_fields * 2}, expected=400)
+    call("PATCH", f"/guilds/{gid}/member-verification", owner,
+         {"form_fields": [{**form_fields[0], "choices": ["x" * 151]}]}, expected=400)
+    call("PATCH", f"/guilds/{gid}/member-verification", owner,
+         {"form_fields": [{**form_fields[0], "unexpected": True}]}, expected=400)
+
     plain_guild = call("POST", "/guilds", owner, {"name": "PlainGuild-" + uuid4().hex[:8]}, expected=201)
     plain_gid = plain_guild["id"]
     plain_channel = call("POST", f"/guilds/{plain_gid}/channels", owner, {"name": "general-2", "type": 0}, expected=201)
@@ -145,29 +176,50 @@ def run_contract(origin, datasource):
         assert call("GET", f"/guilds/{gid}/requests/@me/cooldown", applicant) == {"cooldown": 0}
         call("GET", f"/guilds/{gid}/requests/@me", outsider, expected=404)
 
-        # Submit the verification form: STARTED -> SUBMITTED, form_responses echoed back.
-        submitted = call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": [{"response": "I agree"}]})
-        assert submitted["application_status"] == "SUBMITTED" and submitted["form_responses"][0]["response"] == "I agree"
+        # Response validation happens before request-state checks. Missing required answers and an
+        # over-long PARAGRAPH produce FieldError leaves keyed by the configured field index.
+        invalid = call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": []}, expected=400)
+        assert invalid["code"] == 50035 and invalid["message"] == "Invalid Form Body", invalid
+        assert invalid["errors"]["form_fields.0.response"]["_errors"][0] == {"code": "BASE_TYPE_REQUIRED", "message": "This field is required"}, invalid
+        assert invalid["errors"]["form_fields.1.response"]["_errors"][0]["code"] == "BASE_TYPE_REQUIRED"
+        too_long = [dict(x) for x in valid_responses]
+        too_long[1]["response"] = "x" * 1001
+        invalid = call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": too_long}, expected=400)
+        assert invalid["errors"]["form_fields.1.response"]["_errors"][0] == {"code": "BASE_TYPE_MAX_LENGTH", "message": "Must be 1000 or fewer in length."}, invalid
+        bad_types = [dict(x) for x in valid_responses]
+        bad_types[0]["response"] = "true"       # TERMS only accepts boolean true
+        bad_types[2]["response"] = 2            # MULTIPLE_CHOICE is an in-range index
+        invalid = call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": bad_types}, expected=400)
+        assert invalid["errors"]["form_fields.0.response"]["_errors"][0]["code"] == "BASE_TYPE_REQUIRED"
+        assert invalid["errors"]["form_fields.2.response"]["_errors"][0]["code"] == "BASE_TYPE_REQUIRED"
+
+        # Submit the verification form: STARTED -> SUBMITTED, normalized [{...field, response}]
+        # stored (strings trimmed, empty optional answers null).
+        submitted = call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": valid_responses})
+        assert submitted["application_status"] == "SUBMITTED", submitted
+        assert [x["response"] for x in submitted["form_responses"]] == [True, "because", 1, None], submitted["form_responses"]
+        assert submitted["form_responses"][0]["label"] == "Rules" and submitted["form_responses"][1]["field_type"] == "PARAGRAPH"
 
         # Moderator list surfaces it; a non-moderator cannot list.
         listed = call("GET", f"/guilds/{gid}/requests?status=SUBMITTED", owner)
         assert listed["total"] == 1 and listed["guild_join_requests"][0]["id"] == request_id
         assert listed["guild_join_requests"][0]["actioned_by_user"] is None
-        call("GET", f"/guilds/{gid}/requests", applicant, expected=403)
+        outsider_requests = call("GET", f"/guilds/{gid}/requests", applicant, expected=404)
+        assert outsider_requests["code"] == 10007, outsider_requests
 
         # Reject: request flips to REJECTED with a reason; applicant still not a member; re-submitting
         # a rejected application is refused until reset.
         rejected = call("PATCH", f"/guilds/{gid}/requests/{request_id}", owner, {"action": "REJECTED", "rejection_reason": "Not yet"})
         assert rejected["application_status"] == "REJECTED" and rejected["rejection_reason"] == "Not yet"
         call("GET", f"/guilds/{gid}/members/{applicant_id}", owner, expected=404)
-        call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": []}, expected=403)
+        call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": valid_responses}, expected=403)
 
         # Reset (POST .../@me) brings a STARTED request back for an apply guild.
         reset = call("POST", f"/guilds/{gid}/requests/@me", applicant)
         assert reset["application_status"] == "STARTED" and reset["id"] == request_id
 
         # Submit again, then approve by the strict "id/" route: member is seated for real this time.
-        call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": [{"response": "Second try"}]})
+        call("PUT", f"/guilds/{gid}/requests/@me", applicant, {"form_fields": valid_responses})
         approved = call("PATCH", f"/guilds/{gid}/requests/id/{request_id}", owner, {"action": "APPROVED"})
         assert approved["application_status"] == "APPROVED" and approved["actioned_by_user"]["id"] == owner_id
         call("GET", f"/guilds/{gid}/members/{applicant_id}", owner, expected=200)
@@ -185,7 +237,8 @@ def run_contract(origin, datasource):
         assert len(self_history) == 1 and self_history[0]["id"] == request_id
         mod_history = call("GET", f"/guilds/{gid}/requests/users/{applicant_id}", owner)
         assert len(mod_history) == 1 and mod_history[0]["actioned_by_user"]["id"] == owner_id
-        call("GET", f"/guilds/{gid}/requests/users/{applicant_id}", outsider, expected=403)
+        outsider_history = call("GET", f"/guilds/{gid}/requests/users/{applicant_id}", outsider, expected=404)
+        assert outsider_history["code"] == 10007, outsider_history
 
         # Global join-requests surface: owner (moderator) can read it, an outsider gets a 404
         # (not 403 -- existence is not leaked), the applicant can read their own via self scope.
@@ -206,7 +259,7 @@ def run_contract(origin, datasource):
         # pending review.
         second_join = call("POST", "/invites/" + code, second)
         second_request_id = second_join["join_request"]["id"]
-        call("PUT", f"/guilds/{gid}/requests/@me", second, {"form_fields": []})
+        call("PUT", f"/guilds/{gid}/requests/@me", second, {"form_fields": valid_responses})
         call("PATCH", f"/guilds/{gid}/requests", owner, {"action": "APPROVED"}, expected=204)
         call("GET", f"/guilds/{gid}/members/{second_id}", owner, expected=200)
         bulk_check = call("GET", f"/join-requests/{second_request_id}", owner)
@@ -219,6 +272,16 @@ def run_contract(origin, datasource):
         call("DELETE", f"/guilds/{gid}/requests/@me", third, expected=204)
         call("GET", f"/guilds/{gid}/requests/@me", third, expected=404)
         call("GET", f"/join-requests/{third_request_id}", owner, expected=404)
+
+        # Bulk REJECTED: GuildJoinRequestBulkActionSchema is { action } only; the batch rejects
+        # every SUBMITTED request and leaves no member behind.
+        third_again = call("POST", "/invites/" + code, third)
+        third_again_id = third_again["join_request"]["id"]
+        call("PUT", f"/guilds/{gid}/requests/@me", third, {"form_fields": valid_responses})
+        call("PATCH", f"/guilds/{gid}/requests", owner, {"action": "REJECTED", "rejection_reason": "nope"}, expected=400)
+        call("PATCH", f"/guilds/{gid}/requests", owner, {"action": "REJECTED"}, expected=204)
+        assert call("GET", f"/join-requests/{third_again_id}", owner)["application_status"] == "REJECTED"
+        call("GET", f"/guilds/{gid}/members/{third_id}", owner, expected=404)
 
         # An omitted form_fields on the non-apply path falls back to the stored member-verification
         # fields (discord-oss requests/@me.ts form_responses: body.form_fields ?? ... ?? []).

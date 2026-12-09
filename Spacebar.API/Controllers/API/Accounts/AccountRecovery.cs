@@ -18,9 +18,11 @@ public static partial class AccountEndpoints
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var challenge = JsonSerializer.Serialize(new { hash = TicketHash(token), email, created = now, expires = now + (reset ? 1800 : 86400) });
         await using var cmd = AccountSql.Command(db, """
+            DECLARE @out TABLE (username nvarchar(max));
             UPDATE dbo.users SET data=JSON_MODIFY(data,@path,JSON_QUERY(@challenge))
-            OUTPUT inserted.username
+            OUTPUT inserted.username INTO @out
             WHERE id=@id AND email=@email AND (JSON_VALUE(data,@address)<>@email OR COALESCE(TRY_CONVERT(bigint,JSON_VALUE(data,@created)),0)<@cutoff);
+            SELECT username FROM @out;
             """, tx, ("path", path), ("challenge", challenge), ("id", user), ("email", email), ("address", path + ".email"), ("created", path + ".created"), ("cutoff", now - 60));
         if (await cmd.ExecuteScalarAsync(ct) is not string username) return; // A recent, usable challenge is already in the user's inbox.
         string page = reset ? "/reset-password" : "/verify-email";
@@ -192,8 +194,10 @@ public static partial class AccountEndpoints
                 if (current)
                 {
                     await using var consume = AccountSql.Command(db, """
-                        UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret FROM dbo.users u
+                        DECLARE @out TABLE (totp_secret nvarchar(max));
+                        UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.totp_secret INTO @out FROM dbo.users u
                         WHERE id=@id AND totp_last_ticket=@ticket AND mfa_enabled=1 AND disabled=0 AND deleted=0;
+                        SELECT totp_secret FROM @out;
                         """, tx, ("id", id), ("ticket", TicketHash(ticket)));
                     secret = await consume.ExecuteScalarAsync(ct) as string;
                 }
@@ -206,11 +210,13 @@ public static partial class AccountEndpoints
         }
         long changed;
         await using (var update = AccountSql.Command(db, """
+            DECLARE @out TABLE (id bigint);
             UPDATE u SET data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.reset_mail',NULL),'$.hash',@hash),'$.valid_tokens_since',CONVERT(varchar(33),SYSUTCDATETIME(),126)+'Z'),
               totp_last_ticket=NULL
-            OUTPUT inserted.id
+            OUTPUT inserted.id INTO @out
             FROM dbo.users u WHERE id=@id AND JSON_VALUE(data,'$.reset_mail.hash')=@tokenHash
               AND TRY_CONVERT(bigint,JSON_VALUE(data,'$.reset_mail.expires'))>@now;
+            SELECT id FROM @out;
             """, tx, ("hash", BCrypt.Net.BCrypt.HashPassword(password, 12)), ("tokenHash", TicketHash(token)), ("id", id), ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
             changed = await update.ExecuteScalarAsync(ct) is long row ? row : 0;
         if (changed == 0) { await tx.CommitAsync(ct); throw invalid; }
@@ -251,10 +257,12 @@ public static partial class AccountEndpoints
         if (reset) return await ResetWithMfa(db, tx, http, sessions, config, policy, token, id, password!, body, ct);
         bool needsLogin, verified, firstUse = true; string email;
         await using (var cmd = AccountSql.Command(db, """
-            UPDATE u SET data=JSON_MODIFY(data,@path,NULL) OUTPUT inserted.email,inserted.mfa_enabled,inserted.webauthn_enabled,inserted.verified,deleted.verified
+            DECLARE @out TABLE (email nvarchar(max), mfa_enabled bit, webauthn_enabled bit, verified bit, deleted_verified bit);
+            UPDATE u SET data=JSON_MODIFY(data,@path,NULL) OUTPUT inserted.email,inserted.mfa_enabled,inserted.webauthn_enabled,inserted.verified,deleted.verified INTO @out
             FROM dbo.users u WHERE id=@id AND JSON_VALUE(data,@hashPath)=@hash AND JSON_VALUE(data,@emailPath)=email
               AND TRY_CONVERT(bigint,JSON_VALUE(data,@expiresPath))>@now AND disabled=0 AND deleted=0
               AND NOT EXISTS(SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            SELECT email, mfa_enabled, webauthn_enabled, verified, deleted_verified FROM @out;
             """, tx, ("path", path), ("hashPath", path + ".hash"), ("emailPath", path + ".email"), ("expiresPath", path + ".expires"), ("hash", TicketHash(token)),
             ("id", id), ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds()), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(config, Ip(http))), ("fp", Fingerprint(http))))
         await using (var reader = await cmd.ExecuteReaderAsync(ct))

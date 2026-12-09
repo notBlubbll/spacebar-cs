@@ -101,7 +101,11 @@ public static partial class GuildEndpoints
         // discord-oss Route.ts: a known channel the caller cannot VIEW is MISSING_ACCESS (403),
         // not UNKNOWN_CHANNEL; only an id with no row is 404.
         var memo = new ChannelAccess.LoopCache();
-        if (await ChannelAccess.ProbeAsync(r.Db, id, memo) == null) throw GuildError.Channel();
+        var row = await ChannelAccess.ProbeAsync(r.Db, id, memo) ?? throw GuildError.Channel();
+        // discord-oss getPermission rejects a non-member of a non-discoverable guild with
+        // 404 UNKNOWN_MEMBER before the VIEW_CHANNEL check; a member without VIEW stays 403.
+        if (row["guild_id"] is not null && await ChannelAccess.LurkerAsync(r.Db, r.User, row.Id("guild_id")) == null)
+            throw GuildError.Member();
         ulong bits = await ChannelAccess.BitsAsync(r.Db, r.User, id, memo);
         if ((bits & GuildPerm.View) == 0) throw GuildError.NotMember();
         if ((bits & perm) != perm) throw GuildError.Denied();
@@ -355,6 +359,7 @@ public static partial class GuildEndpoints
             return await EditThread(r, gid, id, channel, body, bits);
         }
         if ((bits & GuildPerm.Channels) == 0) throw GuildError.Denied();
+        await r.RequireMfa(gid, GuildPerm.Channels);
         var before = await r.Audience(gid, id);
         var fields = await ChannelFields(r, gid, id, type, body, bits, false);
         // discord-oss #channel_id/index.ts drops voice-only fields for every other channel type.
@@ -672,6 +677,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         await r.Authority(gid, GuildPerm.Channels);
+        await r.RequireMfa(gid, GuildPerm.Channels);
         var body = await r.Body(JsonValueKind.Array);
         var order = await ChannelOrder(r, gid);
         var changes = new Dictionary<long, (int? position, List<long> before)>();

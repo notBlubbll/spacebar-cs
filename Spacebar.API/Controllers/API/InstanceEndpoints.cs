@@ -53,13 +53,11 @@ internal static class InstanceEndpoints
         app.MapGet("/api/download", LatestRelease);
         app.MapGet("/api/policies/stats", InstanceStats);
         app.MapGet("/api/experiments", Experiments);
-        app.MapGet("/api/scheduled-maintenances/upcoming.json", () => new { page = new { }, scheduled_maintenances = new { } });
         // science.ts and track.ts are authentication:never and res.sendStatus(204) under an explicit TODO.
         app.MapPost("/api/science", () => Results.NoContent());
         app.MapPost("/api/track", () => Results.NoContent());
         foreach (var path in new[] { "/api/beaker", "/api/metrics", "/api/metrics/v2" })
             app.MapPost(path, () => Results.NoContent()).AddEndpointFilter(RequireSession);
-        app.MapGet("/api/collectibles-categories", () => Array.Empty<object>()).AddEndpointFilter(RequireSession);
     }
 
     // experiments.ts: authentication optional. A signed-in caller gets the user experiment

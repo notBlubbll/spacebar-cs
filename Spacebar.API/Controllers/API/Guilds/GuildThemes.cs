@@ -49,7 +49,7 @@ public static partial class GuildEndpoints
             // discord-oss theme.ts GET loads the guild first (UNKNOWN_GUILD) and only then checks
             // the caller's membership (MISSING_ACCESS).
             if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", gid)) == null) throw GuildError.Guild();
-            await r.Authority(gid);
+            await r.AuthorityOrMissingAccess(gid);
             return Results.Json(await LoadTheme(r, gid));
         }
         await r.Authority(gid, GuildPerm.Guild);

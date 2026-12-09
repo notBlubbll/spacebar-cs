@@ -575,10 +575,12 @@ public static partial class AccountEndpoints
         var policy = await Policy.Read(db,configuration,ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var consume = AccountSql.Command(db,$"""
-            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id,inserted.totp_secret FROM dbo.users u
+            DECLARE @out TABLE (id bigint, totp_secret nvarchar(max));
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id,inserted.totp_secret INTO @out FROM dbo.users u
             WHERE totp_last_ticket=@ticket AND mfa_enabled=1 AND webauthn_enabled=0 AND disabled=0 AND deleted=0 AND (@verification=0 OR verified=1)
               AND {AgeVerification.SignInOpen}
               AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            SELECT id, totp_secret FROM @out;
             """,tx,("ticket",TicketHash(ticket)),("verification",policy.Get("login_requireVerification",false)),("ip",Ip(http)),("ipHash",IpIdentity.Hash(configuration,Ip(http))),("fp",Fingerprint(http)));
         long id; string? secret;
         await using (var reader = await consume.ExecuteReaderAsync(ct))

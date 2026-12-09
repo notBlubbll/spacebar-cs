@@ -37,7 +37,10 @@ public static partial class ChatEndpoints
         bool self = r.Route("userId") == "@me";
         long target = self ? r.User : r.RouteId("userId");
         if (join && target == r.User) self = true;
-        if (!self) await r.Require(thread, join ? ThreadSend : GuildPerm.Threads);
+        if (join && !self) await r.Require(thread, ThreadSend);
+        // Removing someone else needs MANAGE_THREADS unless the caller owns the private thread
+        // (discord-oss thread-members.ts delete).
+        else if (!join && !self && !(thread.Type == 12 && thread.Owner == r.User)) { await r.Require(thread, GuildPerm.Threads); await RequireThreadMfa(r, thread.Guild!.Value); }
         var channel = await GuildEndpoints.ThreadChannel(r.ThreadGuild, thread.Id);
         var parent = await r.GetChannel(channel.Id("parent_id"));
         if (join && !await r.Has(parent, View, target)) throw Denied();
@@ -54,16 +57,20 @@ public static partial class ChatEndpoints
             if (channel["thread_metadata"] is System.Text.Json.JsonElement meta)
             {
                 if (meta.TryGetProperty("archived", out var archived) && archived.ValueKind == System.Text.Json.JsonValueKind.True &&
-                    meta.TryGetProperty("locked", out var locked) && locked.ValueKind == System.Text.Json.JsonValueKind.True && !await r.Has(thread, GuildPerm.Threads))
-                    throw new ChatError(400, 160005, "Thread is locked");
-                if (thread.Type == 12 && !self && thread.Owner != r.User && meta.TryGetProperty("invitable", out var invitable) && invitable.ValueKind == System.Text.Json.JsonValueKind.False) await r.Require(thread, GuildPerm.Threads);
+                    meta.TryGetProperty("locked", out var locked) && locked.ValueKind == System.Text.Json.JsonValueKind.True)
+                {
+                    if (!await r.Has(thread, GuildPerm.Threads)) throw new ChatError(400, 160005, "Thread is locked");
+                    await RequireThreadMfa(r, thread.Guild!.Value);
+                }
+                if (thread.Type == 12 && !self && thread.Owner != r.User && meta.TryGetProperty("invitable", out var invitable) && invitable.ValueKind == System.Text.Json.JsonValueKind.False)
+                { await r.Require(thread, GuildPerm.Threads); await RequireThreadMfa(r, thread.Guild!.Value); }
             }
             if (exists) return Results.NoContent();
-            if (self && thread.Type == 12) await r.Require(thread, GuildPerm.Threads);
+            if (self && thread.Type == 12) { await r.Require(thread, GuildPerm.Threads); await RequireThreadMfa(r, thread.Guild!.Value); }
             await r.Execute("INSERT dbo.thread_members (id,member_idx,join_timestamp,muted,flags) VALUES (@c,@idx,SYSUTCDATETIME(),0,@flags)", ("@c", thread.Id), ("@idx", memberIndex), ("@flags", self ? 1 : 0));
         }
         else await r.Execute("DELETE FROM dbo.thread_members WHERE id=@c AND member_idx=@idx", ("@c", thread.Id), ("@idx", memberIndex));
-        int count = Convert.ToInt32(await r.Scalar("UPDATE dbo.channels SET member_count=(SELECT COUNT(*) FROM dbo.thread_members WHERE id=@c) OUTPUT inserted.member_count WHERE id=@c", ("@c", thread.Id)));
+        int count = Convert.ToInt32(await r.Scalar("DECLARE @out TABLE (member_count int); UPDATE dbo.channels SET member_count=(SELECT COUNT(*) FROM dbo.thread_members WHERE id=@c) OUTPUT inserted.member_count INTO @out WHERE id=@c; SELECT member_count FROM @out", ("@c", thread.Id)));
         if (join)
         {
             var added = (await r.Rows(ThreadMemberSelect + " WHERE t.id=@c AND t.member_idx=@idx", ReadThreadMember, ("@c", thread.Id), ("@idx", memberIndex))).Single();

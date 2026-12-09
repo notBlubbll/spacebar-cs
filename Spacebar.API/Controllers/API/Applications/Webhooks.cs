@@ -18,6 +18,9 @@ public static partial class ApplicationEndpoints
 
     private static async Task<bool> CanManageHook(Request r, long channel) =>
         (await ChannelAccess.BitsAsync(r.Db, r.User, channel) & (ManageHooks | GuildPerm.View)) == (ManageHooks | GuildPerm.View);
+    // discord-oss webhooks/#webhook_id assertCanManageWebhook asserts MFA for MANAGE_WEBHOOKS.
+    private static Task AssertManageHookMfa(Request r, long guild) =>
+        GuildMfa.RequireAsync(new GuildStore(r.Connection, r.Transaction, r.Ct), guild, r.User, ManageHooks, r.Ct);
     private static Task<GuildRow> HookChannel(Request r, long channel) =>
         EfApplicationReads.HookChannelRow(r.Http, channel, r.Ct);
     private static async Task<string> HookName(Request r, JsonElement obj, string key)
@@ -59,6 +62,7 @@ public static partial class ApplicationEndpoints
         {
             var auth = await ChannelAccess.GuildAsync(r.Db, r.User, hook.Id("guild_id"));
             if (auth == null || (auth.Bits & ManageHooks) == 0 || hook["channel_id"] == null || !await CanManageHook(r, hook.Id("channel_id"))) throw UnknownHook();
+            await AssertManageHookMfa(r, hook.Id("guild_id"));
         }
         else if (hook["user_id"] == null || hook.Id("user_id") != r.User) throw UnknownHook();
         return hook;
@@ -92,6 +96,7 @@ public static partial class ApplicationEndpoints
         long channel = r.Id("channelId");
         var ch = await HookChannel(r, channel);
         if (!await CanManageHook(r, channel)) throw GuildError.Denied();
+        if (ch["guild_id"] != null) await AssertManageHookMfa(r, ch.Id("guild_id"));
         if (r.Method == "GET")
         {
             var hooks = await EfApplicationReads.HooksByChannel(r.Http, channel, r.Ct);
@@ -126,6 +131,7 @@ public static partial class ApplicationEndpoints
     {
         long guild = r.Id("guildId");
         await r.Guild.Authority(guild, ManageHooks);
+        await r.Guild.RequireMfa(guild, ManageHooks);
         var found = await EfApplicationReads.HooksByGuild(r.Http, guild, r.Ct);
         var visible = new List<GuildRow>();
         foreach (var hook in found)

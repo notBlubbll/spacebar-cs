@@ -28,4 +28,8 @@ public class ThreadMember
 
     [Column("flags")]
     public int Flags { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss ThreadMember.ts:49-51.
+    [Column("user_id")]
+    public long? UserId { get; set; }
 }

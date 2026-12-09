@@ -178,7 +178,7 @@ public static partial class AccountEndpoints
         var policy = await Policy.Read(db, config, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         var user = await LockAccount(db, tx, me.UserId, ct);
-        await using var take = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.backup_challenge',NULL) OUTPUT JSON_QUERY(deleted.data,'$.backup_challenge') WHERE id=@id AND JSON_VALUE(data,'$.backup_challenge.Device')=@device;", tx, ("id", me.UserId), ("device", me.DeviceId));
+        await using var take = AccountSql.Command(db, "DECLARE @out TABLE (challenge nvarchar(max)); UPDATE dbo.users SET data=JSON_MODIFY(data,'$.backup_challenge',NULL) OUTPUT JSON_QUERY(deleted.data,'$.backup_challenge') INTO @out WHERE id=@id AND JSON_VALUE(data,'$.backup_challenge.Device')=@device; SELECT challenge FROM @out;", tx, ("id", me.UserId), ("device", me.DeviceId));
         var ticket = await take.ExecuteScalarAsync(ct) is string json ? JsonSerializer.Deserialize<BackupEmailChallenge>(json) : null;
         if (ticket is null || ticket.Address != user.Email || ticket.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() ||
             !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(regenerate ? ticket.Regenerate : ticket.View), Encoding.ASCII.GetBytes(TicketHash(nonce + ":" + code))))

@@ -263,6 +263,28 @@ def smtp_stub():
         listener.server_close()
 
 
+def gateway_socket(origin, token):
+    ws = connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json", max_size=2 ** 22)
+    hello = json.loads(ws.recv(timeout=20))
+    assert hello["op"] == 10, hello
+    ws.send(json.dumps({"op": 2, "d": {"token": token, "capabilities": 0, "presence": {"status": "online", "activities": []}}}))
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        frame = json.loads(ws.recv(timeout=max(0.5, deadline - time.monotonic())))
+        if frame.get("t") == "READY":
+            return ws
+    raise AssertionError("gateway did not send READY")
+
+
+def wait_gateway(ws, name, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = json.loads(ws.recv(timeout=max(0.5, deadline - time.monotonic())))
+        if frame.get("t") == name:
+            return frame["d"]
+    raise AssertionError("gateway did not send " + name)
+
+
 def register(origin, label):
     name = "Auth" + label + uuid4().hex[:8]
     status, result = http(origin, "POST", "/auth/register", body={
@@ -392,6 +414,7 @@ def run_phase(origin, datasource):
     s_key = ec.generate_private_key(ec.SECP256R1())
     s_cred = os.urandom(16)
     s_origin = "http://localhost:" + origin.rsplit(":", 1)[1]
+    gateway_create = gateway_socket(origin, s_token)
     status, s_start = http(origin, "POST", "/users/@me/mfa/webauthn/credentials", s_token, {"password": s_pw})
     assert status == 200 and s_start.get("ticket") and s_start.get("challenge"), s_start
     s_options = json.loads(s_start["challenge"])["publicKey"]
@@ -399,6 +422,9 @@ def run_phase(origin, datasource):
         "ticket": s_start["ticket"], "name": "Software key",
         "credential": software_attestation(s_options["challenge"], s_origin, s_key, s_cred)})
     assert status == 200 and s_created.get("name") == "Software key", s_created
+    created_event = wait_gateway(gateway_create, "AUTHENTICATOR_CREATE")
+    assert created_event == {"id": s_created["id"], "type": 1, "name": "Software key", "last_used": None, "cred_id": b64url(s_cred)}, created_event
+    gateway_create.close()
     status, s_login = http(origin, "POST", "/auth/login", body={"login": s_name.lower() + "@example.org", "password": s_pw})
     assert status == 200 and s_login.get("mfa") is True and s_login.get("token") is None, s_login
     s_assert_options = json.loads(s_login["webauthn"])["publicKey"]
@@ -406,8 +432,14 @@ def run_phase(origin, datasource):
         "code": software_assertion(s_assert_options["challenge"], s_origin, s_key, s_cred, counter=1)})
     assert status == 200 and s_done.get("token"), s_done
     assert call("GET", "/auth/whoami", s_done["token"])["id"] == str(s_id)
+    gateway_delete = gateway_socket(origin, s_done["token"])
+    call("DELETE", f"/users/@me/mfa/webauthn/credentials/{s_created['id']}", s_done["token"], expected=204)
+    deleted_event = wait_gateway(gateway_delete, "AUTHENTICATOR_DELETE")
+    assert deleted_event == {"id": s_created["id"], "type": 1, "name": "Software key", "last_used": None, "cred_id": b64url(s_cred)}, deleted_event
+    gateway_delete.close()
     checks += 1
-    print("PASS: software ES256 authenticator registration (none attestation) and login assertion both verify end-to-end")
+    print("PASS: software ES256 authenticator registration (none attestation) and login assertion both verify end-to-end, "
+          "and AUTHENTICATOR_CREATE/DELETE reach the user gateway")
 
     # ---- logout deletes the caller's push device from the body -------------------------------
     pd_token, pd_id, _ = register(origin, "Push")

@@ -23,6 +23,11 @@ public class AutomodAppeal
     [MaxLength(32)]
     public string Restriction { get; set; } = string.Empty;
 
+    // Sql/0073_schema_gap_closure.sql. discord-oss AutomodAppeal.ts:25.
+    [Column("restriction_key")]
+    [MaxLength(64)]
+    public string RestrictionKey { get; set; } = string.Empty;
+
     [Column("action_id")]
     public long? ActionId { get; set; }
 

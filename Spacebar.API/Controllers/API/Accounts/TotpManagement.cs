@@ -48,12 +48,14 @@ public static partial class AccountEndpoints
         var policy = await Policy.Read(db, configuration, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var consume = AccountSql.Command(db, $"""
-            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id, JSON_VALUE(inserted.data,'$.backup_code_salt')
+            DECLARE @out TABLE (id bigint, backup_code_salt nvarchar(max));
+            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id, JSON_VALUE(inserted.data,'$.backup_code_salt') INTO @out
             FROM dbo.users u
             WHERE totp_last_ticket=@ticket AND mfa_enabled=1 AND webauthn_enabled=0 AND disabled=0 AND deleted=0
               AND (@verification=0 OR verified=1)
               AND {AgeVerification.SignInOpen}
               AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            SELECT id, backup_code_salt FROM @out;
             """, tx, ("ticket", TicketHash(ticket)), ("verification", policy.Get("login_requireVerification", false)),
             ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(configuration, Ip(http))), ("fp", Fingerprint(http)));
         long id; string? salt;

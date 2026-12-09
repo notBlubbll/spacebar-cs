@@ -151,7 +151,8 @@ def contract(origin, datasource):
     expect_code("PATCH", f"/channels/{hidden_member['id']}", member, {"name": "nope"}, 403, 50001)
     expect_code("GET", "/channels/999999999999999999", owner, None, 404, 10003)
     private_channel = call("POST", f"/guilds/{private_guild['id']}/channels", owner, {"name": "secret", "type": 0}, expected=201)
-    expect_code("GET", f"/channels/{private_channel['id']}", outsider, None, 403, 50001)
+    # A non-member of a non-discoverable guild is UNKNOWN_MEMBER, not MISSING_ACCESS.
+    expect_code("GET", f"/channels/{private_channel['id']}", outsider, None, 404, 10007)
 
     # Channel-create type gates: 0/2/4/15/16 always, 5 needs NEWS, 13 needs COMMUNITY.
     gate_guild = call("POST", "/guilds", owner, {"name": "Gates"}, expected=201)["id"]
@@ -201,7 +202,7 @@ def contract(origin, datasource):
     for surface in ("", "?surface=0", "?surface=01", "?surface=2", "?surface=1.0"):
         assert call("GET", picker + surface, owner)["items"] == [], surface
     expect_code("GET", picker + "?surface=1", member, None, 403, 50013)
-    expect_code("GET", picker + "?surface=1", outsider, None, 403, 50001)
+    expect_code("GET", picker + "?surface=1", outsider, None, 404, 10007)
     expect_code("GET", picker + "?surface=1", None, None, 400, 40001)
     expect_code("POST", f"/guilds/{gid}/channels", member, {"name": "nope", "type": 0}, 403, 50013)
     # Contract validation answers a missing token before the guild handler's 401.

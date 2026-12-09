@@ -23,6 +23,7 @@ from disposable_host import disposable_host
 VIEW, SEND, HISTORY, THREAD_SEND, MANAGE_THREADS, CREATE_PUBLIC = 1 << 10, 1 << 11, 1 << 16, 1 << 38, 1 << 34, 1 << 35
 REQUIRE_TAG = 1 << 4
 HAS_THREAD = 1 << 5
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
 
 def contract(origin, datasource):
@@ -154,6 +155,72 @@ def contract(origin, datasource):
     owner_post = call("POST", f"/channels/{forum}/threads", owner, {"name": "owner no tag", "message": {"content": "x"}})
     assert owner_post["id"], owner_post
     call("PATCH", f"/channels/{forum}", owner, {"flags": 0})
+
+    # Private threads are gated by CREATE_PRIVATE_THREADS alone (discord-oss threads.ts resolves
+    # the type first); CREATE_PUBLIC_THREADS is not an additional requirement.
+    call("PATCH", f"/guilds/{gid}/roles/{gid}", owner, {"permissions": str(VIEW | SEND | HISTORY | THREAD_SEND | (1 << 36))})
+    private_thread = call("POST", f"/channels/{text}/threads", member, {"name": "private", "type": 12})
+    assert private_thread["type"] == 12, private_thread
+    call("PATCH", f"/guilds/{gid}/roles/{gid}", owner, {"permissions": str(VIEW | SEND | HISTORY | THREAD_SEND | (1 << 35))})
+    status, error = http(origin, "POST", f"/channels/{text}/threads", member, {"name": "private denied", "type": 12})
+    assert status == 403, (status, error)
+    public_thread = call("POST", f"/channels/{text}/threads", member, {"name": "public", "type": 11})
+    assert public_thread["type"] == 11, public_thread
+    checks += 1
+
+    # A message thread needs CREATE_PUBLIC_THREADS only, not READ_MESSAGE_HISTORY.
+    origin_two = call("POST", f"/channels/{text}/messages", owner, {"content": "origin two"})
+    call("PATCH", f"/guilds/{gid}/roles/{gid}", owner, {"permissions": str(VIEW | SEND | THREAD_SEND | (1 << 35))})
+    from_message = call("POST", f"/channels/{text}/messages/{origin_two['id']}/threads", member, {"name": "no history"})
+    assert from_message["id"], from_message
+    checks += 1
+
+    # MANAGE_THREADS bypasses REQUIRE_TAG, but it is elevated: a guild with mfa_level set
+    # refuses a caller without MFA until they enroll (discord-oss hasWithMfa).
+    call("PATCH", f"/channels/{forum}", owner, {"flags": REQUIRE_TAG})
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid}")
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={oid}")
+    status, error = http(origin, "POST", f"/channels/{forum}/threads", owner, {"name": "mfa tag", "message": {"content": "x"}})
+    assert status == 403 and error["code"] == 60003, (status, error)
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={oid}")
+    call("POST", f"/channels/{forum}/threads", owner, {"name": "mfa tag", "message": {"content": "x"}})
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid}")
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={oid}")
+    call("PATCH", f"/channels/{forum}", owner, {"flags": 0})
+    checks += 1
+
+    # ---- permission gates: emojis/stickers and invites -----------------------------------------
+    # discord-oss emojis.ts / channels/#channel_id/invites.ts declare their bits per route.
+    gate_gid = call("POST", "/guilds", owner, {"name": "Gates " + uuid4().hex[:6]}, expected=201)["id"]
+    gate_channel = call("POST", f"/guilds/{gate_gid}/channels", owner, {"name": "gates", "type": 0}, expected=201)["id"]
+    gate_invite = call("POST", f"/channels/{gate_channel}/invites", owner, {}, expected=201)
+    call("POST", "/invites/" + gate_invite["code"], member)
+    sql(datasource, f"UPDATE dbo.roles SET permissions=N'1024' WHERE guild_id={gate_gid} AND id={gate_gid};")
+    call("POST", f"/channels/{gate_channel}/invites", member, {}, expected=403)
+    call("POST", f"/guilds/{gate_gid}/emojis", member, {"name": "denied", "image": "data:image/png;base64," + PNG}, expected=403)
+    call("GET", f"/guilds/{gate_gid}/invites", member, expected=403)
+    # CREATE_INSTANT_INVITE (bit 0) alone opens invite creation; flags&8 also needs KICK_MEMBERS (bit 1).
+    sql(datasource, f"UPDATE dbo.roles SET permissions=N'1025' WHERE guild_id={gate_gid} AND id={gate_gid};")
+    call("POST", f"/channels/{gate_channel}/invites", member, {}, expected=201)
+    call("POST", f"/channels/{gate_channel}/invites", member, {"flags": 8}, expected=403)
+    # MANAGE_EMOJIS_AND_STICKERS (bit 30) opens emoji writes.
+    sql(datasource, f"UPDATE dbo.roles SET permissions=N'{1024 | (1 << 30)}' WHERE guild_id={gate_gid} AND id={gate_gid};")
+    call("POST", f"/guilds/{gate_gid}/emojis", member, {"name": "allowed", "image": "data:image/png;base64," + PNG}, expected=201)
+    # Deleting an invite is MANAGE_GUILD/MANAGE_CHANNELS and asserts MFA (discord-oss invites/index.ts).
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gate_gid}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={oid};")
+    status, error = http(origin, "DELETE", f"/invites/{gate_invite['code']}", owner)
+    assert status == 403 and error["code"] == 60003, (status, error)
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={oid};")
+    call("DELETE", f"/invites/{gate_invite['code']}", owner)
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gate_gid}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={oid};")
+    # Emoji writes are MANAGE_EMOJIS_AND_STICKERS and therefore assert MFA too.
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gate_gid};")
+    refused = call("POST", f"/guilds/{gate_gid}/emojis", member, {"name": "mfa", "image": "data:image/png;base64," + PNG}, expected=403)
+    assert refused["code"] == 60003, refused
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={mid};")
+    call("POST", f"/guilds/{gate_gid}/emojis", member, {"name": "mfa", "image": "data:image/png;base64," + PNG}, expected=201)
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gate_gid}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={mid};")
+    checks += 1
 
     print(f"PASS: {checks} forum/media thread checks "
           "(starter id/type, parent last message, search filters/paging/owner, active listings, REQUIRE_TAG)")

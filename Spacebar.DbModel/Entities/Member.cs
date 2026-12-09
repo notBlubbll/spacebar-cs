@@ -93,4 +93,11 @@ public class Member
 
     [Column("flags")]
     public int Flags { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Member.ts:133-141.
+    [Column("onboarding_responses")]
+    public string? OnboardingResponses { get; set; }
+
+    [Column("completed_new_member_actions")]
+    public string? CompletedNewMemberActions { get; set; }
 }

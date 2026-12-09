@@ -121,7 +121,7 @@ public static partial class GuildEndpoints
     private static async Task<IResult> TopEmojis(GuildRequest r)
     {
         long gid = r.Guild;
-        await r.Authority(gid);
+        await r.RequireMember(gid);
         // Reactions are counted in SQL; custom-emoji mentions in message content are parsed here with the
         // same pattern upstream uses (/<a?:\w+:(\d+)>/g) over the same 5000 most recent messages.
         var uses = await r.Db.Rows("""
@@ -185,7 +185,7 @@ public static partial class GuildEndpoints
     private static async Task<IResult> TopSoundboardSounds(GuildRequest r)
     {
         long gid = r.Guild;
-        await r.Authority(gid);
+        await r.RequireMember(gid);
         List<(long Sound, int Rank)> top;
         lock (SoundboardPlays)
             top = SoundboardPlays.TryGetValue(gid, out var plays)

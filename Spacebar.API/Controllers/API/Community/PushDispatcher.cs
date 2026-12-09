@@ -6,12 +6,10 @@
 // SpacebarEvents, since Gateway/* wiring belongs to another slice and this file must not touch it.
 // No-ops entirely whenever VAPID keys are unconfigured (see VapidSettings in WebPushDevices.cs).
 //
-// Known scope limitation vs. upstream: web push payload encryption (RFC 8188 aes128gcm, see
-// webPush.ts#encryptWebPushPayload) is NOT implemented here. Every push this dispatcher sends is a
-// zero-length-body, VAPID-authenticated request (RFC 8030 §5 explicitly allows an empty payload with
-// no encryption), so clients receive a wake-up notification but must re-fetch message content over the
-// existing REST API instead of reading it out of the push event. Real ES256 VAPID JWT signing and
-// delivery are otherwise implemented in full (see VapidToken below).
+// Web push payload encryption is implemented: RFC 8188 aes128gcm with the subscription's
+// p256dh/auth keys (see the encryption path below), plus ES256 VAPID JWT signing and delivery.
+// The web_push contract decrypts the delivered body, so clients can read the event payload
+// without a follow-up REST fetch.
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;

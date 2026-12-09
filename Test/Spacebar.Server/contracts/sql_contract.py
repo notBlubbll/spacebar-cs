@@ -26,12 +26,39 @@ from uuid import uuid4
 
 ROOT = Path(__file__).absolute().parents[3]
 SQL = ROOT / "Spacebar.DbModel" / "Sql"
-DLL = ROOT / "Spacebar.API" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll"
+DLL = Path(os.environ.get(
+    "SPACEBAR_SERVER_DLL",
+    ROOT / "Spacebar.API" / "bin" / "Debug" / "net11.0" / "Spacebar.Server.dll"))
 HARNESS = SQL / "tests" / "SqlExtensionsChecks" / "SqlExtensionsChecks.csproj"
 SCRIPT_NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 EXPECTED_TABLES = (
     "users", "guilds", "channels", "messages", "audit_logs",
     "e2ee_devices", "store_packs", "store_items", "spacebar_schema_migrations",
+    # 0074_schema_gap_closure.sql
+    "storage_inventory_runs", "storage_inventory_work", "storage_quota_accounts",
+    "storage_quota_objects", "storage_quota_operations",
+    "guild_member_verification_fields", "join_request_form_responses",
+)
+
+# Columns added by 0074_schema_gap_closure.sql. Kept explicit so a migration that silently
+# stops short of one of them fails the contract instead of only the service using it.
+EXPECTED_COLUMNS = (
+    ("channels", "version"), ("channels", "default_sort_order"),
+    ("channels", "default_forum_layout"), ("channels", "default_tag_setting"),
+    ("cloud_attachments", "content_hash"), ("emojis", "version"), ("roles", "version"),
+    ("guilds", "channels_version"), ("guilds", "vanity_url_code"),
+    ("guilds", "member_verification_version"), ("guilds", "member_verification_description"),
+    ("members", "onboarding_responses"), ("members", "completed_new_member_actions"),
+    ("messages", "soundboard_sounds"), ("messages", "call"),
+    ("raid_incidents", "kind"), ("raid_incidents", "user_ids"),
+    ("tags", "position"), ("thread_members", "user_id"),
+    ("applications", "interactions_private_key"), ("applications", "integration_types_config"),
+    ("applications", "widget_config"), ("applications", "widget_public"),
+    ("automod_appeals", "restriction_key"), ("user_violations", "appeal_review_messages"),
+    ("users", "hide_premium_badge"),
+    ("scheduled_messages", "payload"), ("scheduled_messages", "state"),
+    ("scheduled_messages", "claim_token"), ("scheduled_messages", "claim_until"),
+    ("scheduled_messages", "message_id"),
 )
 
 
@@ -133,6 +160,29 @@ def main():
             missing_tables = [name for name in EXPECTED_TABLES if name not in present]
             if missing_tables:
                 raise AssertionError("schema is missing tables: %s" % (missing_tables,))
+            checks += 1
+
+            columns = {tuple(line.strip().split(".", 1)) for line in sql(
+                datasource, catalog,
+                "SET NOCOUNT ON; SELECT t.name + N'.' + c.name FROM sys.columns c "
+                "JOIN sys.tables t ON t.object_id = c.object_id "
+                "JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = N'dbo';",
+            ).splitlines() if line.strip()}
+            missing_columns = ["%s.%s" % (table, column) for table, column in EXPECTED_COLUMNS
+                               if (table, column) not in columns]
+            if missing_columns:
+                raise AssertionError("schema is missing columns: %s" % (missing_columns,))
+            checks += 1
+
+            # 0074 is guard-only, so applying the script directly a second and third time must be
+            # a no-op that still exits 0. This catches a guard that only works on a fresh catalog.
+            for _ in range(2):
+                again = subprocess.run([
+                    "sqlcmd", "-S", datasource, "-d", catalog, "-E", "-C", "-I", "-b", "-l", "60",
+                    "-i", str(SQL / "0074_schema_gap_closure.sql"),
+                ], capture_output=True, text=True)
+                if again.returncode != 0:
+                    raise AssertionError("0074 re-apply failed (%s):\n%s\n%s" % (again.returncode, again.stdout, again.stderr))
             checks += 1
 
             actions = subprocess.run([

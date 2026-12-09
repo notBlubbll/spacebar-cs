@@ -1352,13 +1352,16 @@ public static class E2eeEndpoints
     {
         if (current != null || !IsE2eeChannelType(type)) return current;
 
-        // OUTPUT keeps the server clock and the SqlClient DateTime kind the response formats with.
-        // ExecuteUpdate can return a count, not INSERTED.e2ee_enabled_at.
+        // OUTPUT INTO keeps the server clock and the SqlClient DateTime kind the response formats
+        // with. A bare OUTPUT is rejected with SQL error 334 whenever dbo.channels has an enabled
+        // trigger applicable to the DML, and the table already carries tr_channels_delete.
         var stamped = await EfAdminReads.Read(db, null, ctx => ctx.Database.QueryScalarsAsync<DateTime>("""
+            DECLARE @changed TABLE (e2ee_enabled_at datetime2(6));
             UPDATE dbo.channels
             SET e2ee_enabled_at = SYSUTCDATETIME()
-            OUTPUT INSERTED.e2ee_enabled_at
-            WHERE id = @channelId AND e2ee_enabled_at IS NULL
+            OUTPUT INSERTED.e2ee_enabled_at INTO @changed
+            WHERE id = @channelId AND e2ee_enabled_at IS NULL;
+            SELECT e2ee_enabled_at FROM @changed;
             """, ct, new SqlParameter("@channelId", SqlDbType.BigInt) { Value = channelId }));
         if (stamped.Count == 1 && stamped[0] is DateTime dt)
         {
@@ -1443,10 +1446,12 @@ public static class E2eeEndpoints
             }, statusCode: 400);
 
         var stamped = await EfAdminReads.Read(db, null, ctx => ctx.Database.QueryScalarsAsync<DateTime>("""
+            DECLARE @changed TABLE (e2ee_enabled_at datetime2(6));
             UPDATE dbo.channels
             SET e2ee_enabled_at = SYSUTCDATETIME()
-            OUTPUT INSERTED.e2ee_enabled_at
-            WHERE id = @channelId
+            OUTPUT INSERTED.e2ee_enabled_at INTO @changed
+            WHERE id = @channelId;
+            SELECT e2ee_enabled_at FROM @changed;
             """, http.RequestAborted, new SqlParameter("@channelId", SqlDbType.BigInt) { Value = cid }));
         var newEnabledAt = stamped.Single();
 

@@ -111,7 +111,8 @@ def run_contract(origin):
         assert reread["prompts"][0]["id"] == prompt["id"] and reread["responses"] == []
 
         # onboarding-responses: selecting the option grants its role and flips onboarding flags.
-        call("POST", resp_base, outsider, {"onboarding_responses": [option_id]}, expected=403)
+        outsider_resp = call("POST", resp_base, outsider, {"onboarding_responses": [option_id]}, expected=404)
+        assert outsider_resp["code"] == 10007, outsider_resp
         answered = call("POST", resp_base, member, {"onboarding_responses": [option_id],
                          "onboarding_prompts_seen": {prompt["id"]: 1}, "onboarding_responses_seen": {option_id: 1}})
         assert answered["guild_id"] == gid and answered["user_id"] == member_id

@@ -47,6 +47,8 @@ internal sealed class GatewayReplication(SpacebarEvents events, SpacebarDatabase
             directory = config["Spacebar:Events:SocketPath"] ?? config["EVENT_SOCKET_PATH"];
             if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory) || !Directory.Exists(directory))
                 throw new InvalidOperationException("Unix replication requires an existing absolute EVENT_SOCKET_PATH directory.");
+            // No silent fallback: `unix` was selected explicitly, so a platform without AF_UNIX
+            // fails startup here instead of quietly switching to local delivery or the native broker.
             if (!System.Net.Sockets.Socket.OSSupportsUnixDomainSockets) throw new PlatformNotSupportedException("Unix-domain sockets are unavailable");
             if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(directory) & UnixFileMode.OtherWrite) != 0)
                 throw new InvalidOperationException("The IPC directory must not be writable by unrelated users.");

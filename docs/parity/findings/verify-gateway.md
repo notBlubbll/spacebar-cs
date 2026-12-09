@@ -252,3 +252,219 @@ Same owned files (`Spacebar.API/Gateway/**` and the gateway contracts). Referenc
 
 - `unverified:` RabbitMQ transport (`RabbitEventLink`, `LegacyRabbitEventLink`): no broker is available in this environment, so only the Unix transport is exercised. The Rabbit classes are real clients, not stubs; a broker-backed run is deployment-only.
 - `unverified:` the 60s idle-list cleanup is implemented but has no external observable assertion (no test hook is exposed).
+
+
+---
+
+# Round 6 (gateway event coverage inventory)
+
+Same owned files (`Spacebar.API/Gateway/**`, gateway contracts). Reference discord-oss `e9d908f3`
+(`src/gateway/**`, `src/util/interfaces/Event.ts`, every `emitEvent`/`Send` dispatch site). No commits or pushes.
+
+## Build
+
+The main tree was being edited concurrently by other workers, so the first builds failed on
+`Media/CdnAssetRoutes.cs` and `Accounts/WebAuthn/WebAuthnStore.cs` (both outside this ownership). To get a
+deterministic build, `git archive HEAD` was extracted to a disposable directory, this round's four changed
+files were copied over it, and that tree was built with an isolated artifacts path:
+
+`dotnet build Spacebar.sln --artifacts-path D:\Users\Administrator\AppData\Local\Temp\opencode\artifacts\gateway-events-clean` -> **0 errors** (30 warnings).
+
+The main tree later built **0 errors** with `--artifacts-path ...\artifacts\gateway-events`; its merged
+`gateway_behavior_contract.py` run then hit a `500` on `PATCH /guilds/{id}/scheduled-events/{event_id}` inside
+`ScheduledEventsEndpoints.Patch` (`SaveChangesAsync`), a file outside gateway ownership that is being edited by
+another worker. The gateway counts below are from the clean HEAD + this round's changes tree.
+
+## Contracts
+
+| Contract | Result |
+| --- | --- |
+| `gateway_behavior_contract.py` | **PASS: 88** (Round 6 adds seven join-request dispatch checks) |
+| `gateway_delivery_contract.py` | **PASS: 9 checks** |
+| `gateway_resume_contract.py` | **PASS: 30 checks** |
+| `gateway_room_disconnect_contract.py` | **PASS: 18 checks** |
+| `web_push_contract.py` | **PASS** (3 + 11 HTTP checks) |
+| `route_coverage.py --strict --mounted` | **359/359** |
+| `route_coverage.py --discord-oss` | **849/849** |
+
+The delivery/resume/room/web-push contracts use `tempfile.mkdtemp`; LocalDB cannot create its `.mdf` in the
+default 0700 directory on Windows, so they were run with a `sitecustomize.py` that grants the local Users group
+access to the fresh temp directory (a harness ACL issue, not a gateway behavior change).
+
+## Join-request dispatch: four-way split
+
+`src/api/util/utility/joinRequests.ts emitJoinRequest(event, request, moderatorEvent = event)` sends two
+independent dispatches: the applicant gets `{guild_id,status,request:<self view>}` under `event`, and every
+moderator (KICK_MEMBERS) gets `{guild_id,status,request:<moderator view>}` under `moderatorEvent` once the
+request is no longer `STARTED`. `submitJoinRequest` is the case where the names differ: the applicant's view is
+`UPDATE` when the row already existed, while the moderators' first view is `CREATE` unless they had already seen a
+`SUBMITTED` request. `JoinRequests.cs` now carries both names through `EmitJoinRequest`, and `AckByGuildUser`/
+`StartJoinRequest` use the same envelope instead of a bare request row. `startJoinRequest`'s stale-request
+`GUILD_JOIN_REQUEST_DELETE` is addressed to the guild (moderators), matching upstream, not to the applicant.
+
+The contract asserts: `STARTED` is a self-only `CREATE`; submitting yields self `UPDATE` + moderator `CREATE`
+and nothing to a plain member; approval yields `UPDATE` to both.
+
+## Event inventory (upstream `EVENT` union, 117 names)
+
+Status: `covered` = upstream emits it and native has an emitter/reference; `upstream-dead` = declared upstream but
+never emitted. `Dispatch` means the shared gateway dispatch pipeline (bot intent filter in `GatewayIntents.cs`,
+then recipient/audience rules in `GuildAudience.cs` / `ReplicationRouter.cs`) is the handler; individual
+opcode handlers are noted in the earlier rounds.
+
+| Event | Upstream source (first emit) | Native emitter (first reference) | Native subscriber/handler | Status |
+| --- | --- | --- | --- | --- |
+| `READY` | `src\gateway\listener\listener.ts` | `Spacebar.API\Gateway\Replication\ReplicationRouter.cs` | Dispatch | covered |
+| `OAUTH2_TOKEN_CREATE` | `src\api\routes\oauth2\authorize.ts` | `Spacebar.API\Controllers\API\Applications\BotsAndAuthorization.cs` | Dispatch | covered |
+| `OAUTH2_TOKEN_DELETE` | `src\api\routes\oauth2\tokens.ts` | `Spacebar.API\Controllers\API\Applications\OAuth2Routes.cs` | Dispatch | covered |
+| `USER_APPLICATION_UPDATE` | `src\api\routes\oauth2\authorize.ts` | `Spacebar.API\Controllers\API\Applications\BotsAndAuthorization.cs` | Dispatch | covered |
+| `USER_APPLICATION_REMOVE` | `src\api\routes\oauth2\tokens.ts` | `Spacebar.API\Controllers\API\Applications\OAuth2Routes.cs` | Dispatch | covered |
+| `CHANNEL_CREATE` | `src\api\routes\admin\guilds\#guild_id\channels\index.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `CHANNEL_UPDATE` | `src\api\routes\admin\guilds\#guild_id\channels\#channel_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `CHANNEL_DELETE` | `src\api\routes\channels\#channel_id\index.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `CHANNEL_PINS_UPDATE` | `src\api\routes\channels\#channel_id\messages\pins\index.ts` | `Spacebar.API\Controllers\API\Chat\ReactionsAndPins.cs` | Dispatch | covered |
+| `CHANNEL_RECIPIENT_ADD` | `src\api\routes\channels\#channel_id\recipients.ts` | `Spacebar.API\Controllers\API\Chat\DirectMessages.cs` | Dispatch | covered |
+| `CHANNEL_RECIPIENT_REMOVE` | `src\api\util\utility\accountRemoval.ts` | `Spacebar.API\Controllers\API\Accounts\Lifecycle\AccountLifecycle.cs` | Dispatch | covered |
+| `GUILD_CREATE` | `src\api\routes\guilds\#guild_id\members\#member_id\index.ts` | `Spacebar.API\Controllers\API\Applications\BotsAndAuthorization.cs` | Dispatch | covered |
+| `GUILD_UPDATE` | `src\api\routes\guilds\#guild_id\index.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `GUILD_DELETE` | `src\api\routes\admin\guilds\#guild_id\index.ts` | `Spacebar.API\Controllers\Admin\AdminGuilds.cs` | Dispatch | covered |
+| `GUILD_BAN_ADD` | `src\api\util\utility\bans.ts` | `Spacebar.API\Controllers\Admin\AdminGuilds.cs` | Dispatch | covered |
+| `GUILD_BAN_REMOVE` | `src\api\routes\admin\guilds\#guild_id\bans\#user_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuilds.cs` | Dispatch | covered |
+| `GUILD_PRUNE_UPDATE` | `src\api\routes\guilds\#guild_id\prune.ts` | `Spacebar.API\Controllers\API\Guilds\GuildMiscExtra.cs` | Dispatch | covered |
+| `GUILD_BULK_BAN_UPDATE` | `src\api\routes\guilds\#guild_id\bulk-ban.ts` | `Spacebar.API\Controllers\API\Guilds\GuildMiscExtra.cs` | Dispatch | covered |
+| `GUILD_EMOJIS_UPDATE` | `src\api\routes\admin\guilds\#guild_id\emojis\#emoji_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `GUILD_STICKERS_UPDATE` | `src\api\routes\admin\guilds\#guild_id\stickers\#sticker_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `GUILD_SOUNDBOARD_SOUND_CREATE` | `src\api\routes\guilds\#guild_id\soundboard-sounds.ts` | `Spacebar.API\Controllers\API\Community\GuildSoundboard.cs` | Dispatch | covered |
+| `GUILD_SOUNDBOARD_SOUND_UPDATE` | `src\api\routes\admin\guilds\#guild_id\soundboard-sounds\#sound_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `GUILD_SOUNDBOARD_SOUND_DELETE` | `src\api\routes\admin\guilds\#guild_id\soundboard-sounds\#sound_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `GUILD_SOUNDBOARD_SOUNDS_UPDATE` | `(never emitted)` | `Spacebar.API\Gateway\GatewayIntents.cs` | Dispatch | upstream-dead |
+| `SOUNDBOARD_SOUNDS` | `src\gateway\opcodes\RequestSoundboardSounds.ts` | `Spacebar.API\Gateway\Replication\ReplicationRouter.cs` | Dispatch | covered |
+| `VOICE_CHANNEL_EFFECT_SEND` | `src\api\routes\channels\#channel_id\send-soundboard-sound.ts` | `Spacebar.API\Controllers\API\Community\GuildSoundboard.cs` | Dispatch | covered |
+| `GUILD_ROOM_UPDATE` | `src\api\routes\guilds\#guild_id\rooms\#room_id\index.ts` | `Spacebar.API\Controllers\API\Guilds\GuildRooms.cs` | Dispatch | covered |
+| `GUILD_ROOM_DISCONNECT` | `src\database\voice\VoiceChannels.ts` | `Spacebar.API\Controllers\API\Guilds\GuildRooms.cs` | Dispatch | covered |
+| `GUILD_INTEGRATIONS_UPDATE` | `src\api\routes\applications\#application_id\index.ts` | `Spacebar.API\Controllers\API\Community\GuildIntegrationDirectory.cs` | Dispatch | covered |
+| `GUILD_MEMBER_ADD` | `src\database\entities\Member.ts` | `Spacebar.API\Controllers\API\Applications\BotsAndAuthorization.cs` | Dispatch | covered |
+| `GUILD_MEMBER_REMOVE` | `src\api\util\utility\bans.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `GUILD_MEMBER_UPDATE` | `src\api\routes\admin\guilds\#guild_id\members\#member_id.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `GUILD_MEMBER_SPEAKING` | `(never emitted)` | `(none)` | Dispatch | upstream-dead |
+| `GUILD_MEMBERS_CHUNK` | `src\gateway\opcodes\RequestGuildMembers.ts` | `Spacebar.API\Gateway\GatewayMembers.cs` | Dispatch | covered |
+| `GUILD_MEMBER_LIST_UPDATE` | `src\gateway\opcodes\LazyRequest.ts` | `Spacebar.API\Gateway\GatewayMemberLists.cs` | Dispatch | covered |
+| `GUILD_ROLE_CREATE` | `src\api\routes\admin\guilds\#guild_id\roles\index.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `GUILD_ROLE_DELETE` | `src\api\routes\guilds\#guild_id\roles\#role_id\index.ts` | `Spacebar.API\Controllers\API\Guilds\GuildRoles.cs` | Dispatch | covered |
+| `GUILD_ROLE_UPDATE` | `src\api\routes\admin\guilds\#guild_id\roles\#role_id.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `INVITE_CREATE` | `src\api\routes\admin\guilds\#guild_id\invites\index.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `INVITE_DELETE` | `src\api\routes\admin\guilds\#guild_id\invites\#code.ts` | `Spacebar.API\Controllers\Admin\AdminGuildResources.cs` | Dispatch | covered |
+| `MESSAGE_CREATE` | `src\api\routes\channels\#channel_id\messages\#message_id\crosspost.ts` | `Spacebar.API\Controllers\Admin\OfficialCommunications.cs` | Dispatch | covered |
+| `MESSAGE_UPDATE` | `src\api\routes\channels\#channel_id\messages\#message_id\crosspost.ts` | `Spacebar.API\Controllers\Admin\OfficialCommunications.cs` | Dispatch | covered |
+| `MESSAGE_DELETE` | `src\api\routes\admin\reports\#report_id\index.ts` | `Spacebar.API\Controllers\Admin\OfficialCommunications.cs` | Dispatch | covered |
+| `MESSAGE_DELETE_BULK` | `src\api\routes\channels\#channel_id\messages\bulk-delete.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `MESSAGE_POLL_VOTE_ADD` | `src\api\routes\channels\#channel_id\polls\#poll_id\answers\@me.ts` | `Spacebar.API\Controllers\API\Chat\Polls.cs` | Dispatch | covered |
+| `MESSAGE_POLL_VOTE_REMOVE` | `src\api\routes\channels\#channel_id\polls\#poll_id\answers\@me.ts` | `Spacebar.API\Controllers\API\Chat\Polls.cs` | Dispatch | covered |
+| `MESSAGE_REACTION_ADD` | `src\api\routes\channels\#channel_id\messages\#message_id\reactions.ts` | `Spacebar.API\Controllers\API\Chat\ReactionsAndPins.cs` | Dispatch | covered |
+| `MESSAGE_REACTION_BULK_ADD` | `(never emitted)` | `(none)` | Dispatch | upstream-dead |
+| `MESSAGE_REACTION_REMOVE` | `src\api\routes\channels\#channel_id\messages\#message_id\reactions.ts` | `Spacebar.API\Controllers\API\Chat\ReactionsAndPins.cs` | Dispatch | covered |
+| `MESSAGE_REACTION_REMOVE_ALL` | `src\api\routes\channels\#channel_id\messages\#message_id\reactions.ts` | `Spacebar.API\Controllers\API\Chat\ReactionsAndPins.cs` | Dispatch | covered |
+| `MESSAGE_REACTION_REMOVE_EMOJI` | `src\api\routes\channels\#channel_id\messages\#message_id\reactions.ts` | `Spacebar.API\Controllers\API\Chat\ReactionsAndPins.cs` | Dispatch | covered |
+| `PRESENCE_UPDATE` | `src\api\routes\users\@me\relationships.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `TYPING_START` | `src\api\routes\channels\#channel_id\typing.ts` | `Spacebar.API\Controllers\API\Chat\MessageWrites.cs` | Dispatch | covered |
+| `USER_UPDATE` | `src\api\routes\admin\announcements\official.ts` | `Spacebar.API\Controllers\Admin\AdminUserDirectory.cs` | Dispatch | covered |
+| `USER_DELETE` | `src\api\util\utility\accountRemoval.ts` | `Spacebar.API\Controllers\API\Accounts\Lifecycle\AccountLifecycle.cs` | Dispatch | covered |
+| `USER_CONNECTIONS_UPDATE` | `src\api\routes\connections\#connection_name\callback\index.ts` | `Spacebar.API\Controllers\API\Integrations\BlueskyLinking.cs` | Dispatch | covered |
+| `USER_REQUIRED_ACTION_UPDATE` | `src\util\util\RequiredAction.ts` | `Spacebar.API\Gateway\EventProducers.cs` | Dispatch | covered |
+| `USER_NOTE_UPDATE` | `src\api\routes\users\@me\notes.ts` | `Spacebar.API\Controllers\API\Accounts\UserEndpoints.cs` | Dispatch | covered |
+| `NOTIFICATION_SETTINGS_UPDATE` | `src\api\routes\users\@me\notification-settings.ts` | `Spacebar.API\Controllers\API\Accounts\NotificationPrefs.cs` | Dispatch | covered |
+| `SAVED_MESSAGE_CREATE` | `src\api\routes\users\@me\saved-messages\#channel_id\#message_id.ts` | `Spacebar.API\Controllers\API\Chat\SavedMessages.cs` | Dispatch | covered |
+| `SAVED_MESSAGE_DELETE` | `src\api\routes\users\@me\saved-messages\#channel_id\#message_id.ts` | `Spacebar.API\Controllers\API\Chat\SavedMessages.cs` | Dispatch | covered |
+| `WEBHOOKS_UPDATE` | `src\api\routes\channels\#channel_id\followers.ts` | `Spacebar.API\Controllers\API\Applications\Webhooks.cs` | Dispatch | covered |
+| `INTERACTION_CREATE` | `src\api\routes\interactions\index.ts` | `Spacebar.API\Controllers\API\Applications\Interactions.cs` | Dispatch | covered |
+| `INTERACTION_SUCCESS` | `src\api\routes\interactions\index.ts` | `Spacebar.API\Controllers\API\Applications\InteractionCallbacks.cs` | Dispatch | covered |
+| `INTERACTION_FAILURE` | `src\api\util\handlers\Interaction.ts` | `Spacebar.API\Controllers\API\Applications\InteractionRegistry.cs` | Dispatch | covered |
+| `INTERACTION_MODAL_CREATE` | `src\api\util\handlers\Interaction.ts` | `Spacebar.API\Controllers\API\Applications\InteractionCallbacks.cs` | Dispatch | covered |
+| `EMBEDDED_ACTIVITY_UPDATE_V2` | `src\database\voice\ActivityInstances.ts` | `Spacebar.API\Controllers\API\Community\EmbeddedActivities.cs` | Dispatch | covered |
+| `APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE` | `src\api\util\handlers\Interaction.ts` | `Spacebar.API\Controllers\API\Applications\InteractionCallbacks.cs` | Dispatch | covered |
+| `GUILD_APPLICATION_COMMAND_INDEX_UPDATE` | `src\api\util\handlers\ApplicationCommands.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `APPLICATION_COMMAND_PERMISSIONS_UPDATE` | `src\api\util\handlers\ApplicationCommands.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `VOICE_STATE_UPDATE` | `src\database\voice\VoiceChannels.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `VOICE_SERVER_UPDATE` | `src\database\voice\VoiceChannels.ts` | `Spacebar.API\Gateway\GatewayVoice.cs` | Dispatch | covered |
+| `STREAM_CREATE` | `src\gateway\opcodes\StreamCreate.ts` | `Spacebar.API\Gateway\GatewayVoice.cs` | Dispatch | covered |
+| `STREAM_SERVER_UPDATE` | `src\gateway\opcodes\StreamCreate.ts` | `Spacebar.API\Gateway\GatewayVoice.cs` | Dispatch | covered |
+| `STREAM_DELETE` | `src\database\voice\StreamPreviews.ts` | `Spacebar.API\Gateway\GatewayVoice.cs` | Dispatch | covered |
+| `STREAM_UPDATE` | `src\database\voice\StreamPreviews.ts` | `Spacebar.API\Controllers\API\Chat\Calls.cs` | Dispatch | covered |
+| `CALL_CREATE` | `src\database\voice\PrivateCalls.ts` | `Spacebar.API\Controllers\API\Chat\Calls.cs` | Dispatch | covered |
+| `CALL_UPDATE` | `src\database\voice\PrivateCalls.ts` | `Spacebar.API\Controllers\API\Chat\Calls.cs` | Dispatch | covered |
+| `CALL_DELETE` | `src\database\voice\PrivateCalls.ts` | `Spacebar.API\Gateway\EventProducers.cs` | Dispatch | covered |
+| `VOICE_CHANNEL_STATUS_UPDATE` | `src\api\routes\channels\#channel_id\voice-status.ts` | `Spacebar.API\Controllers\API\Chat\Calls.cs` | Dispatch | covered |
+| `VOICE_CHANNEL_START_TIME_UPDATE` | `src\database\voice\VoiceChannels.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `STAGE_INSTANCE_CREATE` | `src\database\voice\StageInstances.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `STAGE_INSTANCE_UPDATE` | `src\database\voice\StageInstances.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `STAGE_INSTANCE_DELETE` | `src\database\voice\StageInstances.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_CREATE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_UPDATE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_DELETE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_USER_ADD` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsEndpoints.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_USER_REMOVE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsUsers.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsExceptions.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_EXCEPTION_UPDATE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsExceptions.cs` | Dispatch | covered |
+| `GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE` | `src\api\routes\guilds\#guild_id\scheduled-events.ts` | `Spacebar.API\Controllers\API\Community\ScheduledEventsExceptions.cs` | Dispatch | covered |
+| `APPLICATION_COMMAND_CREATE` | `src\gateway\listener\listener.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `APPLICATION_COMMAND_UPDATE` | `src\gateway\listener\listener.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `APPLICATION_COMMAND_DELETE` | `src\gateway\listener\listener.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `MESSAGE_ACK` | `src\api\routes\channels\#channel_id\messages\#message_id\ack.ts` | `Spacebar.API\Controllers\API\Chat\DirectMessages.cs` | Dispatch | covered |
+| `RECENT_MENTION_DELETE` | `src\api\routes\users\@me\mentions.ts` | `Spacebar.API\Controllers\API\Accounts\MentionsInbox.cs` | Dispatch | covered |
+| `RELATIONSHIP_ADD` | `src\api\routes\users\@me\relationships.ts` | `Spacebar.API\Controllers\API\Accounts\RelationshipEndpoints.cs` | Dispatch | covered |
+| `RELATIONSHIP_REMOVE` | `src\api\routes\users\@me\relationships.ts` | `Spacebar.API\Controllers\API\Accounts\RelationshipEndpoints.cs` | Dispatch | covered |
+| `RELATIONSHIP_UPDATE` | `src\api\routes\users\@me\relationships.ts` | `Spacebar.API\Controllers\API\Accounts\RelationshipEndpoints.cs` | Dispatch | covered |
+| `SESSIONS_REPLACE` | `src\gateway\listener\listener.ts` | `Spacebar.API\Gateway\GatewayEndpoints.cs` | Dispatch | covered |
+| `USER_SETTINGS_PROTO_UPDATE` | `src\api\routes\users\@me\settings-proto\2.ts` | `Spacebar.API\Controllers\API\Accounts\UserSettings.cs` | Dispatch | covered |
+| `USER_GUILD_SETTINGS_UPDATE` | `src\database\entities\Member.ts` | `Spacebar.API\Controllers\API\Guilds\GuildClientRemainder.cs` | Dispatch | covered |
+| `THREAD_CREATE` | `src\api\util\handlers\Thread.ts` | `Spacebar.API\Controllers\API\Community\Threads.cs` | Dispatch | covered |
+| `THREAD_UPDATE` | `src\api\util\handlers\Thread.ts` | `Spacebar.API\Controllers\API\Chat\ThreadArchiver.cs` | Dispatch | covered |
+| `THREAD_DELETE` | `src\api\routes\channels\#channel_id\index.ts` | `Spacebar.API\Admin\AdminMutations.cs` | Dispatch | covered |
+| `THREAD_LIST_SYNC` | `src\gateway\util\ThreadSync.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `THREAD_MEMBER_UPDATE` | `src\api\routes\channels\#channel_id\thread-members.ts` | `Spacebar.API\Controllers\API\Community\ThreadsMembers.cs` | Dispatch | covered |
+| `THREAD_MEMBERS_UPDATE` | `src\api\util\handlers\Thread.ts` | `Spacebar.API\Controllers\API\Chat\MessageWrites.cs` | Dispatch | covered |
+| `AUTO_MODERATION_RULE_CREATE` | `src\api\routes\guilds\#guild_id\auto-moderation\rules.ts` | `Spacebar.API\Controllers\API\Community\Automod.cs` | Dispatch | covered |
+| `AUTO_MODERATION_RULE_UPDATE` | `src\api\routes\guilds\#guild_id\auto-moderation\rules.ts` | `Spacebar.API\Controllers\API\Community\Automod.cs` | Dispatch | covered |
+| `AUTO_MODERATION_RULE_DELETE` | `src\api\routes\guilds\#guild_id\auto-moderation\rules.ts` | `Spacebar.API\Controllers\API\Community\Automod.cs` | Dispatch | covered |
+| `AUTO_MODERATION_ACTION_EXECUTION` | `src\api\util\utility\automod.ts` | `Spacebar.API\Controllers\API\Community\AutomodEnforcer.cs` | Dispatch | covered |
+| `AUTO_MODERATION_MENTION_RAID_DETECTION` | `src\api\util\utility\safety.ts` | `Spacebar.API\Gateway\Replication\GuildAudience.cs` | Dispatch | covered |
+| `GUILD_JOIN_REQUEST_CREATE` | `src\api\util\utility\joinRequests.ts` | `Spacebar.API\Controllers\API\Guilds\JoinRequests.cs` | Dispatch | covered |
+| `GUILD_JOIN_REQUEST_UPDATE` | `src\api\util\utility\joinRequests.ts` | `Spacebar.API\Controllers\API\Guilds\JoinRequests.cs` | Dispatch | covered |
+| `GUILD_JOIN_REQUEST_DELETE` | `src\api\util\utility\joinRequests.ts` | `Spacebar.API\Controllers\API\Guilds\JoinRequests.cs` | Dispatch | covered |
+| `INVALIDATED` | `(custom, internal)` | `n/a` | n/a | upstream-dead: declared only; TODO in listener.ts |
+| `RATELIMIT` | `(custom, IPC)` | `n/a` | n/a | internal IPC, never a client dispatch |
+| `SB_GUILD_CACHE_INVALIDATE` | `(custom, IPC)` | `n/a` | n/a | internal guild-cache invalidation, never a client dispatch |
+| `SB_SESSION_REMOVE / SB_SESSION_CLOSE` | `(custom)` | `PublishToSession` | SessionControl | covered (session-control op 9/op 7) |
+| `E2EE_LINK_REQUEST / E2EE_LINK_RESPONSE` | `(dynamic, e2ee/link.ts)` | `E2eeEndpoints.cs:1031` | Dispatch | covered |
+| `REMOTE_AUTH_PENDING_TICKET / PENDING_LOGIN / CANCEL` | `(dynamic, remote-auth)` | `RemoteAuth.cs` | separate /remote-auth socket | covered on its own endpoint, not gateway dispatch |
+| `AUTHENTICATOR_CREATE / AUTHENTICATOR_DELETE` | `(dynamic, mfa.ts emitUserEvent)` | `(none)` | Dispatch | account-scope gap: only AUTHENTICATOR_UPDATE is emitted natively |
+
+Custom/non-union events:
+
+| Event | Upstream | Native | Status |
+| --- | --- | --- | --- |
+| `INVALIDATED` | declared in the custom event union; listener has a TODO and never emits it | n/a | upstream-dead |
+| `RATELIMIT` | internal IPC used by the rate-limit middleware | n/a | internal, never a client dispatch |
+| `SB_GUILD_CACHE_INVALIDATE` | internal IPC guild-cache invalidation | n/a | internal, never a client dispatch |
+| `SB_SESSION_REMOVE` / `SB_SESSION_CLOSE` | native-to-socket session control | `PublishToSession` | covered (op 9 / op 7) |
+| `E2EE_LINK_REQUEST` / `E2EE_LINK_RESPONSE` | dynamic in `users/@me/e2ee/link.ts` | `E2eeEndpoints.cs:1031` | covered |
+| `REMOTE_AUTH_PENDING_TICKET` / `PENDING_LOGIN` / `CANCEL` | dynamic in `remote-auth/*` | `RemoteAuth.cs` | covered on the separate `/remote-auth` socket, not gateway dispatch |
+| `AUTHENTICATOR_CREATE` / `AUTHENTICATOR_DELETE` | dynamic `emitUserEvent` calls in the MFA/WebAuthn routes | none (only `AUTHENTICATOR_UPDATE`) | **open**: account/MFA controllers are outside gateway ownership (register GW-17) |
+
+**Upstream-dead** (in the union but never emitted by `e9d908f3`): `GUILD_SOUNDBOARD_SOUNDS_UPDATE`,
+`GUILD_MEMBER_SPEAKING`, `MESSAGE_REACTION_BULK_ADD`. The soundboard opcode emits `SOUNDBOARD_SOUNDS` instead;
+`GUILD_MEMBER_SPEAKING` and `MESSAGE_REACTION_BULK_ADD` exist only as enum/type members (the latter is a TODO comment).
+No meowcord-only events were added.
+
+## UDS fallback
+
+`GatewayReplication.StartAsync` selects one transport explicitly: `local`/`process` (no transport),
+`unix`, `native`, or `native-legacy`; an unknown value throws. There is **no silent fallback**: when `unix` is
+configured and the OS lacks AF_UNIX, `GatewayReplication.cs:50` throws `PlatformNotSupportedException` instead of
+quietly switching to local delivery or the native broker. The same applies to a missing/relative/non-existent
+`EVENT_SOCKET_PATH` directory (throws) and to an invalid broker URL in native mode (throws).
+
+## Remaining `unverified:`
+
+- `unverified:` `AUTHENTICATOR_CREATE`/`AUTHENTICATOR_DELETE` (GW-17): emitted by upstream's MFA/WebAuthn routes, but those controllers are outside gateway ownership.
+- `unverified:` merged-tree `gateway_behavior_contract.py`: blocked by the concurrent `ScheduledEventsEndpoints.Patch` 500 described above (the clean HEAD + gateway-changes tree passes 88).

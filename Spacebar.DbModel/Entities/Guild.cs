@@ -149,4 +149,11 @@ public class Guild
 
     [Column("theme_base_mix")]
     public string? ThemeBaseMix { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Guild.ts:375,384.
+    [Column("channels_version")]
+    public long ChannelsVersion { get; set; }
+
+    [Column("vanity_url_code")]
+    public string? VanityUrlCode { get; set; }
 }

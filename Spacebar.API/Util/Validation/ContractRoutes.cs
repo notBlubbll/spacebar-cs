@@ -61,6 +61,13 @@ internal sealed class ContractRoutes
         // PasswordResetSchema does not declare. The handler validates token/password itself.
         var reset = ("POST", "/api/auth/reset");
         if (contracts.TryGetValue(reset, out var resetContract)) contracts[reset] = resetContract with { Schema = null };
+        // The pinned OpenAPI document describes only GET member-verification (the generator drops
+        // operations when a route file exports more than one router). The mounted PATCH validates
+        // its body with GuildMemberVerificationModifySchema
+        // (src/api/routes/guilds/#guild_id/member-verification.ts:42).
+        const string verification = "/api/guilds/{guild_id}/member-verification";
+        if (!contracts.ContainsKey(("PATCH", verification)))
+            contracts.Add(("PATCH", verification), new(verification, "GuildMemberVerificationModifySchema", true));
     }
 
     internal static JsonDocument Asset(string file)

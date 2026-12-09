@@ -104,4 +104,17 @@ public class Application
     // 0034_application_assets.sql. Nullable JSON list; omitted inserts stay NULL.
     [Column("assets")]
     public string? Assets { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Application.ts:73,130,152-156.
+    [Column("interactions_private_key")]
+    public string? InteractionsPrivateKey { get; set; }
+
+    [Column("integration_types_config")]
+    public string? IntegrationTypesConfig { get; set; }
+
+    [Column("widget_config")]
+    public string? WidgetConfig { get; set; }
+
+    [Column("widget_public")]
+    public bool WidgetPublic { get; set; }
 }

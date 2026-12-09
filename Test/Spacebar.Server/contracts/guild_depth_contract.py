@@ -172,17 +172,22 @@ def run_contract(origin, datasource):
     channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "general", "type": 0}, expected=201)
     cid = channel["id"]
     try:
-        # Non-members hit the permission gate before any id lookup: 403 MISSING_ACCESS (50001),
-        # not 404, for every member-scoped route (Route.ts permission middleware).
+        # Non-members hit the permission gate before any id lookup: discord-oss getPermission
+        # throws EntityNotFound(Member) -> 404 UNKNOWN_MEMBER (10007), not 403 MISSING_ACCESS,
+        # for every member-scoped route (Route.ts permission middleware).
         for method, path, body in (
             ("GET", f"/guilds/{gid}/members", None),
             ("GET", f"/guilds/{gid}/members/{member_id}", None),
             ("PATCH", f"/guilds/{gid}/members/{member_id}", {"nick": "nope"}),
             ("DELETE", f"/guilds/{gid}/members/{member_id}", None),
             ("PATCH", f"/guilds/{gid}/members/@me", {"nick": "nope"}),
+            ("GET", f"/channels/{cid}", None),
+            ("PATCH", f"/channels/{cid}", {"name": "nope"}),
+            ("PATCH", f"/guilds/{gid}", {"name": "nope"}),
+            ("GET", f"/guilds/{gid}/space/widgets/hydrate", None),
         ):
-            denied = call(method, path, outsider, body, expected=403)
-            assert denied["code"] == 50001, (method, path, denied)
+            denied = call(method, path, outsider, body, expected=404)
+            assert denied["code"] == 10007, (method, path, denied)
         # ---- part 5: guild PATCH ownership transfer + home_header -----------------------------------
         patched = call("PATCH", f"/guilds/{gid}", owner, {"home_header": "data:image/png;base64," + PNG_1X1_B64})
         assert patched["home_header"] and len(patched["home_header"]) == 32, patched["home_header"]
@@ -216,8 +221,10 @@ def run_contract(origin, datasource):
         # ---- part 5: role PATCH icon replace ---------------------------------------------------------
         # Upstream roles POST answers res.json(role) (200), unlike guild/channel/emoji creation (201).
         role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Iconic"}, expected=200)
-        denied = call("PATCH", f"/guilds/{gid}/roles/{role['id']}/members", outsider, {"member_ids": [member_id]}, expected=403)
-        assert denied["code"] == 50001, denied
+        denied = call("PATCH", f"/guilds/{gid}/roles/{role['id']}/members", outsider, {"member_ids": [member_id]}, expected=404)
+        assert denied["code"] == 10007, denied
+        denied = call("PATCH", f"/guilds/{gid}/roles/{role['id']}", outsider, {"name": "nope"}, expected=404)
+        assert denied["code"] == 10007, denied
         icon = call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": "data:image/png;base64," + PNG_1X1_B64})
         assert icon["icon"] and len(icon["icon"]) == 32, icon["icon"]
         assert call("PATCH", f"/guilds/{gid}/roles/{role['id']}", owner, {"icon": None})["icon"] is None
@@ -257,6 +264,9 @@ def run_contract(origin, datasource):
         # Loading the form with an invite code as a non-member starts a join request (draft) for an apply guild.
         with_guild = call("GET", f"/guilds/{gid}/member-verification?invite_code={invite['code']}&with_guild=true", outsider)
         assert with_guild["guild"]["id"] == gid and with_guild["guild"]["approximate_member_count"] >= 1, with_guild
+        # member-verification.ts:31-37 spreads invite-guild fields plus both approximate counts.
+        assert with_guild["guild"]["name"] == call("GET", f"/guilds/{gid}", owner)["name"], with_guild["guild"]
+        assert isinstance(with_guild["guild"]["features"], list) and "approximate_presence_count" in with_guild["guild"], with_guild["guild"]
         started = call("GET", f"/guilds/{gid}/requests/@me", outsider)
         assert started["application_status"] == "STARTED"
         call("PUT", f"/guilds/{gid}/requests/@me", outsider, {"form_fields": [{"response": True}, {"response": "Because"}]})
@@ -281,7 +291,7 @@ def run_contract(origin, datasource):
 
         # ---- part 2: integrations list + delete emits GUILD_INTEGRATIONS_UPDATE --------------------
         assert call("GET", f"/guilds/{gid}/integrations", owner) == []
-        call("GET", f"/guilds/{gid}/integrations", applicant, expected=403)
+        call("GET", f"/guilds/{gid}/integrations", applicant, expected=404)
         sql(datasource, f"""
             INSERT dbo.users(id,username,discriminator,desktop,mobile,premium,premium_type,bot,bio,[system],nsfw_allowed,mfa_enabled,created_at,verified,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,rights,data,fingerprints)
                 VALUES (7001,N'Robo',N'0001',0,0,0,0,1,N'',0,1,0,SYSUTCDATETIME(),1,0,0,0,0,0,0,1,N'{{}}',N'[]');
@@ -343,8 +353,8 @@ def run_contract(origin, datasource):
         for report in reports:
             result = call("GET", f"/guilds/{gid}/analytics/{report}", owner)
             assert isinstance(result, list), (report, result)
-            call("GET", f"/guilds/{gid}/analytics/{report}", applicant, expected=403)
-        call("GET", f"/guilds/{gid}/analytics/overview", applicant, expected=403)
+            call("GET", f"/guilds/{gid}/analytics/{report}", applicant, expected=404)
+        call("GET", f"/guilds/{gid}/analytics/overview", applicant, expected=404)
         sql(datasource, f"UPDATE dbo.roles SET permissions=N'0' WHERE guild_id={gid} AND id={gid};")
         call("GET", f"/guilds/{gid}/analytics/overview", member, expected=403)
 
@@ -365,7 +375,11 @@ def run_contract(origin, datasource):
         assert ranked["items"] and ranked["items"][0]["emoji_id"] == emoji["id"] and ranked["items"][0]["emoji_rank"] == 1, ranked
         assert call("GET", f"/guilds/{gid}/top-read-channels", owner)[0] == cid
         assert call("GET", f"/guilds/{gid}/top-soundboard-sounds", owner) == {"items": []}
-        call("GET", f"/guilds/{gid}/top-emojis", stranger, expected=403)
+        # Member.IsInGuildOrFail: a non-member (even a DISCOVERABLE lurker) is UNKNOWN_MEMBER.
+        denied = call("GET", f"/guilds/{gid}/top-emojis", stranger, expected=404)
+        assert denied["code"] == 10007, denied
+        denied = call("GET", f"/guilds/{gid}/top-soundboard-sounds", stranger, expected=404)
+        assert denied["code"] == 10007, denied
 
         # ---- part 4: members-search / mfa / ack / migrate / role connections -----------------------
         call("POST", f"/guilds/{gid}/members-search", member, {"limit": 5}, expected=403)
@@ -405,9 +419,9 @@ def run_contract(origin, datasource):
         call("POST", f"/guilds/{gid}/mfa", owner, {"level": 2}, expected=400)
         call("POST", f"/guilds/{gid}/mfa", member, {"level": 1}, expected=403)
         call("POST", f"/guilds/{gid}/ack/21/{cid}", member, expected=204)
-        call("POST", f"/guilds/{gid}/ack/21/{cid}", stranger, expected=403)
+        call("POST", f"/guilds/{gid}/ack/21/{cid}", stranger, expected=404)
         assert call("POST", f"/guilds/{gid}/migrate-command-scope", owner) == {"integration_ids_with_app_commands": []}
-        call("POST", f"/guilds/{gid}/migrate-command-scope", applicant, expected=403)
+        call("POST", f"/guilds/{gid}/migrate-command-scope", applicant, expected=404)
         assert call("GET", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", member) == []
         stored = call("PUT", f"/guilds/{gid}/roles/{role['id']}/connections/configuration", owner, [{"type": "youtube", "id": "yt"}])
         assert stored == [{"type": "youtube", "id": "yt"}], stored
@@ -551,6 +565,40 @@ def run_contract(origin, datasource):
         preview = call("PUT", f"/guilds/{gid}/members/@me?lurker=true", lurker)
         assert preview["joined_at"] is None and preview["members"] == [], (preview.get("joined_at"), preview.get("members"))
         call("GET", f"/guilds/{gid}/members/{lurker_id}", owner, expected=404)
+
+        # A kick on an MFA-level guild needs a second factor (members/#member_id/index.ts:520).
+        # An earlier TOTP ticket flow enabled MFA on the owner; clear it so this assertion
+        # actually exercises the missing-factor path.
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
+        sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid};")
+        kick = call("DELETE", f"/guilds/{gid}/members/{member_id}", owner, expected=403)
+        assert kick["code"] == 60003, kick
+        sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid};")
+
+        # ---- permission MFA gate (discord-oss Permissions.assertMfa) --------------------------------
+        # Elevated permissions require MFA when the guild has mfa_level != 0 and the caller has no
+        # second factor: {code:60003,message:"Two factor is required for this operation"} with 403.
+        mfa_guild = call("POST", "/guilds", owner, {"name": "MfaGuild-" + uuid4().hex[:6]}, expected=201)
+        mfa_gid = mfa_guild["id"]
+        mfa_channel = call("POST", f"/guilds/{mfa_gid}/channels", owner, {"name": "mfa", "type": 0}, expected=201)
+        mfa_role = call("POST", f"/guilds/{mfa_gid}/roles", owner, {"name": "MfaRole"}, expected=200)
+        # An earlier ticket flow enabled TOTP on the owner and never cleared it.
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
+        sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={mfa_gid};")
+        for method, path, body in (
+            ("PATCH", f"/channels/{mfa_channel['id']}", {"name": "mfa-renamed"}),
+            ("POST", f"/guilds/{mfa_gid}/roles", {"name": "MfaRole2"}),
+            ("PATCH", f"/guilds/{mfa_gid}/roles/{mfa_role['id']}", {"name": "MfaRole3"}),
+            ("PATCH", f"/guilds/{mfa_gid}", {"name": "MfaGuildRenamed"}),
+        ):
+            refused = call(method, path, owner, body, expected=403)
+            assert refused["code"] == 60003, (method, path, refused)
+        # The same calls pass once the account has a second factor.
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={owner_id};")
+        call("PATCH", f"/channels/{mfa_channel['id']}", owner, {"name": "mfa-renamed"})
+        call("PATCH", f"/guilds/{mfa_gid}", owner, {"name": "MfaGuildRenamed"})
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
+
         print(f"PASS: {checks} guild depth HTTP checks (widget PNG/JSON/shield, integrations, 13 analytics "
               "reports, guild/member/role/channel/theme/verification/invite/template/discovery round-trips)")
     finally:

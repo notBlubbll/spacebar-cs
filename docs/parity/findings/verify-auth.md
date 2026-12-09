@@ -207,3 +207,17 @@ Upstream unchanged (discord-oss `e9d908f3`). Native: `spacebar-cs-snapshot`.
 - `ip_identity_contract.py` cannot create its LocalDB database: the Python temp directory's ACL denies the engine (the contract does not grant it, unlike the auth contracts).
 - `e2ee_rest_contract.py` fails earlier at `PUT /users/@me/e2ee/backup/escrow` 90004 (E2EE surface, not this slice); its E2EE sweep assertions (password change, disable, SMS enable/disable) are present at lines ~573-617 and were not changed.
 
+
+---
+
+# Round 6: AUTHENTICATOR_CREATE / AUTHENTICATOR_DELETE (GW-17)
+
+Upstream `e9d908f3`:
+- `src/api/routes/users/@me/mfa/webauthn/credentials/index.ts:89` `emitUserEvent(AUTHENTICATOR_CREATE, serializeAuthenticator(key))`.
+- `src/api/routes/users/@me/mfa/webauthn/credentials/#key_id/index.ts:32` `AUTHENTICATOR_UPDATE` (unchanged) and `:51-54` `AUTHENTICATOR_DELETE` with `{...serializeAuthenticator(key), id: req.params.key_id}`.
+- `serializeAuthenticator` (`credentials/index.ts:20-26`): `{id, type:1, name, last_used:null, cred_id:base64url(key_id)}`.
+
+Native: `WebAuthnEndpoints.cs` publishes `AUTHENTICATOR_CREATE` after the credential insert commits and `AUTHENTICATOR_DELETE` after the key delete commits, both to the user through `SpacebarEvents.PublishToUser`. The existing `AUTHENTICATOR_UPDATE` rename event is untouched.
+
+TOTP: upstream `users/@me/mfa/totp/enable.ts:41` and `disable.ts:36` call only `emitUserUpdate`; there is no `AUTHENTICATOR_CREATE`/`DELETE` for TOTP in `e9d908f3`, so none was invented here.
+

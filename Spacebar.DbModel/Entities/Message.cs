@@ -98,4 +98,11 @@ public class Message
     // Database/0037_encrypted_reports.sql.
     [Column("encrypted")]
     public string? Encrypted { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Message.ts:305-309.
+    [Column("soundboard_sounds")]
+    public string? SoundboardSounds { get; set; }
+
+    [Column("call")]
+    public string? Call { get; set; }
 }

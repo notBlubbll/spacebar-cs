@@ -2,6 +2,7 @@
 // Spacebar protocol: Copyright (C) Spacebar and Spacebar Contributors.
 using System.Data;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -438,11 +439,7 @@ public static partial class AccountEndpoints
         {
             // The column set is the closed switch above, so this is one UPDATE of those properties on
             // the caller's connection and Serializable transaction (the account row is already locked).
-            await using var ef = EfAccountReads.Bound(db, tx);
-            // Bound queries are NoTracking; this write must track so only the changed columns are UPDATEd.
-            var user = await ef.Users.AsTracking().FirstAsync(u => u.Id == me.UserId, ct);
-            foreach (var (key, value) in changes) ApplyUserChange(user, key, value);
-            await ef.SaveChangesAsync(ct);
+            await WriteUserChanges(db, tx, me.UserId, changes, ct);
         }
         if (changes.TryGetValue("email", out var newAddress))
         {
@@ -451,7 +448,7 @@ public static partial class AccountEndpoints
             if (changes["verified"] is false)
             {
                 var mailer = await AccountMailer.Open(db, tx, config, ct);
-                await SendAction(db, tx, mailer, me.UserId, (string)newAddress!, false, ct);
+                await SendEmailChangeAction(db, tx, mailer, me.UserId, (string)newAddress!, ct);
             }
         }
         string? newToken=null;
@@ -478,32 +475,58 @@ public static partial class AccountEndpoints
         if (newToken is not null) result["token"]=newToken;
         return Results.Json(profile ? await ProfileMetadata(db,null,me.UserId,result,ct) : result);
     }
-    // Maps the closed set of PATCH keys onto the user entity. Values are already typed by the switch
-    // that filled the dictionary (string, long?, int?, bool).
-    private static void ApplyUserChange(User user, string key, object? value)
+    // Same verify-mail challenge as AccountRecovery.SendAction, but the UPDATE has no OUTPUT clause:
+    // SQL Server rejects OUTPUT without INTO on dbo.users because of its INSTEAD OF DELETE trigger.
+    // The row count replaces the OUTPUT row, and the username is read after the update.
+    private static async Task SendEmailChangeAction(SqlConnection db, SqlTransaction tx, AccountMailer mailer, long user, string email, CancellationToken ct)
     {
-        switch (key)
+        var path = "$.verify_mail";
+        var token = AccountSql.Id(user) + "." + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var challenge = JsonSerializer.Serialize(new { hash = TicketHash(token), email, created = now, expires = now + 86400 });
+        await using (var update = AccountSql.Command(db, """
+            UPDATE dbo.users SET data=JSON_MODIFY(data,@path,JSON_QUERY(@challenge))
+            WHERE id=@id AND email=@email AND (JSON_VALUE(data,@address)<>@email OR COALESCE(TRY_CONVERT(bigint,JSON_VALUE(data,@created)),0)<@cutoff);
+            """, tx, ("path", path), ("challenge", challenge), ("id", user), ("email", email),
+                ("address", path + ".email"), ("created", path + ".created"), ("cutoff", now - 60)))
+            if (await update.ExecuteNonQueryAsync(ct) != 1) return; // A recent, usable challenge is already in the inbox.
+        await using var who = AccountSql.Command(db, "SELECT username FROM dbo.users WHERE id=@id;", tx, ("id", user));
+        if (await who.ExecuteScalarAsync(ct) is not string username) return;
+        string link = new Uri(mailer.Origin, "/verify-email").AbsoluteUri + "#token=" + token;
+        await mailer.Send(MailType.VerifyEmail, email, username, null, user, link, ct);
+    }
+
+    // The closed set of PATCH keys, written as one parameterized UPDATE on the caller's locked row.
+    // Raw SQL avoids EF's OUTPUT clause, which SQL Server rejects on dbo.users because of its
+    // INSTEAD OF DELETE trigger (tr_users_delete).
+    private static async Task WriteUserChanges(SqlConnection db, SqlTransaction tx, long userId, Dictionary<string,object?> changes, CancellationToken ct)
+    {
+        var sets = new List<string>();
+        var parameters = new List<(string Name, object? Value)> { ("id", userId) };
+        foreach (var (key, value) in changes)
         {
-            case "avatar": user.Avatar = (string?)value; break;
-            case "banner": user.Banner = (string?)value; break;
-            case "avatar_decoration_id": user.AvatarDecorationId = value is null ? null : Convert.ToInt64(value, CultureInfo.InvariantCulture); break;
-            case "avatar_decoration_data": user.AvatarDecorationData = (string?)value; break;
-            case "display_name_styles": user.DisplayNameStyles = (string?)value; break;
-            case "username": user.Username = (string)value!; break;
-            case "email": user.Email = (string?)value; break;
-            case "discriminator": user.Discriminator = (string)value!; break;
-            case "bio": user.Bio = (string)value!; break;
-            case "pronouns": user.Pronouns = (string?)value; break;
-            case "accent_color": user.AccentColor = value is null ? null : Convert.ToInt32(value, CultureInfo.InvariantCulture); break;
-            case "theme_colors": user.ThemeColors = (string?)value; break;
-            case "primary_guild": user.PrimaryGuild = (string?)value; break;
-            case "verified": user.Verified = (bool)value!; break;
-            case "flags": user.Flags = (user.Flags & ~MutableFlags) | ((long)value! & MutableFlags); break;
-            case "typing_indicator_style": user.TypingIndicatorStyle = (string?)value; break;
-            case "collectibles": user.Collectibles = (string?)value; break;
-            case "profile_collectibles": user.ProfileCollectibles = (string?)value; break;
-            default: throw new InvalidOperationException("Unsupported account field " + key);
+            if (key == "flags")
+            {
+                sets.Add("[flags]=([flags] & ~@mutable) | (@flags & @mutable)");
+                parameters.Add(("flags", value));
+                parameters.Add(("mutable", MutableFlags));
+                continue;
+            }
+            var column = key switch
+            {
+                "avatar" => "avatar", "banner" => "banner", "avatar_decoration_id" => "avatar_decoration_id",
+                "avatar_decoration_data" => "avatar_decoration_data", "display_name_styles" => "display_name_styles",
+                "username" => "username", "email" => "email", "discriminator" => "discriminator", "bio" => "bio",
+                "pronouns" => "pronouns", "accent_color" => "accent_color", "theme_colors" => "theme_colors",
+                "primary_guild" => "primary_guild", "verified" => "verified", "typing_indicator_style" => "typing_indicator_style",
+                "collectibles" => "collectibles", "profile_collectibles" => "profile_collectibles",
+                _ => throw new InvalidOperationException("Unsupported account field " + key)
+            };
+            sets.Add("[" + column + "]=@" + column);
+            parameters.Add((column, value));
         }
+        await using var cmd = AccountSql.Command(db, $"UPDATE dbo.users SET {string.Join(',', sets)} WHERE id=@id;", tx, parameters.ToArray());
+        await cmd.ExecuteNonQueryAsync(ct);
     }
     private static async Task<JsonArray> RecentAvatars(SqlConnection db, SqlTransaction tx, long userId, CancellationToken ct)
     {

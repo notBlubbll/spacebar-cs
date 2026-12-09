@@ -45,4 +45,8 @@ public class CloudAttachment
 
     [Column("content_type")]
     public string? ContentType { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss CloudAttachment.ts:57.
+    [Column("content_hash")]
+    public string? ContentHash { get; set; }
 }

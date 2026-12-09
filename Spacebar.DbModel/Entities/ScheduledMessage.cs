@@ -24,4 +24,20 @@ public class ScheduledMessage
 
     [Column("created_at")]
     public DateTime CreatedAt { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss ScheduledMessage.ts:68-81.
+    [Column("payload")]
+    public string? Payload { get; set; }
+
+    [Column("state")]
+    public short State { get; set; }
+
+    [Column("claim_token")]
+    public Guid? ClaimToken { get; set; }
+
+    [Column("claim_until")]
+    public DateTime? ClaimUntil { get; set; }
+
+    [Column("message_id")]
+    public long? MessageId { get; set; }
 }

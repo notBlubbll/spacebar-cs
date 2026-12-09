@@ -175,4 +175,8 @@ public class User
     // src/api/util/utility/typingIndicator.ts normalizeTypingIndicatorStyle.
     [Column("typing_indicator_style")]
     public string? TypingIndicatorStyle { get; set; }
+
+    // Sql/0074_schema_gap_closure.sql. discord-oss User.ts:168.
+    [Column("hide_premium_badge")]
+    public bool HidePremiumBadge { get; set; }
 }

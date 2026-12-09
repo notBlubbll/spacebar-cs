@@ -24,4 +24,8 @@ public class Tag
 
     [Column("emoji_name")]
     public string? EmojiName { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Tag.ts:35.
+    [Column("position")]
+    public int Position { get; set; }
 }

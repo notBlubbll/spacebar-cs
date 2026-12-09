@@ -25,7 +25,8 @@ internal static class UserClientEndpoints
         ScreeningProviders.Configure(app.Configuration);
         var users = app.MapGroup("/api/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         // /collectibles-purchases is the real list in Community/CollectiblePurchases.cs.
-        foreach (var path in new[] { "/activities/statistics/applications", "/applications/{applicationId}/entitlements", "/billing/subscriptions", "/entitlements/gifts", "/library" })
+        // Entitlement listings live in Community/Entitlements.cs; the pinned billing/library stubs stay here.
+        foreach (var path in new[] { "/activities/statistics/applications", "/billing/subscriptions", "/library" })
             users.MapGet(path, () => Array.Empty<object>());
         users.MapGet("/affinities/guilds", () => new { guild_affinities = Array.Empty<object>() });
         users.MapGet("/affinities/users", () => new { user_affinities = Array.Empty<object>(), inverse_user_affinities = Array.Empty<object>() });

@@ -94,4 +94,17 @@ public class Channel
 
     [Column("e2ee_enabled_at")]
     public DateTime? E2eeEnabledAt { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Channel.ts:33,223-229.
+    [Column("version")]
+    public long Version { get; set; }
+
+    [Column("default_sort_order")]
+    public int? DefaultSortOrder { get; set; }
+
+    [Column("default_forum_layout")]
+    public int? DefaultForumLayout { get; set; }
+
+    [Column("default_tag_setting")]
+    public string? DefaultTagSetting { get; set; }
 }

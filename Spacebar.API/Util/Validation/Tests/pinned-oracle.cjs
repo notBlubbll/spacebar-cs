@@ -12,7 +12,7 @@ const ajv = new Ajv({ allErrors: true, parseDate: true, allowDate: true, coerceT
 upstreamRequire('ajv-formats')(ajv);
 function asset(file) {
     const bytes = fs.readFileSync(path.join(upstream, 'assets', file));
-    const native = fs.readFileSync(path.join(__dirname, '../../Protocol/Assets', file));
+    const native = fs.readFileSync(path.join(__dirname, '../../../Resources/Assets', file));
     // git on Windows may check out LF JSON as CRLF.
     if (bytes.toString().replaceAll('\r\n', '\n') !== native.toString().replaceAll('\r\n', '\n')) throw Error('Asset mismatch: ' + file);
     return JSON.parse(bytes.toString().replaceAll('#/definitions/', ''));
@@ -25,6 +25,9 @@ for (const methods of Object.values(asset('openapi.json').paths)) for (const op 
     if (ref) names.add(ref.split('/').at(-1));
 }
 names.delete('SettingsProtoUpdateJsonSchema');
+// ContractRoutes.cs also binds PATCH member-verification, which the generated OpenAPI
+// document omits because its route file exports more than one router.
+names.add('GuildMemberVerificationModifySchema');
 
 function sample(s, depth = 0) {
     if (depth > 12) return null;

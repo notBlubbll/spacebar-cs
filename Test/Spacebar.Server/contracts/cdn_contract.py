@@ -33,7 +33,7 @@ import urllib.request
 from uuid import uuid4
 import zlib
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 SIGNATURE = "cdn-contract-" + uuid4().hex
 PASSED = []
 FAILED = []
@@ -114,6 +114,47 @@ def gif(width, height, frames):
 def jpeg_bytes():
     """The smallest structure a detector recognises: SOI, an SOF0 with dimensions, and EOI."""
     return b"\xff\xd8" + b"\xff\xc0" + struct.pack(">HBHHBHHB", 17, 8, 32, 32, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1) + b"\xff\xd9"
+
+
+def png_pixels(data):
+    """(width, height, channels, rows) for an 8-bit PNG, undoing the per-scanline filters."""
+    assert data.startswith(b"\x89PNG")
+    offset, width, height, depth, color, idat = 8, 0, 0, 0, 0, b""
+    while offset < len(data):
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind, payload = data[offset + 4:offset + 8], data[offset + 8:offset + 8 + length]
+        offset += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, color = struct.unpack(">IIBB", payload[:10])
+        elif kind == b"IDAT":
+            idat += payload
+        elif kind == b"IEND":
+            break
+    assert depth == 8, depth
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    raw, rows, previous, position, stride = zlib.decompress(idat), [], bytearray(width * channels), 0, width * channels
+    for _ in range(height):
+        kind = raw[position]
+        position += 1
+        row = bytearray(raw[position:position + stride])
+        position += stride
+        for i in range(stride):
+            left = row[i - channels] if i >= channels else 0
+            above = previous[i]
+            corner = previous[i - channels] if i >= channels else 0
+            if kind == 1:
+                row[i] = (row[i] + left) & 0xFF
+            elif kind == 2:
+                row[i] = (row[i] + above) & 0xFF
+            elif kind == 3:
+                row[i] = (row[i] + (left + above) // 2) & 0xFF
+            elif kind == 4:
+                estimate = left + above - corner
+                distances = (abs(estimate - left), abs(estimate - above), abs(estimate - corner))
+                row[i] = (row[i] + (left if distances[0] <= distances[1] and distances[0] <= distances[2] else above if distances[1] <= distances[2] else corner)) & 0xFF
+        rows.append(bytes(row))
+        previous = row
+    return width, height, channels, rows
 
 
 def dimensions(data):
@@ -197,12 +238,15 @@ class MediaStub:
     def __init__(self):
         self.files = {}
         self.hits = {}
+        self.delay = {}
         self.server, port = serve_fixture(self.handle)
         self.origin = f"http://127.0.0.1:{port}"
 
     def handle(self, handler):
         path = handler.path.split("?")[0]
         self.hits[path] = self.hits.get(path, 0) + 1
+        if self.delay.get(path):
+            time.sleep(self.delay[path])
         body = self.files.get(path)
         if body is None:
             handler.send_response(404)
@@ -447,6 +491,23 @@ def run_checks(origin, datasource, directory, media):
     status, _, headers = request(origin, "GET", "/badge-icons/" + missing_badge)
     check("badge upstream miss is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
     check("badge miss was attempted once and not cached", media.hits.get("/badge-icons/" + missing_badge) == 1 and not (Path(directory) / "files" / "badge-icons-upstream" / missing_badge).exists(), media.hits)
+    status, _, headers = request(origin, "GET", "/badge-icons/" + missing_badge)
+    check("a repeated badge miss inside 30s uses the negative cache", status == 404 and media.hits.get("/badge-icons/" + missing_badge) == 1, (status, media.hits))
+
+    # A burst of cold reads for one object coalesces on a single upstream fetch (upstream's inflight map).
+    coalesced = "4" * 32
+    media.files["/assets/content/" + coalesced] = picture
+    media.delay["/assets/content/" + coalesced] = 1.0
+    concurrent = []
+    def fetch_asset():
+        concurrent.append(request(origin, "GET", "/content-assets/" + coalesced, raw=True))
+    threads = [threading.Thread(target=fetch_asset) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    check("concurrent upstream asset reads all succeed", len(concurrent) == 8 and all(s == 200 and b == picture for s, b, _ in concurrent), [s for s, _, _ in concurrent])
+    check("concurrent upstream asset reads coalesce on one fetch", media.hits.get("/assets/content/" + coalesced) == 1, media.hits)
 
     remote_sticker = 910000000000000125
     sql(datasource, f"INSERT dbo.stickers(id,name,description,tags,type,format_type,available) VALUES ({remote_sticker},N'remote',N'sticker',N'test',1,1,1);")
@@ -528,6 +589,60 @@ def run_checks(origin, datasource, directory, media):
     check("GET the video attachment", status == 200 and payload == webm, (status, payload))
     status, payload, _ = request(origin, "GET", "/attachments/999/887/v.webm?format=1", None, signed, raw=True)
     check("GET attachment ?format on video is the 415 failure path", status == 415 and payload == b"Unable to render a preview frame", (status, payload))
+
+    # ---- clan badges: GET /clan-badges/{guild_id}/{hash} renders the stored profile badge ------
+    badge_hash = "abc123def456"
+    quoted = "NCHAR(34)"
+    metadata = f"N'{{' + {quoted} + N'_badge_hash' + {quoted} + N':' + {quoted} + N'{badge_hash}' + {quoted} + N'}}'"
+    sql(datasource, f"DELETE FROM dbo.guild_misc_profiles WHERE guild_id={guild_id};"
+                    f"INSERT INTO dbo.guild_misc_profiles(guild_id,badge,badge_color_primary,badge_color_secondary,discovery_metadata) "
+                    f"VALUES ({guild_id},21,N'#ff0000',N'#00ff00',{metadata});")
+    template = {"badges": {"21": {"name": "Pets", "svg": {"t": "svg", "a": {"viewBox": "0 0 16 16"}, "c": [
+        {"t": "rect", "a": {"x": 0, "y": 0, "width": 16, "height": 16, "fill": "#123456"}, "c": []},
+        {"t": "circle", "a": {"cx": 8, "cy": 8, "r": 4, "fill": "#abcdef"}, "c": []}]}}}}
+    (assets / "cache").mkdir(parents=True, exist_ok=True)
+    (assets / "cache" / "clan-badges.json").write_text(json.dumps(template))
+    status, payload, headers = request(origin, "GET", f"/clan-badges/{guild_id}/{badge_hash}.svg", raw=True)
+    check("GET /clan-badges/{guild}/{hash}.svg renders the template",
+          status == 200 and headers.get("content-type", "").startswith("image/svg+xml") and b"#123456" in payload and b"<circle" in payload,
+          (status, headers.get("content-type"), payload[:120]))
+    check("clan badge SVG immutable cache", "immutable" in headers.get("cache-control", ""), headers.get("cache-control"))
+    status, payload, headers = request(origin, "GET", f"/clan-badges/{guild_id}/{badge_hash}.png", raw=True)
+    width, height, channels, rows = png_pixels(payload) if payload.startswith(b"\x89PNG") else (0, 0, 0, [])
+    pixel = tuple(rows[2][4 * channels:4 * channels + 3]) if rows else None
+    check("GET /clan-badges/{guild}/{hash}.png rasterises the template",
+          status == 200 and headers.get("content-type", "").startswith("image/png") and (width, height) == (64, 64) and pixel == (0x12, 0x34, 0x56),
+          (status, headers.get("content-type"), (width, height), pixel))
+    status, payload, headers = request(origin, "GET", f"/clan-badges/{guild_id}/{badge_hash}.webp", raw=True)
+    check("GET /clan-badges/{guild}/{hash}.webp",
+          status == 200 and headers.get("content-type", "").startswith("image/webp") and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP",
+          (status, headers.get("content-type"), payload[:12]))
+    status, _, headers = request(origin, "GET", f"/clan-badges/{guild_id}/notthebadgehash.png")
+    check("clan badge with the wrong hash is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    (assets / "cache" / "clan-badges.json").unlink()
+    status, payload, headers = request(origin, "GET", f"/clan-badges/{guild_id}/{badge_hash}.svg", raw=True)
+    check("clan badge without templates falls back to the placeholder SVG",
+          status == 200 and headers.get("content-type", "").startswith("image/svg+xml") and b"<path" in payload and b"#ff0000" in payload,
+          (status, headers.get("content-type"), payload[:120]))
+    status, payload, _ = request(origin, "GET", f"/clan-badges/{guild_id}/{badge_hash}.png", raw=True)
+    check("clan badge fallback rasterises", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:8]))
+
+    # ---- guild widget icon: banner1 draws the guild icon from the CDN store --------------------
+    icon_png = png(64, 64, (255, 0, 0))
+    body, headers = multipart("file", "icon.png", icon_png, "image/png")
+    status, icon_result, _ = request(origin, "POST", f"/icons/{guild_id}", body, {**headers, **signed})
+    check("POST /icons/{guild} for the widget", status == 200, (status, icon_result))
+    sql(datasource, f"UPDATE dbo.guilds SET icon=N'{icon_result['id']}' WHERE id={guild_id};")
+    status, settings, _ = request(origin, "PATCH", f"/api/guilds/{guild_id}/widget", {"enabled": True}, auth)
+    check("PATCH /guilds/{id}/widget enables the widget", status == 200 and settings.get("enabled") is True, (status, settings))
+    status, payload, headers = request(origin, "GET", f"/api/guilds/{guild_id}/widget.png?style=banner1", raw=True)
+    width, height, channels, rows = png_pixels(payload) if payload.startswith(b"\x89PNG") else (0, 0, 0, [])
+    centre = tuple(rows[41][41 * channels:41 * channels + 3]) if rows and len(rows) > 41 else None
+    check("widget.png draws the guild icon",
+          status == 200 and headers.get("content-type", "").startswith("image/png") and (width, height) == (320, 82)
+          and centre is not None and centre[0] > 200 and centre[1] < 60 and centre[2] < 60,
+          (status, (width, height), centre))
+    request(origin, "PATCH", f"/api/guilds/{guild_id}/widget", {"enabled": False}, auth)
 
     body, headers = multipart("file", "v.webm", b"\x1a\x45\xdf\xa3webm", "video/webm")
     status, result, _ = request(origin, "POST", "/media/v1/collectibles-shop/1234/video", body, {**headers, **signed})

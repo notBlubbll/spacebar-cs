@@ -200,7 +200,7 @@ def run_contract(origin, datasource):
     call("GET", f"/applications/{app_id}/guilds/{gid}/commands/999999999999999999/permissions", owner, expected=404, code=10063)
     call("PUT", f"/applications/{app_id}/guilds/{gid}/commands/999999999999999999/permissions", owner,
          {"permissions": []}, expected=404, code=10063)
-    call("GET", perms, outsider, expected=403, code=50001)
+    call("GET", perms, outsider, expected=404, code=10007)
     call("GET", perms, member, expected=403, code=50013)
     call("PUT", perms, member, {"permissions": []}, expected=403, code=50013)
 
@@ -347,6 +347,8 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-app-adm-") as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service token.
+        run("icacls", directory, "/inheritance:e")
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

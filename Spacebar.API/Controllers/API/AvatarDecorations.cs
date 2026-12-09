@@ -22,7 +22,7 @@ internal static class AvatarDecorations
         
         // Shop system (all free) - collectibles
         var shop = app.MapGroup("/api").AddEndpointFilter(InstanceEndpoints.RequireSession);
-        shop.MapGet("/collectibles-shop", GetShop);
+        // GET /collectibles-shop is the upstream catalog projection in Community/StoreCatalog.cs.
         shop.MapPost("/collectibles-shop/purchase", PurchaseCollectible);
         shop.MapGet("/users/@me/collectibles", GetUserCollectibles);
     }
@@ -157,55 +157,6 @@ internal static class AvatarDecorations
 
     private record ShopCategory(string Id, string Name, string Description, ShopItem[] Items);
     private record ShopItem(string SkuId, string Name, string Type, string Description, string Asset);
-
-    /// <summary>
-    /// GET /api/collectibles-shop - Browse the shop (all items are free)
-    /// </summary>
-    private static async Task<IResult> GetShop(HttpContext http, SpacebarDatabase database, InstanceSettings settings, string? tab, CancellationToken ct)
-    {
-        var userId = ClientCompatibility.UserId(http);
-        var cdn = (settings.Cdn ?? "").TrimEnd('/');
-        
-        // Get user's owned items
-        await using var db = await database.OpenAsync(ct);
-        await using var cmd = AccountSql.Command(db, 
-            "SELECT sku_id FROM dbo.user_collectibles WHERE user_id = @userId;", 
-            null, ("userId", userId));
-        
-        var owned = new HashSet<string>();
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            while (await reader.ReadAsync(ct))
-                owned.Add(reader.GetString(0));
-        }
-
-        // Filter by tab if specified
-        var categories = string.IsNullOrEmpty(tab) 
-            ? ShopCategories 
-            : ShopCategories.Where(c => c.Id == tab).ToArray();
-
-        return Results.Json(new
-        {
-            shop_blocks = categories.Select(cat => new
-            {
-                id = cat.Id,
-                name = cat.Name,
-                description = cat.Description,
-                items = cat.Items.Select(item => new
-                {
-                    sku_id = item.SkuId,
-                    name = item.Name,
-                    type = item.Type,
-                    description = item.Description,
-                    asset = item.Asset,
-                    asset_url = $"{cdn}/collectibles/{item.Asset}.png",
-                    price = 0, // Everything is free!
-                    owned = owned.Contains(item.SkuId)
-                })
-            }),
-            categories = ShopCategories.Select(c => new { id = c.Id, name = c.Name })
-        });
-    }
 
     /// <summary>
     /// POST /api/collectibles-shop/purchase - Purchase a collectible (always succeeds - everything is free!)

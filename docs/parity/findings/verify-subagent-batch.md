@@ -56,3 +56,34 @@ Run against the isolated build (`--artifacts-path ...\artifacts\subagent-verify`
 | `user_safety_contract.py` | **failed at line 269**: a DM message is accepted (200) where the message-request gate should refuse 400. The gate lives in the message-send path, outside this batch, and fails at HEAD. |
 
 Harness fixes needed to run `join_requests_contract.py` here: grant the interactive user access to the Python temp directory (LocalDB's filtered token cannot use the inherited Administrators ACE), and build the seeded `member_verification` JSON with `CHAR(34)` because `sqlcmd -Q` mangles double quotes on Windows.
+
+## Follow-up batch: with_guild and bulk join-request actions
+
+Upstream clone `discord-oss-e9d908f3`. Isolated build at HEAD `80aa07f` + this pass's files -> **0 errors**.
+
+| Item | Upstream | Result |
+| --- | --- | --- |
+| `?with_guild=true` | `src/api/routes/guilds/#guild_id/member-verification.ts:31-37` -- the only occurrence in the pinned tree (not the member list/search). | Already implemented in `Guilds/GuildExtras.cs:73-87` (invite-guild fields + both approximate counts). Strengthened `guild_depth_contract.py` to assert the guild name, a `features` list and `approximate_presence_count`. |
+| Bulk join-request action | `src/api/routes/guilds/#guild_id/requests/index.ts:44-49` PATCH -> `src/api/util/utility/joinRequests.ts` `bulkActionJoinRequests`; schema `GuildJoinRequestBulkActionSchema` = `{ action }`. | Already implemented (`JoinRequests.cs` `BulkActionRequests`, `PATCH /guilds/{id}/requests`, `KICK_MEMBERS`, best-effort per row, 204). Tightened it to reject extra body keys (no `rejection_reason`) exactly like the upstream schema. `join_requests_contract.py` now covers a bulk REJECTED batch and the 400 for an extra key. |
+
+Contracts: `join_requests_contract.py` **PASS: 65** (was 59); `guild_depth_contract.py` **PASS: 204**;
+`guild_extras_contract.py` **PASS: 84**; `route_coverage --strict --mounted` **359/359**,
+`--strict --discord-oss` **849/849**. The route table reports a duplicate
+`GET /api/scheduled-maintenances/upcoming.json` registration introduced by a concurrent worker's
+`StubCosmetics` change (not this batch).
+
+## MFA hook on member kick
+
+`Guilds/GuildMembers.cs` `RemoveMember` now calls `if (!self) await r.RequireMfa(gid, GuildPerm.Kick);`
+after the authority check, matching `src/api/routes/guilds/#guild_id/members/#member_id/index.ts:520`.
+`GuildRequest.RequireMfa` is the `GuildStore.cs` helper; `GuildMfa.RequireAsync` only gates elevated
+permissions and throws `403 {code:60003,"Two factor is required for this operation"}` when the guild
+`mfa_level` is raised and the caller has no MFA/WebAuthn.
+
+| Check | Result |
+| --- | --- |
+| `guild_extras_contract.py` (kick without MFA -> 60003) | **PASS: 89** |
+| `admin_surface_contract.py` | **PASS: 254** |
+| `route_coverage --strict --mounted` | **359/359** |
+| `route_coverage --strict --discord-oss` | **849/849** |
+| `guild_depth_contract.py` | blocked by a pre-existing SQL error 334 in the image-sweep triggers (500 at `/mfa/finish`), owned by the jobs worker; the kick-MFA assertion is also present there for the rerun |

@@ -306,7 +306,7 @@ public static partial class ChatEndpoints
             AND NOT EXISTS (SELECT 1 FROM dbo.thread_members t WHERE t.id=@c AND t.member_idx=m.[index])
             """,("@c",ch.Id),("@g",ch.Guild),("@u",r.User));
         if (count == 0) return;
-        var n = await r.Scalar("UPDATE dbo.channels SET member_count=ISNULL(member_count,0)+1 OUTPUT inserted.member_count WHERE id=@c",("@c",ch.Id));
+        var n = await r.Scalar("DECLARE @out TABLE (member_count int); UPDATE dbo.channels SET member_count=ISNULL(member_count,0)+1 OUTPUT inserted.member_count INTO @out WHERE id=@c; SELECT member_count FROM @out",("@c",ch.Id));
         r.Notify(ch,"THREAD_MEMBERS_UPDATE",new { guild_id=Id(ch.Guild!.Value),id=Id(ch.Id),member_count=n,
             added_members=new[] { new { user_id=Id(r.User),id=Id(ch.Id),join_timestamp=DateTime.UtcNow,flags=2 } } });
     }

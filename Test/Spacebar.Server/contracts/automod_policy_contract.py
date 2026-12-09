@@ -183,6 +183,17 @@ def run_contract(origin, datasource):
     missing = call("GET", rules + "/" + created["id"], owner, expected=404)
     assert missing["code"] == 10069, missing
     call("GET", rules, outsider, expected=403)
+    # The whole guild automod surface is MANAGE_GUILD, including validate and writes.
+    call("POST", rules, outsider, keyword("denied"), expected=403)
+    call("POST", validate, outsider, keyword("denied"), expected=403)
+    call("DELETE", rules + "/" + second["id"], outsider, expected=403)
+    # MANAGE_GUILD is elevated: when the guild enforces MFA a caller without a second factor is refused.
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
+    refused = call("GET", rules, owner, expected=403)
+    assert refused["code"] == 60003, refused
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={owner_id};")
+    call("GET", rules, owner)
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={owner_id};")
 
     reject(validate, keyword("x", trigger_metadata={"keyword_filter": ["a" * 61]}), "keyword_filter", owner)
     assert call("POST", validate, owner, keyword("edge", trigger_metadata={"keyword_filter": ["b" * 60]}))["name"] == "edge"

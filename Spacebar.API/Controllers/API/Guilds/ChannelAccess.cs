@@ -11,10 +11,15 @@ namespace Spacebar.Server;
 
 internal static class GuildPerm
 {
-    internal const ulong Kick = 1UL << 1, Admin = 1UL << 3, Channels = 1UL << 4, Guild = 1UL << 5,
+    internal const ulong Kick = 1UL << 1, Ban = 1UL << 2, Admin = 1UL << 3, Channels = 1UL << 4, Guild = 1UL << 5,
         View = 1UL << 10, ManageMessages = 1UL << 13, History = 1UL << 16, Nick = 1UL << 26, Nicknames = 1UL << 27, Roles = 1UL << 28,
-        Threads = 1UL << 34, Moderate = 1UL << 40;
-    internal const ulong All = (1UL << 54) - 1;
+        Webhooks = 1UL << 29, Emojis = 1UL << 30, Threads = 1UL << 34, Moderate = 1UL << 40,
+        CreateExpressions = 1UL << 43;
+    // discord-oss Permissions.ALL_PERMISSIONS is the OR of the defined flags, bits 0..52
+    // (src/util/util/Permissions.ts:50-94); bit 53 is undefined and must stay clear.
+    internal const ulong All = (1UL << 53) - 1;
+    // discord-oss Permissions.ELEVATED_PERMISSIONS (src/util/util/Permissions.ts:96-107).
+    internal const ulong Elevated = Admin | Kick | Ban | Channels | Guild | ManageMessages | Roles | Webhooks | Emojis | Threads | Moderate;
     internal const ulong Dm = View | History | Channels | (1UL << 6) | (1UL << 9) | (1UL << 11) | (1UL << 14) |
         (1UL << 15) | (1UL << 17) | (1UL << 18) | (1UL << 20) | (1UL << 21) | (1UL << 51);
 }

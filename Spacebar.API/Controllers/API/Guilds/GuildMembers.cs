@@ -215,6 +215,9 @@ public static partial class GuildEndpoints
         long gid = r.Guild;
         bool self = r.User == member;
         var auth = await r.Authority(gid, self ? 0 : GuildPerm.Kick);
+        // discord-oss members/#member_id/index.ts:520: kicking requires a recent MFA ticket when the
+        // guild raises its MFA level. Leaving (self) does not.
+        if (!self) await r.RequireMfa(gid, GuildPerm.Kick);
         if (self && auth.Owner) throw new GuildError(400, 0, "You cannot leave your own guild");
         if (!await r.HasRight(self ? 1UL << 34 : 1UL << 33)) throw GuildError.Denied();
         if (self && await Setting(r, "guild_autoJoin_enabled", true) && !await Setting(r, "guild_autoJoin_canLeave", true) &&

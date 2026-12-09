@@ -62,6 +62,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         long id = r.Next();
         await InsertRole(r, gid, id, await r.Body(), auth);
         var role = await RoleRow(r, gid, id);
@@ -97,6 +98,7 @@ public static partial class GuildEndpoints
     {
         if (roles.ValueKind != JsonValueKind.Array || roles.GetArrayLength() > 999) throw GuildError.Invalid("roles");
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         bool hasEveryone = false;
         foreach (var body in roles.EnumerateArray())
         {
@@ -168,6 +170,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild, id = r.Id("roleId");
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         var old = await RoleRow(r, gid, id);
         CanManageRole(auth, old, true);
         var body = await r.Body();
@@ -202,6 +205,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         var body = await r.Body(JsonValueKind.Array);
         var seen = new HashSet<long>();
         var updates = new List<(long Id, int Position)>();
@@ -241,6 +245,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild, id = r.Id("roleId");
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         var role = await RoleRow(r, gid, id);
         // discord-oss roles/#role_id/index.ts rejects the @everyone role with a plain 400 HTTPError.
         if (id == gid) throw new GuildError(400, 0, "You can't delete the @everyone role");
@@ -290,6 +295,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild, roleId = r.Id("roleId");
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         var body = await r.Body();
         Only(body, "member_ids");
         if (!body.TryGetProperty("member_ids", out var ids) || ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() > 30)
@@ -345,6 +351,7 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
         var body = await r.Body();
         Only(body, "user_ids", "role_ids", "action");
         string action = body.TryGetProperty("action", out var actionElement) && actionElement.ValueKind == JsonValueKind.String

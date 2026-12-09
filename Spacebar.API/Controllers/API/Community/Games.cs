@@ -20,6 +20,7 @@ public static partial class CommunityEndpoints
     {
         Route(api, "GET", "/games", ListGames);
         Route(api, "GET", "/games/autocomplete", AutocompleteGames);
+        Route(api, "GET", "/games/detectable", DetectableGames);
         Route(api, "GET", "/games/detectable/executables", GameExecutables, anonymous: true);
         // GET and DELETE /api/admin/games already live on AdminCommerce. These two are the rest of
         // discord-oss admin/games (CustomGame create and update). Do not register GET or DELETE again.
@@ -34,6 +35,17 @@ public static partial class CommunityEndpoints
         var byId = (await GameCatalog.LoadAsync(r)).ById;
         var cdn = r.Http.RequestServices.GetRequiredService<InstanceSettings>().Cdn.TrimEnd('/');
         return Results.Json(wanted.Where(byId.ContainsKey).Select(id => GameCatalog.ToGame(byId[id], cdn)).ToArray());
+    }
+
+    // games/detectable.ts: the merged catalog (custom games first, then the fixture-backed or live
+    // Discord list) with the remaining cache lifetime as a public max-age. Unlike the applications
+    // twin this never calls Discord directly; externalRequests.discordGames decides the source.
+    private static async Task<IResult> DetectableGames(Request r)
+    {
+        var index = await GameCatalog.LoadAsync(r);
+        var remaining = Math.Max(0, (int)((index.Expires - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000));
+        r.Http.Response.Headers.CacheControl = $"public, max-age={remaining}, s-maxage={remaining}, immutable";
+        return Results.Json(index.Games.Select(game => game.CatalogEntry()).ToArray());
     }
 
     private static async Task<IResult> AutocompleteGames(Request r)
@@ -278,7 +290,18 @@ public static partial class CommunityEndpoints
         // GET /detectables/*.json would serve. That route is owned by Media/CdnAssetRoutes.cs, which this
         // batch must not edit. The fetch stays behind ExternalRequestPolicy.DiscordGames and is not called.
 
-        internal readonly record struct DetectableGame(string Id, string Name, string[] Aliases, string? IconHash, string? CoverImageHash, string[] Themes, bool Overlay, bool OverlayWarn, bool OverlayCompatibilityHook, int OverlayMethods, bool Hook, JsonElement[] Executables, JsonElement[] Skus, JsonElement? Classification, JsonElement Raw);
+        internal readonly record struct DetectableGame(string Id, string Name, string[] Aliases, string? IconHash, string? CoverImageHash, string[] Themes, bool Overlay, bool OverlayWarn, bool OverlayCompatibilityHook, int OverlayMethods, bool Hook, JsonElement[] Executables, JsonElement[] Skus, JsonElement? Classification, JsonElement Raw)
+        {
+            // GET /games/detectable serves the raw catalog entry. Rows parsed from Discord or the
+            // fixture keep their original JSON; a custom game (dbo.custom_games) has none, so it
+            // takes customGameToDetectable()'s shape instead.
+            internal object CatalogEntry() => Raw.ValueKind == JsonValueKind.Object ? Raw : new Dictionary<string, object?>
+            {
+                ["id"] = Id, ["name"] = Name, ["aliases"] = Aliases, ["executables"] = Array.Empty<object>(),
+                ["icon_hash"] = IconHash, ["cover_image_hash"] = CoverImageHash, ["themes"] = Array.Empty<object>(),
+                ["third_party_skus"] = Array.Empty<object>(), ["overlay"] = false, ["hook"] = false,
+            };
+        }
 
         internal sealed class GameIndex(DetectableGame[] games, long expires)
         {

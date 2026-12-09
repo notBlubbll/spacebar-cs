@@ -120,10 +120,34 @@ internal sealed class GuildRequest(HttpContext http, GuildStore store, long user
 
     internal async Task<GuildAuthority> Authority(long guildId, ulong needed = 0)
     {
+        // discord-oss getPermission: without a member row the caller is EntityNotFound(Member),
+        // which ErrorHandler.ts:18,62 maps to 404 10007 UNKNOWN_MEMBER (not 403 50001
+        // MISSING_ACCESS). Lurkers are handled separately by the routes that opt into
+        // ChannelAccess.LurkerAsync (e.g. the guild channel list).
+        var auth = await ChannelAccess.GuildAsync(Db, User, guildId) ?? throw GuildError.Member();
+        if ((auth.Bits & needed) != needed) throw GuildError.Denied();
+        return auth;
+    }
+
+    internal async Task<GuildAuthority> RequireMember(long guildId)
+    {
+        // discord-oss Member.IsInGuildOrFail (e.g. guilds/#guild_id/top-emojis.ts:22): an actual
+        // member row, never a DISCOVERABLE lurker. Missing -> 404 UNKNOWN_MEMBER.
+        return await ChannelAccess.GuildAsync(Db, User, guildId) ?? throw GuildError.Member();
+    }
+
+    // For routes that explicitly load a Member and answer MISSING_ACCESS (403 50001) for a
+    // non-member (discord-oss guilds/#guild_id/theme.ts:13) instead of getPermission's
+    // 404 UNKNOWN_MEMBER. No lurker fallback: those routes check the member row directly.
+    internal async Task<GuildAuthority> AuthorityOrMissingAccess(long guildId, ulong needed = 0)
+    {
         var auth = await ChannelAccess.GuildAsync(Db, User, guildId) ?? throw GuildError.NotMember();
         if ((auth.Bits & needed) != needed) throw GuildError.Denied();
         return auth;
     }
+
+    internal Task RequireMfa(long guildId, ulong permission) =>
+        GuildMfa.RequireAsync(Db, guildId, User, permission, Http.RequestAborted);
 
     internal async Task<bool> HasRight(ulong right)
     {
@@ -153,6 +177,23 @@ internal sealed class GuildRequest(HttpContext http, GuildStore store, long user
     internal void Emit(IEnumerable<long> audience, string name, object data)
     {
         foreach (var id in audience) Events.Add((id, name, data));
+    }
+}
+
+// discord-oss Permissions.assertMfa (src/util/util/Permissions.ts:136-144): only an elevated
+// permission needs MFA, only when the guild has mfa_level != 0, and only when the user has no
+// second factor. TWO_FACTOR_REQUIRED is {message:"Two factor is required for this operation",
+// code:60003} with HTTP 403 (src/util/util/Constants.ts:883-885).
+internal static class GuildMfa
+{
+    internal static async Task RequireAsync(GuildStore db, long guildId, long userId, ulong permission, CancellationToken ct)
+    {
+        if ((permission & GuildPerm.Elevated) == 0) return;
+        await using var ctx = GuildEfWrites.Bound(db);
+        int? level = await ctx.Guilds.AsNoTracking().Where(g => g.Id == guildId).Select(g => g.MfaLevel).SingleOrDefaultAsync(ct);
+        if (level is null or 0) return;
+        if (await ctx.Users.AsNoTracking().AnyAsync(u => u.Id == userId && (u.MfaEnabled || u.WebauthnEnabled), ct)) return;
+        throw new GuildError(403, 60003, "Two factor is required for this operation");
     }
 }
 

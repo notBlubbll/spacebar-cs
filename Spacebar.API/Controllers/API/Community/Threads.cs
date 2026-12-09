@@ -38,6 +38,10 @@ public static partial class ChatEndpoints
         Map("DELETE", "/tags/{tagId:long}", r => ChangeForumTag(r, "delete"));
     }
 
+    // discord-oss Permissions.assertMfa through the central guild helper (MANAGE_THREADS).
+    private static Task RequireThreadMfa(Request r, long guild) =>
+        GuildMfa.RequireAsync(new GuildStore(r.Db, null, r.Ct), guild, r.User, GuildPerm.Threads, r.Ct);
+
     private sealed partial class Request
     {
         public GuildRequest ThreadGuild => new(Http, new GuildStore(db, null, Ct), User, Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
@@ -66,15 +70,16 @@ public static partial class ChatEndpoints
         var guild = parent.Guild!.Value;
         bool forum = parent.Type is 15 or 16;
         // discord-oss threads.ts: a forum/media post checks SEND_MESSAGES (the starter is a normal
-        // message); every other parent checks CREATE_PUBLIC_THREADS before the type is resolved.
-        await r.Require(parent, forum ? Send : CreatePublicThread);
+        // message); every other parent checks CREATE_PRIVATE_THREADS or CREATE_PUBLIC_THREADS once
+        // the thread type is resolved (the default type is private).
+        if (forum) await r.Require(parent, Send);
         var data = await r.Body();
         string name = Text(data, "name")?.Trim() ?? "";
         if (name.Length is < 1 or > 100 || name.Any(char.IsControl)) throw Invalid("Invalid thread name");
 
         int type = fromMessage ? (parent.Type == 5 ? 10 : 11) : forum ? 11 : Integer(data, "type", 12);
         if (fromMessage && forum || !fromMessage && !forum && (type is not (11 or 12) || type == 12 && parent.Type != 0)) throw Invalid("Invalid thread type for parent");
-        if (type == 12) await r.Require(parent, CreatePrivateThread);
+        if (!forum) await r.Require(parent, type == 12 ? CreatePrivateThread : CreatePublicThread);
         var parentRow = await GuildEndpoints.ThreadChannel(r.ThreadGuild, parent.Id);
         int duration = Integer(data, "auto_archive_duration", parentRow["default_auto_archive_duration"] == null ? (forum ? 10080 : 4320) : parentRow.Int("default_auto_archive_duration"));
         int slowmode = forum ? (parentRow["default_thread_rate_limit_per_user"] == null ? 0 : parentRow.Int("default_thread_rate_limit_per_user"))
@@ -89,7 +94,6 @@ public static partial class ChatEndpoints
         await EnforceThreadAutomod(r, parent, name, starter);
         if (fromMessage)
         {
-            await r.Require(parent, History);
             var previous = await r.Rows($"SELECT thread_id FROM dbo.messages m WITH (UPDLOCK,HOLDLOCK) WHERE id=@m AND channel_id=@c AND {VisibleMessage}",
                 row => Long(row, 0), ("@m", id), ("@c", parent.Id));
             if (previous.Count == 0) throw MissingMessage();
@@ -169,13 +173,17 @@ public static partial class ChatEndpoints
         // discord-oss threads.ts: REQUIRE_TAG (flag 16) is waived for MANAGE_THREADS, and its
         // error is TAG_REQUIRED (40067), not a generic field error.
         if (ids.Length > 5) throw Invalid("Invalid number of applied tags");
-        if ((flags & 16) != 0 && ids.Length == 0 && !await r.Has(parent, GuildPerm.Threads))
-            throw new ChatError(400, 40067, "A tag is required to create a forum post in this channel");
+        if ((flags & 16) != 0 && ids.Length == 0)
+        {
+            if (!await r.Has(parent, GuildPerm.Threads))
+                throw new ChatError(400, 40067, "A tag is required to create a forum post in this channel");
+            await RequireThreadMfa(r, parent.Guild!.Value);
+        }
         if (ids.Length == 0) return ids;
         var tags = await r.Rows("SELECT moderated FROM dbo.tags WHERE channel_id=@c AND id IN (SELECT CONVERT(bigint,value) FROM OPENJSON(@ids))",
             row => row.GetBoolean(0), ("@c", parent.Id), ("@ids", JsonSerializer.Serialize(ids)));
         if (tags.Count != ids.Length) throw Invalid("Unknown forum tag");
-        if (tags.Contains(true)) await r.Require(parent, GuildPerm.Threads);
+        if (tags.Contains(true)) { await r.Require(parent, GuildPerm.Threads); await RequireThreadMfa(r, parent.Guild!.Value); }
         return ids;
     }
 }

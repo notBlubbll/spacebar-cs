@@ -14,6 +14,9 @@ public static partial class CommunityEndpoints
     // Permissions.FLAGS bits PlaySound needs that GuildPerm (Guilds/ChannelAccess.cs) doesn't already expose
     // (fb69198a src/util/util/Permissions.ts: SPEAK=21, USE_SOUNDBOARD=42, USE_EXTERNAL_SOUNDS=45).
     private const ulong Speak = 1UL << 21, UseSoundboard = 1UL << 42, UseExternalSounds = 1UL << 45;
+    // CREATE_GUILD_EXPRESSIONS (43) short-circuits the soundboard manage check without MFA; the
+    // MANAGE_EMOJIS_AND_STICKERS (30) fallback goes through Permissions.hasWithMfa.
+    private const long CreateExpressions = 1L << 43;
 
     private static void MapSoundboard(RouteGroupBuilder api)
     {
@@ -101,7 +104,13 @@ public static partial class CommunityEndpoints
         long guild = r.Guild;
         await r.Begin();
         if (!await InGuild(r, guild)) throw Forbidden();
-        if (!await r.HasGuild(guild, r.User, ManageGuild) && !await r.HasGuild(guild, r.User, ManageExpressions)) throw Forbidden();
+        // discord-oss soundboard-sounds.ts:14-16 canManage(req): CREATE_GUILD_EXPRESSIONS, else
+        // MANAGE_EMOJIS_AND_STICKERS through hasWithMfa.
+        if (!await r.HasGuild(guild, r.User, CreateExpressions))
+        {
+            if (!await r.HasGuild(guild, r.User, ManageExpressions)) throw Forbidden();
+            await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), guild, r.User, (ulong)ManageExpressions, r.Ct);
+        }
         if (LongValue2(await r.Scalar("SELECT COUNT_BIG(*) FROM dbo.soundboard_sounds WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g", ("g", guild))) >= MaxSoundsPerGuild)
             throw new Failure(400, 0, $"Maximum number of soundboard sounds reached ({MaxSoundsPerGuild})");
         var body = await r.Body(true);
@@ -133,7 +142,13 @@ public static partial class CommunityEndpoints
         long id = r.Key("sound_id");
         await r.Begin();
         var old = await SoundRow(r, guild, id) ?? throw Missing(0, "Soundboard Sound");
-        if (!await r.HasGuild(guild, r.User, ManageGuild) && !OwnsSound(r, old)) throw Forbidden();
+        // canManage(req, sound): CREATE_GUILD_EXPRESSIONS for the owner's own sound, else
+        // MANAGE_EMOJIS_AND_STICKERS + MFA (soundboard-sounds.ts:14-16).
+        if (!(await r.HasGuild(guild, r.User, CreateExpressions) && OwnsSound(r, old)))
+        {
+            if (!await r.HasGuild(guild, r.User, ManageExpressions)) throw Forbidden();
+            await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), guild, r.User, (ulong)ManageExpressions, r.Ct);
+        }
         var body = await r.Body();
         var (name, volume, emojiId, emojiName) = SoundFieldsOf(body, false, (string?)old["name"]);
         // Single-statement UPDATEs over the shared connection. The emoji branch writes both emoji
@@ -167,7 +182,12 @@ public static partial class CommunityEndpoints
         long id = r.Key("sound_id");
         await r.Begin();
         var old = await SoundRow(r, guild, id) ?? throw Missing(0, "Soundboard Sound");
-        if (!await r.HasGuild(guild, r.User, ManageGuild) && !OwnsSound(r, old)) throw Forbidden();
+        // Same canManage(req, sound) branch as PATCH (soundboard-sounds.ts:14-16).
+        if (!(await r.HasGuild(guild, r.User, CreateExpressions) && OwnsSound(r, old)))
+        {
+            if (!await r.HasGuild(guild, r.User, ManageExpressions)) throw Forbidden();
+            await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), guild, r.User, (ulong)ManageExpressions, r.Ct);
+        }
         // Single-statement DELETE over the shared connection inside the serializable transaction.
         await using (var del = EfCommunityReads.Bound(r.Db, r.Tx))
             await del.SoundboardSounds.Where(s => s.GuildId == guild && s.Id == id).ExecuteDeleteAsync(r.Ct);

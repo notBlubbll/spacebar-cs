@@ -869,6 +869,61 @@ def main():
         finally:
             present.close()
 
+        # ---- join-request four-way dispatch (self vs moderator x create vs update) ----
+        # joinRequests.ts emitJoinRequest(event, request, moderatorEvent = event): the applicant
+        # gets the self payload under one name, moderators the moderator payload under another.
+        apply_gid = call(origin, "POST", "/guilds", owner_token, {"name": "Apply-" + uuid4().hex[:6]}, expected=201)["id"]
+        # DISCOVERABLE lets the plain member fixture join through PUT members/@me; the two
+        # MEMBER_VERIFICATION features are what make the guild apply-gated.
+        sql(datasource, "UPDATE dbo.guilds SET features=N'[\"MEMBER_VERIFICATION_GATE_ENABLED\",\"MEMBER_VERIFICATION_MANUAL_APPROVAL\",\"DISCOVERABLE\"]' "
+                        f"WHERE id={apply_gid};")
+        apply_channel = call(origin, "POST", f"/guilds/{apply_gid}/channels", owner_token, {"name": "apply", "type": 0}, expected=201)["id"]
+        apply_invite = call(origin, "POST", f"/channels/{apply_channel}/invites", owner_token, {"max_age": 0, "max_uses": 0}, expected=201)["code"]
+        applicant_token, applicant_id = register(origin, "Applicant")
+        call(origin, "PUT", f"/guilds/{apply_gid}/members/@me", member_token)
+        owner_ws = Socket(origin, owner_token)
+        member_ws = Socket(origin, member_token)
+        applicant_ws = Socket(origin, applicant_token)
+        try:
+            def join_frames(sock, seconds=3):
+                frames = []
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline:
+                    try:
+                        frame = sock.recv(timeout=max(0.2, deadline - time.monotonic()))
+                    except TimeoutError:
+                        break
+                    if str(frame.get("t", "")).startswith("GUILD_JOIN_REQUEST_"):
+                        frames.append(frame)
+                return frames
+
+            joined = call(origin, "POST", f"/invites/{apply_invite}", applicant_token)
+            request_id = joined["join_request"]["id"]
+            self_create = wait_for(applicant_ws, "GUILD_JOIN_REQUEST_CREATE")
+            check(self_create["request"]["id"] == request_id and self_create["request"]["guild_id"] == apply_gid
+                  and self_create["status"] == "STARTED", self_create)
+            check(join_frames(owner_ws) == [] and join_frames(member_ws) == [], "STARTED draft must stay private to the applicant")
+            print("PASS: join-request STARTED is a self-only GUILD_JOIN_REQUEST_CREATE")
+
+            call(origin, "PUT", f"/guilds/{apply_gid}/requests/@me", applicant_token, {"form_fields": [{"response": "please"}]})
+            self_update = wait_for(applicant_ws, "GUILD_JOIN_REQUEST_UPDATE")
+            mod_create = wait_for(owner_ws, "GUILD_JOIN_REQUEST_CREATE")
+            check(self_update["request"]["id"] == request_id and self_update["status"] == "SUBMITTED", self_update)
+            check(mod_create["request"]["id"] == request_id and mod_create["status"] == "SUBMITTED", mod_create)
+            check(join_frames(member_ws) == [], "a non-moderator member must not receive the moderator payload")
+            print("PASS: submitting splits into self UPDATE and moderator CREATE")
+
+            call(origin, "PATCH", f"/guilds/{apply_gid}/requests/id/{request_id}", owner_token, {"action": "APPROVED"})
+            self_approved = wait_for(applicant_ws, "GUILD_JOIN_REQUEST_UPDATE")
+            mod_approved = wait_for(owner_ws, "GUILD_JOIN_REQUEST_UPDATE")
+            check(self_approved["request"]["id"] == request_id and self_approved["status"] == "APPROVED", self_approved)
+            check(mod_approved["request"]["id"] == request_id and mod_approved["status"] == "APPROVED", mod_approved)
+            print("PASS: approval sends GUILD_JOIN_REQUEST_UPDATE to both the applicant and moderators")
+        finally:
+            owner_ws.close()
+            member_ws.close()
+            applicant_ws.close()
+
     print(f"PASS: {checks}")
 
 

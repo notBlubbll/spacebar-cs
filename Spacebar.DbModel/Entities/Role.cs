@@ -48,4 +48,8 @@ public class Role
 
     [Column("colors")]
     public string Colors { get; set; } = string.Empty;
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Role.ts:62.
+    [Column("version")]
+    public long Version { get; set; }
 }

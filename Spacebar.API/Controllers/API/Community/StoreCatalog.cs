@@ -34,7 +34,9 @@ public static partial class CommunityEndpoints
 
     private static void MapStoreDirectory(RouteGroupBuilder api)
     {
+        Route(api, "GET", "/collectibles-categories", CollectibleCategories);
         Route(api, "GET", "/collectibles-categories/v2", CollectibleCategoriesV2);
+        Route(api, "GET", "/collectibles-shop", CollectibleShop);
         Route(api, "GET", "/collectibles-products/{sku_id}", CollectibleProduct);
         Route(api, "GET", "/shop/search", ShopSearch);
         Route(api, "GET", "/storefront/collections", StorefrontCollections);
@@ -45,11 +47,125 @@ public static partial class CommunityEndpoints
         MapGifsAndBadges(api);
     }
 
+    // collectibles-categories/index.ts: the category array alone.
+    private static async Task<IResult> CollectibleCategories(Request r) =>
+        Results.Json((await PublicCatalog(r)).Categories);
+
     // collectibles-categories/v2.ts: res.json({ categories, collections: [] }).
     private static async Task<IResult> CollectibleCategoriesV2(Request r)
     {
         var catalog = await PublicCatalog(r);
         return Results.Json(new { categories = catalog.Categories, collections = Array.Empty<object>() });
+    }
+
+    // collectibles-shop.ts: Collectibles.shop(tab). The tab-less page is a hero block for the first
+    // non-orbs-exclusive category, featured subblocks, and the ranked product list. The orbs tab is
+    // one block per orbs-exclusive category plus the orb-priced products that are not exclusive.
+    private static async Task<IResult> CollectibleShop(Request r)
+    {
+        var catalog = await PublicCatalog(r);
+        var listed = catalog.Categories.Where(category => Products(category).Any()).ToList();
+        if (r.Query("tab") == "orbs")
+        {
+            var blocks = new List<object>();
+            foreach (var category in listed.Where(category => Products(category).Any(OrbsExclusive)))
+                blocks.Add(new Dictionary<string, object?>
+                {
+                    ["type"] = 4,
+                    ["name"] = category["name"],
+                    ["category_sku_id"] = category["sku_id"],
+                    ["ranked_sku_ids"] = Products(category).Where(OrbsExclusive).Select(ProductSku).OfType<string>().ToArray(),
+                    ["show_button"] = false,
+                });
+            var either = listed.SelectMany(Products).Where(product => SellsForOrbs(product) && !OrbsExclusive(product))
+                .Select(ProductSku).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+            if (either.Length > 0)
+                blocks.Add(new Dictionary<string, object?>
+                {
+                    ["type"] = 2,
+                    ["ranked_sku_ids"] = either,
+                    ["sorted_sku_ids"] = new Dictionary<string, object?> { ["recommended"] = null, ["popular"] = either },
+                });
+            return Results.Json(new Dictionary<string, object?>
+            {
+                ["shop_blocks"] = blocks,
+                ["categories"] = listed.Where(category => Products(category).Any(SellsForOrbs)).ToArray(),
+            });
+        }
+        var browsable = listed.Where(category => !OrbsExclusiveCategory(category)).ToList();
+        var hero = browsable.FirstOrDefault();
+        var blocksDefault = new List<object>();
+        if (hero != null)
+            blocksDefault.Add(new Dictionary<string, object?>
+            {
+                ["type"] = 0,
+                ["category_sku_id"] = hero["sku_id"],
+                ["category_store_listing_id"] = hero.GetValueOrDefault("store_listing_id") ?? hero["sku_id"],
+                ["name"] = hero["name"],
+                ["title"] = hero.GetValueOrDefault("hero_block_title") ?? hero["name"],
+                ["summary"] = hero.GetValueOrDefault("summary") ?? "",
+                ["ranked_sku_ids"] = hero.GetValueOrDefault("hero_ranking") ?? Products(hero).Select(ProductSku).ToArray(),
+                ["unpublished_at"] = null,
+                ["banner_text_color"] = hero.GetValueOrDefault("banner_text_color"),
+                ["hero_banner_url"] = hero.GetValueOrDefault("hero_banner_url") ?? hero.GetValueOrDefault("catalog_banner_url"),
+                ["hero_banner_animated_url"] = hero.GetValueOrDefault("hero_banner_animated_url"),
+                ["hero_logo_url"] = hero.GetValueOrDefault("hero_logo_url") ?? hero.GetValueOrDefault("logo_url"),
+                ["mobile_hero_url"] = hero.GetValueOrDefault("mobile_hero_url"),
+                ["banner_display_config"] = hero.GetValueOrDefault("hero_banner_display_config"),
+                ["logo_display_config"] = hero.GetValueOrDefault("hero_logo_display_config"),
+            });
+        blocksDefault.Add(new Dictionary<string, object?>
+        {
+            ["type"] = 1,
+            ["subblocks"] = browsable.Skip(1).Where(category => category.GetValueOrDefault("featured_block_url") is not null).Take(3)
+                .Select(category => (object)new Dictionary<string, object?>
+                {
+                    ["type"] = 0,
+                    ["category_store_listing_id"] = category.GetValueOrDefault("store_listing_id") ?? category["sku_id"],
+                    ["category_sku_id"] = category["sku_id"],
+                    ["name"] = category["name"],
+                    ["unpublished_at"] = null,
+                    ["body_text"] = (category.GetValueOrDefault("summary") as string)?.Trim() is { Length: > 0 } body ? body : null,
+                    ["banner_text_color"] = null,
+                    ["banner_url"] = category["featured_block_url"],
+                    ["asset_url"] = category.GetValueOrDefault("logo_url"),
+                }).ToArray(),
+        });
+        var ranked = listed.SelectMany(Products).Where(product => !OrbsExclusive(product))
+            .Select(ProductSku).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        blocksDefault.Add(new Dictionary<string, object?>
+        {
+            ["type"] = 2,
+            ["ranked_sku_ids"] = ranked,
+            ["sorted_sku_ids"] = new Dictionary<string, object?> { ["recommended"] = null, ["popular"] = ranked },
+        });
+        return Results.Json(new Dictionary<string, object?> { ["shop_blocks"] = blocksDefault, ["categories"] = listed });
+    }
+
+    private static IEnumerable<Dictionary<string, object?>> Products(Dictionary<string, object?> category) =>
+        category["products"] is object[] products ? products.OfType<Dictionary<string, object?>>() : [];
+
+    private static string? ProductSku(Dictionary<string, object?> product) => product["sku_id"] as string;
+
+    private static string[] Currencies(Dictionary<string, object?> product) =>
+        product.GetValueOrDefault("prices") is Dictionary<string, object?> prices &&
+        prices.GetValueOrDefault("0") is Dictionary<string, object?> group &&
+        group.GetValueOrDefault("country_prices") is Dictionary<string, object?> country &&
+        country.GetValueOrDefault("prices") is object[] listed
+            ? listed.OfType<Dictionary<string, object?>>().Select(price => price.GetValueOrDefault("currency") as string).OfType<string>().ToArray()
+            : [];
+
+    // Collectibles.orbsExclusive: an orb price where every price is orbs.
+    private static bool OrbsExclusive(Dictionary<string, object?> product)
+    {
+        var currencies = Currencies(product);
+        return currencies.Contains("discord_orb") && currencies.All(currency => currency == "discord_orb");
+    }
+
+    private static bool OrbsExclusiveCategory(Dictionary<string, object?> category)
+    {
+        var products = Products(category).ToArray();
+        return products.Length > 0 && products.All(OrbsExclusive);
     }
 
     // collectibles-products/#sku_id.ts: the indexed product, else UNKNOWN_SKU (10027, 404).
@@ -62,25 +178,129 @@ public static partial class CommunityEndpoints
         return Results.Json(product);
     }
 
-    // shop/search.ts: query parsing, then Collectibles.search. An empty catalog matches every filter
-    // with zero hits, so the page is always empty; the pagination numbers still follow the parser.
-    private static Task<IResult> ShopSearch(Request r)
+    // shop/search.ts: query parsing, then Collectibles.search over the merged catalog.
+    private static async Task<IResult> ShopSearch(Request r)
     {
-        _ = QueryList(r, "item_types");
-        // search is capped at 100 characters and then matched; an empty catalog has no names to match.
-        _ = r.Query("search") is { Length: > 100 } text ? text[..100] : r.Query("search");
-        _ = r.Query("sort_type");
-        _ = r.Query("sort_direction");
-        var offset = QueryDigits(r, "offset") ?? 0;
-        var limit = Math.Min(Math.Max(1, QueryDigits(r, "limit") ?? 50), 200);
-        _ = r.Query("is_first_party") == "false";
-        _ = r.Query("orbs_eligible") == "true";
-        return Task.FromResult(Results.Json(new
-        {
-            skus = Array.Empty<string>(),
-            pagination = new { offset, limit, total = 0, has_more = false },
-        }));
+        var catalog = await PublicCatalog(r);
+        // search is capped at 100 characters and then matched against name/summary/labels.
+        var search = r.Query("search");
+        if (search is { Length: > 100 }) search = search[..100];
+        var result = SearchCatalog(catalog, new SearchOptions(
+            QueryList(r, "item_types"),
+            search,
+            r.Query("sort_type"),
+            r.Query("sort_direction"),
+            QueryDigits(r, "offset") ?? 0,
+            QueryDigits(r, "limit") ?? 50,
+            r.Query("is_first_party") == "false",
+            r.Query("orbs_eligible") == "true"));
+        return Results.Json(new { skus = result.Skus, pagination = new { offset = result.Offset, limit = result.Limit, total = result.Total, has_more = result.HasMore } });
     }
+
+    private sealed record SearchOptions(List<string> ItemTypes, string? Search, string? SortType, string? SortDirection,
+        int Offset, int Limit, bool FirstPartyOnly, bool OrbsEligible);
+
+    private sealed record SearchResult(string[] Skus, int Offset, int Limit, int Total, bool HasMore);
+
+    private sealed record SearchEntry(Dictionary<string, object?> Product, string Category, int Type);
+
+    // The same type names Collectibles.search accepts, and the numeric item type each one means.
+    private static readonly Dictionary<string, int> SearchTypes = new(StringComparer.Ordinal)
+    {
+        ["AVATAR_DECORATION"] = 0, ["PROFILE_EFFECT"] = 1, ["NAMEPLATE"] = 2, ["PROFILE_FRAME"] = 3, ["BUNDLE"] = 1000,
+    };
+
+    // Collectibles.search: unique listed products of a searchable type, filtered, ordered, paged.
+    private static SearchResult SearchCatalog(PublicShop catalog, SearchOptions options)
+    {
+        var wanted = options.ItemTypes.Where(SearchTypes.ContainsKey).Select(type => SearchTypes[type]).ToHashSet();
+        var terms = (options.Search ?? "").ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var direction = options.SortDirection == "asc" ? 1 : -1;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new List<SearchEntry>();
+        foreach (var category in catalog.Categories)
+        {
+            if (category["products"] is not object[] products) continue;
+            foreach (var product in products.OfType<Dictionary<string, object?>>())
+            {
+                var sku = product["sku_id"] as string;
+                if (sku == null || !seen.Add(sku)) continue;
+                if (SearchType(product) is not int type || !SearchTypes.ContainsValue(type)) continue;
+                entries.Add(new SearchEntry(product, category["name"] as string ?? "", type));
+            }
+        }
+        var relevance = options.SortType == "relevance";
+        IEnumerable<SearchEntry> ordered = options.SortType switch
+        {
+            "popularity" => direction == -1 ? entries : entries.AsEnumerable().Reverse(),
+            "alphabetical" or "price" => entries.OrderBy(entry => entry.Product["name"] as string ?? "", StringComparer.Ordinal),
+            _ => direction == 1
+                ? entries.OrderBy(entry => entry.Product["sku_id"] as string ?? "", StringComparer.Ordinal)
+                : entries.OrderByDescending(entry => entry.Product["sku_id"] as string ?? "", StringComparer.Ordinal),
+        };
+        if (options.SortType == "alphabetical" || options.SortType == "price") ordered = direction == 1 ? ordered : ordered.Reverse();
+        var found = new List<(SearchEntry Entry, int Score)>();
+        foreach (var entry in ordered)
+        {
+            if (wanted.Count > 0 && !wanted.Contains(entry.Type)) continue;
+            if (options.FirstPartyOnly && entry.Product["is_first_party"] is not false) continue;
+            if (options.OrbsEligible && !SellsForOrbs(entry.Product)) continue;
+            var score = 0;
+            if (terms.Length > 0)
+            {
+                var text = SearchText(entry).ToLowerInvariant();
+                if (!terms.All(text.Contains)) continue;
+                if (relevance)
+                {
+                    var name = (entry.Product["name"] as string ?? "").ToLowerInvariant();
+                    score = terms.Sum(term => name == term ? 4 : name.StartsWith(term, StringComparison.Ordinal) ? 3 : name.Contains(term, StringComparison.Ordinal) ? 2 : 1);
+                }
+            }
+            found.Add((entry, score));
+        }
+        if (relevance && terms.Length > 0)
+            found.Sort((a, b) =>
+            {
+                var byScore = direction * (a.Score - b.Score);
+                if (byScore != 0) return byScore;
+                var left = a.Entry.Product["sku_id"] as string ?? "";
+                var right = b.Entry.Product["sku_id"] as string ?? "";
+                return -string.CompareOrdinal(left.PadLeft(20, '0'), right.PadLeft(20, '0'));
+            });
+        var offset = Math.Max(0, options.Offset);
+        var limit = Math.Min(Math.Max(1, options.Limit), 200);
+        var page = found.Skip(offset).Take(limit).Select(item => item.Entry.Product["sku_id"] as string).OfType<string>().ToArray();
+        return new SearchResult(page, offset, limit, found.Count, offset + limit < found.Count);
+    }
+
+    // A variants group counts as whatever its first variant is.
+    private static int? SearchType(Dictionary<string, object?> product)
+    {
+        if (product["type"] is not int type) return null;
+        if (type != 2000) return type;
+        return product["variants"] is object[] variants && variants.OfType<Dictionary<string, object?>>().FirstOrDefault() is { } first
+            ? SearchType(first) : null;
+    }
+
+    private static string SearchText(SearchEntry entry)
+    {
+        var parts = new List<string>();
+        void Add(object? value) { if (value is string text) parts.Add(text); }
+        Add(entry.Product["name"]);
+        Add(entry.Product["summary"]);
+        Add(entry.Category);
+        if (entry.Product["items"] is object[] items)
+            foreach (var item in items.OfType<Dictionary<string, object?>>())
+            {
+                Add(item.GetValueOrDefault("label"));
+                Add(item.GetValueOrDefault("title"));
+                Add(item.GetValueOrDefault("description"));
+            }
+        return string.Join(' ', parts);
+    }
+
+    // Collectibles.sellsForOrbs: the product has a discord_orb price in group 0.
+    private static bool SellsForOrbs(Dictionary<string, object?> product) => Currencies(product).Contains("discord_orb");
 
     // storefront/collections/index.ts: only categories whose sku_id was asked for, and only those with products.
     private static async Task<IResult> StorefrontCollections(Request r)

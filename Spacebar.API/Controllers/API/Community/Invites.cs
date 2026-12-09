@@ -25,6 +25,10 @@ public static partial class CommunityEndpoints
         Route(api,"PATCH",guild + "/vanity-url",r => Vanity(r,true));
     }
 
+    // discord-oss Permissions.assertMfa through the central guild helper.
+    private static Task RequireGuildMfa(Request r, long guild, ulong permission) =>
+        GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), guild, r.User, permission, r.Ct);
+
     private const string PartialUserJson = """
         SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot,u.[system],u.banner,u.accent_color,u.public_flags,
                JSON_QUERY(u.avatar_decoration_data) avatar_decoration_data
@@ -156,6 +160,7 @@ public static partial class CommunityEndpoints
         }
         await r.Begin();
         await r.GuildPermission(r.Guild,ManageGuild);
+        await RequireGuildMfa(r, r.Guild, GuildPerm.Guild);
         await r.Execute("DELETE i FROM dbo.invites i WHERE i.guild_id=@g AND NOT (" + ActiveInvite + ")",("g",r.Guild));
         var rows = await r.Rows(InviteFields + " WHERE i.guild_id=@g",("g",r.Guild));
         await r.Commit();
@@ -206,7 +211,7 @@ public static partial class CommunityEndpoints
         await r.Right(15);
         await r.ChannelPermission(channel, 1);
         // (body.flags & 8) marks an "apply-bypass" invite and needs KICK_MEMBERS upstream.
-        if ((flags & 8) != 0) await r.ChannelPermission(channel, Kick);
+        if ((flags & 8) != 0) { await r.ChannelPermission(channel, Kick); await RequireGuildMfa(r, target.GuildId!.Value, GuildPerm.Kick); }
         // EF twin of the guild probe (SELECT guild_id FROM dbo.channels WHERE id=@c);
         // the UPDLOCK code-uniqueness loop and the invite INSERT with SYSUTCDATETIME()/DATEADD
         // expiry stay raw (clock-time boundary + OUTPUT projection).
@@ -277,6 +282,8 @@ public static partial class CommunityEndpoints
         var invite = (await r.Rows(RawInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
         long guild = ParseId(invite["guild_id"] as string,"guild_id"), channel = ParseId(invite["channel_id"] as string,"channel_id");
         if (!await r.HasGuild(guild,r.User,ManageGuild)) await r.ChannelPermission(channel,ManageChannels);
+        // discord-oss invites/index.ts DELETE: assertMfa("MANAGE_GUILD") after the OR check.
+        await RequireGuildMfa(r, guild, GuildPerm.Guild);
         // Single-statement DELETE over the shared connection inside the serializable transaction.
         await using (var del = EfCommunityReads.Bound(r.Db, r.Tx))
             await del.Invites.Where(i => i.Code == code).ExecuteDeleteAsync(r.Ct);
@@ -513,6 +520,7 @@ public static partial class CommunityEndpoints
     {
         if (edit) await r.Begin();
         await r.GuildPermission(r.Guild,ManageGuild);
+        await RequireGuildMfa(r, r.Guild, GuildPerm.Guild);
         // EF twin of the features probe (SELECT features FROM dbo.guilds WHERE id=@g);
         // the UPDLOCK vanity-code guard and the SYSUTCDATETIME() INSERT below stay raw.
         await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);

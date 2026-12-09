@@ -37,6 +37,7 @@ public static partial class CommunityEndpoints
         bool write = operation is "create" or "update" or "delete";
         if (write) await r.Begin();
         await r.GuildPermission(r.Guild,write ? ManageExpressions : 0);
+        if (write) await RequireGuildMfa(r, r.Guild, ManageExpressions);
         const string scope = " WHERE e.guild_id=@g";
         if (operation=="list")
         {
@@ -119,6 +120,7 @@ public static partial class CommunityEndpoints
         bool write = operation is "create" or "update" or "delete";
         if (write) await r.Begin();
         await r.GuildPermission(r.Guild,write ? ManageExpressions : 0);
+        if (write) await RequireGuildMfa(r, r.Guild, ManageExpressions);
         // Sticker scan/string-snowflake quirk lives in EfCommunityReads.StickerRows; the raw
         // StickerFields layer stays for consumers outside this module's conversion subset.
         if (operation=="list") return Results.Json(await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, guild: r.Guild));

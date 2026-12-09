@@ -66,7 +66,7 @@ def run_contract(origin):
 
     try:
         # Authorization: membership and MANAGE_GUILD gating.
-        call("GET", f"/guilds/{gid}/space", outsider, expected=403)
+        call("GET", f"/guilds/{gid}/space", outsider, expected=404)
         call("PUT", f"/guilds/{gid}/space", member, {"widgets": []}, expected=403)
         call("GET", f"/guilds/{gid}/space/settings", member, expected=403)
         call("GET", f"/guilds/{gid}/space/widgets/catalog", member, expected=403)

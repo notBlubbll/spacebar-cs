@@ -35,4 +35,12 @@ public class RaidIncident
 
     [Column("metadata")]
     public string? Metadata { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss RaidIncident.ts:37,52.
+    [Column("kind")]
+    [MaxLength(32)]
+    public string Kind { get; set; } = string.Empty;
+
+    [Column("user_ids")]
+    public string UserIds { get; set; } = "[]";
 }

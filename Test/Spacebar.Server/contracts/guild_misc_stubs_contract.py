@@ -118,6 +118,14 @@ def contract(origin, datasource):
     assert result['content'] == '@here & [doc](https://example.org)' and result['embeds'][0]['description'] == 'first\nsecond'
     assert result['embeds'][0]['color'] == 0x2eb886
     call('POST', slack, {'text': 'second'}, token=None, status=204)
+    # MANAGE_WEBHOOKS is elevated: managing a guild webhook asserts MFA when the guild enforces it.
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={g}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={uid};")
+    refused = call('GET', f"/webhooks/{hook['id']}", status=403)
+    assert refused['code'] == 60003, refused
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={uid};")
+    assert call('GET', f"/webhooks/{hook['id']}")['id'] == hook['id']
+    sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={g}; UPDATE dbo.users SET mfa_enabled=0 WHERE id={uid};")
+    checks += 1
 
     stream = f'/streams/guild:{g}:{voice}:{uid}'
     call('POST', stream+'/notify', status=204)

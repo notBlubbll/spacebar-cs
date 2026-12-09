@@ -338,8 +338,12 @@ public static class SpaceHomeEndpoints
     private static async Task<IResult> GetHydrate(GuildRequest r)
     {
         long gid = r.Guild;
-        await r.Authority(gid);
+        var auth = await r.Authority(gid);
         var row = await SpaceRowOrNull(Context(r), gid, r.Http.RequestAborted) ?? DefaultSpaceRow(gid);
+        // discord-oss space/widgets/hydrate.ts:18 hides a disabled/unpublished hub behind 404,
+        // exactly like GetSpace above (MANAGE_GUILD bypasses the publish check).
+        if (!(row.Enabled && ((auth.Bits & GuildPerm.Guild) != 0 || row.PublishStatus == 1)))
+            throw new GuildError(404, 0, "Unknown Server Hub");
         string query = r.Http.Request.Query["widget_ids"].ToString();
         var ids = (string.IsNullOrEmpty(query) ? [] : query.Split(','))
             .Where(id => id.Length is > 0 and <= 20 && id.All(char.IsAsciiDigit))
@@ -571,7 +575,11 @@ public static class SpaceHomeEndpoints
         if (!already)
             ctx.GuildMemberHomeActions.Add(new GuildMemberHomeAction { GuildId = gid, UserId = r.User, ChannelId = channelId, CompletedAt = DateTime.UtcNow });
         bool changed = flags != member.Flags;
-        member.Flags = flags;
+        // ExecuteUpdate keeps the members UPDATE out of EF's tracked SaveChanges: dbo.members carries
+        // image-sweep triggers, and an OUTPUT clause on a triggered table is rejected by SQL Server.
+        if (changed)
+            await ctx.Members.Where(m => m.GuildId == gid && m.Id == r.User)
+                .ExecuteUpdateAsync(s => s.SetProperty(m => m.Flags, flags), ct);
         await ctx.SaveChangesAsync(ct);
         if (changed)
         {

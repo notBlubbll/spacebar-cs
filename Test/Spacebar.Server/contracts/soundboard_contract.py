@@ -112,6 +112,28 @@ def run_contract(origin, datasource):
         call("PATCH", f"/guilds/{gid}/roles/{gid}", owner,
              {"permissions": str(base_permissions | (1 << 42) | (1 << 45))})
 
+        # Manage bits: CREATE_GUILD_EXPRESSIONS (43) allows without MFA; otherwise
+        # MANAGE_EMOJIS_AND_STICKERS (30) is required and goes through hasWithMfa.
+        sound_body = {"name": "perm sound", "sound": "data:audio/mpeg;base64,AA=="}
+        call("POST", f"/guilds/{gid}/soundboard-sounds", member, sound_body, expected=403)
+        call("PATCH", f"/guilds/{gid}/roles/{gid}", owner,
+             {"permissions": str(base_permissions | (1 << 42) | (1 << 45) | (1 << 43))})
+        expressions_sound = call("POST", f"/guilds/{gid}/soundboard-sounds", member, sound_body, expected=201)
+        call("PATCH", f"/guilds/{gid}/roles/{gid}", owner,
+             {"permissions": str(base_permissions | (1 << 42) | (1 << 45) | (1 << 30))})
+        sql(datasource, f"UPDATE dbo.guilds SET mfa_level=1 WHERE id={gid};")
+        refused = call("POST", f"/guilds/{gid}/soundboard-sounds", member, sound_body, expected=403)
+        assert refused["code"] == 60003, refused
+        refused = call("PATCH", f"/guilds/{gid}/soundboard-sounds/{expressions_sound['id']}", member, {"name": "nope"}, expected=403)
+        assert refused["code"] == 60003, refused
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={member_id};")
+        call("POST", f"/guilds/{gid}/soundboard-sounds", member, sound_body, expected=201)
+        call("PATCH", f"/guilds/{gid}/soundboard-sounds/{expressions_sound['id']}", member, {"name": "mfa ok"})
+        sql(datasource, f"UPDATE dbo.users SET mfa_enabled=0 WHERE id={member_id};")
+        sql(datasource, f"UPDATE dbo.guilds SET mfa_level=0 WHERE id={gid};")
+        call("PATCH", f"/guilds/{gid}/roles/{gid}", owner,
+             {"permissions": str(base_permissions | (1 << 42) | (1 << 45))})
+
         play = f"/channels/{cid}/send-soundboard-sound"
 
         # Not connected to the voice channel at all: the voice-state check (not a permission check)

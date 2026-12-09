@@ -126,7 +126,9 @@ def run_contract(origin, capacity=False, sweep=False, datasource=None):
 
     try:
         # Membership and creator-vs-moderator authorization are not based on resource IDs alone.
-        call("GET", base, outsider, expected=403)
+        # discord-oss Member.IsInGuildOrFail rejects a non-member as UNKNOWN_MEMBER (404 10007).
+        denied = call("GET", base, outsider, expected=404)
+        assert denied["code"] == 10007, denied
         call("POST", base, viewer, external(), expected=403)
         role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Event creators", "permissions": str(1 << 44)})
         call("PUT", f"/guilds/{gid}/members/{creator_id}/roles/{role['id']}", owner, expected=204)

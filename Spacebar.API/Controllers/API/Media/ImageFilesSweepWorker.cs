@@ -65,6 +65,15 @@ public sealed class ImageFilesSweepWorker(
         {
             await using var lease = await leases.TryAcquireAsync("image-files", TimeSpan.FromMinutes(1), ct);
             if (lease is null) return;
+            // Upstream queues paths from update/delete triggers on every image column; ensure them
+            // so the queue is fed by real changes instead of only by tests.
+            using (var scope = scopes.CreateScope())
+            {
+                var ef = scope.ServiceProvider.GetRequiredService<SpacebarDbContext>();
+                var connection = (SqlConnection)ef.Database.GetDbConnection();
+                await ef.Database.OpenConnectionAsync(ct);
+                await SweepProducers.EnsureImage(connection, logger, ct);
+            }
             var store = new MediaStore(configuration, environment.ContentRootPath);
             var until = DateTime.UtcNow + Slice;
             while (!ct.IsCancellationRequested && DateTime.UtcNow < until)

@@ -95,3 +95,103 @@ Built from `HEAD` + this worker's files at `artifacts\subagent-iso` (0 errors), 
 | `ip_identity_contract.py` | **PASS: 94** ip-identity and profile-widget checks |
 | `accounts_apps_extra_contract.py` | Blocked before completion at `GET /users/@me/billing/country-code` returning 502 where the stub was switched to 200; `UserClientEndpoints.CountryLookup` is outside this worker's ownership and no owned file is on that path. All earlier email/phone/notification/GDPR/application phases run first. |
 
+## Latest run: harvest backends + WebAuthn annotation
+
+Supersedes the counts in the table above.
+
+Upstream read from `discord-oss-e9d908f3`:
+`src/api/util/utility/harvest.ts:9-24` (`HARVEST_BACKENDS`, `HarvestStatus`), `:79` (`json`),
+`:83` (`downloadUrl`), `:88` (`buildPackage`), `:208` (`getHarvest`), `:216` (`createHarvest`);
+`src/api/routes/users/@me/harvest.ts:7,13`. WebAuthn adapter: `src/util/util/WebAuthn.ts`, tracked at
+`.opencode-findings/gap-inventory.md:47,128`.
+
+### Harvest (`DataHarvest.cs`)
+- `GET/POST /users/@me/harvest` now return the upstream `HarvestRecord` fields:
+  `harvest_id`, `user_id`, `email`, `state` (`INCOMPLETE`/`DELIVERED`/`FAILED`), numeric `status`
+  (0 queued, 2 failed, 3 completed), `created_at`, `completed_at`, `polled_at`, `updated_at`,
+  lower-cased `backends` object (`INITIAL`/`EXTRACTED`), `shadow_run` and `harvest_metadata`.
+  `download_url` is kept as a native convenience (upstream emails that link).
+- Package contents now cover the upstream `Account` (user, legacy settings, connections,
+  relationships), `Servers` (`Servers/index.json` + per-guild `guild.json`) and `Messages`
+  (`Messages/index.json` + per-channel `channel.json`/`messages.json`) backends. `Analytics`,
+  `Activities` and `Zendesk` are accepted but export nothing upstream either.
+- `accounts_apps_extra_contract.py` now asserts the request/poll record shape and the downloaded
+  zip: account email/username/settings/connections/relationships, the created guild in
+  `Servers/index.json` and `Servers/<id>/guild.json` (`owner: true`), and the created channel and
+  message in `Messages/index.json` / `Messages/c<id>/messages.json`. Store/emoji/guild/channel/message
+  rows are created by the test itself.
+
+### WebAuthn (`WebAuthn/WebAuthnStore.cs`)
+- The ten interface-required account-management members (`CreateAsync`, `UpdateAsync`,
+  `DeleteAsync`, `FindByNameAsync`, `GetUserNameAsync`, `GetNormalizedUserNameAsync`,
+  `SetUserNameAsync`, `SetNormalizedUserNameAsync`, `AddOrUpdatePasskeyAsync`,
+  `RemovePasskeyAsync`) are annotated `// intentionally unused` and documented as
+  infrastructure-only: the passkey ceremonies never call them and the real key mutations happen in
+  the store's own methods. Behavior is unchanged (they still throw if ever called).
+
+### Verification
+Isolated `git archive HEAD` copy at `...\opencode\isolated-accounts3`, artifacts
+`...\artifacts\accounts-iso3`; `dotnet build Spacebar.sln`: **0 errors**.
+
+| Check | Result |
+| --- | --- |
+| `accounts_apps_extra_contract.py` | PASS: email 11, phone 11, Mailgun 4, Mailjet 4, SendGrid 4, notification 7, GDPR harvest 12, applications 36, IP screening 9 |
+| `ip_identity_contract.py` | PASS: 94 |
+| `auth_remainder_contract.py` | PASS: 86 |
+| `e2ee_rest_contract.py` | PASS: 164 + 5 gateway assertions |
+| `route_coverage.py --strict --mounted` | 359/359 |
+| `route_coverage.py --strict --discord-oss` | 849/849 |
+
+Remaining `unverified:` for this slice: attachment URLs in the message export (the port stores no
+attachment URL, so filenames are joined instead), the exact upstream email delivery of the data
+package link, and live provider delivery.
+## Regression: PATCH /users/@me 500 instead of 503
+
+Reproduced on the shared build, then fixed.
+
+- **Symptom:** `accounts_apps_extra_contract.py` phase_email, `PATCH /users/@me` with a valid
+  email-change token while the SMTP relay rejects DATA: expected 503, got 500.
+- **Captured exception:** `Microsoft.Data.SqlClient.SqlException (0x80131904)`, Error 334:
+  "The target table 'dbo.users' of the DML statement cannot have any enabled triggers if the
+  statement contains an OUTPUT clause without INTO clause." Stack: `UpdateUser` ->
+  `SendAction` (`AccountRecovery.cs:21-22`, `UPDATE dbo.users ... OUTPUT inserted.username`).
+  `dbo.users` carries the INSTEAD OF DELETE trigger `tr_users_delete` (`0002_delete_actions.sql:96`).
+- **Fix (owned files only):**
+  - `UserEndpoints.cs`: the @me email-change path now calls a local `SendEmailChangeAction`
+    that writes the same verify-mail challenge without OUTPUT (row count + follow-up username read).
+  - `UserEndpoints.cs`: the user-row write is a parameterized `UPDATE` (`WriteUserChanges`)
+    instead of `EfUsers.SaveChangesAsync`, for the same OUTPUT/trigger reason.
+- **Note:** `AccountRecovery.SendAction` still contains the OUTPUT statement for
+  forgot/reset/verify flows; that file is outside this task's ownership and should be changed to
+  `OUTPUT ... INTO` by its owner.
+
+### Contract results
+Isolated `git archive HEAD` (isolated-accounts3) + this task's files, `artifacts\accounts-iso3`,
+build 0 errors:
+
+| Contract | Result |
+| --- | --- |
+| `accounts_apps_extra_contract.py` | PASS: email 11, phone 11, Mailgun 4, Mailjet 4, SendGrid 4, notification 7, GDPR 12, applications 36, IP screening 9 |
+| `ip_identity_contract.py` | PASS: 94 |
+| `auth_remainder_contract.py` | PASS: 86 |
+| `e2ee_rest_contract.py` | PASS: 164 + 5 gateway assertions |
+
+The shared working tree concurrently showed unrelated failures in other workers' areas
+(`GET /guilds/{id}/application-commands/{id}` 404, `GET /channels/{id}/e2ee` 500, WebAuthn
+credential creation) that do not reproduce on HEAD + this task's files.
+## Harvest create-response check
+
+`POST /users/@me/harvest` already returns the full upstream record in the working tree
+(`ProjectHarvest` in `DataHarvest.cs`: `harvest_id`, `user_id`, `email`, `state`, numeric
+`status`, `created_at`, `completed_at`, `polled_at`, `updated_at`, `backends` object,
+`shadow_run`, `harvest_metadata`, plus `download_url`). The committed HEAD version still has the
+older projection without `email`, which is what the reported KeyError corresponds to; the
+working-tree version is the fix.
+
+Fresh build + contracts run on the shared snapshot:
+
+| Contract | Result |
+| --- | --- |
+| `accounts_apps_extra_contract.py` | PASS: email 11, phone 11, Mailgun 4, Mailjet 4, SendGrid 4, notification 7, GDPR 12, applications 36, IP screening 9 |
+| `ip_identity_contract.py` | PASS: 93 |
+| `auth_remainder_contract.py` | PASS: 87 |

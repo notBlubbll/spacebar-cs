@@ -21,8 +21,7 @@ public static partial class AccountEndpoints
 {
     private const string OrbsBadgeSku = "1342211853484429445";
     private const string OrbsApprenticeIcon = "83d8a1eb09a8d64e59233eec5d4d5c2d";
-    private const string CollectiblesRedemptionApplication = "521842831262875670";
-    private const int VirtualCurrencyRedemption = 12;
+    private const long CollectiblesRedemptionApplication = 521842831262875670;
 
     public static void MapCollectiblePurchases(this WebApplication app)
     {
@@ -37,6 +36,7 @@ public static partial class AccountEndpoints
         var me = api.MapGroup("/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         me.MapPut("/claim-premium-collectibles-product", ClaimCollectible);
         me.MapGet("/collectibles-purchases", ListCollectiblePurchases);
+        MapEntitlements(api);
     }
 
     // redeem.ts: the product must exist and sell for discord_orb. The grant is idempotent; the
@@ -51,19 +51,10 @@ public static partial class AccountEndpoints
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         var granted = await GrantCollectible(db, tx, user, sku_id, catalog, http, ct);
         var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
-        var entitlements = granted.Select(sku => (object)new Dictionary<string, object?>
-        {
-            ["id"] = AccountSql.Id(snowflakes.Next()),
-            ["sku_id"] = sku,
-            ["application_id"] = CollectiblesRedemptionApplication,
-            ["user_id"] = AccountSql.Id(user),
-            ["type"] = VirtualCurrencyRedemption,
-            ["deleted"] = false,
-            ["consumed"] = false,
-            ["gift_code_flags"] = 0,
-            ["starts_at"] = null,
-            ["ends_at"] = null,
-        }).ToArray();
+        var entitlements = new List<Dictionary<string, object?>>();
+        foreach (var grantedSku in granted)
+            entitlements.Add(await GrantEntitlement(db, tx, snowflakes, user, grantedSku, catalog[grantedSku],
+                CollectiblesRedemptionApplication, EntitlementVirtualCurrencyRedemption, ct));
         await tx.CommitAsync(ct);
         return Results.Json(entitlements);
     }
@@ -77,7 +68,11 @@ public static partial class AccountEndpoints
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        await GrantCollectible(db, tx, user, skuId, await LoadCollectibleCatalog(db, tx, ct), http, ct);
+        var catalog = await LoadCollectibleCatalog(db, tx, ct);
+        var granted = await GrantCollectible(db, tx, user, skuId, catalog, http, ct);
+        var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
+        foreach (var grantedSku in granted)
+            await GrantEntitlement(db, tx, snowflakes, user, grantedSku, catalog[grantedSku], CollectiblesRedemptionApplication, EntitlementCollectible, ct);
         var list = await OwnedCollectibles(db, tx, user, ct);
         await tx.CommitAsync(ct);
         return Results.Json(list);

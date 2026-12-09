@@ -361,6 +361,7 @@ public static partial class CommunityEndpoints
     private static async Task<IResult> ValidateRuleOnly(Request r)
     {
         await r.GuildPermission(r.Guild,ManageGuild);
+        await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.Guild, r.User, GuildPerm.Guild, r.Ct);
         var body=await r.Body();
         string? id=Text(body,"id",20);
         var previous=long.TryParse(id,out long key)?(await r.Rows(RuleFields+" AND id=@id",("g",r.Guild),("id",key))).SingleOrDefault():null;
@@ -444,6 +445,7 @@ public static partial class CommunityEndpoints
         await r.Begin();
         await r.GuildPermission(r.Guild,0);
         await r.ChannelPermission(channel,1UL<<13);
+        await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.Guild, r.User, 1UL<<13, r.Ct);
         var json=await r.Scalar("""
             SELECT m.embeds FROM dbo.messages m JOIN dbo.channels c ON c.id=m.channel_id AND c.guild_id=m.guild_id
             WHERE m.guild_id=@g AND m.channel_id=@c AND m.id=@m AND m.type=24
@@ -471,6 +473,7 @@ public static partial class CommunityEndpoints
     {
         await r.Begin();
         await r.GuildPermission(r.Guild,ManageGuild);
+        await GuildMfa.RequireAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.Guild, r.User, GuildPerm.Guild, r.Ct);
         bool mention=action=="clear-mention-raid", falseAlarm=action=="false-alarm";
         if(mention || falseAlarm)
             await r.Execute("""

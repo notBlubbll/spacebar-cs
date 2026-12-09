@@ -91,17 +91,19 @@ public static partial class AccountEndpoints
             }
         }
 
-        // This adapter is not an Identity account-management store. Spacebar owns users and performs key mutations above.
-        public Task<IdentityResult> CreateAsync(string id, CancellationToken _) => throw new NotSupportedException();
-        public Task<IdentityResult> UpdateAsync(string id, CancellationToken _) => throw new NotSupportedException();
-        public Task<IdentityResult> DeleteAsync(string id, CancellationToken _) => throw new NotSupportedException();
-        public Task<string?> FindByNameAsync(string name, CancellationToken _) => throw new NotSupportedException();
-        public Task<string?> GetUserNameAsync(string id, CancellationToken _) => throw new NotSupportedException();
-        public Task<string?> GetNormalizedUserNameAsync(string id, CancellationToken _) => throw new NotSupportedException();
-        public Task SetUserNameAsync(string id, string? name, CancellationToken _) => throw new NotSupportedException();
-        public Task SetNormalizedUserNameAsync(string id, string? name, CancellationToken _) => throw new NotSupportedException();
-        public Task AddOrUpdatePasskeyAsync(string id, UserPasskeyInfo key, CancellationToken _) => throw new NotSupportedException();
-        public Task RemovePasskeyAsync(string id, byte[] credentialId, CancellationToken _) => throw new NotSupportedException();
+        // IUserStore/IUserPasskeyStore require these members, but the passkey ceremonies never call
+        // them: Spacebar owns the user row and the security_keys mutations above. Each one is
+        // intentionally unused and throws only if some future Identity infrastructure path calls it.
+        public Task<IdentityResult> CreateAsync(string id, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task<IdentityResult> UpdateAsync(string id, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task<IdentityResult> DeleteAsync(string id, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task<string?> FindByNameAsync(string name, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task<string?> GetUserNameAsync(string id, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task<string?> GetNormalizedUserNameAsync(string id, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task SetUserNameAsync(string id, string? name, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task SetNormalizedUserNameAsync(string id, string? name, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task AddOrUpdatePasskeyAsync(string id, UserPasskeyInfo key, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
+        public Task RemovePasskeyAsync(string id, byte[] credentialId, CancellationToken _) => throw new NotSupportedException(); // intentionally unused
         public void Dispose() { } // The endpoint owns the connection and transaction.
     }
 }

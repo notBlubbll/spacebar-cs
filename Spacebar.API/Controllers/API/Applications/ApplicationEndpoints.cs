@@ -37,11 +37,12 @@ public static partial class ApplicationEndpoints
         Map("GET", OAuth + "/authorize", Authorize);
         Map("POST", OAuth + "/authorize", Authorize);
         OAuth2Routes.Map(app);
-        foreach (var path in new[] { Apps + "/detectable", "/api/games/detectable" })
-            app.MapGet(path, (Func<HttpContext, Task<IResult>>)Detectable).AddEndpointFilter(InstanceEndpoints.RequireSession);
-        // SKU and entitlement entities are not implemented; OAuth authorizations are mapped above.
-        foreach (var path in new[] { App + "/entitlements", App + "/skus" })
-            Map("GET", path, _ => Task.FromResult(Results.Json(Array.Empty<object>())));
+        // /api/games/detectable is served by Community/Games.cs from the shared game catalog.
+        app.MapGet(Apps + "/detectable", (Func<HttpContext, Task<IResult>>)Detectable).AddEndpointFilter(InstanceEndpoints.RequireSession);
+        // OAuth authorizations are mapped above. SKU/entitlement rows are native entities
+        // (dbo.store_skus / dbo.entitlements); both routes are [] until something is granted.
+        Map("GET", App + "/entitlements", ApplicationEntitlements);
+        Map("GET", App + "/skus", ApplicationSkus);
         const string allowlist = OAuth + "/applications/{appId:long}/allowlist";
         foreach (var (method, path) in new[] { ("GET", allowlist), ("POST", allowlist), ("DELETE", allowlist + "/{target:long}") })
             Map(method, path, TesterPreview);

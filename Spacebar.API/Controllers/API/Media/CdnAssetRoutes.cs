@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
+using SkiaSharp;
 
 namespace Spacebar.Server;
 
@@ -77,6 +78,50 @@ public static class CdnAssetRoutes
         });
     }
 
+    // discord-oss src/cdn/routes/clan-badges.ts GET /:guild_id/:hash: the guild's stored badge profile
+    // renders the server-tag badge. The hash must be the profile's badge hash; an unknown extension is SVG,
+    // png/webp/jpg/jpeg rasterise (jpg/jpeg answer image/png, exactly like upstream's RASTER_FORMATS map).
+    internal static async Task<IResult> RenderClanBadge(HttpContext ctx, long guildId, string hash)
+    {
+        string stem = hash.Split('.')[0];
+        int size = Math.Clamp(double.TryParse(ctx.Request.Query["size"], NumberStyles.Float, CultureInfo.InvariantCulture, out var requested) ? (int)requested : 64, 8, 512);
+        int? badge = null;
+        string? primary = null, secondary = null, badgeHash = null;
+        bool guildExists = false;
+        await using (var db = await ctx.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(ctx.RequestAborted))
+        await using (var cmd = db.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT g.id,p.badge,p.badge_color_primary,p.badge_color_secondary,
+                       JSON_VALUE(p.discovery_metadata,'$._badge_hash')
+                FROM dbo.guilds g LEFT JOIN dbo.guild_misc_profiles p ON p.guild_id=g.id WHERE g.id=@g
+                """;
+            cmd.Parameters.AddWithValue("@g", guildId);
+            await using var reader = await cmd.ExecuteReaderAsync(ctx.RequestAborted);
+            if (await reader.ReadAsync(ctx.RequestAborted))
+            {
+                guildExists = true;
+                badge = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+                primary = reader.IsDBNull(2) ? null : reader.GetString(2);
+                secondary = reader.IsDBNull(3) ? null : reader.GetString(3);
+                badgeHash = reader.IsDBNull(4) ? null : reader.GetString(4);
+            }
+        }
+        if (!guildExists || string.IsNullOrEmpty(badgeHash) || badgeHash != stem) return MediaContent.NotFound(ctx);
+        string rawPrimary = primary ?? "", rawSecondary = secondary ?? "";
+        string primaryColor = Colour(primary, "#5865f2"), secondaryColor = Colour(secondary, "#ffffff");
+        string root = ctx.RequestServices.GetRequiredService<IWebHostEnvironment>().ContentRootPath;
+        string badgeId = (badge ?? 0).ToString(CultureInfo.InvariantCulture);
+        string svg = ClanBadgeTemplates.Render(root, badgeId, rawPrimary, rawSecondary, size)
+            ?? $"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"64\" height=\"64\" shape-rendering=\"crispEdges\"><path fill=\"{primaryColor}\" d=\"M3 2h10v1h1v10h-1v1H3v-1H2V3h1z\"/><path fill=\"{secondaryColor}\" d=\"M6 5h4v1h1v4h-1v1H6v-1H5V6h1z\"/></svg>";
+        ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        string extension = hash.Contains('.') ? hash.Split('.')[1].ToLowerInvariant() : "";
+        if (extension is not ("png" or "webp" or "jpg" or "jpeg")) return Results.Text(svg, "image/svg+xml");
+        byte[] raster = ClanBadgeRaster.Render(ClanBadgeTemplates.Template(root, badgeId), size, primaryColor, secondaryColor, extension == "webp");
+        return Results.Bytes(raster, extension == "webp" ? "image/webp" : "image/png");
+    }
+
     // Upstream color(): a value is used only when it is a #rrggbb-style hex, otherwise the fallback.
     private static string Colour(string? value, string fallback) => value != null && Regex.IsMatch(value, "^#[0-9a-f]{3,8}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ? value : fallback;
 
@@ -102,7 +147,11 @@ public static class CdnAssetRoutes
                 try
                 {
                     lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var entry) && entry.Expires > DateTime.UtcNow) body = entry.Body;
-                    body ??= await FetchUpstreamBytes($"{DiscordCdn(ctx)}/bad-domains/{file}", ctx.RequestAborted);
+                    if (body == null)
+                    {
+                        var fetched = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/bad-domains/{file}", ctx.RequestAborted, "bad-domains/" + file);
+                        if (fetched.Length > 0) body = fetched;
+                    }
                     if (body != null) lock (BadDomainCache) BadDomainCache[file] = (body, DateTime.UtcNow.Add(BadDomainTtl));
                 }
                 finally { BadDomainLock.Release(); }
@@ -253,8 +302,8 @@ private static async Task<byte[]> MinimalCatalogAsync(HttpContext ctx, string fi
 
 private static async Task<JsonElement?> FetchMinimalListAsync(HttpContext ctx, string file, CancellationToken ct)
 {
-    var remote = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/detectables/{file}", ct);
-    if (remote == null) return null;
+    var remote = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/detectables/{file}", ct, "detectables/" + file);
+    if (remote.Length == 0) return null;
     try
     {
         var list = JsonSerializer.Deserialize<JsonElement>(remote);
@@ -332,10 +381,10 @@ private static async Task<List<Dictionary<string, object?>>> MergeCustomGames(Ht
         if (data == null)
         {
             if (!await ExternalRequestPolicy.AllowsUpstreamAsync(ctx, url)) return MediaContent.NotFound(ctx);
-            data = await FetchUpstreamBytes(url, ctx.RequestAborted);
-            if (data == null) return MediaContent.NotFound(ctx);
+            data = await FetchUpstreamBytes(url, ctx.RequestAborted, path);
+            if (data.Length == 0) return MediaContent.NotFound(ctx);
             // A failed cache write is not fatal: the asset is still served, just not cached (upstream behaviour).
-            try { await store.Write(path, data, ctx.RequestAborted); } catch (Exception e) when (e is IOException or HttpRequestException) { }
+            try { await store.Write(path, data, ctx.RequestAborted); } catch (Exception e) when (e is IOException or HttpRequestException or UnauthorizedAccessException) { }
         }
         return ServeStored(ctx, data, name);
     }
@@ -359,16 +408,45 @@ private static async Task<List<Dictionary<string, object?>>> MergeCustomGames(Ht
     private static readonly HttpClient Http = new(new SocketsHttpHandler {
         AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None, UseCookies = false, UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(5) }) { Timeout = TimeSpan.FromSeconds(15) };
 
-    private static async Task<byte[]?> FetchUpstreamBytes(string url, CancellationToken ct)
+    // Upstream keeps one in-flight fetch per storage path and a 30s negative cache (bounded to 1024) so a
+    // burst of misses cannot stampede Discord's CDN. A success clears the negative entry; a failure keeps it.
+    private static readonly ConcurrentDictionary<string, Task<byte[]>> FetchInflight = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> FetchUnavailable = new(StringComparer.Ordinal);
+    private static readonly TimeSpan FetchUnavailableTtl = TimeSpan.FromSeconds(30);
+    private const int FetchUnavailableMax = 1024;
+
+    private static readonly object FetchGate = new();
+
+    private static Task<byte[]> FetchUpstreamBytes(string url, CancellationToken ct, string? key = null)
     {
+        string cacheKey = key ?? url;
+        // Atomic check-then-register: in-flight work wins over the negative entry the same fetch just wrote,
+        // so concurrent callers join it instead of seeing the 30s miss marker.
+        lock (FetchGate)
+        {
+            if (FetchInflight.TryGetValue(cacheKey, out var pending)) return pending;
+            if (FetchUnavailable.TryGetValue(cacheKey, out var unavailableUntil) && unavailableUntil > DateTimeOffset.UtcNow) return Task.FromResult(Array.Empty<byte>());
+            var task = FetchUpstreamOnce(url, cacheKey, ct);
+            FetchInflight[cacheKey] = task;
+            return task;
+        }
+    }
+
+    private static async Task<byte[]> FetchUpstreamOnce(string url, string cacheKey, CancellationToken ct)
+    {
+        if (FetchUnavailable.Count >= FetchUnavailableMax) FetchUnavailable.TryRemove(FetchUnavailable.Keys.First(), out _);
+        FetchUnavailable[cacheKey] = DateTimeOffset.UtcNow.Add(FetchUnavailableTtl);
         try
         {
             using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > 10 * 1024 * 1024) return null;
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > 10 * 1024 * 1024) return Array.Empty<byte>();
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
-            return await MediaStore.ReadBounded(stream, 10 * 1024 * 1024, ct);
+            var bytes = await MediaStore.ReadBounded(stream, 10 * 1024 * 1024, ct);
+            FetchUnavailable.TryRemove(cacheKey, out _);
+            return bytes;
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or TaskCanceledException) { return null; }
+        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or TaskCanceledException) { return Array.Empty<byte>(); }
+        finally { lock (FetchGate) FetchInflight.TryRemove(cacheKey, out _); }
     }
 }
 
@@ -482,6 +560,8 @@ internal static class ClanBadgeTemplates
     private static Dictionary<string, (string Name, System.Text.Json.JsonElement Svg)>? templates;
     private static DateTime loadedFrom;
 
+    internal static JsonElement? Template(string root, string badge) => Load(root) is { } loaded && loaded.TryGetValue(badge, out var entry) ? entry.Svg : null;
+
     private static (string Name, int First, int Last)[] Packs => [("Pets", 21, 25), ("Flex", 26, 30), ("Plants", 31, 35), ("Creepy Crawlies", 36, 40)];
 
     private static Dictionary<string, (string Name, System.Text.Json.JsonElement Svg)>? Load(string root)
@@ -517,7 +597,7 @@ internal static class ClanBadgeTemplates
         return "Discord";
     }
 
-    private static int[]? ParseHex(string? value)
+    internal static int[]? ParseHex(string? value)
     {
         string hex = (value ?? "").TrimStart('#');
         string full = hex.Length is 3 or 4 ? string.Concat(hex[..3].Select(c => "" + c + c)) : hex[..Math.Min(6, hex.Length)];
@@ -528,9 +608,9 @@ internal static class ClanBadgeTemplates
     // Same maths as chroma-js, which the client uses: relative luminance; luminance(x) bisects towards black or
     // white in RGB until within 1e-7 (or 20 steps).
     private static double Channel(double x) { double c = x / 255; return c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4); }
-    private static double Luminance(int[] rgb) => 0.2126 * Channel(rgb[0]) + 0.7152 * Channel(rgb[1]) + 0.0722 * Channel(rgb[2]);
+    internal static double Luminance(int[] rgb) => 0.2126 * Channel(rgb[0]) + 0.7152 * Channel(rgb[1]) + 0.0722 * Channel(rgb[2]);
 
-    private static int[] WithLuminance(int[] rgb, double target)
+    internal static int[] WithLuminance(int[] rgb, double target)
     {
         if (target <= 0) return [0, 0, 0];
         if (target >= 1) return [255, 255, 255];
@@ -545,7 +625,7 @@ internal static class ClanBadgeTemplates
         return Luminance(rgb) > target ? Bisect([0, 0, 0], rgb) : Bisect(rgb, [255, 255, 255]);
     }
 
-    private static string ToHex(int[] rgb) => "#" + string.Concat(rgb.Select(v => Math.Clamp((int)Math.Round((double)v), 0, 255).ToString("x2", CultureInfo.InvariantCulture)));
+    internal static string ToHex(int[] rgb) => "#" + string.Concat(rgb.Select(v => Math.Clamp((int)Math.Round((double)v), 0, 255).ToString("x2", CultureInfo.InvariantCulture)));
 
     private static string Escape(string value) => value.Replace("&", "&amp;").Replace("<", "&lt;").Replace("\"", "&quot;");
 
@@ -580,5 +660,240 @@ internal static class ClanBadgeTemplates
             return $"<{tag}{(rendered.Length > 0 ? " " + rendered : "")}>{children}</{tag}>";
         }
         return Draw(template.Svg, true);
+    }
+}
+
+
+/// <summary>
+/// Best-effort SVG-to-raster renderer for clan badges. The templates are SVG node trees; SkiaSharp has no
+/// SVG parser, so the common drawing elements are walked directly (path data goes through Skia's own SVG
+/// path parser). Gradients and clip paths are not resolved; a node that cannot be drawn falls back to the
+/// same two-shape placeholder the SVG route uses.
+/// </summary>
+internal static class ClanBadgeRaster
+{
+    private static readonly Regex TransformFunction = new("([a-zA-Z]+)\\s*\\(([^)]*)\\)", RegexOptions.CultureInvariant);
+
+    internal static byte[] Render(JsonElement? svg, int size, string primary, string secondary, bool webp)
+    {
+        int pixels = Math.Max(size, 64);
+        using var bitmap = new SKBitmap(pixels, pixels, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            canvas.Clear(SKColors.Transparent);
+            bool drawn = false;
+            if (svg is JsonElement root)
+            {
+                try { drawn = DrawRoot(canvas, root, pixels, primary, secondary); }
+                catch (Exception e) when (e is not OutOfMemoryException) { drawn = false; }
+            }
+            if (!drawn) Fallback(canvas, pixels, primary, secondary);
+        }
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(webp ? SKEncodedImageFormat.Webp : SKEncodedImageFormat.Png, 100);
+        return encoded.ToArray();
+    }
+
+    private static bool DrawRoot(SKCanvas canvas, JsonElement root, int pixels, string primary, string secondary)
+    {
+        var view = ViewBox(root);
+        float scale = pixels / Math.Max(1f, Math.Max(view.Width, view.Height));
+        canvas.Save();
+        canvas.Translate(-view.Left, -view.Top);
+        canvas.Scale(scale);
+        bool drawn = DrawNode(canvas, root, primary, secondary, null, null);
+        canvas.Restore();
+        return drawn;
+    }
+
+    private static SKRect ViewBox(JsonElement root)
+    {
+        if (Attribute(root, "viewBox", null, null, null) is { Length: > 0 } raw)
+        {
+            var parts = raw.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 4 && parts.All(x => float.TryParse(x, NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
+                return SKRect.Create(float.Parse(parts[0], CultureInfo.InvariantCulture), float.Parse(parts[1], CultureInfo.InvariantCulture),
+                    float.Parse(parts[2], CultureInfo.InvariantCulture), float.Parse(parts[3], CultureInfo.InvariantCulture));
+        }
+        return SKRect.Create(0, 0, 16, 16);
+    }
+
+    private static bool DrawNode(SKCanvas canvas, JsonElement node, string primary, string secondary, string? inheritedFill, string? inheritedStroke)
+    {
+        if (node.ValueKind != JsonValueKind.Object) return false;
+        string tag = node.TryGetProperty("t", out var t) ? t.GetString() ?? "" : "";
+        string? fill = Attribute(node, "fill", primary, secondary, inheritedFill);
+        string? stroke = Attribute(node, "stroke", primary, secondary, inheritedStroke);
+        bool drew = false;
+        canvas.Save();
+        if (Attribute(node, "transform", primary, secondary, null) is { Length: > 0 } transform) ApplyTransform(canvas, transform);
+        using var fillPaint = Paint(fill, SKPaintStyle.Fill);
+        using var strokePaint = Paint(stroke, SKPaintStyle.Stroke);
+        strokePaint.StrokeWidth = Number(node, "stroke-width", 1);
+        switch (tag)
+        {
+            case "rect":
+            {
+                var rect = SKRect.Create(Number(node, "x", 0), Number(node, "y", 0), Number(node, "width", 0), Number(node, "height", 0));
+                float radius = Number(node, "rx", Number(node, "ry", 0));
+                if (rect.Width > 0 && rect.Height > 0)
+                {
+                    if (radius > 0) { using var rounded = new SKRoundRect(rect, radius); Draw(canvas, rounded, fill, stroke, fillPaint, strokePaint); }
+                    else Draw(canvas, rect, fill, stroke, fillPaint, strokePaint);
+                    drew = true;
+                }
+                break;
+            }
+            case "circle":
+            {
+                float cx = Number(node, "cx", 0), cy = Number(node, "cy", 0), r = Number(node, "r", 0);
+                if (r > 0) { if (fill != null) canvas.DrawCircle(cx, cy, r, fillPaint); if (stroke != null) canvas.DrawCircle(cx, cy, r, strokePaint); drew = true; }
+                break;
+            }
+            case "ellipse":
+            {
+                var oval = SKRect.Create(Number(node, "cx", 0) - Number(node, "rx", 0), Number(node, "cy", 0) - Number(node, "ry", 0), Number(node, "rx", 0) * 2, Number(node, "ry", 0) * 2);
+                if (oval.Width > 0 && oval.Height > 0) { if (fill != null) canvas.DrawOval(oval, fillPaint); if (stroke != null) canvas.DrawOval(oval, strokePaint); drew = true; }
+                break;
+            }
+            case "path":
+            {
+                if (Attribute(node, "d", primary, secondary, null) is { Length: > 0 } data && SKPath.ParseSvgPathData(data) is { } path)
+                {
+                    using (path)
+                    {
+                        if (fill != null) canvas.DrawPath(path, fillPaint);
+                        if (stroke != null) canvas.DrawPath(path, strokePaint);
+                    }
+                    drew = true;
+                }
+                break;
+            }
+            case "polygon":
+            case "polyline":
+            {
+                if (Attribute(node, "points", primary, secondary, null) is { Length: > 0 } points && Points(points, tag == "polygon") is { } path)
+                {
+                    using (path)
+                    {
+                        if (fill != null) canvas.DrawPath(path, fillPaint);
+                        if (stroke != null) canvas.DrawPath(path, strokePaint);
+                    }
+                    drew = true;
+                }
+                break;
+            }
+            case "line":
+            {
+                if (stroke != null) { canvas.DrawLine(Number(node, "x1", 0), Number(node, "y1", 0), Number(node, "x2", 0), Number(node, "y2", 0), strokePaint); drew = true; }
+                break;
+            }
+        }
+        if (node.TryGetProperty("c", out var children) && children.ValueKind == JsonValueKind.Array)
+            foreach (var child in children.EnumerateArray())
+                drew |= DrawNode(canvas, child, primary, secondary, fill ?? inheritedFill, stroke ?? inheritedStroke);
+        canvas.Restore();
+        return drew;
+    }
+
+    private static void Draw(SKCanvas canvas, SKRect rect, string? fill, string? stroke, SKPaint fillPaint, SKPaint strokePaint)
+    {
+        if (fill != null) canvas.DrawRect(rect, fillPaint);
+        if (stroke != null) canvas.DrawRect(rect, strokePaint);
+    }
+
+    private static void Draw(SKCanvas canvas, SKRoundRect rect, string? fill, string? stroke, SKPaint fillPaint, SKPaint strokePaint)
+    {
+        if (fill != null) canvas.DrawRoundRect(rect, fillPaint);
+        if (stroke != null) canvas.DrawRoundRect(rect, strokePaint);
+    }
+
+    private static SKPath? Points(string points, bool close)
+    {
+        var numbers = points.Split(new[] { ' ', ',', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(x => float.TryParse(x, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : float.NaN).ToArray();
+        if (numbers.Length < 4 || numbers.Any(float.IsNaN)) return null;
+        var path = new SKPath();
+        path.MoveTo(numbers[0], numbers[1]);
+        for (int i = 2; i + 1 < numbers.Length; i += 2) path.LineTo(numbers[i], numbers[i + 1]);
+        if (close) path.Close();
+        return path;
+    }
+
+    private static SKPaint Paint(string? spec, SKPaintStyle style)
+    {
+        var paint = new SKPaint { IsAntialias = true, Style = style };
+        if (spec == null || spec == "none" || spec.StartsWith("url(", StringComparison.Ordinal)) paint.Color = SKColors.Gray;
+        else if (Color(spec) is SKColor color) paint.Color = color;
+        else paint.Color = SKColors.Black;
+        return paint;
+    }
+
+    private static SKColor? Color(string value)
+    {
+        string hex = value.TrimStart('#');
+        if (hex.Length is 3 or 4) hex = string.Concat(hex[..3].Select(c => "" + c + c));
+        if (hex.Length < 6) return null;
+        return int.TryParse(hex[..6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb)
+            ? new SKColor((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb) : null;
+    }
+
+    private static float Number(JsonElement node, string name, float fallback) =>
+        float.TryParse(Attribute(node, name, null, null, null), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : fallback;
+
+    private static string? Attribute(JsonElement node, string name, string? primary, string? secondary, string? fallback)
+    {
+        if (!node.TryGetProperty("a", out var attributes) || attributes.ValueKind != JsonValueKind.Object || !attributes.TryGetProperty(name, out var value)) return fallback;
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            JsonValueKind.Object => Shade(value, primary, secondary),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => fallback,
+        };
+    }
+
+    private static string Shade(JsonElement shade, string? primary, string? secondary)
+    {
+        string channel = shade.TryGetProperty("ch", out var ch) ? ch.GetString() ?? "P" : "P";
+        var tint = ClanBadgeTemplates.ParseHex(channel == "P" ? primary : secondary);
+        if (tint == null) return shade.TryGetProperty("def", out var def) ? def.GetString() ?? "" : "";
+        double target = (shade.TryGetProperty("c0", out var c0) ? c0.GetDouble() : 0) + (shade.TryGetProperty("c1", out var c1) ? c1.GetDouble() : 0) * ClanBadgeTemplates.Luminance(tint);
+        return ClanBadgeTemplates.ToHex(ClanBadgeTemplates.WithLuminance(tint, target));
+    }
+
+    private static void ApplyTransform(SKCanvas canvas, string value)
+    {
+        foreach (Match match in TransformFunction.Matches(value))
+        {
+            var args = match.Groups[2].Value.Split(new[] { ' ', ',', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => float.TryParse(x, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : 0).ToArray();
+            SKMatrix matrix = match.Groups[1].Value switch
+            {
+                "translate" => SKMatrix.CreateTranslation(args.ElementAtOrDefault(0), args.ElementAtOrDefault(1)),
+                "scale" => SKMatrix.CreateScale(args.ElementAtOrDefault(0), args.Length > 1 ? args[1] : args.ElementAtOrDefault(0)),
+                "rotate" when args.Length >= 3 => SKMatrix.CreateRotationDegrees(args[0], args[1], args[2]),
+                "rotate" => SKMatrix.CreateRotationDegrees(args.ElementAtOrDefault(0)),
+                "matrix" when args.Length >= 6 => new SKMatrix { ScaleX = args[0], SkewX = args[2], TransX = args[4], SkewY = args[1], ScaleY = args[3], TransY = args[5], Persp2 = 1 },
+                _ => SKMatrix.Identity,
+            };
+            canvas.Concat(ref matrix);
+        }
+    }
+
+    // The same two-shape placeholder the SVG route answers when no template is available.
+    private static void Fallback(SKCanvas canvas, int pixels, string primary, string secondary)
+    {
+        canvas.Save();
+        canvas.Scale(pixels / 16f);
+        using var outer = SKPath.ParseSvgPathData("M3 2h10v1h1v10h-1v1H3v-1H2V3h1z");
+        using var inner = SKPath.ParseSvgPathData("M6 5h4v1h1v4h-1v1H6v-1H5V6h1z");
+        using var primaryPaint = new SKPaint { IsAntialias = false, Color = Color(primary) ?? new SKColor(0x58, 0x65, 0xf2) };
+        using var secondaryPaint = new SKPaint { IsAntialias = false, Color = Color(secondary) ?? SKColors.White };
+        if (outer != null) canvas.DrawPath(outer, primaryPaint);
+        if (inner != null) canvas.DrawPath(inner, secondaryPaint);
+        canvas.Restore();
     }
 }

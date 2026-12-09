@@ -50,6 +50,10 @@ public class UserViolation
     [Column("appeal_user_input")]
     public string? AppealUserInput { get; set; }
 
+    // Sql/0073_schema_gap_closure.sql. discord-oss UserViolation.ts:64.
+    [Column("appeal_review_messages")]
+    public string AppealReviewMessages { get; set; } = "[]";
+
     [Column("appeal_resolved_by")]
     public long? AppealResolvedBy { get; set; }
 }

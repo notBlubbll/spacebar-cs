@@ -248,16 +248,10 @@ internal static class FriendInviteEndpoints
     // The upstream CDN serves rendered profile badges; serving the placeholder is acceptable here.
     // ========================================================================
 
-    private static async Task<IResult> ClanBadge(HttpContext http, long guildId, string hash)
-    {
-        if (!MediaStore.Safe(hash)) return Results.NotFound();
-        if (!await EfProtocolReads.GuildExists(EfProtocolReads.Context(http), guildId, http.RequestAborted))
-            return Results.NotFound();
-        var stem = hash.Split('.')[0];
-        // dbo.guilds stores no badge profile; the placeholder uses the same brand
-        // colors the guild profile endpoint advertises, keyed deterministically on the hash.
-        return Results.Bytes(BadgePng.DrawFlag(stem, "#FF00FF", "#00FFFF"), "image/png");
-    }
+    private static Task<IResult> ClanBadge(HttpContext http, long guildId, string hash) =>
+        // The real renderer (template SVG + raster formats, profile badge hash/colour lookup) lives with the
+        // rest of the CDN asset code.
+        CdnAssetRoutes.RenderClanBadge(http, guildId, hash);
 }
 
 /// <summary>Tiny dependency-free rasterizer rendering a deterministic checker badge as a PNG.</summary>

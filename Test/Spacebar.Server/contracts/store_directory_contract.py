@@ -102,6 +102,20 @@ def run_contract(origin, datasource):
     assert orbs["products"][0]["hide_badge"] is False and orbs["products"][0]["premium_type"] == 2
     assert orbs["products"][0]["prices"]["0"]["country_prices"]["prices"][0]["currency"] == "discord_orb"
     checks += 1
+    _, categories_v1 = call("GET", "/collectibles-categories", owner)
+    assert categories_v1 == categories["categories"], categories_v1
+    checks += 1
+    # collectibles-shop.ts over the empty custom catalog: the Orbs category is the only listing,
+    # it is orbs-exclusive, so the default page has no hero and no ranked products.
+    _, shop = call("GET", "/collectibles-shop", owner)
+    assert [category["sku_id"] for category in shop["categories"]] == [ORBS], shop["categories"]
+    assert [block["type"] for block in shop["shop_blocks"]] == [1, 2], shop["shop_blocks"]
+    assert shop["shop_blocks"][0]["subblocks"] == [] and shop["shop_blocks"][1]["ranked_sku_ids"] == [], shop["shop_blocks"]
+    _, orb_shop = call("GET", "/collectibles-shop?tab=orbs", owner)
+    assert [block["type"] for block in orb_shop["shop_blocks"]] == [4], orb_shop["shop_blocks"]
+    assert orb_shop["shop_blocks"][0]["category_sku_id"] == ORBS and orb_shop["shop_blocks"][0]["ranked_sku_ids"] == [BADGE]
+    assert orb_shop["shop_blocks"][0]["show_button"] is False and [category["sku_id"] for category in orb_shop["categories"]] == [ORBS]
+    checks += 1
     _, product = call("GET", f"/collectibles-products/{BADGE}", owner)
     assert product["name"] == "Orbs Apprentice Badge" and product["sku_id"] == BADGE, product
     checks += 1
@@ -141,6 +155,49 @@ def run_contract(origin, datasource):
     _, claimed = call("PUT", "/users/@me/claim-premium-collectibles-product", owner, {"sku_id": BADGE})
     assert len(claimed) == 1 and claimed[0]["sku_id"] == BADGE and claimed[0]["purchase_type"] == 0
     assert claimed[0]["expires_at"] is None and "id" not in claimed[0], claimed
+    checks += 1
+    # Native SKU/entitlement entities (0073). The two redemptions and the claim persisted rows;
+    # the pinned upstream listing fixtures are [] only because they never grant anything.
+    ENTITLEMENTS_APP = "521842831262875670"
+    _, skus = call("GET", f"/applications/{ENTITLEMENTS_APP}/skus", owner)
+    assert len(skus) == 1 and skus[0]["id"] == BADGE and skus[0]["application_id"] == ENTITLEMENTS_APP, skus
+    assert skus[0]["name"] == "Orbs Apprentice Badge" and skus[0]["type"] == 3000, skus
+    _, no_skus = call("GET", "/applications/1/skus", owner)
+    assert no_skus == [], no_skus
+    checks += 1
+    _, mine = call("GET", "/users/@me/entitlements", owner)
+    assert len(mine) == 3, mine
+    assert {item["type"] for item in mine} == {12, 13} and all(item["sku_id"] == BADGE for item in mine)
+    assert all(item["user_id"] == user_id and item["guild_id"] is None and item["deleted"] is False for item in mine)
+    assert all(item["consumed"] is False and item["starts_at"] is None and item["ends_at"] is None for item in mine)
+    checks += 1
+    _, app_entitlements = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements", owner)
+    assert len(app_entitlements) == 3, app_entitlements
+    _, no_app_entitlements = call("GET", "/applications/1/entitlements", owner)
+    assert no_app_entitlements == [], no_app_entitlements
+    checks += 1
+    _, gifts = call("GET", "/users/@me/entitlements/gifts", owner)
+    assert gifts == [], gifts
+    checks += 1
+    _, user_app = call("GET", f"/users/@me/applications/{ENTITLEMENTS_APP}/entitlements", owner)
+    assert len(user_app) == 3, user_app
+    checks += 1
+    sql(datasource, f"INSERT dbo.entitlements(id,sku_id,application_id,user_id,guild_id,type) VALUES (987654321012345678,N'{BADGE}',999,NULL,555,1);")
+    _, guild_entitlements = call("GET", "/guilds/555/entitlements", owner)
+    assert len(guild_entitlements) == 1 and guild_entitlements[0]["guild_id"] == "555" and guild_entitlements[0]["user_id"] is None, guild_entitlements
+    _, other_guild = call("GET", "/guilds/556/entitlements", owner)
+    assert other_guild == [], other_guild
+    checks += 1
+    sql(datasource, f"UPDATE dbo.entitlements SET consumed=1 WHERE id={mine[0]['id']};")
+    _, unexcluded = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements", owner)
+    _, excluded = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements?exclude_consumed=true", owner)
+    assert len(unexcluded) == 3 and len(excluded) == 2, (unexcluded, excluded)
+    checks += 1
+    call("DELETE", f"/users/@me/entitlements/{mine[1]['id']}", owner, expected=204)
+    _, after_revoke = call("GET", "/users/@me/entitlements", owner)
+    assert len(after_revoke) == 2, after_revoke
+    _, gone = call("DELETE", f"/users/@me/entitlements/{mine[1]['id']}", owner, expected=404)
+    assert gone["code"] == 10004 and gone["message"] == "Unknown Entitlement", gone
     checks += 1
     badge_row = sql(datasource, f"SELECT description + N'|' + icon FROM dbo.badges WHERE icon=N'83d8a1eb09a8d64e59233eec5d4d5c2d';")
     assert badge_row == "Orbs Apprentice|83d8a1eb09a8d64e59233eec5d4d5c2d", badge_row
@@ -425,8 +482,30 @@ def run_contract(origin, datasource):
     assert custom["products"][0]["prices"]["0"]["country_prices"]["prices"][0] == {"amount": 0, "currency": "usd", "exponent": 2}
     assert still_public["categories"][1]["products"] == [] and still_public["categories"][-1]["name"] == "Orbs Exclusives"
     checks += 1
+    _, custom_v1 = call("GET", "/collectibles-categories", owner)
+    assert custom_v1 == still_public["categories"], custom_v1
+    _, custom_shop = call("GET", "/collectibles-shop", owner)
+    hero = custom_shop["shop_blocks"][0]
+    assert hero["type"] == 0 and hero["category_sku_id"] == other_pack["id"] and hero["ranked_sku_ids"] == [item_id], hero
+    assert hero["title"] == "Second" and hero["category_store_listing_id"] == other_pack["id"], hero
+    assert custom_shop["shop_blocks"][-1]["type"] == 2 and custom_shop["shop_blocks"][-1]["ranked_sku_ids"] == [item_id], custom_shop["shop_blocks"][-1]
+    assert [category["sku_id"] for category in custom_shop["categories"]] == [other_pack["id"], ORBS], custom_shop["categories"]
+    checks += 1
     _, custom_product = call("GET", f"/collectibles-products/{item_id}", owner)
     assert custom_product["category_sku_id"] == other_pack["id"] and custom_product["items"][0]["asset"] == f"nameplates/custom/{item_id}/", custom_product
+    checks += 1
+    # shop/search.ts over the custom catalog: only searchable item types, filters, ordering and paging.
+    _, searched = call("GET", "/shop/search?item_types=NAMEPLATE&search=nameplate&sort_type=alphabetical&sort_direction=asc", owner)
+    assert searched["skus"] == [item_id] and searched["pagination"] == {"offset": 0, "limit": 50, "total": 1, "has_more": False}, searched
+    checks += 1
+    _, excluded_type = call("GET", "/shop/search?item_types=AVATAR_DECORATION", owner)
+    assert excluded_type["skus"] == [] and excluded_type["pagination"]["total"] == 0, excluded_type
+    checks += 1
+    _, paged = call("GET", "/shop/search?offset=1&limit=1", owner)
+    assert paged["skus"] == [] and paged["pagination"] == {"offset": 1, "limit": 1, "total": 1, "has_more": False}, paged
+    checks += 1
+    _, missing_term = call("GET", "/shop/search?search=not-a-real-name", owner)
+    assert missing_term["skus"] == [] and missing_term["pagination"]["total"] == 0, missing_term
     checks += 1
     sql(datasource, f"""
         UPDATE dbo.users SET

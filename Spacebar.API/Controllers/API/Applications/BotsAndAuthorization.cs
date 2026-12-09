@@ -201,8 +201,10 @@ public static partial class ApplicationEndpoints
         var settings = new { guild_id = (string?)null, mute_config = (string?)null, mute_scheduled_events = false, flags = 0, hide_muted_channels = false, notify_highlights = 0,
             channel_overrides = new { }, message_notifications = guild["default_message_notifications"], mobile_push = true, muted = false, suppress_everyone = false, suppress_roles = false, version = 0 };
         var member = (await r.Db.Rows("""
-            INSERT INTO dbo.members (id,guild_id,joined_at,deaf,mute,pending,bio,settings) OUTPUT inserted.[index],inserted.joined_at
-            VALUES (@bot,@g,SYSUTCDATETIME(),0,0,0,N'',@settings)
+            DECLARE @out TABLE ([index] int, joined_at datetime2);
+            INSERT INTO dbo.members (id,guild_id,joined_at,deaf,mute,pending,bio,settings) OUTPUT inserted.[index],inserted.joined_at INTO @out
+            VALUES (@bot,@g,SYSUTCDATETIME(),0,0,0,N'',@settings);
+            SELECT [index], joined_at FROM @out;
             """, ("bot", botId), ("g", guildId), ("settings", JsonSerializer.Serialize(settings)))).Single();
         await r.Db.Write("INSERT INTO dbo.member_roles ([index],role_id) VALUES (@i,@g); UPDATE dbo.guilds SET member_count=COALESCE(member_count,0)+1 WHERE id=@g", ("i", member.Int("index")), ("g", guildId));
         var roles = new List<string> { Snow(guildId) };
@@ -211,9 +213,11 @@ public static partial class ApplicationEndpoints
         {
             long roleId = r.Next();
             var role = (await r.Db.Rows("""
+                DECLARE @out TABLE (id bigint, name nvarchar(max), permissions bigint, managed bit, color int, colors nvarchar(max), hoist bit, mentionable bit, position int, tags nvarchar(max), flags int);
                 INSERT INTO dbo.roles (id,guild_id,name,permissions,managed,color,colors,hoist,mentionable,position,tags)
-                OUTPUT inserted.id,inserted.name,inserted.permissions,inserted.managed,inserted.color,inserted.colors,inserted.hoist,inserted.mentionable,inserted.position,inserted.tags,inserted.flags
-                VALUES (@role,@g,@name,@permissions,1,0,N'{"primary_color":0}',0,0,1,@tags)
+                OUTPUT inserted.id,inserted.name,inserted.permissions,inserted.managed,inserted.color,inserted.colors,inserted.hoist,inserted.mentionable,inserted.position,inserted.tags,inserted.flags INTO @out
+                VALUES (@role,@g,@name,@permissions,1,0,N'{"primary_color":0}',0,0,1,@tags);
+                SELECT id,name,permissions,managed,color,colors,hoist,mentionable,position,tags,flags FROM @out;
                 """, ("role", roleId), ("g", guildId), ("name", app["name"]), ("permissions", requested.ToString(CultureInfo.InvariantCulture)), ("tags", JsonSerializer.Serialize(new { bot_id = Snow(botId) })))).Single();
             await using var linked = EfApplicationReads.Bound(r.Connection, r.Transaction);
             linked.MemberRoles.Add(new MemberRole { Index = member.Int("index"), RoleId = roleId });

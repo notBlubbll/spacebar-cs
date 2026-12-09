@@ -70,9 +70,10 @@ public static partial class AccountEndpoints
     {
         var path = device is null ? AssertionPath : RegistrationPath;
         await using var take = AccountSql.Command(db, """
+            DECLARE @out TABLE (state nvarchar(max));
             UPDATE u SET data=JSON_MODIFY(data,@path,NULL),
               totp_last_ticket=CASE WHEN @device IS NULL THEN NULL ELSE totp_last_ticket END
-            OUTPUT JSON_QUERY(deleted.data,@statePath) FROM dbo.users u
+            OUTPUT JSON_QUERY(deleted.data,@statePath) INTO @out FROM dbo.users u
             WHERE id=@id AND disabled=0 AND deleted=0 AND (@verification=0 OR verified=1)
               AND JSON_VALUE(data,@hashPath) COLLATE Latin1_General_100_BIN2=@hash
               AND JSON_VALUE(data,@rpPath) COLLATE Latin1_General_100_BIN2=@rp
@@ -80,6 +81,7 @@ public static partial class AccountEndpoints
               AND TRY_CONVERT(datetime2,JSON_VALUE(data,@expiryPath))>SYSUTCDATETIME()
               AND ((@device IS NULL AND webauthn_enabled=1 AND totp_last_ticket=@hash) OR JSON_VALUE(data,@devicePath)=@device)
               AND NOT EXISTS(SELECT 1 FROM dbo.instance_bans WITH (HOLDLOCK) WHERE is_allowlisted=0 AND (user_id=@id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
+            SELECT state FROM @out;
             """, tx, ("id", id), ("hash", TicketHash(ticket)), ("path", path), ("hashPath", path + ".ticket"), ("statePath", path + ".state"),
             ("devicePath", path + ".device"), ("rpPath", path + ".rp"), ("originPath", path + ".origin"), ("expiryPath", path + ".expires"),
             ("device", device), ("rp", rp.Id), ("origin", rp.Origin), ("verification", verification), ("ip", Ip(http)),
@@ -196,7 +198,10 @@ public static partial class AccountEndpoints
                     ("pem", pem), ("counter", unchecked((int)verified.Passkey.SignCount)), ("name", name));
                 await insert.ExecuteNonQueryAsync(ct);
                 await WebAuthnKeysChanged(db, tx, me, row, verified.Passkey.IsBackupEligible, ct);
+                var created = AuthenticatorPayload(row, name, Convert.ToBase64String(verified.Passkey.CredentialId));
                 await tx.CommitAsync(ct);
+                // credentials/index.ts: emitUserEvent(AUTHENTICATOR_CREATE, serializeAuthenticator(key)).
+                http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId, "AUTHENTICATOR_CREATE", created);
                 return Results.Json(new { id = AccountSql.Id(row), name });
             }
         }
@@ -210,11 +215,30 @@ public static partial class AccountEndpoints
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         if (await LockWebAuthnAccount(db, tx, http, ct) is null) return SpacebarHttp.Unauthenticated(http.Request);
-        await using var delete = AccountSql.Command(db, "DELETE dbo.security_keys WHERE id=@key AND user_id=@id;", tx, ("id", me.UserId), ("key", keyId));
-        if (await delete.ExecuteNonQueryAsync(ct) == 1) await WebAuthnKeysChanged(db, tx, me, keyId, null, ct);
+        await using var delete = AccountSql.Command(db, """
+            DELETE dbo.security_keys OUTPUT deleted.name,deleted.key_id WHERE id=@key AND user_id=@id;
+            """, tx, ("id", me.UserId), ("key", keyId));
+        string? name = null, credentialId = null;
+        await using (var reader = await delete.ExecuteReaderAsync(ct))
+            if (await reader.ReadAsync(ct)) { name = reader.GetString(0); credentialId = reader.GetString(1); }
+        if (credentialId is not null)
+        {
+            await WebAuthnKeysChanged(db, tx, me, keyId, null, ct);
+            await tx.CommitAsync(ct);
+            // credentials/#key_id/index.ts: AUTHENTICATOR_DELETE with the route id overriding the
+            // serialized numeric id (both are the same snowflake string).
+            var payload = AuthenticatorPayload(keyId, name ?? "", credentialId);
+            http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId, "AUTHENTICATOR_DELETE", payload);
+            return Results.NoContent();
+        }
         await tx.CommitAsync(ct);
         return Results.NoContent();
     }
+
+    private static object AuthenticatorPayload(long row, string name, string keyIdBase64) => new {
+        id = AccountSql.Id(row), type = 1, name, last_used = (string?)null,
+        cred_id = WebEncoders.Base64UrlEncode(Convert.FromBase64String(keyIdBase64))
+    };
 
     private static string WebAuthnMetadata(long row) => "$.webauthn_key_" + AccountSql.Id(row);
 

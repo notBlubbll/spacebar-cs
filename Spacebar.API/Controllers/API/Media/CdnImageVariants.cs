@@ -46,10 +46,25 @@ internal static class CdnImageVariants
 
     internal static bool IsAnimated(ReadOnlySpan<byte> b, string mime) => mime switch {
         "image/gif" or "image/gifv" => GifFrames(b) > 1,
-        "image/apng" => true,
+        // Upstream pngIsAnimated handles both image/png and image/apng: an acTL chunk before IDAT/IEND.
+        "image/apng" or "image/png" => PngAnimated(b),
         "image/webp" => b.Length >= 21 && b.Slice(12, 4).SequenceEqual("VP8X"u8) && (b[20] & 0x02) != 0,
         "image/avif" => AvifAnimated(b),
         _ => false };
+
+    private static bool PngAnimated(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 8 || b[0] != 137 || b[1] != 80 || b[2] != 78 || b[3] != 71 || b[4] != 13 || b[5] != 10 || b[6] != 26 || b[7] != 10) return false;
+        for (int offset = 8; offset + 8 <= b.Length;)
+        {
+            int length = BinaryPrimitives.ReadInt32BigEndian(b[offset..]);
+            var type = b.Slice(offset + 4, 4);
+            if (type.SequenceEqual("acTL"u8)) return true;
+            if (type.SequenceEqual("IDAT"u8) || type.SequenceEqual("IEND"u8) || length < 0 || length > b.Length - offset - 12) return false;
+            offset += length + 12;
+        }
+        return false;
+    }
 
     internal static int GifFrames(ReadOnlySpan<byte> b)
     {
@@ -190,9 +205,16 @@ internal static class CdnImageVariants
         }
         try
         {
-            var rendered = await Task.Run(() => RenderNow(source, format, variant, animated), ct);
+            // Upstream RENDER_TIMEOUT_SECONDS: a render that outlives the deadline serves the original.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(20));
+            var rendered = await Task.Run(() => RenderNow(source, format, variant, animated), CancellationToken.None).WaitAsync(deadline.Token);
             Remember(cacheKey, rendered);
             return rendered;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return original;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

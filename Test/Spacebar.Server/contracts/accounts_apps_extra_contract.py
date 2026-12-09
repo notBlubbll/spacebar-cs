@@ -462,20 +462,36 @@ def phase_harvest(origin, datasource):
         return result
 
     token, user_id, _email = register(origin, "Harvest")
+
+    # Give the Servers and Messages backends something real to export.
+    guild = call("POST", "/guilds", token, {"name": "Harvest-" + uuid4().hex[:6]}, expected=201)
+    guild_id = guild["id"]
+    channel = call("POST", f"/guilds/{guild_id}/channels", token, {"name": "harvest", "type": 0}, expected=201)
+    channel_id = channel["id"]
+    call("POST", f"/channels/{channel_id}/messages", token, {"content": "harvest me"})
+    call("PATCH", "/users/@me/profile", token, {"bio": "harvest bio"})
+
     assert http(origin, "GET", "/users/@me/harvest", token)[0] == 204
     checks += 1
 
-    created = call("POST", "/users/@me/harvest", token, {"backends": ["Account"]})
-    assert created["status"] == "pending" and created["backends"] == ["Account"] and created["download_url"] is None, created
+    created = call("POST", "/users/@me/harvest", token, {"backends": ["Account", "Servers", "Messages"]})
+    assert created["harvest_id"] and created["user_id"] == str(user_id) and created["email"] == _email, created
+    assert created["state"] == "INCOMPLETE" and created["status"] == 0, created
+    assert created["backends"] == {"account": "INITIAL", "servers": "INITIAL", "messages": "INITIAL"}, created
+    assert created["shadow_run"] is False and created["polled_at"] is None and created["completed_at"] is None, created
+    assert created["harvest_metadata"] == {"user_is_staff": False, "sla_email_sent": False, "bypass_cooldown": False, "is_provisional": False}, created
+    assert created["created_at"] and created["updated_at"] == created["created_at"] and created["download_url"] is None, created
 
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 30
     polled = None
     while time.monotonic() < deadline:
         polled = call("GET", "/users/@me/harvest", token)
-        if polled["status"] == "completed":
+        if polled["state"] == "DELIVERED":
             break
         time.sleep(0.5)
-    assert polled and polled["status"] == "completed" and polled["download_url"], polled
+    assert polled and polled["state"] == "DELIVERED" and polled["status"] == 3 and polled["download_url"], polled
+    assert polled["backends"] == {"account": "EXTRACTED", "servers": "EXTRACTED", "messages": "EXTRACTED"}, polled
+    assert polled["completed_at"] and polled["harvest_id"] == created["harvest_id"], polled
 
     # A second enqueue while one is pending is rejected (real "already pending" gate, not a stub).
     # The small export can complete before a second HTTP round trip, so seed the pending row directly
@@ -492,7 +508,7 @@ def phase_harvest(origin, datasource):
 
     # After completion, a new request is accepted again (no longer "pending").
     second = call("POST", "/users/@me/harvest", token, {"backends": ["Account"]})
-    assert second["status"] == "pending", second
+    assert second["state"] == "INCOMPLETE" and second["backends"] == {"account": "INITIAL"}, second
 
     download_path = polled["download_url"].split("/data-packages/", 1)[1]
     status, raw = http(origin, "GET", "/data-packages/" + download_path)
@@ -502,7 +518,14 @@ def phase_harvest(origin, datasource):
     names = archive.namelist()
     assert "README.txt" in names and "Account/user.json" in names, names
     account = json.loads(archive.read("Account/user.json"))
-    assert account["email"] == _email, account
+    assert account["email"] == _email and account["username"], account
+    assert account["settings"]["locale"] and "connections" in account and "relationships" in account, account
+    assert json.loads(archive.read("Servers/index.json"))[guild_id] == guild["name"], archive.read("Servers/index.json")
+    server = json.loads(archive.read(f"Servers/{guild_id}/guild.json"))
+    assert server["id"] == guild_id and server["owner"] is True and server["name"] == guild["name"], server
+    assert json.loads(archive.read("Messages/index.json"))[channel_id] == f"harvest in {guild['name']}"
+    messages = json.loads(archive.read(f"Messages/c{channel_id}/messages.json"))
+    assert messages[-1]["Contents"] == "harvest me" and messages[-1]["ID"], messages
 
     status, _ = http(origin, "GET", "/data-packages/not-a-real-token")
     assert status == 404, status
@@ -601,7 +624,8 @@ def phase_applications(origin, datasource):
 
     guild = call("POST", "/guilds", owner, {"name": "Extra-Guild-" + uuid4().hex[:8]}, expected=201)
     call("GET", f"/guilds/{guild['id']}/application-commands/{app_id}", owner, expected=404)
-    call("GET", f"/guilds/{guild['id']}/application-commands/{app_id}", other, expected=403)
+    outsider_commands = call("GET", f"/guilds/{guild['id']}/application-commands/{app_id}", other, expected=404)
+    assert outsider_commands["code"] == 10007, outsider_commands
 
     print(f"PASS: {checks} applications/developers extra-surface HTTP checks (public/rpc/external-assets/proxy-tickets/"
           "embedded-activity-config/activity-instances/widget-config family/widget-data/command-index)")

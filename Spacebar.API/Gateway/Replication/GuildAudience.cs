@@ -81,6 +81,9 @@ internal sealed record AudienceRule(AudienceKind Kind, long? Guild, long? Channe
                 return new(AudienceKind.ChannelViewers, guild, room, 0);
             }
             case "GUILD_SCHEDULED_EVENT_CREATE": case "GUILD_SCHEDULED_EVENT_UPDATE": case "GUILD_SCHEDULED_EVENT_DELETE":
+            // e9d908f3 scheduled-events.ts:408,428,443 emit exception events with only guild_id in
+            // the address, so listener.ts falls through to the default "every guild member" branch.
+            case "GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE": case "GUILD_SCHEDULED_EVENT_EXCEPTION_UPDATE": case "GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE":
             case "STAGE_INSTANCE_CREATE": case "STAGE_INSTANCE_UPDATE": case "STAGE_INSTANCE_DELETE":
             case "VOICE_STATE_UPDATE": case "MESSAGE_CREATE": case "MESSAGE_DELETE": case "MESSAGE_DELETE_BULK":
             case "MESSAGE_UPDATE": case "CHANNEL_PINS_UPDATE": case "MESSAGE_REACTION_ADD": case "MESSAGE_REACTION_REMOVE":

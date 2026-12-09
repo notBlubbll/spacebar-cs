@@ -22,6 +22,7 @@ public sealed class OfficialDeliveryWorker : BackgroundService
 {
     private readonly IServiceProvider services;
     private readonly SpacebarDatabase database;
+    private readonly IConfiguration configuration;
     private readonly ILogger<OfficialDeliveryWorker> logger;
     // Counts every RequestDelivery, including ones that arrive during a sweep. A replaced
     // TaskCompletionSource drops the pulse the loop is not yet awaiting, so a post that lands
@@ -31,12 +32,20 @@ public sealed class OfficialDeliveryWorker : BackgroundService
     private readonly SemaphoreSlim sweepGate = new(1, 1);
     private int running;
 
-    public OfficialDeliveryWorker(IServiceProvider services, SpacebarDatabase database, ILogger<OfficialDeliveryWorker> logger)
+    public OfficialDeliveryWorker(IServiceProvider services, SpacebarDatabase database, IConfiguration configuration, ILogger<OfficialDeliveryWorker> logger)
     {
         this.services = services;
         this.database = database;
+        this.configuration = configuration;
         this.logger = logger;
     }
+
+    // Upstream announcementDelivery.ts claims with a ten-minute retry horizon and renews it every
+    // 30 seconds while the DM is in flight. A delivery that outlives its initial lease must keep
+    // the row, or a second host claims it and sends the same announcement twice. Contracts shorten
+    // both through configuration.
+    private TimeSpan LeaseDuration => TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Announcements:DeliveryLeaseSeconds") ?? 600));
+    private TimeSpan RenewEvery => TimeSpan.FromSeconds(Math.Max(1, configuration.GetValue<double?>("Spacebar:Announcements:DeliveryHeartbeatSeconds") ?? 30));
 
     /// <summary>Ask for a drain to start now instead of at the next tick. Safe to call from any thread.</summary>
     internal void RequestDelivery()
@@ -89,6 +98,8 @@ public sealed class OfficialDeliveryWorker : BackgroundService
             var snowflakes = services.GetRequiredService<SpacebarSnowflake>();
             var settings = services.GetRequiredService<InstanceSettings>();
             var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IHostEnvironment>().ContentRootPath);
+            var lease = LeaseDuration;
+            var renewEvery = RenewEvery;
             // One batch of 16 per sweep, in due order, exactly like upstream's worker query.
             var due = new List<(long Announcement, long User, int Attempts)>();
             await using (var select = AccountSql.Command(db, """
@@ -111,12 +122,12 @@ public sealed class OfficialDeliveryWorker : BackgroundService
                     SET status='delivering', attempts=attempts+1, message_id=COALESCE(message_id,@message), lease_token=@token, next_retry_at=@retry, updated_at=SYSUTCDATETIME()
                     WHERE announcement_id=@a AND user_id=@u AND status IN ('queued','delivering') AND next_retry_at<=SYSUTCDATETIME();
                     SELECT @@ROWCOUNT;
-                    """, null, ("a", announcementId), ("u", userId), ("message", snowflakes.Next()), ("token", token), ("retry", DateTime.UtcNow.AddMinutes(10))))
+                    """, null, ("a", announcementId), ("u", userId), ("message", snowflakes.Next()), ("token", token), ("retry", DateTime.UtcNow + lease)))
                     claimed = Convert.ToInt32(await claim.ExecuteScalarAsync(ct));
                 if (claimed == 0) continue;
                 try
                 {
-                    await DeliverOne(db, events, snowflakes, settings, store, announcementId, userId, token, ct);
+                    await DeliverOne(db, database, events, snowflakes, settings, store, announcementId, userId, token, lease, renewEvery, ct);
                     delivered++;
                 }
                 catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
@@ -140,8 +151,32 @@ public sealed class OfficialDeliveryWorker : BackgroundService
     }
 
 
-    private static async Task DeliverOne(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, InstanceSettings settings, MediaStore store, long announcementId, long userId, string token, CancellationToken ct)
+    private static async Task DeliverOne(SqlConnection db, SpacebarDatabase database, SpacebarEvents events, SpacebarSnowflake snowflakes, InstanceSettings settings, MediaStore store, long announcementId, long userId, string token, TimeSpan lease, TimeSpan renewEvery, CancellationToken ct)
     {
+        // Renew the claim while the DM is being prepared: upstream's 30 s heartbeat. A renewal that
+        // matches no row means another host took the expired lease, so stop before sending twice.
+        // A separate connection is required; the delivery keeps using `db`.
+        using var renewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task renewal = Task.Run(async () =>
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(renewEvery);
+                while (await timer.WaitForNextTickAsync(renewStop.Token))
+                {
+                    await using var renewDb = await database.OpenAsync(renewStop.Token);
+                    await using var renew = AccountSql.Command(renewDb, """
+                        UPDATE dbo.announcement_deliveries SET next_retry_at=@retry, updated_at=SYSUTCDATETIME()
+                        WHERE announcement_id=@a AND user_id=@u AND lease_token=@token AND status='delivering';
+                        """, null, ("a", announcementId), ("u", userId), ("token", token), ("retry", DateTime.UtcNow + lease));
+                    if (await renew.ExecuteNonQueryAsync(renewStop.Token) == 0) return;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception) { /* Next tick retries; the delivery's own writes still stop a takeover. */ }
+        }, CancellationToken.None);
+        try
+        {
         // The announcement may have been deleted while this row was queued.
         string body;
         long messageId;
@@ -185,6 +220,12 @@ public sealed class OfficialDeliveryWorker : BackgroundService
                 WHERE announcement_id=@a AND user_id=@u AND lease_token=@token;
                 """, tx, ("m", messageId), ("c", channel), ("u", userId), ("a", announcementId), ("token", token)).ExecuteNonQueryAsync(ct);
             await tx.CommitAsync(ct);
+        }
+        }
+        finally
+        {
+            renewStop.Cancel();
+            try { await renewal; } catch (OperationCanceledException) { }
         }
     }
 }

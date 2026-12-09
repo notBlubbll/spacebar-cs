@@ -12,6 +12,7 @@ public static partial class CommunityEndpoints
     private static async Task<IResult> ReadRules(Request r,bool single)
     {
         await r.GuildPermission(r.Guild,ManageGuild);
+        await RequireGuildMfa(r, r.Guild, ManageGuild);
         if (single) return Results.Json((await r.Rows(RuleFields + " AND id=@id",("g",r.Guild),("id",r.Key("rule_id")))).SingleOrDefault() ?? MissingRule());
         return Results.Json(await r.Rows(RuleFields + " ORDER BY position,id",("g",r.Guild)));
     }
@@ -23,6 +24,7 @@ public static partial class CommunityEndpoints
         long id = create ? r.Next() : r.Key("rule_id");
         await r.Begin();
         await r.GuildPermission(r.Guild,ManageGuild);
+        await RequireGuildMfa(r, r.Guild, ManageGuild);
         var previous = create ? null : (await r.Rows(RuleFields + " AND id=@id",("g",r.Guild),("id",id))).SingleOrDefault() ?? MissingRule();
         if (delete)
         {

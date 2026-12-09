@@ -351,6 +351,7 @@ public static partial class GuildEndpoints
             "premium_progress_bar_enabled", "preferred_locale", "system_channel_id", "rules_channel_id", "public_updates_channel_id", "afk_channel_id", "icon", "banner", "splash", "discovery_splash",
             "owner_id", "home_header", "widget_enabled", "widget_channel_id", "nsfw_level", "mfa_level", "safety_alerts_channel_id");
         var auth = await r.Authority(gid, GuildPerm.Guild);
+        await r.RequireMfa(gid, GuildPerm.Guild);
         // discord-oss guilds/#guild_id/index.ts: ownership transfer is owner-only and the new owner must be a
         // non-bot member. Checked up front so a later field error can't leave a half-applied transfer.
         if (body.TryGetProperty("owner_id", out var newOwner))

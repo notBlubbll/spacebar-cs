@@ -88,11 +88,17 @@ public static partial class GuildEndpoints
     private static JsonObject NormalizeFormField(JsonElement f)
     {
         if (f.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("form_fields");
-        Only(f, "field_type", "label", "description", "automations", "required", "values", "choices", "placeholder");
-        string fieldType = f.TryGetProperty("field_type", out var ft) ? String(ft, "field_type", 1, 32) : throw GuildError.Invalid("field_type");
-        string label = f.TryGetProperty("label", out var lbl) ? String(lbl, "label", 1, 300) : throw GuildError.Invalid("label");
+        // GuildMemberVerificationFormField (src/schemas/api/guilds/GuildManagement.ts:197-225):
+        // field_type/label are required strings with only maxLength bounds, "required" is a required
+        // boolean, automations is a nullable array of at most 10, values a nullable array of at most
+        // 16 strings of 300, choices a nullable array of at most 8 strings of 150, response is
+        // unconstrained and placeholder/description are nullable strings of at most 300.
+        // additionalProperties is false.
+        Only(f, "field_type", "label", "description", "automations", "required", "values", "choices", "response", "placeholder");
+        string fieldType = f.TryGetProperty("field_type", out var ft) ? String(ft, "field_type", 0, 32) : throw GuildError.Invalid("field_type");
+        string label = f.TryGetProperty("label", out var lbl) ? String(lbl, "label", 0, 300) : throw GuildError.Invalid("label");
         string? description = f.TryGetProperty("description", out var d) && d.ValueKind != JsonValueKind.Null ? String(d, "description", 0, 300) : null;
-        bool required = f.TryGetProperty("required", out var req) && Bool(req, "required");
+        bool required = f.TryGetProperty("required", out var req) ? Bool(req, "required") : throw GuildError.Invalid("required");
         var values = new JsonArray();
         if (f.TryGetProperty("values", out var v) && v.ValueKind != JsonValueKind.Null)
         {
@@ -106,15 +112,21 @@ public static partial class GuildEndpoints
             foreach (var item in c.EnumerateArray()) choices.Add(String(item, "choices", 0, 150));
         }
         string? placeholder = f.TryGetProperty("placeholder", out var ph) && ph.ValueKind != JsonValueKind.Null ? String(ph, "placeholder", 0, 300) : null;
-        JsonNode? automations = f.TryGetProperty("automations", out var auto) && auto.ValueKind == JsonValueKind.Array
-            ? (auto.GetArrayLength() > 10 ? throw GuildError.Invalid("automations") : JsonNode.Parse(auto.GetRawText()))
-            : null;
-        return new JsonObject
+        JsonNode? automations = null;
+        if (f.TryGetProperty("automations", out var auto) && auto.ValueKind != JsonValueKind.Null)
+        {
+            if (auto.ValueKind != JsonValueKind.Array || auto.GetArrayLength() > 10) throw GuildError.Invalid("automations");
+            automations = JsonNode.Parse(auto.GetRawText());
+        }
+        var field = new JsonObject
         {
             ["field_type"] = fieldType, ["label"] = label, ["description"] = description, ["required"] = required,
             ["values"] = values.Count > 0 ? values : null, ["choices"] = choices.Count > 0 ? choices : null,
             ["placeholder"] = placeholder, ["automations"] = automations,
         };
+        if (f.TryGetProperty("response", out var response))
+            field["response"] = response.ValueKind == JsonValueKind.Null ? null : JsonNode.Parse(response.GetRawText());
+        return field;
     }
 
     private static async Task<IResult> PatchMemberVerification(GuildRequest r)
@@ -287,7 +299,7 @@ public static partial class GuildEndpoints
     private static async Task<GuildRow> PublicWidget(GuildRequest r, bool lockGuild = false)
     {
         string hint = lockGuild ? " WITH (UPDLOCK)" : "";
-        var g = (await r.Db.Rows("SELECT id,name,widget_enabled,widget_channel_id,presence_count,features FROM dbo.guilds" + hint + " WHERE id=@g", ("g", r.Guild))).SingleOrDefault() ?? throw GuildError.Guild();
+        var g = (await r.Db.Rows("SELECT id,name,widget_enabled,widget_channel_id,presence_count,features,icon FROM dbo.guilds" + hint + " WHERE id=@g", ("g", r.Guild))).SingleOrDefault() ?? throw GuildError.Guild();
         if (g["widget_enabled"] is not true) throw new GuildError(400, 50004, "Widget Disabled");
         return g;
     }
@@ -430,8 +442,17 @@ public static partial class GuildEndpoints
         if (style is not ("shield" or "banner1" or "banner2" or "banner3" or "banner4"))
             throw new GuildError(400, 0, "Value must be one of ('shield', 'banner1', 'banner2', 'banner3', 'banner4').");
         // discord-oss widget.png.ts renders from the same data the JSON widget uses: guild name and the
-        // real online presence count (Guilds/GuildWidgetRenderer.cs).
-        byte[] png = GuildWidgetRenderer.Render(style, (string)g["name"]!, await OnlineCount(r), r.Http.RequestAborted);
+        // real online presence count (Guilds/GuildWidgetRenderer.cs). The guild icon comes from the CDN store.
+        byte[]? icon = null;
+        // dbo.guilds.icon is null for an icon-less guild, and a null column is absent from the row dictionary.
+        if (g.TryGetValue("icon", out var iconValue) && iconValue is string iconHash && iconHash.Length > 0)
+        {
+            var services = r.Http.RequestServices;
+            var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IWebHostEnvironment>().ContentRootPath);
+            await using var file = await store.OpenAsync($"icons/{r.Guild}/{iconHash}", false, r.Http.RequestAborted);
+            if (file != null) icon = await MediaStore.ReadBounded(file, int.MaxValue, r.Http.RequestAborted);
+        }
+        byte[] png = GuildWidgetRenderer.Render(style, (string)g["name"]!, await OnlineCount(r), r.Http.RequestAborted, icon);
         r.Http.Response.Headers.CacheControl = "public, max-age=300";
         return Results.Bytes(png, "image/png");
     }

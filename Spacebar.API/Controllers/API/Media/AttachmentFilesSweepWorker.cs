@@ -84,6 +84,8 @@ public sealed class AttachmentFilesSweepWorker(
                 );
                 CREATE INDEX ix_attachment_holds_attachment_id ON dbo.attachment_holds (attachment_id);
                 """, ct)) return;
+            // Upstream queues from triggers on the two tables; ensure them so the queue is fed.
+            await SweepProducers.EnsureAttachment(db, logger, ct);
             var store = new MediaStore(configuration, environment.ContentRootPath);
             var until = DateTime.UtcNow + Slice;
             while (!ct.IsCancellationRequested && DateTime.UtcNow < until && await SweepBatch(db, store, until, ct) >= Batch) { }

@@ -39,4 +39,8 @@ public class Emoji
 
     [Column("application_id")]
     public long? ApplicationId { get; set; }
+
+    // Sql/0073_schema_gap_closure.sql. discord-oss Emoji.ts:59.
+    [Column("version")]
+    public long Version { get; set; }
 }

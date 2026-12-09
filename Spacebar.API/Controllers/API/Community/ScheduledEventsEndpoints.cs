@@ -86,6 +86,8 @@ public static partial class ScheduledEventsEndpoints
                 var request = new Request(http, db, guild);
                 if (http.Request.RouteValues.ContainsKey("guildId"))
                 {
+                    // discord-oss scheduled-events.ts calls Member.IsInGuildOrFail, which surfaces
+                    // UNKNOWN_MEMBER (404 10007) for a non-member, same as GuildRequest.Authority.
                     await guild.Authority(request.GuildId);
                     if (method != "GET")
                         // Serialize limits, exception JSON edits and RSVP upserts, across host processes.

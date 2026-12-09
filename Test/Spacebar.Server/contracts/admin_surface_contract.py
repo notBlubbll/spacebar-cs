@@ -424,6 +424,13 @@ def run_contract(origin, datasource):
     assert made["name"] == "mod" and made["permissions"] == "8", made
     call("POST", f"/admin/guilds/{guild_id}/roles", operator_token, {"name": ""}, expected=400)
     call("POST", f"/admin/guilds/{guild_id}/roles", operator_token, {"name": "x", "permissions": "18446744073709551616"}, expected=400)
+    # ALL_PERMISSIONS is the OR of the defined flags, bits 0..52 (discord-oss Permissions.ts:50-94):
+    # the highest defined bit is accepted and the undefined bit 53 is rejected on create and PATCH.
+    max_permissions = str((1 << 53) - 1)
+    call("PATCH", f"/admin/guilds/{guild_id}/roles/{made['id']}", operator_token, {"permissions": max_permissions})
+    call("POST", f"/admin/guilds/{guild_id}/roles", operator_token, {"name": "over", "permissions": str(1 << 53)}, expected=400)
+    call("PATCH", f"/admin/guilds/{guild_id}/roles/{made['id']}", operator_token, {"permissions": str(1 << 53)}, expected=400)
+    call("PATCH", f"/admin/guilds/{guild_id}/roles/{made['id']}", operator_token, {"permissions": "8"})
     role_edited = call("PATCH", f"/admin/guilds/{guild_id}/roles/{made['id']}", operator_token, {"name": "moderator", "mentionable": True})
     assert role_edited["name"] == "moderator" and role_edited["mentionable"] is True, role_edited
     call("PATCH", f"/admin/guilds/{guild_id}/roles/{made['id']}", operator_token, {"name": ""}, expected=400)

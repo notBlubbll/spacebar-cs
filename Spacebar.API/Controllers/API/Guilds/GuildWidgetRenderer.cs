@@ -22,13 +22,13 @@ internal static class GuildWidgetRenderer
         ["banner4"] = new(320, 194, 50, 16, 130, Hero: 116),
     };
 
-    internal static byte[] Render(string style, string guildName, int online, CancellationToken ct)
+    internal static byte[] Render(string style, string guildName, int online, CancellationToken ct, byte[]? guildIcon = null)
     {
         ct.ThrowIfCancellationRequested();
         string presence = $"{online} Online";
         try
         {
-            var skia = RenderSkia(style, guildName, presence);
+            var skia = RenderSkia(style, guildName, presence, guildIcon);
             if (skia != null) return skia;
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -38,7 +38,7 @@ internal static class GuildWidgetRenderer
         return RenderManaged(style, guildName, presence);
     }
 
-    private static byte[]? RenderSkia(string style, string guildName, string presence)
+    private static byte[]? RenderSkia(string style, string guildName, string presence, byte[]? guildIcon)
     {
         using var surface = SKSurface.Create(new SKImageInfo(1, 1));
         if (surface == null) return null;
@@ -76,7 +76,7 @@ internal static class GuildWidgetRenderer
             Fill(banner, 0x33ffffff, layout.Width - joinWidth, (int)Math.Round(layout.Height / 2d - 14), joinWidth - 12, 28, alpha: true);
             Draw(banner, smallFont, "Join", layout.Width - joinWidth + 15, (float)Math.Round(layout.Height / 2d - 6));
         }
-        using var icon = Icon(layout.Icon);
+        using var icon = Icon(layout.Icon, guildIcon);
         using var canvas = new SKCanvas(banner);
         canvas.DrawBitmap(icon, layout.X, layout.Y);
         canvas.Flush();
@@ -87,11 +87,24 @@ internal static class GuildWidgetRenderer
         return Encode(banner);
     }
 
-    private static SKBitmap Icon(int size)
+    private static SKBitmap Icon(int size, byte[]? guildIcon)
     {
         // Upstream: the guild icon cropped to a circle, or a flat #4e5058 disc when there is no icon.
-        // The native CDN stores icons off-process; this port always draws the placeholder disc.
         var icon = new SKBitmap(size, size);
+        if (guildIcon != null)
+        {
+            using var decoded = SKBitmap.Decode(guildIcon);
+            if (decoded != null)
+            {
+                using var canvas = new SKCanvas(icon);
+                using var circle = new SKPath();
+                circle.AddCircle(size / 2f, size / 2f, size / 2f);
+                canvas.ClipPath(circle, SKClipOperation.Intersect, antialias: true);
+                canvas.DrawBitmap(decoded, new SKRect(0, 0, size, size), new SKSamplingOptions(SKFilterMode.Linear));
+                canvas.Flush();
+                return icon;
+            }
+        }
         Fill(icon, 0x4e5058);
         return icon;
     }

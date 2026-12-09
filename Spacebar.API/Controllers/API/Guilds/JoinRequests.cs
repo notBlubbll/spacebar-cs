@@ -9,14 +9,15 @@
 // member outright (gated from Community/Invites.cs JoinInvite; see IsApplyGuild/StartJoinRequest).
 //
 // Simplifications vs. upstream, documented in .opencode-findings/join-requests-implementation.md:
-// we have no GuildMemberVerificationFormField schema (member-verification is a 404 stub on our
-// side), so form_fields/form_responses are stored and echoed back as opaque JSON with no per-field
-// validation; the self/moderator GUILD_JOIN_REQUEST_* events reuse one event name per transition
-// instead of upstream's four-way self/moderator x create/update split; the approved-user GUILD_CREATE
+// form_fields/form_responses are validated by ValidateFormResponses (joinRequests.ts) before a
+// SUBMITTED request is stored, and member-verification PATCH bodies are bound to
+// GuildMemberVerificationModifySchema in ContractRoutes; the self/moderator GUILD_JOIN_REQUEST_*
+// events follow upstream's four-way self/moderator x create/update split; the approved-user GUILD_CREATE
 // uses the same flat guild projection as GuildEndpoints.LoadGuild without the related
 // roles/emojis/channels/members (those follow on the user's next normal guild fetch/gateway resync).
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using static Spacebar.Server.GuildInput;
 
@@ -201,15 +202,110 @@ public static partial class GuildEndpoints
         return moderators;
     }
 
-    // Mirrors joinRequests.ts emitJoinRequest: always notify the applicant, and also notify
-    // guild moderators once the request has left STARTED (a draft nobody else can see yet).
-    private static async Task EmitJoinRequest(GuildRequest r, long gid, GuildRow request, string eventName)
+    // Mirrors joinRequests.ts emitJoinRequest(event, request, moderatorEvent = event): the
+    // applicant always gets the self-scoped payload under `selfEvent`; moderators get the
+    // moderator-scoped payload under `moderatorEvent` once the request has left STARTED (a draft
+    // nobody else can see yet). The two names can differ: submitting a STARTED request is the
+    // applicant's UPDATE but the moderators' first CREATE, which is upstream's four-way split.
+    private static async Task EmitJoinRequest(GuildRequest r, long gid, GuildRow request, string selfEvent, string? moderatorEvent = null)
     {
         long userId = request.Id("user_id");
-        r.Emit([userId], eventName, await JoinRequestJson(r, request, moderatorScope: false));
-        if (request["application_status"] as string != "STARTED")
-            r.Emit(await ModeratorAudience(r, gid), eventName, await JoinRequestJson(r, request, moderatorScope: true));
+        string status = (string?)request["application_status"] ?? "STARTED";
+        // joinRequests.ts emitJoinRequest payloads are the envelope {guild_id,status,request},
+        // not the bare request row: the self and moderator views differ only inside `request`.
+        r.Emit([userId], selfEvent, new { guild_id = Snow(gid), status, request = await JoinRequestJson(r, request, moderatorScope: false) });
+        if (status != "STARTED")
+            r.Emit(await ModeratorAudience(r, gid), moderatorEvent ?? selfEvent,
+                new { guild_id = Snow(gid), status, request = await JoinRequestJson(r, request, moderatorScope: true) });
     }
+
+    private sealed record FormFieldError(string Code, string Message);
+
+    // discord-oss src/api/util/utility/joinRequests.ts:95-126 validateFormResponses. Each configured
+    // field is answered by the submitted entry with the same field_type+label, else by its index.
+    // TERMS accepts only boolean true; MULTIPLE_CHOICE only an in-range integer index into
+    // choices (falling back to values); everything else must be a string, trimmed, at most 1000
+    // code units for PARAGRAPH and 150 otherwise. Required fields with no usable answer fail with
+    // BASE_TYPE_REQUIRED, over-long text with BASE_TYPE_MAX_LENGTH, both keyed
+    // "form_fields.<configured index>.response".
+    private static (JsonArray Responses, Dictionary<string, FormFieldError> Errors) ValidateFormResponses(
+        JsonElement fields, JsonElement submitted)
+    {
+        var responses = new JsonArray();
+        var errors = new Dictionary<string, FormFieldError>(StringComparer.Ordinal);
+        if (fields.ValueKind != JsonValueKind.Array) return (responses, errors);
+        var answers = submitted.ValueKind == JsonValueKind.Array
+            ? submitted.EnumerateArray().ToArray() : Array.Empty<JsonElement>();
+        int index = 0;
+        foreach (var field in fields.EnumerateArray())
+        {
+            string fieldType = FieldString(field, "field_type");
+            string label = FieldString(field, "label");
+            JsonElement? answer = null;
+            foreach (var candidate in answers)
+                if (candidate.ValueKind == JsonValueKind.Object &&
+                    FieldString(candidate, "field_type") == fieldType && FieldString(candidate, "label") == label)
+                {
+                    answer = candidate;
+                    break;
+                }
+            if (answer == null && index < answers.Length) answer = answers[index];
+            JsonElement raw = default;
+            bool hasRaw = answer is { } chosen && chosen.ValueKind == JsonValueKind.Object &&
+                chosen.TryGetProperty("response", out raw);
+            JsonNode? response;
+            if (!hasRaw || raw.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ||
+                raw.ValueKind == JsonValueKind.String && raw.GetString() == "")
+                response = null;
+            else if (fieldType == "TERMS")
+                response = raw.ValueKind == JsonValueKind.True ? JsonValue.Create(true) : null;
+            else if (fieldType == "MULTIPLE_CHOICE")
+            {
+                int count = 0;
+                if (field.TryGetProperty("choices", out var choices) && choices.ValueKind != JsonValueKind.Null)
+                    count = choices.ValueKind == JsonValueKind.Array ? choices.GetArrayLength() : 0;
+                else if (field.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array)
+                    count = values.GetArrayLength();
+                response = raw.ValueKind == JsonValueKind.Number && raw.TryGetDouble(out var number) &&
+                    double.IsInteger(number) && number >= 0 && number < count ? JsonValue.Create((int)number) : null;
+            }
+            else if (raw.ValueKind != JsonValueKind.String)
+                response = null;
+            else
+            {
+                string text = raw.GetString()!;
+                int max = fieldType == "PARAGRAPH" ? 1000 : 150;
+                if (text.Length > max)
+                    errors.TryAdd($"form_fields.{index}.response",
+                        new("BASE_TYPE_MAX_LENGTH", $"Must be {max} or fewer in length."));
+                string trimmed = text.Trim();
+                response = trimmed.Length > 0 ? JsonValue.Create(trimmed) : null;
+            }
+            if (field.ValueKind == JsonValueKind.Object && field.TryGetProperty("required", out var required) &&
+                required.ValueKind == JsonValueKind.True && response == null)
+                errors.TryAdd($"form_fields.{index}.response", new("BASE_TYPE_REQUIRED", "This field is required"));
+            var result = field.ValueKind == JsonValueKind.Object ? JsonNode.Parse(field.GetRawText())!.AsObject() : new JsonObject();
+            result["response"] = response;
+            responses.Add(result);
+            index++;
+        }
+        return (responses, errors);
+    }
+
+    private static string FieldString(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) &&
+        property.ValueKind == JsonValueKind.String ? property.GetString()! : "";
+
+    // FieldError (src/util/util/FieldError.ts) as serialized by the API ErrorHandler.
+    private static IResult FormFieldErrors(GuildRequest r, Dictionary<string, FormFieldError> errors) =>
+        Results.Json(new
+        {
+            code = 50035,
+            message = "Invalid Form Body",
+            errors = errors.ToDictionary(e => e.Key,
+                e => new { _errors = new[] { new { code = e.Value.Code, message = e.Value.Message } } }),
+            request = SpacebarHttp.RequestLine(r.Http.Request)
+        }, statusCode: 400);
 
     private static string? Truncate(string? value, int max) => string.IsNullOrEmpty(value) ? null : value.Length > max ? value[..max] : value;
 
@@ -244,9 +340,9 @@ public static partial class GuildEndpoints
             r.Emit(await r.Audience(gid), "GUILD_MEMBER_UPDATE", updated);
             // discord-oss requests/@me.ts: an omitted form_fields falls back to the stored
             // member-verification form fields (form_responses: body.form_fields ?? ... ?? []).
-            string formResponses = formJson;
+            string fallbackFormResponses = formJson;
             if (!body.TryGetProperty("form_fields", out _))
-                formResponses = (await r.Db.Scalar("SELECT JSON_QUERY(member_verification,'$.form_fields') FROM dbo.guilds WHERE id=@g", ("g", gid))) as string ?? "[]";
+                fallbackFormResponses = (await r.Db.Scalar("SELECT JSON_QUERY(member_verification,'$.form_fields') FROM dbo.guilds WHERE id=@g", ("g", gid))) as string ?? "[]";
             long syntheticId = r.Next();
             return Results.Json(new
             {
@@ -256,7 +352,7 @@ public static partial class GuildEndpoints
                 application_status = "APPROVED",
                 guild_id = Snow(gid),
                 user_id = Snow(r.User),
-                form_responses = JsonSerializer.Deserialize<JsonElement>(formResponses),
+                form_responses = JsonSerializer.Deserialize<JsonElement>(fallbackFormResponses),
                 last_seen = (DateTime?)null,
                 actioned_at = Snow(syntheticId),
                 actioned_by_user = (object?)null,
@@ -265,6 +361,21 @@ public static partial class GuildEndpoints
                 user = updated["user"],
             });
         }
+
+        // discord-oss joinRequests.ts submitJoinRequest validates the answers against the stored
+        // member-verification form before any request-state check, and persists the normalized
+        // [{...field, response}] list. The route itself has no requestBody schema upstream
+        // (requests/@me.ts uses route({})), so this lives in the handler.
+        string memberVerification = (await r.Db.Scalar("SELECT member_verification FROM dbo.guilds WHERE id=@g", ("g", gid))) as string ?? "{}";
+        JsonElement configuredFields = default;
+        using (var document = JsonDocument.Parse(memberVerification))
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("form_fields", out var configured) && configured.ValueKind == JsonValueKind.Array)
+                configuredFields = configured.Clone();
+        var (formResponses, formErrors) = ValidateFormResponses(configuredFields,
+            body.TryGetProperty("form_fields", out var submittedFields) ? submittedFields : default);
+        if (formErrors.Count > 0) return FormFieldErrors(r, formErrors);
+        formJson = formResponses.ToJsonString();
 
         var existing = await FindRequestByGuildUser(r, gid, r.User);
         bool isMember;
@@ -276,10 +387,13 @@ public static partial class GuildEndpoints
         if (existing != null && (string?)existing["application_status"] == "REJECTED")
             throw new GuildError(403, 150023, "Your application was rejected, reset it before applying again");
 
+        bool wasSubmitted = existing != null && (string?)existing["application_status"] == "SUBMITTED";
         long requestId = existing?.Id() ?? await InsertStartedRequest(r, gid, r.User);
         await SetRequestSubmitted(r, requestId, formJson);
         var saved = await FindRequestById(r, requestId) ?? throw UnknownJoinRequest();
-        await EmitJoinRequest(r, gid, saved, existing == null ? "GUILD_JOIN_REQUEST_CREATE" : "GUILD_JOIN_REQUEST_UPDATE");
+        await EmitJoinRequest(r, gid, saved,
+            existing == null ? "GUILD_JOIN_REQUEST_CREATE" : "GUILD_JOIN_REQUEST_UPDATE",
+            wasSubmitted ? "GUILD_JOIN_REQUEST_UPDATE" : "GUILD_JOIN_REQUEST_CREATE");
         return Results.Json(await JoinRequestJson(r, saved, moderatorScope: false));
     }
 
@@ -324,7 +438,12 @@ public static partial class GuildEndpoints
         {
             await SetRequestLastSeen(r, existing.Id());
             var saved = await FindRequestById(r, existing.Id()) ?? existing;
-            r.Emit([user], "GUILD_JOIN_REQUEST_UPDATE", await JoinRequestJson(r, saved, moderatorScope: false));
+            // joinRequests.ts ackJoinRequest uses the same {guild_id,status,request} envelope.
+            r.Emit([user], "GUILD_JOIN_REQUEST_UPDATE", new
+            {
+                guild_id = Snow(gid), status = (string?)saved["application_status"] ?? "APPROVED",
+                request = await JoinRequestJson(r, saved, moderatorScope: false)
+            });
         }
         return Results.NoContent();
     }
@@ -398,7 +517,13 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         await r.Authority(gid, GuildPerm.Kick);
-        var (action, _) = ParseJoinRequestAction(await r.Body());
+        // discord-oss GuildJoinRequestBulkActionSchema is exactly { action: "APPROVED" | "REJECTED" };
+        // the per-request route is the only one that accepts a rejection_reason.
+        var body = await r.Body();
+        Only(body, "action");
+        if (!body.TryGetProperty("action", out var actionProp)) throw GuildError.Invalid("action");
+        string action = String(actionProp, "action", 1, 20);
+        if (action is not ("APPROVED" or "REJECTED")) throw GuildError.Invalid("action");
         List<GuildRow> rows;
         await using (var ctx = GuildEfWrites.Bound(r))
         {
@@ -647,12 +772,15 @@ public static partial class GuildEndpoints
         if (existing != null && (string?)existing["application_status"] != "APPROVED" && !reset)
             return await JoinRequestJson(join, existing, moderatorScope: false);
         if (existing != null && (string?)existing["application_status"] != "STARTED")
-            join.Emit([join.User], "GUILD_JOIN_REQUEST_DELETE", new { guild_id = Snow(guild), id = Snow(existing.Id()), user_id = Snow(join.User) });
+            // joinRequests.ts startJoinRequest addresses the delete to the guild (moderators),
+            // not to the applicant: only the stale moderator-side view has to be invalidated.
+            join.Emit(await ModeratorAudience(join, guild), "GUILD_JOIN_REQUEST_DELETE", new { guild_id = Snow(guild), id = Snow(existing.Id()), user_id = Snow(join.User) });
         long requestId = existing?.Id() ?? await InsertStartedRequest(join, guild, join.User);
         if (existing != null) await ResetRequestToStarted(join, requestId);
         var saved = await FindRequestById(join, requestId) ?? throw UnknownJoinRequest();
         var json = await JoinRequestJson(join, saved, moderatorScope: false);
-        join.Emit([join.User], "GUILD_JOIN_REQUEST_CREATE", json);
+        join.Emit([join.User], "GUILD_JOIN_REQUEST_CREATE",
+            new { guild_id = Snow(guild), status = (string?)saved["application_status"] ?? "STARTED", request = json });
         return json;
     }
 }

@@ -10,11 +10,14 @@ five-to-fifteen-second initial delay. Run after a successful build:
     python Test/Spacebar.Server/background_sweeps_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +37,13 @@ IMAGE_HASH = "sweepimagehash"
 KEPT_HASH = "keepimagehash"
 ATTACHMENT_NAME = "sweep.txt"
 HELD_NAME = "held.txt"
+PRODUCER_ATTACHMENT_ID = 900000000000000006
+PRODUCER_ATTACHMENT_NAME = "producer.txt"
+PRODUCER_AVATAR_HASH = "produceravatarhash"
+NEW_AVATAR_HASH = "producernewavatarhash"
+ANNOUNCEMENT_ID = 900000000000000007
+SCAM_DOMAIN = "sweep-scam.example"
+OFFICIAL_DOMAIN = "discord.com"
 
 
 def run(*args, **kwargs):
@@ -59,14 +69,14 @@ def scalar(datasource, query):
     return lines[-1] if lines else ""
 
 
-def seed(datasource, directory):
+def seed(datasource, directory, scam_url):
     query = f"""
         SET NOCOUNT ON;
         INSERT dbo.users (id, username, discriminator, desktop, mobile, premium, premium_type, bot, bio,
             [system], nsfw_allowed, mfa_enabled, created_at, verified, disabled, deleted, flags,
-            public_flags, purchased_flags, premium_usage_flags, rights, data, fingerprints)
+            public_flags, purchased_flags, premium_usage_flags, rights, data, fingerprints, avatar)
         VALUES ({USER_ID}, N'SweepUser', N'0001', 0, 0, 0, 0, 0, N'', 0, 1, 0, SYSUTCDATETIME(), 1, 0, 0,
-            0, 0, 0, 0, 0, N'{{}}', N'[]');
+            0, 0, 0, 0, 0, N'{{}}', N'[]', N'{PRODUCER_AVATAR_HASH}');
 
         INSERT dbo.channels (id, created_at, name, type, nsfw, flags)
         VALUES ({CHANNEL_ID}, SYSUTCDATETIME(), N'sweep-channel', 0, 0, 0);
@@ -107,7 +117,22 @@ def seed(datasource, directory):
         VALUES ({CLOUD_ID}, N'{CHANNEL_ID}/1/1/sweep.bin', N'sweep.bin');
 
         INSERT dbo.guild_insights_activity (guild_id, day, channel_id, user_id, kinds)
-        VALUES ({GUILD_ID}, CAST(DATEADD(day, -200, SYSUTCDATETIME()) AS date), {CHANNEL_ID}, {USER_ID}, 1);
+        VALUES ({GUILD_ID}, CAST(DATEADD(day, -200, SYSUTCDATETIME()) as date), {CHANNEL_ID}, {USER_ID}, 1);
+
+        -- Producer sources: a live attachment row and the scam-list address. Deleting/updating
+        -- them after the host starts must feed the queues through the upstream-equivalent triggers.
+        INSERT dbo.attachments (id, filename, size, content_type, message_id, channel_id)
+        VALUES ({PRODUCER_ATTACHMENT_ID}, N'{PRODUCER_ATTACHMENT_NAME}', 5, N'text/plain', NULL, {CHANNEL_ID});
+
+        MERGE dbo.instance_automod_config AS target USING (SELECT 1 AS id) AS source ON target.id = source.id
+        WHEN MATCHED THEN UPDATE SET settings = N'{{"ScamList":{{"RemoteListUrl":"{scam_url}","RemoteListRefreshMinutes":15}}}}', updated_at = SYSUTCDATETIME()
+        WHEN NOT MATCHED THEN INSERT (id, settings) VALUES (1, N'{{"ScamList":{{"RemoteListUrl":"{scam_url}","RemoteListRefreshMinutes":15}}}}');
+
+        -- A durable announcement whose delivery is held back until the contract takes a table lock.
+        INSERT dbo.announcements (id, title, body, audience, sent_by, recipient_count, attachment_count, durable)
+        VALUES ({ANNOUNCEMENT_ID}, NULL, N'sweep announcement', 'selected', NULL, 1, 0, 1);
+        INSERT dbo.announcement_deliveries (announcement_id, user_id, status, attempts, next_retry_at)
+        VALUES ({ANNOUNCEMENT_ID}, {USER_ID}, 'queued', 0, DATEADD(minute, 5, SYSUTCDATETIME()));
     """
     # Pass the batch through -i: Windows command-line quoting mangles the JSON double quotes in -Q.
     seed_path = directory / "seed.sql"
@@ -125,16 +150,37 @@ def seed(datasource, directory):
         media / "avatars" / str(USER_ID) / IMAGE_HASH,
         media / "icons" / str(GUILD_ID) / KEPT_HASH,
         media / "attachments" / str(CHANNEL_ID) / "1" / "1" / "sweep.bin",
+        media / "attachments" / str(CHANNEL_ID) / str(PRODUCER_ATTACHMENT_ID) / PRODUCER_ATTACHMENT_NAME,
+        media / "avatars" / str(USER_ID) / PRODUCER_AVATAR_HASH,
+        media / "avatars" / str(USER_ID) / NEW_AVATAR_HASH,
     ]
     for file in files:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(b"sweep")
 
 
+class _ScamList(BaseHTTPRequestHandler):
+    """The remote scam list, served on loopback so the refresh path is exercised end to end."""
+
+    def do_GET(self):
+        body = (f"# hosts style\n0.0.0.0 {SCAM_DOMAIN}\n{OFFICIAL_DOMAIN}\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
 @contextmanager
 def disposable_host(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _ScamList)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    scam_url = f"http://127.0.0.1:{stub.server_address[1]}/scams.txt"
     with tempfile.TemporaryDirectory(prefix="spacebar-sweeps-", dir=os.path.realpath(tempfile.gettempdir())) as directory:
         # Python's mkdtemp applies a private DACL (SYSTEM/Administrators/OWNER RIGHTS) that the
         # LocalDB service account cannot traverse; restore the parent's inherited ACL.
@@ -171,10 +217,16 @@ def disposable_host(dll):
                 "Spacebar__Operations__RateLimitPruneSeconds": "2",
                 "Spacebar__Operations__RateLimitPruneInitialSeconds": "0",
                 "Spacebar__Operations__JobLeaseSeconds": "2",
+                # The scam-list stub is on loopback; the refresh otherwise refuses non-public hosts.
+                "Spacebar__Security__allowPrivateNetworkRequests": "true",
+                # Announcement deliveries: a 3 s claim renewed every second. The contract holds a
+                # table lock long enough for a delivery to outlive its initial lease.
+                "Spacebar__Announcements__DeliveryLeaseSeconds": "3",
+                "Spacebar__Announcements__DeliveryHeartbeatSeconds": "1",
                 "Logging__LogLevel__Microsoft.EntityFrameworkCore": "Warning",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
-            seed(datasource, Path(directory))
+            seed(datasource, Path(directory), scam_url)
             with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
                     ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
                 # A second host on the same database: the job-lease assertions need real contention.
@@ -213,6 +265,7 @@ def disposable_host(dll):
                             process.wait()
                     log2.close()
         finally:
+            stub.shutdown()
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)
 
@@ -275,6 +328,12 @@ def run_contract(datasource, directory, origin, origin2):
             assert time.monotonic() < limit, message
             time.sleep(0.5)
 
+    def await_path_gone(path, message, timeout=150):
+        limit = time.monotonic() + timeout
+        while path.exists():
+            assert time.monotonic() < limit, message
+            time.sleep(0.5)
+
     await_scalar("SELECT COUNT(*) FROM dbo.guild_insights_rollups WHERE [day]=CAST(DATEADD(day, -1, SYSUTCDATETIME()) AS date);",
                  "1", "insights rollup did not record the previous day")
     check(True, "insight-rollups caught up the previous day into the rollup ledger")
@@ -322,6 +381,78 @@ def run_contract(datasource, directory, origin, origin2):
     time.sleep(4)
     rollup_after = int(scalar(datasource, "SELECT runs FROM dbo.job_leases WHERE [name]=N'insight-rollups';"))
     check(1 <= rollup_after - rollup_before <= 3, f"two hosts double-ran the rollup or stalled ({rollup_before} -> {rollup_after})")
+
+    # ---- media queue producers -------------------------------------------------
+    # The attachment/image queues are fed by triggers (Util/Operations/SweepProducers), not only
+    # by this contract's seed. Delete/update a real row and follow the queued path to deletion.
+    producer_attachment = media / "attachments" / str(CHANNEL_ID) / str(PRODUCER_ATTACHMENT_ID) / PRODUCER_ATTACHMENT_NAME
+    sql(datasource, f"DELETE FROM dbo.attachments WHERE id={PRODUCER_ATTACHMENT_ID};")
+    await_scalar(f"SELECT COUNT(*) FROM dbo.attachment_file_deletes WHERE attachment_id={PRODUCER_ATTACHMENT_ID};", "1",
+                 "deleting an attachment did not queue its file")
+    sql(datasource, f"UPDATE dbo.attachment_file_deletes SET created_at=DATEADD(minute,-5,SYSUTCDATETIME()) WHERE attachment_id={PRODUCER_ATTACHMENT_ID};")
+    await_path_gone(producer_attachment, "the queued producer attachment file was not removed")
+    check(True, "attachment producer queued a deleted attachment and the sweep removed it")
+
+    producer_avatar = media / "avatars" / str(USER_ID) / PRODUCER_AVATAR_HASH
+    kept_avatar = media / "avatars" / str(USER_ID) / NEW_AVATAR_HASH
+    sql(datasource, f"UPDATE dbo.users SET avatar=N'{NEW_AVATAR_HASH}' WHERE id={USER_ID};")
+    await_scalar(f"SELECT COUNT(*) FROM dbo.image_file_deletes WHERE [path]=N'avatars/{USER_ID}/{PRODUCER_AVATAR_HASH}';", "1",
+                 "changing an avatar did not queue the old image")
+    sql(datasource, f"UPDATE dbo.image_file_deletes SET created_at=DATEADD(minute,-5,SYSUTCDATETIME()) WHERE [path]=N'avatars/{USER_ID}/{PRODUCER_AVATAR_HASH}';")
+    await_path_gone(producer_avatar, "the queued old avatar was not removed")
+    check(kept_avatar.exists(), "the current avatar file is kept")
+    check(True, "image producer queued a replaced avatar and the sweep removed it")
+
+    # ---- scam-list refresh against the loopback stub ---------------------------
+    def scam_list():
+        raw = scalar(datasource, "SELECT settings FROM dbo.instance_automod_config WHERE id=1;")
+        return (json.loads(raw).get("ScamList") or {}) if raw else {}
+
+    limit = time.monotonic() + 60
+    while SCAM_DOMAIN not in (scam_list().get("Domains") or []):
+        assert time.monotonic() < limit, f"scam list was not refreshed: {scam_list()}"
+        time.sleep(0.5)
+    scam = scam_list()
+    check(OFFICIAL_DOMAIN not in scam["Domains"], "official brand domains are filtered from the scam list")
+    check(bool(scam.get("FetchedAt")) and not scam.get("LastError"), "the scam list recorded a successful fetch")
+
+    # ---- announcement lease renewal under a blocked delivery -------------------
+    # Hold a table lock so the DM insert blocks. The claim is renewed every second against a
+    # three-second lease, so a second host may not take the row over while the first delivers.
+    lock_log = tempfile.TemporaryFile(mode="w+")
+    lock = subprocess.Popen(
+        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q",
+         "BEGIN TRAN; SELECT TOP (1) 1 FROM dbo.messages WITH (TABLOCKX, HOLDLOCK); WAITFOR DELAY '00:00:22'; ROLLBACK;"],
+        stdout=lock_log, stderr=lock_log)
+    try:
+        try:
+            await_scalar("SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_type='OBJECT' "
+                         "AND resource_associated_entity_id=OBJECT_ID(N'dbo.messages') AND resource_database_id=DB_ID() "
+                         "AND request_mode='X' AND request_status='GRANT';",
+                         "1", "the message-table lock was not taken", timeout=30)
+        except AssertionError:
+            lock_log.seek(0)
+            print("lock process output:", lock_log.read(), "exited:", lock.poll())
+            print("locks on messages:", sql(datasource, "SELECT CONCAT(resource_type,'|',request_mode,'|',request_status,'|',resource_associated_entity_id) FROM sys.dm_tran_locks WHERE resource_database_id=DB_ID();"))
+            raise
+        sql(datasource, f"UPDATE dbo.announcement_deliveries SET next_retry_at=SYSUTCDATETIME() WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        await_scalar(f"SELECT COUNT(*) FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID} AND status='delivering';", "1",
+                     "the announcement was not claimed")
+        token = scalar(datasource, f"SELECT lease_token FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        attempts = scalar(datasource, f"SELECT attempts FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        time.sleep(5)  # longer than the 3 s initial lease
+        token_after = scalar(datasource, f"SELECT lease_token FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        attempts_after = scalar(datasource, f"SELECT attempts FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        alive = scalar(datasource, f"SELECT CASE WHEN next_retry_at > SYSUTCDATETIME() THEN 1 ELSE 0 END FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID};")
+        check(token_after == token and attempts_after == attempts,
+              f"a second host took over an unexpired, renewed lease ({token} {attempts} -> {token_after} {attempts_after})")
+        check(alive == "1", "the heartbeat did not renew the lease")
+    finally:
+        lock.wait(timeout=60)
+    await_scalar(f"SELECT COUNT(*) FROM dbo.announcement_deliveries WHERE announcement_id={ANNOUNCEMENT_ID} AND user_id={USER_ID} AND status='delivered';", "1",
+                 "the announcement was not delivered after the lock released", timeout=90)
+    check(scalar(datasource, f"SELECT COUNT(*) FROM dbo.announcement_messages WHERE announcement_id={ANNOUNCEMENT_ID};") == "1",
+          "the announcement was delivered exactly once")
 
     print(f"PASS: {checks} background sweep observations")
 

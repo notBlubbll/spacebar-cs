@@ -431,7 +431,8 @@ public static class AdminGuildResources
         return Results.Json(new { roles, permissions });
         });
 
-    private const ulong AllowedPermissions = (1UL << 54) - 1;
+    // discord-oss ALL_PERMISSIONS covers bits 0..52 only (src/util/util/Permissions.ts:50-94).
+    private const ulong AllowedPermissions = (1UL << 53) - 1;
 
     private static async Task<IResult> CreateRole(long guildId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
