@@ -61,6 +61,9 @@ with per-area evidence under [`docs/parity/findings/`](docs/parity/findings/). T
 | Replication | Complete (in-process, Unix socket, native C# broker; RabbitMQ removed) |
 | Pion SFU | Signaling adapter complete and wired; Tier 1 (IPC/signaling, join, offer/answer, publish, subscribe, moderate, Go Live rooms, reconnect) verified against the real Go SFU. End-to-end media remains unverified. |
 
+C# SFU options (mediasoup-sharp / Tubumu / SIPSorcery) are evaluated in
+[`docs/parity/sfu-options.md`](docs/parity/sfu-options.md).
+
 `Complete` means the route and behavior surface is implemented and contract-covered. External,
 deployment and hardware caveats (live provider credentials, libdave/MLS interop, Go SFU media,
 real Discord client interop) are tracked in
