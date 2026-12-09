@@ -295,6 +295,30 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
 
     private static string Wire(PionTrackType type) => type == PionTrackType.Audio ? "audio" : "video";
 
+    /// <summary>First supported video codec in the answer's video m-line (VP8/VP9/H264), or
+    /// null when the answer has no video rtpmap. rtx and other encodings are skipped.</summary>
+    private static string? ParseVideoCodec(IReadOnlyList<string> sdpLines)
+    {
+        var inVideo = false;
+        foreach (var line in sdpLines)
+        {
+            if (line.StartsWith("m=", StringComparison.Ordinal))
+            {
+                inVideo = line.StartsWith("m=video", StringComparison.Ordinal);
+                continue;
+            }
+            if (!inVideo || !line.StartsWith("a=rtpmap:", StringComparison.Ordinal)) continue;
+            var value = line["a=rtpmap:".Length..];
+            var space = value.IndexOf(' ');
+            if (space <= 0) continue;
+            var encoding = value[(space + 1)..].Split('/')[0];
+            if (encoding.Equals("H264", StringComparison.OrdinalIgnoreCase)) return "H264";
+            if (encoding.Equals("VP8", StringComparison.OrdinalIgnoreCase)) return "VP8";
+            if (encoding.Equals("VP9", StringComparison.OrdinalIgnoreCase)) return "VP9";
+        }
+        return null;
+    }
+
     // ---- SDP relay (port of PionSignalingDelegate.onOffer) -----------------------------------
     // The Node/C# adapter never terminates DTLS/SRTP. The real participant's own ICE
     // ufrag/pwd/DTLS fingerprint are forwarded to the Go SFU unchanged; the SFU's own ICE/DTLS
@@ -381,10 +405,16 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         // fall back to a synthesized host candidate at that known address otherwise.
         var candidateLine = answerLines.FirstOrDefault(l => l.StartsWith("a=candidate:", StringComparison.Ordinal));
         string candidate;
+        var answerPort = port;
         if (candidateLine is not null)
         {
             var parts = candidateLine[12..].Split(' ');
             candidate = $"{parts[0]} {parts[1]} {parts[2]} {parts[3]} {parts[4]} {parts[5]} typ host";
+            // The SFU's real per-peer port is on the candidate; use it for the compact
+            // answer's m-line and rtcp attribute. The Go ICE-lite answer has no candidate,
+            // so it keeps the configured port (unchanged Pion behavior).
+            if (int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPort) && parsedPort is >= 1 and <= 65535)
+                answerPort = parsedPort;
         }
         else
         {
@@ -392,18 +422,23 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
             candidate = $"{Convert.ToHexStringLower(BitConverter.GetBytes(client.UniqueId.GetHashCode()))[..8]} 1 udp 2130706431 {publicIp} {port} typ host";
         }
 
+        // The media worker may report the selected codec explicitly; otherwise read it from
+        // the answer's video a=rtpmap. Fall back to H264, the only video codec the adapter's
+        // offer negotiates today.
+        var selectedVideoCodec = response.VideoCodec ?? response.VideoCodecSnake ?? ParseVideoCodec(answerLines) ?? "H264";
+
         // Matches PionSignalingDelegate.onOffer's compact answer template exactly (upstream
         // returns this same compact fragment regardless of whether the offer was compact or
         // a full v=0 SDP; see README "porting notes").
-        var compact = $"m=audio {port} ICE/SDP\n" +
+        var compact = $"m=audio {answerPort} ICE/SDP\n" +
             $"a=fingerprint:{answerFingerprint}\n" +
             $"c=IN IP4 {publicIp}\n" +
-            $"a=rtcp:{port}\n" +
+            $"a=rtcp:{answerPort}\n" +
             $"a=ice-ufrag:{answerUfrag}\n" +
             $"a=ice-pwd:{answerPwd}\n" +
             $"a=fingerprint:{answerFingerprint}\n" +
             $"a=candidate:{candidate}\n";
-        return (compact, "H264");
+        return (compact, selectedVideoCodec);
     }
 
     public async ValueTask DisposeAsync()

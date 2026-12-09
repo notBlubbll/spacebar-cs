@@ -66,13 +66,40 @@ The real Discord voice `HELLO`/heartbeat lifecycle lives entirely in `VoiceEndpo
 
 | Key | Meaning |
 |---|---|
+| `Provider` | `pion` (default) or `sipsorcery`. Selects which SFU process serves the IPC endpoint; the adapter is identical either way. |
 | `Enabled` | Must be `true` to register anything. Default: disabled. |
 | `PublicIp` | The Go SFU's advertised IPv4 address (same as the Go binary's `-ip`). Required when enabled. |
-| `Port` | The Go SFU's UDP port (same as `-port`) — a separate port/process from the two-party `Spacebar:Voice:BindIp`/`WRTC_PORT_MIN` transport. Required when enabled. |
+| `Port` | The Go SFU's UDP port (same as `-port`) — a separate port/process from the two-party `Spacebar:Voice:BindIp`/`WRTC_PORT_MIN` transport. Required for `Provider=pion`; optional for `sipsorcery` (defaults to `PortMin`). |
 | `IpcTransport` | `UnixSocket` (default off-Windows) or `WindowsNamedPipe`. See platform boundaries below before choosing the latter. |
 | `IpcPath` | Socket path or pipe name. Defaults to upstream's own default (`/tmp/sfu-ipc.sock` off-Windows). |
 | `RequestTimeoutMs` | Per-request timeout (join/offer/subscribe). Default 5000, matching upstream's `IpcClient.ts` default. |
-| `BinaryPath` | Optional: have the host launch and supervise the SFU binary itself (bounded restart, ≤5 restarts/minute). Omit this to run/supervise the SFU yourself and only point `IpcPath`/`PublicIp`/`Port` at it. |
+| `BinaryPath` | Optional: have the host launch and supervise the Go SFU binary itself (bounded restart, ≤5 restarts/minute). Omit this to run/supervise the SFU yourself and only point `IpcPath`/`PublicIp`/`Port` at it. |
+| `Sipsorcery:BinaryPath` | Optional: the `Spacebar.Sfu` executable to launch when `Provider=sipsorcery` (bounded restart, ≤5 restarts/minute). Omit to run it separately against the same `IpcPath`. |
+| `Sipsorcery:PortMin` / `Sipsorcery:PortMax` | UDP range passed to `Spacebar.Sfu` as `--port-min`/`--port-max` (fallback: top-level `PortMin`/`PortMax`; default 50000-50100). |
+| `Sipsorcery:CertificatePath` / `Sipsorcery:CertificatePassword` | Optional PFX passed as `--cert`/`--cert-password` (fallback: top-level keys). Without it the SFU generates a DTLS certificate. |
+
+### Native SIPSorcery provider (`Provider=sipsorcery`)
+
+Set `Spacebar:Voice:Sfu:Provider=sipsorcery` to point the same adapter at the in-repo
+`Spacebar.Sfu` host instead of the Go `pion-sfu`. Both speak the identical IPC protocol
+(4-byte big-endian length + camelCase JSON), so `PionIpcClient` and `PionSignalingAdapter`
+are unchanged; only the process that serves the socket differs.
+
+`SipsorcerySfuProcess` mirrors `PionSfuProcess`: it launches exactly one fixed command line
+built from configuration (`--ipc <socket>` or `--pipe <name>`, `--public-ip`, `--port-min`,
+`--port-max`, optional `--cert`/`--cert-password`), with no shell and no request-derived
+argument, and caps restarts at five per minute. The native SFU supports a Windows named pipe
+(`--pipe`) as well as an AF_UNIX socket, so `Provider=sipsorcery` works on Windows where the
+pinned Go listener does not.
+
+The adapter's compact answer takes `m=audio` / `a=rtcp` from the answer's `a=candidate`
+port (falling back to the configured `Port` when the answer has no candidate, i.e. the Go
+ICE-lite case) and reports the answer's video codec, preferring an optional
+`videoCodec`/`video_codec` IPC field and otherwise parsing the video `a=rtpmap`
+(VP8/VP9/H264), then `H264`. Exact lines: `PionSignalingAdapter.cs:408` (`answerPort`
+seed), `:417` (candidate port), `:428` (codec), `:433`/`:436` (compact m-line / rtcp),
+`:441` (return), `:300` (`ParseVideoCodec`); the optional IPC fields are
+`PionIpcClient.cs:92-93`.
 
 ## Bounded framing, reconnect and cancellation
 
@@ -95,6 +122,8 @@ Both tiers are driven by `tests/Verify.ps1` (PowerShell 7.4+; downloads a pinned
 ```powershell
 pwsh -NoProfile -File Spacebar.API/Util/Pion/tests/Verify.ps1
 ```
+
+The provider wiring is also checked by `tests/SfuProviderSmoke.ps1`: it builds `Spacebar.Sfu` and `Spacebar.Pion.Verify`, starts the native SFU on a temporary AF_UNIX socket, and asserts the real `PionIpcClient` completes a ping/pong round trip. It needs no Go SDK and no aiortc.
 
 **Tier 1 (always runs): real IPC/signaling fidelity against the real Go engine, no real media.** `tests/Spacebar.Pion.Verify` is a small NDJSON console harness that links directly against the real `PionIpcClient.cs`/`PionSignalingAdapter.cs` (not a reimplementation) and drives it like a host would. Verified in this environment:
 * Real connect over a real local socket to the real compiled Go SFU process (`ipcState=Connected`).

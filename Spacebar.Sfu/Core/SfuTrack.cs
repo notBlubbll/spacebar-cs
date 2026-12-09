@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using SIPSorcery.Net;
+
+namespace Spacebar.Server;
+
+public readonly record struct SfuSsrcs(uint Audio, uint Video, uint Rtx)
+{
+    public uint For(SfuTrackKind kind) => kind switch
+    {
+        SfuTrackKind.Audio => Audio,
+        SfuTrackKind.Video => Video,
+        _ => Rtx,
+    };
+}
+
+/// <summary>
+/// One publisher media track (audio, video or RTX). The Go SFU has one PublishedTrack per
+/// (peer, kind) with an SSRC and a stop channel; this carries the same identity plus the
+/// negotiated codec/payload type and the list of downstream subscriptions.
+/// </summary>
+public sealed class SfuTrack
+{
+    private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public SfuTrack(SfuPeer publisher, SfuTrackKind kind, uint sourceSsrc, uint rtxSsrc = 0)
+    {
+        Publisher = publisher;
+        Kind = kind;
+        SourceSsrc = sourceSsrc;
+        RtxSsrc = rtxSsrc;
+        Id = publisher.UniqueId + ":" + kind.ToString().ToLowerInvariant();
+    }
+
+    public string Id { get; }
+    public SfuPeer Publisher { get; }
+    public SfuTrackKind Kind { get; }
+    public uint SourceSsrc { get; private set; }
+    public uint RtxSsrc { get; private set; }
+    public string Codec { get; set; } = "";
+    public int PayloadType { get; set; }
+    public int RtxPayloadType { get; set; }
+    public bool Paused { get; set; }
+    public bool MediaReady => ready.Task.IsCompletedSuccessfully;
+    public Task ReadyTask => ready.Task;
+    public List<SfuSubscription> Subscribers { get; } = [];
+    public SfuResendBuffer ResendBuffer { get; } = new();
+
+    /// <summary>Set by the engine; the forwarder fans a received packet out to subscribers.</summary>
+    public Action<SfuTrack, RTPPacket>? Forward { get; set; }
+
+    public long PacketCount;
+    public long ByteCount;
+
+    public void UpdateSsrc(uint sourceSsrc, uint rtxSsrc)
+    {
+        SourceSsrc = sourceSsrc;
+        RtxSsrc = rtxSsrc;
+        if (sourceSsrc != 0) ready.TrySetResult();
+    }
+
+    public void MarkMediaReady() => ready.TrySetResult();
+
+    /// <summary>
+    /// Ingress entry point. The publisher's SSRC/sequence/timestamp/marker stay untouched:
+    /// the track only records readiness, keeps a resend copy and hands the packet to the
+    /// forwarder, which builds each subscriber's copy.
+    /// </summary>
+    public void WriteRtp(RTPPacket packet)
+    {
+        var ssrc = packet.Header.SyncSource;
+        if (SourceSsrc == 0) UpdateSsrc(ssrc, RtxSsrc);
+        MarkMediaReady();
+        if (Paused) return;
+        Interlocked.Increment(ref PacketCount);
+        Interlocked.Add(ref ByteCount, packet.Header.PayloadSize);
+        ResendBuffer.Add(packet.Header.SequenceNumber, packet.GetBytes());
+        Forward?.Invoke(this, packet);
+    }
+
+    /// <summary>Adopts the SSRC learned from the first RTP packet when IPC did not supply one.</summary>
+    public bool AdoptSsrc(uint ssrc)
+    {
+        if (ssrc == 0 || SourceSsrc == ssrc) return true;
+        if (SourceSsrc != 0 && MediaReady) return false;
+        SourceSsrc = ssrc;
+        MarkMediaReady();
+        return true;
+    }
+}

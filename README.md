@@ -59,10 +59,14 @@ with per-area evidence under [`docs/parity/findings/`](docs/parity/findings/). T
 | Validation | Complete (2,911 Ajv schema comparisons) |
 | Operations | Complete (rate limits, metrics, job leases) |
 | Replication | Complete (in-process, Unix socket, native C# broker; RabbitMQ removed) |
+| Native SFU (SIPSorcery) | Complete (IPC-compatible with the Pion adapter; 3-peer audio/video, PLI, moderation, reconnect; port range; no simulcast/RTX) |
 | Pion SFU | Signaling adapter complete and wired; Tier 1 (IPC/signaling, join, offer/answer, publish, subscribe, moderate, Go Live rooms, reconnect) verified against the real Go SFU. End-to-end media remains unverified. |
 
-C# SFU options (mediasoup-sharp / Tubumu / SIPSorcery) are evaluated in
-[`docs/parity/sfu-options.md`](docs/parity/sfu-options.md).
+A native **SIPSorcery-based SFU** (`Spacebar.Sfu`) is implemented and speaks the same IPC as
+the Pion adapter: 3-peer audio/video, PLI, moderation and reconnect pass the aiortc harness.
+See [`Spacebar.Sfu/README.md`](Spacebar.Sfu/README.md) and
+[`docs/parity/native-sfu-design.md`](docs/parity/native-sfu-design.md); the C# SFU evaluation is
+in [`docs/parity/sfu-options.md`](docs/parity/sfu-options.md).
 
 `Complete` means the route and behavior surface is implemented and contract-covered. External,
 deployment and hardware caveats (live provider credentials, libdave/MLS interop, Go SFU media,

@@ -13,6 +13,13 @@ public static class PionRegistration
     /// <see cref="IServiceProvider.GetService"/> for <see cref="PionSignalingAdapter"/> returns
     /// null, so the existing two-party <c>RtcAudioPeer</c> path in
     /// <c>Media/VoiceEndpoint.cs</c> is unaffected.
+    /// <para>
+    /// <c>Spacebar:Voice:Sfu:Provider</c> selects which process serves the IPC endpoint:
+    /// <c>pion</c> (default, the existing Go pion-sfu path) or <c>sipsorcery</c> (the native
+    /// <c>Spacebar.Sfu</c> host). Both speak the same wire protocol, so the adapter and
+    /// <see cref="PionIpcClient"/> are identical either way; only the optional process
+    /// supervisor differs.
+    /// </para>
     /// </summary>
     public static void AddSpacebarPionSfu(this IServiceCollection services, IConfiguration configuration)
     {
@@ -20,19 +27,54 @@ public static class PionRegistration
         if (!section.GetValue<bool>("Enabled")) return;
 
         if (!IPAddress.TryParse(section["PublicIp"], out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-            throw new InvalidOperationException("Set Spacebar:Voice:Sfu:PublicIp to the Pion SFU's advertised IPv4 address.");
-        var port = section.GetValue<int?>("Port") ?? 0;
-        if (port is < 1 or > 65535) throw new InvalidOperationException("Set Spacebar:Voice:Sfu:Port to the Pion SFU's UDP port (a separate port/process from the two-party Spacebar:Voice:BindIp transport).");
+            throw new InvalidOperationException("Set Spacebar:Voice:Sfu:PublicIp to the SFU's advertised IPv4 address.");
+
+        var provider = section["Provider"];
+        var useSipsorcery = string.Equals(provider, "sipsorcery", StringComparison.OrdinalIgnoreCase);
+        if (!useSipsorcery && !string.IsNullOrWhiteSpace(provider) && !string.Equals(provider, "pion", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Spacebar:Voice:Sfu:Provider must be 'pion' (default) or 'sipsorcery'.");
 
         var endpoint = ParseEndpoint(section);
         var requestTimeout = TimeSpan.FromMilliseconds(section.GetValue<int?>("RequestTimeoutMs") ?? 5000);
+
+        if (useSipsorcery)
+        {
+            var native = section.GetSection("Sipsorcery");
+            var portMin = native.GetValue<int?>("PortMin") ?? section.GetValue<int?>("PortMin") ?? 50000;
+            var portMax = native.GetValue<int?>("PortMax") ?? section.GetValue<int?>("PortMax") ?? 50100;
+            if (portMin is <= 0 or > 65535 || portMax is <= 0 or > 65535 || portMin > portMax)
+                throw new InvalidOperationException("Spacebar:Voice:Sfu:Sipsorcery:PortMin/PortMax must be a valid UDP range (1..65535, min <= max).");
+            // The adapter's compact answer template still uses a single port; when Port is unset
+            // for the native provider, hint with the first port of the range. The real per-peer
+            // port is carried in the SFU answer's a=candidate line (see Pion/README.md).
+            var adapterPort = section.GetValue<int?>("Port") ?? portMin;
+            if (adapterPort is < 1 or > 65535)
+                throw new InvalidOperationException("Spacebar:Voice:Sfu:Port must be a valid UDP port when set.");
+
+            services.AddSingleton(sp => new PionIpcClient(endpoint, Bridge(sp.GetRequiredService<ILogger<PionIpcClient>>())));
+            services.AddSingleton(sp => new PionSignalingAdapter(sp.GetRequiredService<PionIpcClient>(), ip.ToString(), adapterPort, Bridge(sp.GetRequiredService<ILogger<PionSignalingAdapter>>()), requestTimeout));
+            services.AddHostedService<PionAdapterLifetime>();
+
+            var binaryPath = native["BinaryPath"];
+            if (string.IsNullOrWhiteSpace(binaryPath)) return; // operator runs Spacebar.Sfu separately
+            var certificatePath = native["CertificatePath"] ?? section["CertificatePath"];
+            var certificatePassword = native["CertificatePassword"] ?? section["CertificatePassword"];
+            services.AddSingleton(sp => new SipsorcerySfuProcess(
+                new(binaryPath!, endpoint.Transport, endpoint.Path, ip.ToString(), portMin, portMax, certificatePath, certificatePassword),
+                sp.GetRequiredService<ILogger<SipsorcerySfuProcess>>()));
+            services.AddHostedService(sp => sp.GetRequiredService<SipsorcerySfuProcess>());
+            return;
+        }
+
+        var port = section.GetValue<int?>("Port") ?? 0;
+        if (port is < 1 or > 65535) throw new InvalidOperationException("Set Spacebar:Voice:Sfu:Port to the Pion SFU's UDP port (a separate port/process from the two-party Spacebar:Voice:BindIp transport).");
 
         services.AddSingleton(sp => new PionIpcClient(endpoint, Bridge(sp.GetRequiredService<ILogger<PionIpcClient>>())));
         services.AddSingleton(sp => new PionSignalingAdapter(sp.GetRequiredService<PionIpcClient>(), ip.ToString(), port, Bridge(sp.GetRequiredService<ILogger<PionSignalingAdapter>>()), requestTimeout));
         services.AddHostedService<PionAdapterLifetime>();
 
-        var binaryPath = section["BinaryPath"];
-        if (string.IsNullOrWhiteSpace(binaryPath)) return;
+        var pionBinaryPath = section["BinaryPath"];
+        if (string.IsNullOrWhiteSpace(pionBinaryPath)) return;
         // The pinned upstream listener (pion-sfu/ipc.go:getListener) explicitly returns an
         // error for GOOS=="windows": there is no shipped Windows IPC transport. Starting a
         // binary here on Windows only makes sense with a build the operator has verified
@@ -46,7 +88,7 @@ public static class PionRegistration
                     "Spacebar:Voice:Sfu:BinaryPath is set on Windows. The pinned upstream Pion SFU " +
                     "(pion-sfu/ipc.go) has no Windows IPC listener and will fail to start; only run a " +
                     "binary here that you have verified supports this platform.");
-            return new PionSfuProcess(new(binaryPath!, ip.ToString(), port), sp.GetRequiredService<ILogger<PionSfuProcess>>());
+            return new PionSfuProcess(new(pionBinaryPath!, ip.ToString(), port), sp.GetRequiredService<ILogger<PionSfuProcess>>());
         });
         services.AddHostedService(sp => sp.GetRequiredService<PionSfuProcess>());
     }

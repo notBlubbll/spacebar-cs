@@ -86,6 +86,11 @@ public sealed class PionIpcPayload
     [JsonPropertyName("audioPayloadType")] public int? AudioPayloadType { get; init; }
     [JsonPropertyName("videoPayloadType")] public int? VideoPayloadType { get; init; }
     [JsonPropertyName("rtxPayloadType")] public int? RtxPayloadType { get; init; }
+    // offer answer: the video codec the SFU selected. Not sent by the current media worker;
+    // accept both the camelCase wire name and the snake_case spelling used in design notes.
+    // Null-suppressed so outgoing Pion frames stay byte-identical to before.
+    [JsonPropertyName("videoCodec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? VideoCodec { get; init; }
+    [JsonPropertyName("video_codec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? VideoCodecSnake { get; init; }
 }
 
 /// <summary>Thrown for a Go-side handler error (matches the TS <c>reject(new Error(message.error))</c> path).</summary>

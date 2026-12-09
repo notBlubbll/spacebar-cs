@@ -79,3 +79,41 @@ LocalDB worker); a `sitecustomize` that makes mkdtemp use `os.makedirs` was supp
 
 Genuinely absent upstream: voice opcodes 10 and 17 have no handler and are never sent; nothing
 else in the 0..32 enum is unaccounted for.
+
+## Native SFU provider behind the Pion adapter (2026-12-09)
+
+Integrated `Spacebar.Sfu` (SIPSorcery) as `Spacebar:Voice:Sfu:Provider=sipsorcery` behind the
+existing `Spacebar.API/Util/Pion` adapter. `pion` remains the default and its Go path is
+unchanged. No commit or push.
+
+| File | Change |
+| --- | --- |
+| `Util/Pion/SipsorcerySfuProcess.cs` | New: mirrors `PionSfuProcess` for the `Spacebar.Sfu` executable (bounded restart, graceful stop, log piping, no shell). Builds `--ipc`/`--pipe`, `--public-ip`, `--port-min`, `--port-max`, `--cert`, `--cert-password` from configuration only. |
+| `Util/Pion/PionRegistration.cs` | Reads `Provider` (`pion` default / `sipsorcery`); for `sipsorcery` registers the same `PionIpcClient`/`PionSignalingAdapter` against the configured endpoint and adds `SipsorcerySfuProcess` only when `Sipsorcery:BinaryPath` is set. Go path unchanged. |
+| `Util/Pion/PionSignalingAdapter.cs` | Compact answer now uses the `a=candidate` port for `m=audio`/`a=rtcp` (falling back to the configured `Port` when the answer has no candidate, so Pion is unchanged) and returns the answer's video codec instead of a fixed `H264`. |
+| `Util/Pion/PionIpcClient.cs` | Optional null-suppressed `videoCodec`/`video_codec` fields on `PionIpcPayload`; outgoing frames are unchanged while they are null. |
+| `Util/Pion/tests/Spacebar.Pion.Verify/Program.cs` | Added a `ping` command (waits for the IPC connection, then `RequestAsync`); `offer` now defaults to the most recently joined client. |
+| `Util/Pion/tests/SfuProviderSmoke.ps1` | New: builds `Spacebar.Sfu` and the harness, starts the SFU on a temporary AF_UNIX socket, then asserts a ping/pong round trip and that the compact offer answer uses the SFU candidate port (not the configured one) and the answer codec. `-SfuDll` reuses a prebuilt SFU. No Go SDK, no aiortc. |
+| `Util/Pion/README.md`, `Media/Parity.md`, `docs/parity/native-sfu-design.md` | Documented the provider switch, native SFU flags/config, and the smoke test. |
+
+Config keys: `Spacebar:Voice:Sfu:Provider` (`pion`|`sipsorcery`), `Spacebar:Voice:Sfu:Sipsorcery:BinaryPath`,
+`...:Sipsorcery:PortMin`/`PortMax` (fallback top-level `PortMin`/`PortMax`),
+`...:Sipsorcery:CertificatePath`/`CertificatePassword` (fallback top-level), plus the existing
+`Enabled`, `PublicIp`, `Port`, `IpcTransport`, `IpcPath`, `RequestTimeoutMs`.
+
+Verification: `dotnet build Spacebar.sln -c Debug` -> **0 errors**;
+`SfuProviderSmoke.ps1` -> **PASS: ping/pong round trip; compact answer used SFU candidate port
+52000 (not 5000) and codec H264** (run under Windows PowerShell 5.1; `pwsh` is not installed
+here). The harness is invoked with configured port 5000 while the SFU runs 52000-52100, so the
+port assertion proves the candidate port wins.
+
+Adapter hook (closed). Exact lines in `Spacebar.API/Util/Pion/PionSignalingAdapter.cs`:
+`:408` (`var answerPort = port;`), `:417` (`answerPort = parsedPort;`), `:428`
+(`var selectedVideoCodec = response.VideoCodec ?? response.VideoCodecSnake ??
+ParseVideoCodec(answerLines) ?? "H264";`), `:433` (`var compact = $"m=audio {answerPort}
+ICE/SDP\n" +`), `:436` (`$"a=rtcp:{answerPort}\n" +`), `:441` (`return (compact,
+selectedVideoCodec);`), `:300` (`ParseVideoCodec`); optional IPC fields at
+`PionIpcClient.cs:92-93`. Desired IPC field (not yet emitted by the media worker): an optional
+`videoCodec` (camelCase; `video_codec` also accepted) on the offer response, set from
+`SfuPeer.SelectedVideoCodec`. The note for the media worker is in `Spacebar.Sfu/README.md`;
+no media-worker source file was edited.

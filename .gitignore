@@ -8,3 +8,5 @@ __pycache__/
 
 # Local findings
 .opencode-findings/
+# local build artifacts
+**/.artifacts/

@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using SIPSorcery.Net;
+
+namespace Spacebar.Server;
+
+/// <summary>
+/// Op dispatch and the global peer/room registries. Implements the Go IPC surface plus the
+/// C#-owned <c>moderate</c>, <c>native</c> and <c>keyframe</c> extensions that
+/// <c>PionSignalingAdapter</c> already sends.
+/// </summary>
+public sealed class SfuEngine : IAsyncDisposable
+{
+    private const string ImplicitRoomId = "default";
+    private readonly object gate = new();
+    private readonly SfuOptions options;
+    private readonly SipsorceryMedia media;
+    private readonly SfuRtcpHandler rtcp;
+    private readonly SfuRtpForwarder forwarder = new();
+    private readonly Dictionary<string, SfuPeer> peers = [];
+    private readonly Dictionary<string, SfuRoom> rooms = [];
+    private readonly Dictionary<string, string> voicePeerByUser = [];
+
+    public SfuEngine(SfuOptions options)
+    {
+        this.options = options;
+        media = new SipsorceryMedia(options);
+        rtcp = new SfuRtcpHandler(options);
+        rtcp.TrackResolver = FindTrackBySsrc;
+    }
+
+    /// <summary>Set by the active IPC connection; used for the unsolicited <c>connected</c> frame.</summary>
+    public Func<SfuIpcPayload, Task>? SendUnsolicited { get; set; }
+
+    public SfuRtcpHandler Rtcp => rtcp;
+    public SfuRtpForwarder Forwarder => forwarder;
+
+    public async Task<SfuIpcResult> HandleAsync(SfuIpcEnvelope request, CancellationToken ct)
+    {
+        try
+        {
+            var payload = request.Payload;
+            return payload.Type switch
+            {
+                "ping" => SfuIpcResult.Ok(new SfuIpcPayload { Type = "pong", ClientId = payload.ClientId }),
+                "join" => await JoinAsync(payload, ct),
+                "leave" => await LeaveAsync(payload),
+                "offer" => await OfferAsync(payload, ct),
+                "publish" => Publish(payload),
+                "stop-publish" => StopPublish(payload),
+                "subscribe" => await SubscribeAsync(payload, ct),
+                "unsubscribe" => Unsubscribe(payload),
+                "moderate" => Moderate(payload),
+                "keyframe" => Keyframe(payload),
+                "native" => Native(payload),
+                _ => SfuIpcResult.Fail($"unknown message type: {payload.Type}"),
+            };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            return SfuIpcResult.Fail(e.Message);
+        }
+    }
+
+    private async Task<SfuIpcResult> JoinAsync(SfuIpcPayload p, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(p.ClientId)) return SfuIpcResult.Silence();
+
+        SfuPeer? evicted = null;
+        List<SfuSubscription> detached = [];
+        SfuPeer peer;
+        lock (gate)
+        {
+            if (peers.ContainsKey(p.ClientId)) return SfuIpcResult.Fail("peer already exists");
+
+            var roomId = string.IsNullOrEmpty(p.RoomId) ? ImplicitRoomId : p.RoomId;
+            var roomType = ParseRoomType(p.RoomType);
+            if (!options.AllowedRoomTypes.Contains(roomType))
+                return SfuIpcResult.Fail($"room type '{roomType}' is not enabled");
+
+            var userId = string.IsNullOrEmpty(p.UserId) ? p.ClientId : p.UserId;
+
+            // One guild/DM voice room per user; stream rooms are exempt.
+            if (roomType != SfuRoomType.Stream && voicePeerByUser.TryGetValue(userId, out var existingId) &&
+                existingId != p.ClientId && peers.TryGetValue(existingId, out var existing))
+            {
+                detached = RemovePeerLocked(existing);
+                evicted = existing;
+            }
+
+            if (!rooms.TryGetValue(roomId, out var room))
+                rooms[roomId] = room = new SfuRoom(roomId, roomType);
+
+            peer = new SfuPeer(p.ClientId, userId, roomId, roomType) { Rtcp = rtcp };
+            peer.Connection = media.CreatePeerConnection();
+            peer.Connection.onconnectionstatechange += state => OnConnectionState(peer, state);
+            room.TryAdd(peer);
+            peers[p.ClientId] = peer;
+            if (roomType != SfuRoomType.Stream) voicePeerByUser[userId] = p.ClientId;
+        }
+
+        foreach (var subscription in detached) Detach(subscription);
+        if (evicted is not null) await evicted.DisposeAsync();
+        return SfuIpcResult.Ok(new SfuIpcPayload { Type = "joined", ClientId = p.ClientId });
+    }
+
+    private async Task<SfuIpcResult> LeaveAsync(SfuIpcPayload p)
+    {
+        SfuPeer? peer = null;
+        List<SfuSubscription> detached = [];
+        lock (gate)
+        {
+            if (p.ClientId is not null && peers.TryGetValue(p.ClientId, out var found))
+            {
+                detached = RemovePeerLocked(found);
+                peer = found;
+            }
+        }
+        foreach (var subscription in detached) Detach(subscription);
+        if (peer is null) return SfuIpcResult.Fail("peer not found");
+        await peer.DisposeAsync();
+        return SfuIpcResult.Ok(new SfuIpcPayload { Type = "left", ClientId = p.ClientId ?? "" });
+    }
+
+    private async Task<SfuIpcResult> OfferAsync(SfuIpcPayload p, CancellationToken ct)
+    {
+        SfuPeer? peer;
+        lock (gate) peers.TryGetValue(p.ClientId, out peer);
+        if (peer is null) return SfuIpcResult.Fail("peer not found");
+        if (string.IsNullOrEmpty(p.Sdp)) return SfuIpcResult.Fail("offer sdp is required");
+
+        var answer = await media.CreateAnswerAsync(peer, p.Sdp, ct);
+        AttachMediaHandlers(peer);
+        return SfuIpcResult.Ok(new SfuIpcPayload { Type = "answer", ClientId = p.ClientId, Sdp = answer });
+    }
+
+    private SfuIpcResult Publish(SfuIpcPayload p)
+    {
+        SfuPeer? peer;
+        lock (gate) peers.TryGetValue(p.ClientId, out peer);
+        if (peer is null) return SfuIpcResult.Fail("peer not found");
+        var kind = ParseTrackKind(p.TrackType);
+        if (kind is null) return SfuIpcResult.Fail("trackType must be 'audio' or 'video'");
+
+        lock (gate)
+        {
+            var ssrc = p.Ssrc ?? 0;
+            var rtx = p.RtxSsrc ?? 0;
+            if (peer.PublishedTracks.TryGetValue(kind.Value, out var existing))
+            {
+                if (!existing.Paused && ssrc == 0) return SfuIpcResult.Fail($"{p.TrackType} track already published");
+                existing.Paused = false;
+                if (ssrc != 0) existing.UpdateSsrc(ssrc, rtx);
+                peer.IncomingSsrcs = kind == SfuTrackKind.Audio
+                    ? peer.IncomingSsrcs with { Audio = existing.SourceSsrc }
+                    : peer.IncomingSsrcs with { Video = existing.SourceSsrc, Rtx = existing.RtxSsrc };
+                return SfuIpcResult.Silence();
+            }
+
+            var track = new SfuTrack(peer, kind.Value, ssrc, rtx)
+            {
+                Codec = kind == SfuTrackKind.Audio ? "opus" : peer.SelectedVideoCodec ?? "H264",
+                PayloadType = kind == SfuTrackKind.Audio ? peer.AudioPayloadType : peer.VideoPayloadType,
+                RtxPayloadType = kind == SfuTrackKind.Video ? peer.RtxPayloadType : 0,
+                Forward = forwarder.FanOut,
+            };
+            peer.PublishedTracks[kind.Value] = track;
+            peer.IncomingSsrcs = kind == SfuTrackKind.Audio
+                ? peer.IncomingSsrcs with { Audio = ssrc }
+                : peer.IncomingSsrcs with { Video = ssrc, Rtx = rtx };
+            if (ssrc != 0) track.UpdateSsrc(ssrc, rtx);
+        }
+        return SfuIpcResult.Silence();
+    }
+
+    private SfuIpcResult StopPublish(SfuIpcPayload p)
+    {
+        SfuPeer? peer;
+        lock (gate) peers.TryGetValue(p.ClientId, out peer);
+        if (peer is null) return SfuIpcResult.Fail("peer not found");
+        var kind = ParseTrackKind(p.TrackType);
+        if (kind is null) return SfuIpcResult.Fail("trackType must be 'audio' or 'video'");
+
+        lock (gate)
+        {
+            if (!peer.PublishedTracks.TryGetValue(kind.Value, out var track))
+                return SfuIpcResult.Fail($"{p.TrackType} track is not published");
+            track.Paused = true;
+            peer.IncomingSsrcs = kind == SfuTrackKind.Audio
+                ? peer.IncomingSsrcs with { Audio = 0 }
+                : peer.IncomingSsrcs with { Video = 0, Rtx = 0 };
+        }
+        return SfuIpcResult.Silence();
+    }
+
+    private async Task<SfuIpcResult> SubscribeAsync(SfuIpcPayload p, CancellationToken ct)
+    {
+        SfuPeer? subscriber;
+        SfuPeer? publisher;
+        lock (gate)
+        {
+            peers.TryGetValue(p.ClientId, out subscriber);
+            peers.TryGetValue(p.PublisherId ?? "", out publisher);
+        }
+        if (subscriber is null) return SfuIpcResult.Fail("peer not found");
+        if (publisher is null) return SfuIpcResult.Fail("publisher not found");
+        var kind = ParseTrackKind(p.TrackType);
+        if (kind is null) return SfuIpcResult.Fail("trackType must be 'audio' or 'video'");
+
+        SfuTrack? track = null;
+        var deadline = DateTime.UtcNow + options.SubscribeTimeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (gate) publisher.PublishedTracks.TryGetValue(kind.Value, out track);
+            if (track is { MediaReady: true, SourceSsrc: not 0 }) break;
+            await Task.Delay(50, ct);
+        }
+
+        if (track is null) return SfuIpcResult.Fail("publisher track not found");
+        if (!track.MediaReady || track.SourceSsrc == 0)
+            return SfuIpcResult.Fail("timed out waiting for publisher track");
+
+        SfuSubscription? subscription;
+        lock (gate)
+        {
+            var key = publisher.UniqueId + "_" + p.TrackType;
+            if (subscriber.Subscriptions.ContainsKey(key))
+                return SfuIpcResult.Fail("already subscribed");
+            var payloadType = kind == SfuTrackKind.Audio ? subscriber.AudioPayloadType : subscriber.VideoPayloadType;
+            var rtxPayloadType = kind == SfuTrackKind.Video ? subscriber.RtxPayloadType : 0;
+            subscription = new SfuSubscription(subscriber, track, payloadType, rtxPayloadType)
+            {
+                Stream = subscriber.NextEgressStream(kind.Value),
+            };
+            if (subscription.Stream is not null)
+                subscription.StreamMid = subscriber.MidFor(kind.Value == SfuTrackKind.Audio, subscription.Stream.Index);
+            subscriber.Subscriptions[key] = subscription;
+            var current = subscriber.OutgoingSsrcs.GetValueOrDefault(publisher.UserId);
+            subscriber.OutgoingSsrcs[publisher.UserId] = kind == SfuTrackKind.Audio
+                ? current with { Audio = track.SourceSsrc }
+                : current with { Video = track.SourceSsrc, Rtx = track.RtxSsrc };
+        }
+
+        if (subscription is null) return SfuIpcResult.Fail("subscription was not created");
+        subscription.Start(SfuPacer.For(kind.Value));
+        lock (track.Subscribers) track.Subscribers.Add(subscription);
+        rtcp.RequestKeyframe(track);
+        return SfuIpcResult.Ok(new SfuIpcPayload
+        {
+            Type = "subscribed",
+            ClientId = p.ClientId,
+            PublisherId = p.PublisherId,
+            TrackType = p.TrackType,
+            Ssrc = track.SourceSsrc,
+        });
+    }
+
+    private SfuIpcResult Unsubscribe(SfuIpcPayload p)
+    {
+        SfuPeer? subscriber;
+        lock (gate) peers.TryGetValue(p.ClientId, out subscriber);
+        if (subscriber is null) return SfuIpcResult.Fail("peer not found");
+        var kind = ParseTrackKind(p.TrackType);
+        if (kind is null) return SfuIpcResult.Fail("trackType must be 'audio' or 'video'");
+
+        SfuSubscription? removed;
+        lock (gate)
+        {
+            var key = (p.PublisherId ?? "") + "_" + p.TrackType;
+            if (!subscriber.Subscriptions.Remove(key, out removed))
+                return SfuIpcResult.Fail("not subscribed");
+            var current = subscriber.OutgoingSsrcs.GetValueOrDefault(p.PublisherId ?? "");
+            subscriber.OutgoingSsrcs[p.PublisherId ?? ""] = kind == SfuTrackKind.Audio
+                ? current with { Audio = 0 }
+                : current with { Video = 0, Rtx = 0 };
+        }
+        Detach(removed);
+        return SfuIpcResult.Silence();
+    }
+
+    private SfuIpcResult Moderate(SfuIpcPayload p)
+    {
+        lock (gate)
+        {
+            if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
+            if (rooms.TryGetValue(peer.RoomId, out var room))
+                room.ApplyModeration(peer.UniqueId, p.BlockAudio ?? false, p.BlockVideo ?? false, p.Deaf ?? false);
+            foreach (var subscription in peer.Subscriptions.Values)
+                subscription.Paused = peer.Deaf;
+        }
+        return SfuIpcResult.Silence();
+    }
+
+    private SfuIpcResult Keyframe(SfuIpcPayload p)
+    {
+        SfuTrack? track = null;
+        lock (gate)
+        {
+            if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
+            peer.PublishedTracks.TryGetValue(SfuTrackKind.Video, out track);
+        }
+        if (track is not null) rtcp.RequestKeyframe(track);
+        return SfuIpcResult.Silence();
+    }
+
+    private SfuIpcResult Native(SfuIpcPayload p)
+    {
+        lock (gate)
+        {
+            if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
+            peer.NativeMode = p.Mode;
+            peer.NativeSsrc = p.Ssrc;
+        }
+        return SfuIpcResult.Ok(new SfuIpcPayload
+        {
+            Type = "native",
+            ClientId = p.ClientId,
+            Ssrc = p.Ssrc,
+            Mode = p.Mode,
+            AudioPayloadType = p.AudioPayloadType,
+            VideoPayloadType = p.VideoPayloadType,
+            RtxPayloadType = p.RtxPayloadType,
+        });
+    }
+
+    private void AttachMediaHandlers(SfuPeer peer)
+    {
+        if (peer.MediaHandlersAttached || peer.Connection is null) return;
+        peer.MediaHandlersAttached = true;
+        foreach (var stream in peer.AudioStreams)
+        {
+            var index = stream.Index;
+            stream.OnRtpPacketReceivedByIndex += (_, _, _, packet) => OnRtpReceived(peer, SfuTrackKind.Audio, index, packet);
+            stream.OnReceiveReportByIndex += (_, _, _, report) => rtcp.OnRtcp(peer, report);
+        }
+        foreach (var stream in peer.VideoStreams)
+        {
+            var index = stream.Index;
+            stream.OnRtpPacketReceivedByIndex += (_, _, _, packet) => OnRtpReceived(peer, SfuTrackKind.Video, index, packet);
+            stream.OnReceiveReportByIndex += (_, _, _, report) => rtcp.OnRtcp(peer, report);
+        }
+        options.WriteLog($"Media handlers attached for {peer.UniqueId}: {peer.AudioIngressStreams.Count} audio in, " +
+                         $"{peer.AudioEgressStreams.Count} audio out, {peer.VideoIngressStreams.Count} video in, " +
+                         $"{peer.VideoEgressStreams.Count} video out.");
+    }
+
+    private void OnRtpReceived(SfuPeer peer, SfuTrackKind kind, int index, RTPPacket packet)
+    {
+        var ssrc = packet.Header.SyncSource;
+        SfuTrack? track;
+        lock (gate)
+        {
+            if (!peer.PublishedTracks.TryGetValue(kind, out track))
+            {
+                track = new SfuTrack(peer, kind, ssrc)
+                {
+                    Codec = kind == SfuTrackKind.Audio ? "opus" : peer.SelectedVideoCodec ?? "H264",
+                    PayloadType = packet.Header.PayloadType,
+                    Forward = forwarder.FanOut,
+                };
+                peer.PublishedTracks[kind] = track;
+            }
+
+            if (track.RtxSsrc != 0 && ssrc == track.RtxSsrc)
+            {
+                // RTX ingress: SIPSorcery 10.0.21 has no RTX API, and the payload is a
+                // retransmission of media we already forwarded. Readiness is still useful.
+                track.MarkMediaReady();
+                return;
+            }
+
+            if (!track.AdoptSsrc(ssrc))
+            {
+                options.WriteLog($"Dropping RTP from {peer.UniqueId} {kind} ssrc={ssrc:X8}; track already bound to {track.SourceSsrc:X8}.");
+                return;
+            }
+        }
+        track.WriteRtp(packet);
+    }
+
+    private SfuTrack? FindTrackBySsrc(uint ssrc)
+    {
+        if (ssrc == 0) return null;
+        lock (gate)
+        {
+            foreach (var peer in peers.Values)
+                foreach (var track in peer.PublishedTracks.Values)
+                    if (track.SourceSsrc == ssrc || (track.RtxSsrc != 0 && track.RtxSsrc == ssrc))
+                        return track;
+        }
+        return null;
+    }
+
+    private void OnConnectionState(SfuPeer peer, RTCPeerConnectionState state)
+    {
+        if (state != RTCPeerConnectionState.connected) return;
+        peer.MarkConnected();
+        var send = SendUnsolicited;
+        if (send is not null) _ = SendConnectedAsync(peer, send);
+    }
+
+    private async Task SendConnectedAsync(SfuPeer peer, Func<SfuIpcPayload, Task> send)
+    {
+        try { await send(new SfuIpcPayload { Type = "connected", ClientId = peer.UniqueId }); }
+        catch { /* the IPC connection may already be gone */ }
+    }
+
+    /// <summary>
+    /// Removes a peer from the registries. Caller holds <see cref="gate"/>; the returned
+    /// subscriptions must be detached after the gate is released, never while holding it.
+    /// </summary>
+    private List<SfuSubscription> RemovePeerLocked(SfuPeer peer)
+    {
+        var detached = new List<SfuSubscription>();
+        peers.Remove(peer.UniqueId);
+        if (rooms.TryGetValue(peer.RoomId, out var room))
+        {
+            room.Remove(peer.UniqueId, out _);
+            if (room.Count == 0) rooms.Remove(room.Id);
+        }
+        if (voicePeerByUser.TryGetValue(peer.UserId, out var id) && id == peer.UniqueId)
+            voicePeerByUser.Remove(peer.UserId);
+        foreach (var other in peers.Values)
+        {
+            foreach (var key in other.Subscriptions
+                         .Where(kv => kv.Value.Track.Publisher.UniqueId == peer.UniqueId)
+                         .Select(kv => kv.Key).ToList())
+            {
+                detached.Add(other.Subscriptions[key]);
+                other.Subscriptions.Remove(key);
+            }
+        }
+        foreach (var subscription in peer.Subscriptions.Values) detached.Add(subscription);
+        peer.Subscriptions.Clear();
+        return detached;
+    }
+
+    /// <summary>Stops a subscription and unlinks it from its publisher track. Never called under gate.</summary>
+    private static void Detach(SfuSubscription subscription)
+    {
+        subscription.Stop();
+        lock (subscription.Track.Subscribers) subscription.Track.Subscribers.Remove(subscription);
+    }
+
+    public async Task RemoveAllPeersAsync()
+    {
+        List<SfuPeer> all;
+        lock (gate)
+        {
+            all = [.. peers.Values];
+            peers.Clear();
+            rooms.Clear();
+            voicePeerByUser.Clear();
+        }
+        foreach (var peer in all) await peer.DisposeAsync();
+    }
+
+    private static SfuRoomType ParseRoomType(string? value) => value?.ToLowerInvariant() switch
+    {
+        "dm-voice" or "dmvoice" or "dm" => SfuRoomType.DmVoice,
+        "stream" => SfuRoomType.Stream,
+        _ => SfuRoomType.GuildVoice,
+    };
+
+    private static SfuTrackKind? ParseTrackKind(string? value) => value?.ToLowerInvariant() switch
+    {
+        "audio" => SfuTrackKind.Audio,
+        "video" => SfuTrackKind.Video,
+        "rtx" => SfuTrackKind.Rtx,
+        _ => null,
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        await RemoveAllPeersAsync();
+        media.Dispose();
+    }
+}

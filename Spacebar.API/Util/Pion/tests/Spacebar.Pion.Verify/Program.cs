@@ -28,6 +28,7 @@ PionLogger stderrLog = (level, message, ex) => Console.Error.WriteLine($"[{level
 await using var ipc = new PionIpcClient(endpoint, stderrLog);
 await using var adapter = new PionSignalingAdapter(ipc, args[1], int.Parse(args[2]), stderrLog, TimeSpan.FromSeconds(8));
 var clients = new Dictionary<string, PionClient>();
+string? lastClientId = null;
 var stdout = Console.OpenStandardOutput();
 var writeLock = new SemaphoreSlim(1, 1);
 
@@ -59,12 +60,13 @@ while ((line = await Console.In.ReadLineAsync(cts.Token)) is not null)
                 var type = (string?)request["type"] switch { "dm-voice" => PionRoomType.DmVoice, "stream" => PionRoomType.Stream, _ => PionRoomType.GuildVoice };
                 var client = await adapter.JoinAsync((string)request["room"]!, (string)request["user"]!, type, cts.Token);
                 clients[client.UniqueId] = client;
+                lastClientId = client.UniqueId;
                 reply["clientId"] = client.UniqueId;
                 break;
             }
             case "offer":
             {
-                var client = clients[(string)request["clientId"]!];
+                var client = clients[(string?)request["clientId"] ?? lastClientId ?? throw new InvalidOperationException("join a client first")];
                 var codecs = (request["codecs"]?.AsArray() ?? []).Select(c => new PionCodec((string)c!["name"]!, (int)c["payloadType"]!, (int?)c["rtxPayloadType"])).ToList();
                 var (sdp, videoCodec) = await adapter.OnOfferAsync(client, (string)request["sdp"]!, codecs, cts.Token);
                 reply["sdp"] = sdp; reply["selectedVideoCodec"] = videoCodec;
@@ -132,6 +134,15 @@ while ((line = await Console.In.ReadLineAsync(cts.Token)) is not null)
                 reply["userIds"] = new JsonArray(adapter.ClientsInRoom((string)request["room"]!)
                     .Select(c => (JsonNode?)JsonValue.Create(c.UserId)).ToArray());
                 break;
+            case "ping":
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeout.Token);
+                await ipc.WaitConnectedAsync(linked.Token);
+                var pong = await ipc.RequestAsync(new() { Type = "ping", ClientId = "probe" }, TimeSpan.FromSeconds(5), linked.Token);
+                reply["pong"] = pong.Type;
+                break;
+            }
             case "state":
                 reply["ipcState"] = ipc.State.ToString();
                 break;
