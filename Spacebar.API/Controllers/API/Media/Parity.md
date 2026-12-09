@@ -4,7 +4,7 @@
 
 The standalone Spacebar paths (`/attachments`, `/avatars`, etc.) and the bundled `/cdn` prefix address the same filesystem objects. `STORAGE_PROVIDER=file` is the default; `STORAGE_LOCATION` defaults to `files` under the ASP.NET content root. Set it explicitly to reuse an existing Spacebar files directory. Only the service account should be able to modify that directory. Nested symlinks/reparse points and unsafe Windows filenames are rejected. Writes use a temporary file and a same-directory rename; concurrent readers see a complete version.
 
-* `GET /cdn/ping`, original avatars, guild/member avatars and banners, splash and icon families, emojis, stickers, badge icons, avatar decoration assets, collectible variants, and the six default user and eight group avatars. `GET`/`HEAD` support byte ranges. Optional filename extensions select the original asset; its bytes determine the response MIME type. Unknown or active file types are downloads with `nosniff` and a sandbox policy.
+* `GET /cdn/ping`, original avatars, guild/member avatars and banners, splash and icon families, emojis, stickers, badge icons, avatar decoration assets, collectible variants, and the six default user and eight group avatars. `GET`/`HEAD` support byte ranges. A requested image-format extension (or `size`, `animated`, `quality` query) renders a variant through `CdnImageVariants`, the upstream `sendImage` behaviour: a PNG avatar read as `.webp` is converted to WebP. Without a renderable variant request the stored bytes are streamed and determine the response MIME type. Unknown or active file types are downloads with `nosniff` and a sandbox policy.
 * Raster image `POST`/`DELETE` use the upstream `signature` service header and the `file` multipart field. Identifiers are the upstream MD5 of the original bytes, with the `a_` prefix for APNG/GIF. Identifiers are not credentials. JPEG APP1/APP13/comments and PNG/WebP metadata chunks are removed before publishing. This is not a general metadata remover for arbitrary binary attachments.
 * Direct attachment writes return the generated attachment ID, path, URL, size and detected metadata. Reads support the normal `/attachments/{channel}/{attachment}/{filename}` key and look up older message-keyed files by the attachment row. Configured signed reads use `is`, `ex`, and `hm`: hex epoch milliseconds and HMAC-SHA256 over the path, timestamps and enabled client bindings. Internal signatures require equality; signed responses are never publicly cached. The CDN validates URLs; the caller creating message/dispatch payloads is responsible for issuing the corresponding signature.
 * `POST /api/channels/{channel}/attachments` requires a session and `ATTACH_FILES`. Creates the complete reservation batch in one SQL transaction. Its unguessable `upload_url` accepts a raw `PUT` within both the declared size and server limit. An identical repeat succeeds; a different body after publication returns 409. Service requests can clone an uploaded object to a message key and delete it. Owners can cancel their reservations via the API. The clone operation alone does not create a message or attachment database row.
@@ -19,12 +19,53 @@ Set `Spacebar__Voice__Enabled=true` to enable the endpoint. The public gateway a
 
 The WebSocket protocol ports discord-oss `5ca66ac3` `src/webrtc/**`:
 
-- `?v=` negotiates `min(Number(v) || 3, 9)`; below 3 closes 4020. HELLO (8) carries `v` and `heartbeat_interval` 13750.
+- `?v=` negotiates `min(Number(v) || 3, 9)`; below 3 closes 4000 (`CLOSECODES.Unknown_error`). HELLO (8) carries `v` and `heartbeat_interval` 13750. Inbound frames are rate-limited per command window (10 per 10 s before IDENTIFY, 200 after; close 4008), as in `Message.ts`.
 - IDENTIFY (0) takes `server_id`, `user_id`, `session_id`, `token` and optional `max_dave_protocol_version`/`max_secure_frames_version`, and answers READY (2) with `ssrc`, `ip`, `port`, `modes`, `experiments` and the requested `streams`. HEARTBEAT (3) is allowed before IDENTIFY and is answered by HEARTBEAT_ACK (6) (a number, or `{t}` at v>=8).
 - RESUME (7) reuses a dropped session for 30 s, replays sequenced frames after `seq_ack` and answers RESUMED (9). A live, duplicate, expired or unknown session closes 4006. At v>=8 frames carry `seq` except HELLO, HEARTBEAT_ACK and RESUMED.
 - SELECT_PROTOCOL (1) answers SESSION_DESCRIPTION (4) for `webrtc` (SDP relay or real answer) or `udp` (native transport, SFU only; unknown mode 4016). SPEAKING (5) requires a selected transport (4003). VIDEO (12) is acknowledged with MEDIA_SINK_WANTS (15). VERSION (16) reports `voice`, `rtc_worker` and the negotiated `dave_protocol_version`.
 - Opcodes 14/15/32 are ignored. Close codes: 4001 unsupported opcode, 4002 decode error, 4003 not authenticated / select first, 4004 invalid credentials, 4005 already authenticated, 4006 session no longer valid, 4009 timeout, 4011 room full, 4012 video unsupported, 4013 transport unavailable, 4014 session ended, 4016 unknown encryption mode, 4020 invalid version.
 - DAVE/MLS (21-31): the gateway is the MLS external sender, not an MLS client. It validates key packages (26) and commit/welcome (28), issues add/remove proposals (27), announces commit transitions (29) and welcomes (30), tracks epochs and leaves, and executes transitions (22) when members report ready (23) or after 3 s; 31 revokes an unusable key package. This matches upstream discord-oss `e9d908f3` `src/webrtc/dave/DaveSession.ts:4` (imports only the local `./Mls`) and `Mls.ts:83-128` (structural parsers) / `Mls.ts:143-179` (external sender). The bundled Opus frame codec is a local AES-128-GCM/8-byte-tag implementation with the libdave trailer, not an MLS epoch exporter, so it is not interoperable with a real libdave client. Real media interop needs the client's discord/libdave MLS client and mlspp HashRatchet/epoch exporter; neither is installed or buildable here (no libdave/mlspp binary, source, vcpkg or Go/CMake toolchain), and upstream's gateway does not link them either.
+
+### Voice opcode coverage
+
+Every opcode `src/webrtc/opcodes/index.ts` dispatches is handled; opcodes the gateway only sends are produced by the port. This is the complete upstream set (`e9d908f3` = `5ca66ac3` for `src/webrtc`).
+
+| Op | Name | Direction | Status |
+| --- | --- | --- | --- |
+| 0 | IDENTIFY | in | implemented (`Identify`) |
+| 1 | SELECT_PROTOCOL | in | implemented (`SelectProtocol`) |
+| 2 | READY | out | implemented |
+| 3 | HEARTBEAT | in | implemented (also before IDENTIFY) |
+| 4 | SESSION_DESCRIPTION | out | implemented |
+| 5 | SPEAKING | in/out | implemented (no SELECT_PROTOCOL gate, like upstream) |
+| 6 | HEARTBEAT_ACK | out | implemented (unsequenced) |
+| 7 | RESUME | in | implemented |
+| 8 | HELLO | out | implemented (unsequenced) |
+| 9 | RESUMED | out | implemented (unsequenced) |
+| 10 | (unknown) | - | intentionally unused (upstream has no name or handler) |
+| 11 | CLIENTS_CONNECT | out | implemented (`Announce`) |
+| 12 | VIDEO | in/out | implemented (two-peer video is 4012) |
+| 13 | CLIENT_DISCONNECT | out | implemented (`EndSession`) |
+| 14 | SESSION_UPDATE | in | intentionally ignored |
+| 15 | MEDIA_SINK_WANTS | in/out | inbound ignored; outbound ack implemented |
+| 16 | VOICE_BACKEND_VERSION | in/out | implemented (payload adds `dave_protocol_version`) |
+| 17 | CHANNEL_OPTIONS_UPDATE | - | intentionally unused (enum only; never sent or handled upstream) |
+| 18 | CLIENT_FLAGS | out | implemented (inbound is unknown opcode, 4001) |
+| 20 | CLIENT_PLATFORM | out | implemented (inbound is unknown opcode, 4001) |
+| 21 | DAVE_PROTOCOL_PREPARE_TRANSITION | out | implemented |
+| 22 | DAVE_PROTOCOL_EXECUTE_TRANSITION | out | implemented |
+| 23 | DAVE_PROTOCOL_TRANSITION_READY | in | implemented |
+| 24 | DAVE_PROTOCOL_PREPARE_EPOCH | out | implemented |
+| 25 | MLS_EXTERNAL_SENDER_PACKAGE | out | implemented (binary) |
+| 26 | MLS_KEY_PACKAGE | in | implemented (binary) |
+| 27 | MLS_PROPOSALS | out | implemented (binary) |
+| 28 | MLS_COMMIT_WELCOME | in | implemented (binary) |
+| 29 | MLS_ANNOUNCE_COMMIT_TRANSITION | out | implemented |
+| 30 | MLS_WELCOME | out | implemented |
+| 31 | MLS_INVALID_COMMIT_WELCOME | in | implemented |
+| 32 | NO_ROUTE | in | intentionally ignored |
+
+Anything else is an unknown opcode and closes 4001. Gateway stream ops (18 create, 19 delete, 20 watch) are separate from the voice socket and live in `GatewayVoice.cs`; gateway ops 21 (stream ping) and 22 (stream paused) are enum-only upstream and are not dispatched.
 
 Two media transports:
 
@@ -42,6 +83,6 @@ Go Live streams use gateway opcodes 18 (create), 19 (delete) and 20 (watch); a v
 
 ## Verification
 
-Build `Spacebar.sln` (Debug). Voice/WebRTC coverage lives in `Test/Spacebar.Server/contracts/`: `voice_contract.py` (voice WebSocket: identify/ready, heartbeat including pre-IDENTIFY, version negotiation, resume/replay, DAVE/MLS group flow, Go Live ticket redemption, two-peer video limits, stage suppression, DM ring timeout), `voice_powerups_contract.py` (voice-channel-effects and powerups), `calls_search_contract.py`, `gateway_room_disconnect_contract.py` and `scheduled_events_contract.py`. Run each with `--dll <built Spacebar.Server.dll>` on Windows with SQL Server LocalDB, `sqlcmd` and Python `websockets`/`cryptography`; each creates a disposable `ZircordCheck*` database. Current: voice 49, voice_powerups 64, calls_search 60 and gateway_behavior 46 checks pass; background_sweeps 12 observations pass; gateway_room_disconnect 18 and scheduled_events 79 passed on this tree but can flake under concurrent load. `route_coverage.py --strict` reports 359/359 mounted and 849/849 discord-oss method/path pairs registered.
+Build `Spacebar.sln` (Debug). Voice/WebRTC coverage lives in `Test/Spacebar.Server/contracts/`: `voice_contract.py` (voice WebSocket: identify/ready, heartbeat including pre-IDENTIFY, version negotiation, resume/replay, DAVE/MLS group flow, Go Live ticket redemption, two-peer video limits, stage suppression, DM ring timeout), `voice_powerups_contract.py` (voice-channel-effects and powerups), `calls_search_contract.py`, `gateway_room_disconnect_contract.py` and `scheduled_events_contract.py`. Run each with `--dll <built Spacebar.Server.dll>` on Windows with SQL Server LocalDB, `sqlcmd` and Python `websockets`/`cryptography`; each creates a disposable `ZircordCheck*` database. Current: voice 52, voice_powerups 64, calls_search 60 and gateway_behavior 46 checks pass; background_sweeps 12 observations pass; gateway_room_disconnect 18 and scheduled_events 79 passed on this tree but can flake under concurrent load. `route_coverage.py --strict` reports 359/359 mounted and 356/356 discord-oss method/path pairs registered.
 
-Real two-party media is exercised by `Media/tests/verify.py` (and `audio_call.py`), which needs `aiortc`, `av`, `numpy` and OpenSSL: both aiortc peers decode the other's tone over a real DTLS connection (441/660 Hz fixtures). `voice_powerups_contract.py` also drives the SFU moderation IPC shape through a local fake named-pipe endpoint (moderate with blockAudio/blockVideo/deaf); that is a message-shape check, not real SFU media. The Pion SFU path still needs `Util/Pion/tests/Verify.ps1` (Go SDK, Unix socket). Not verified here: real client/libdave interoperability, SFU end-to-end media, native UDP, a Windows listener in the pinned Go SFU, and non-Windows media libraries.
+Real two-party media is exercised by `Media/tests/verify.py`, which runs `audio_call.py`: with `aiortc`, `av`, `numpy`, `websockets` and an OpenSSL CLI on `PATH`, both aiortc peers decode the other's tone over a real DTLS connection (440/660 Hz fixtures). On 2026-12-09 the full run passed (both tones, CDN avatar/attachment/signing checks, stage voice PATCH, attachment reservations and voice regions), and the S3 backend passed with `--s3rver`. Video is not part of this path: the two-peer transport rejects it (4012). `voice_powerups_contract.py` also drives the SFU moderation IPC shape through a local fake named-pipe endpoint (moderate with blockAudio/blockVideo/deaf); that is a message-shape check, not real SFU media. The Pion SFU path still needs `Util/Pion/tests/Verify.ps1` (Go SDK, Unix socket). Not verified here: real client/libdave interoperability, SFU end-to-end media, native UDP, a Windows listener in the pinned Go SFU, and non-Windows media libraries.

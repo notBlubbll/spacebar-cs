@@ -186,7 +186,8 @@ internal sealed partial class VoiceEndpoint
                 int parsed = int.TryParse(v, out int p) ? p : 0;
                 if (parsed == 0) parsed = 3;
                 version = Math.Min(parsed, 9);
-                if (version < 3) throw new Closed(4020,"Invalid voice version");
+                // Connection.ts closes with CLOSECODES.Unknown_error (4000) for a version below 3.
+                if (version < 3) throw new Closed(4000,"Invalid voice version");
             }
             var bind = IPAddress.Parse(config["Spacebar:Voice:BindIp"] ?? "127.0.0.1");
             var ip = IPAddress.Parse(config["WRTC_PUBLIC_IP"] ?? bind.ToString());
@@ -195,6 +196,10 @@ internal sealed partial class VoiceEndpoint
             var transport = new VoiceTransport(ip, port, bind);
             await SendHello(ws, version, ct);
             Task<(int Op, byte[]? Binary, JsonElement D)?>? pending = null;
+            // Message.ts command window: reset every 10 s, 10 commands before authentication and
+            // 200 after it, then close 4008. Counted per received frame, like upstream.
+            var commandWindow = DateTime.UtcNow;
+            int commandCount = 0;
             while (ws.State == WebSocketState.Open)
             {
                 pending ??= Receive(ws,ct);
@@ -229,6 +234,9 @@ internal sealed partial class VoiceEndpoint
                     closeCode = client is { IsStream: true } ? 1000 : 1006;
                     break;
                 }
+                var tick = DateTime.UtcNow;
+                if ((tick - commandWindow).TotalMilliseconds >= 10_000) { commandWindow = tick; commandCount = 0; }
+                if (++commandCount > (client != null ? 200 : 10)) throw new Closed(4008,"Command rate exceeded");
                 int op = message.Value.Op;
                 var d = message.Value.D;
                 // Message.ts: IDENTIFY, RESUME and HEARTBEAT are the only opcodes allowed before auth.
@@ -251,12 +259,16 @@ internal sealed partial class VoiceEndpoint
 
                     case 7: // RESUME
                     {
-                        string? resumeSession = d.ValueKind == JsonValueKind.Object ? (d.GetProperty("session_id").GetString() ?? "") : null;
-                        long resumeServer = d.ValueKind == JsonValueKind.Object && long.TryParse(d.GetProperty("server_id").GetString(), out long rs) ? rs : 0;
+                        // Resume.ts reads the fields off d with optional chaining: a missing
+                        // session_id finds nothing and a missing token never equals the stored one,
+                        // so both are 4006 (not a decode error).
+                        string? resumeSession = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
+                        long resumeServer = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("server_id", out var srv) && long.TryParse(srv.GetString(), out long rs) ? rs : 0;
+                        string? resumeToken = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("token", out var tok) && tok.ValueKind == JsonValueKind.String ? tok.GetString() : null;
                         var previous = resumeSession is null ? null : FindSession(resumeServer, resumeSession);
                         // A socket that is still open is a live session: taking it over would close the
                         // other connection with 4000. The contract refuses that resume with 4006.
-                        if (previous is null || previous.Token != (d.GetProperty("token").GetString() ?? "") || previous.SessionEnded || previous.ResumedBy is not null || previous.Socket is { Open: true }) throw new Closed(4006,"Session no longer valid");
+                        if (previous is null || resumeToken is null || previous.Token != resumeToken || previous.SessionEnded || previous.ResumedBy is not null || previous.Socket is { Open: true }) throw new Closed(4006,"Session no longer valid");
                         if (!await SessionIsValid(previous, ct)) { await EndSession(previous, true); throw new Closed(4006,"Session no longer valid"); }
                         int seqAck = d.TryGetProperty("seq_ack", out var ack) && ack.TryGetInt32(out int a) ? a : -1;
                         var candidate = new VoiceSession { Socket = socket, Version = version };
@@ -577,7 +589,9 @@ internal sealed partial class VoiceEndpoint
 
     private async Task Speaking(VoiceSession client, JsonElement d, CancellationToken ct)
     {
-        if (!client.Selected) throw new Closed(4003,"Select protocol first");
+        // Speaking.ts does not require SELECT_PROTOCOL: it only needs a media client to relay
+        // through (on the two-peer path the ssrc map is Pion-only, so the relay is a no-op).
+        if (client.PionClient is null && client.TwoPeer is null) return;
         client.Speaking = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("speaking", out var s) && s.TryGetInt32(out int state) ? state : 0;
         client.LastActivity = Environment.TickCount64;
         await RelaySpeaking(client, client.Moderation?.Mute == true ? 0 : client.Speaking, ct);

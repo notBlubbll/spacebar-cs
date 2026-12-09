@@ -64,7 +64,7 @@ def test(root, options):
     base = 'http://127.0.0.1:' + str(port(socket.SOCK_STREAM))
     key = base64.b64encode(os.urandom(32)).decode()
     env = dict(os.environ, ConnectionStrings__Spacebar=f'Server=(localdb)\\MSSQLLocalDB;Database={db};Integrated Security=true;Encrypt=false',
-               Spacebar__PublicOrigin=base, STORAGE_LOCATION=str(root/'files'), Spacebar__Voice__Enabled='true',
+               Spacebar__PublicOrigin=base, STORAGE_LOCATION=str(root/'files'), Spacebar__Voice__Enabled='true', Spacebar__Limits__Rate__Enabled='false',
                WRTC_PUBLIC_IP='127.0.0.1', WRTC_PORT_MIN=str(port(socket.SOCK_DGRAM)), Logging__LogLevel__Default='Warning')
     # Generate the temporary signing key rather than importing any user's key.
     keypath = root/'account.key'
@@ -104,7 +104,11 @@ def test(root, options):
             return request(base+url,expected,'POST',body,{'signature':secret,'Content-Type':'multipart/form-data; boundary=media'})[0]
         upload('/cdn/avatars/123','avatar.png',png,'wrong',403)
         icon = json.loads(upload('/cdn/avatars/123','avatar.png',png,key))
-        assert icon['id']==hashlib.md5(png).hexdigest() and request(icon['url']+'.webp')[1]['Content-Type']=='image/png'
+        assert icon['id']==hashlib.md5(png).hexdigest()
+        # Upstream sendImage renders a requested format extension, so a PNG avatar read as .webp is a real WebP variant.
+        iconRead=request(icon['url']+'.webp')
+        assert iconRead[1]['Content-Type']=='image/webp' and iconRead[0][:4]==b'RIFF' and iconRead[0][8:12]==b'WEBP', (icon['url'], iconRead[1]['Content-Type'], iconRead[0][:16])
+        assert request(icon['url'])[1]['Content-Type']=='image/png'
         assert request(icon['url'],206,headers={'Range':'bytes=0-7'})[0]==png[:8]
         obj=json.loads(upload('/cdn/attachments/123/456','hello world.html',b'<html>media</html>',key))
         assert obj['filename']=='hello_world.html'
@@ -149,6 +153,8 @@ def test(root, options):
         assert json.loads(request(listing,headers=auth)[0])['total']==1
         assert json.loads(request(base+'/api/v9/stage-instances',headers=auth)[0])==[]
         guild=json.loads(request(base+'/api/v9/guilds',201,'POST',{'name':'Stage fixture'},auth)[0])['id']
+        # GUILD_STAGE_VOICE creation is gated on the COMMUNITY feature (upstream guilds/#guild_id/channels.ts).
+        sql(f"UPDATE dbo.guilds SET features='[\"COMMUNITY\"]' WHERE id={guild}",db)
         stage=json.loads(request(base+f'/api/v9/guilds/{guild}/channels',201,'POST',{'name':'stage','type':13},auth)[0])['id']
         patch=base+f'/api/v9/guilds/{guild}/voice-states/@me'
         payload={'channel_id':stage,'self_mute':False,'self_deaf':False,'suppress':True}

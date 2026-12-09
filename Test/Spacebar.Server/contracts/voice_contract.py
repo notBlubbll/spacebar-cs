@@ -378,16 +378,27 @@ def run_contract(origin, datasource):
 
     # --- 0. Version negotiation and a pre-IDENTIFY heartbeat --------------------------------
     # Connection.ts: version = Math.min(Number(v) || 3, 9). NaN and 0 are falsy, so they fall
-    # back to 3; only a value below 3 is refused (4020).
+    # back to 3; only a value below 3 is refused, with CLOSECODES.Unknown_error (4000).
     for query in ("abc", "0"):
         raw, hello_v = voice_connect(origin, query)
         assert hello_v["d"]["v"] == 3, (query, hello_v)
         raw.close()
     for query in ("1", "2"):
         refused = connect(origin.replace("http:", "ws:") + f"/voice?v={query}", compression=None, max_size=2 ** 21)
-        vexpect_close(refused, 4020)
+        vexpect_close(refused, 4000)
     checks += 1
-    print("PASS: ?v=abc and ?v=0 fall back to v3; ?v=1 and ?v=2 close with 4020")
+    print("PASS: ?v=abc and ?v=0 fall back to v3; ?v=1 and ?v=2 close with 4000")
+
+    # Message.ts command window: 10 commands before authentication, then 4008. Heartbeats are
+    # allowed pre-IDENTIFY, so the 11th frame in one window is the one that trips the limit.
+    limited, _ = voice_connect(origin)
+    for nonce in range(11):
+        frame(limited, 3, nonce)
+    for nonce in range(10):
+        assert vrecv(limited, 6)["d"] == {"t": nonce}
+    vexpect_close(limited, 4008)
+    checks += 1
+    print("PASS: pre-IDENTIFY command rate limit closes the 11th frame with 4008")
 
     # Heartbeat.ts: HEARTBEAT is allowed before IDENTIFY and is answered on the connection
     # itself (there is no session to sequence through yet).
@@ -457,6 +468,13 @@ def run_contract(origin, datasource):
         ticket = join_voice(origin, alice_gw, alice, gid, voice_channel, seen)
         ws, _ = voice_connect(origin)
         videntify(ws, ticket)
+        # Speaking.ts has no SELECT_PROTOCOL gate: SPEAKING before a transport is selected is
+        # accepted (the relay has no ssrc mapping yet on the two-peer path) and does not close.
+        frame(ws, 5, {"speaking": 1, "ssrc": 1, "delay": 0})
+        frame(ws, 3, 10)
+        assert vrecv(ws, 6)["d"] == {"t": 10}
+        checks += 1
+        print("PASS: opcode 5 SPEAKING before SELECT_PROTOCOL is accepted (no 4003)")
         frame(ws, 16, {})                       # one sequenced frame (seq=2; READY took 1) the client will not ack
         vrecv(ws, 16)
         frame(ws, 16, {})                       # seq=3, acknowledged by seq_ack=3 below
@@ -509,6 +527,13 @@ def run_contract(origin, datasource):
         # A probe that successfully RESUMEs would adopt the session, and closing it would start a
         # fresh window, so this waits out the original drop instead of polling.
         resumed2.close()
+        time.sleep(0.3)
+        # Resume.ts compares d.token with the stored token: a missing token is a mismatch, 4006.
+        notoken, _ = voice_connect(origin)
+        frame(notoken, 7, {"server_id": session_key["server_id"], "session_id": session_key["session_id"], "seq_ack": -1})
+        vexpect_close(notoken, 4006)
+        checks += 1
+        print("PASS: RESUME without a token is refused with 4006")
         # The gateway closes an idle session; keep Alice's socket alive across the voice resume window.
         deadline = time.monotonic() + 33
         while time.monotonic() < deadline:

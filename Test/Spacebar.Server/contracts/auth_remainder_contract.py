@@ -719,6 +719,7 @@ def run_phase(origin, datasource):
     print("PASS: POST /auth/reset with a WebAuthn-only factor issues a real assertion challenge, rejects a bad signature, and completes after a good one")
 
     # ---- instance invite claim/record + manual approval persistence ---------------------------
+    _, creator_id, _ = register(origin, "InviteCreator")
     setting(datasource, "register_requireInvite", "true")
     try:
         name_i = "AuthInvite" + uuid4().hex[:8]
@@ -735,6 +736,30 @@ def run_phase(origin, datasource):
         assert status == 200 and invited.get("token"), invited
         invite_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{invite_code}')) FROM dbo.instance_invites WHERE code=N'{invite_code}';")
         assert invite_state == "1|1", invite_state
+        # A disabled or deleted creator makes findUsableInvite/claimInvite refuse the invite, so
+        # registration fails with INVALID_INVITE and the use is not consumed.
+        for flag in ("disabled", "deleted"):
+            blocked_code = "Inv" + uuid4().hex[:10]
+            sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses,creator_id) VALUES(N'{blocked_code}',1,0,{creator_id});")
+            sql(datasource, f"UPDATE dbo.users SET {flag}=1 WHERE id={creator_id};")
+            blocked_name = "AuthBlocked" + uuid4().hex[:8]
+            status, blocked = http(origin, "POST", "/auth/register", body={
+                "username": blocked_name, "email": blocked_name.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+                "date_of_birth": "1990-01-01", "consent": True, "instance_invite": blocked_code})
+            assert status == 400 and blocked["errors"]["instance_invite"]["_errors"][0]["code"] == "INVALID_INVITE", (flag, blocked)
+            blocked_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{blocked_code}')) FROM dbo.instance_invites WHERE code=N'{blocked_code}';")
+            assert blocked_state == "0|0", (flag, blocked_state)
+            sql(datasource, f"UPDATE dbo.users SET {flag}=0 WHERE id={creator_id};")
+        # With the creator active again, an invite created by that user registers normally.
+        enabled_code = "Inv" + uuid4().hex[:10]
+        sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses,creator_id) VALUES(N'{enabled_code}',1,0,{creator_id});")
+        enabled_name = "AuthEnabled" + uuid4().hex[:8]
+        status, enabled = http(origin, "POST", "/auth/register", body={
+            "username": enabled_name, "email": enabled_name.lower() + "@example.org", "password": "Check!9" + uuid4().hex,
+            "date_of_birth": "1990-01-01", "consent": True, "instance_invite": enabled_code})
+        assert status == 200 and enabled.get("token"), enabled
+        enabled_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{enabled_code}')) FROM dbo.instance_invites WHERE code=N'{enabled_code}';")
+        assert enabled_state == "1|1", enabled_state
         # Exhausted invite: claim refuses it and neither uses nor the record changes.
         exhausted_code = "Inv" + uuid4().hex[:10]
         sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses) VALUES(N'{exhausted_code}',1,1);")

@@ -149,6 +149,13 @@ def png(width=2, height=2):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+# File-path branding fixtures: real files under Spacebar:Branding:Directory. The outside file
+# proves a value that escapes that directory is never served.
+BRAND_ICON = png(3, 3)
+BRAND_WORDMARK = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'
+OUTSIDE_BRAND = b"outside-branding"
+
+
 def wait_for(predicate, timeout=90.0):
     """Poll until the delivery worker has done its job. The worker ticks every 5 seconds (and on demand)."""
     deadline = time.monotonic() + timeout
@@ -685,6 +692,33 @@ def run_contract(origin, datasource):
     older = call("GET", f"/admin/conversations/{third_id}?before={conversation['messages'][-1]['id']}", admin_token)
     assert len(older["messages"]) == 2 and all(int(m["id"]) < int(conversation["messages"][-1]["id"]) for m in older["messages"]), older
 
+    # =====================================================================
+    # Branding images: a bare filename is served from Spacebar:Branding:Directory
+    # =====================================================================
+    def set_config(key, value):
+        encoded = json.dumps(value).replace("'", "''")
+        sql(datasource, f"MERGE dbo.config AS t USING (SELECT N'{key}' AS k, N'{encoded}' AS v) AS s ON t.[key]=s.k "
+                        f"WHEN MATCHED THEN UPDATE SET [value]=s.v WHEN NOT MATCHED THEN INSERT([key],[value]) VALUES(s.k,s.v);")
+
+    set_config("general_image", "icon.png")
+    set_config("client_logo", "wordmark.svg")
+    icon_bytes, icon_headers = page("GET", "/static/email/icon.png")
+    assert icon_bytes == BRAND_ICON and icon_headers.get("Content-Type") == "image/png", (icon_headers, icon_bytes[:20])
+    assert icon_headers.get("Cache-Control") == "public, max-age=21600", dict(icon_headers)
+    wordmark_bytes, wordmark_headers = page("GET", "/static/wordmark")
+    assert wordmark_bytes == BRAND_WORDMARK and wordmark_headers.get("Content-Type", "").startswith("image/svg+xml"), wordmark_headers
+    email_wordmark, _ = page("GET", "/static/email/wordmark.png")
+    assert email_wordmark == BRAND_WORDMARK
+    # A value that escapes the branding directory is refused: the icon route falls back to the
+    # embedded logo instead of serving the outside file.
+    set_config("general_image", "../outside.png")
+    escaped, _ = page("GET", "/static/email/icon.png")
+    assert escaped != OUTSIDE_BRAND and escaped.startswith(b"\x89PNG\r\n\x1a\n"), escaped[:20]
+    set_config("general_image", "icon.png")
+    # developers.ts activityHost: scheme and path are stripped from the configured host.
+    developer_html = page("GET", "/developers")[0].decode()
+    assert '"activityHost":"activities.example.com"' in developer_html, developer_html
+
     # Unauthenticated requests are refused with the common 400/40001, not a 500.
     status, body, _ = http(origin, "GET", "/api/v9/admin/announcements")
     assert status == 400 and body["code"] == 40001, (status, body)
@@ -706,6 +740,11 @@ def main(dll):
         # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.
         grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
         subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
+        branding = Path(directory) / "branding"
+        branding.mkdir()
+        (branding / "icon.png").write_bytes(BRAND_ICON)
+        (branding / "wordmark.svg").write_bytes(BRAND_WORDMARK)
+        (Path(directory) / "outside.png").write_bytes(OUTSIDE_BRAND)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -722,7 +761,9 @@ def main(dll):
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                         "Spacebar__guild__autoJoin__enabled": "false",
                         # This contract is not the rate-limit test; keep its fixture writes unthrottled.
-                        "Spacebar__Limits__Rate__Enabled": "false"})
+                        "Spacebar__Limits__Rate__Enabled": "false",
+                        "Spacebar__Branding__Directory": str(branding),
+                        "Spacebar__Client__ActivityApplicationHost": "https://activities.example.com/some/path"})
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
             with server(dll, env, directory, origin):
                 run_contract(origin, datasource)

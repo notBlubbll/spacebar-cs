@@ -49,7 +49,7 @@ internal static class UserConnectionEndpoints
     }
 
     // isTokenExpired: no data is expired; expires_at or fetched_at + expires_in within 60s of now is expired.
-    private static string? AccessTokenOf(string? tokenData, TimeProvider clock)
+    internal static string? AccessTokenOf(string? tokenData, TimeProvider clock)
     {
         if (tokenData is null) return null;
         JsonElement token;

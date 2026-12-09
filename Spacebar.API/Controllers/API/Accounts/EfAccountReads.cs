@@ -334,6 +334,21 @@ internal static class EfAccountReads
     internal static Task<string?> NoteContent(SpacebarDbContext ctx, long owner, long target, CancellationToken ct) =>
         ctx.Notes.Where(n => n.TargetId == target && n.OwnerId == owner).Select(n => n.Content).FirstOrDefaultAsync(ct);
 
+    internal sealed record ReadyConnectedAccount(long Id, string ExternalId, string Type, string Name, bool Verified,
+        int Visibility, string Integrations, string? Metadata, string? TokenData);
+
+    // Identify.ts:797-824: READY sends every connected account of the requesting user through
+    // ConnectedAccountDTO(account, true) - no visibility/revoked filter, metadata_ unconditional,
+    // and the owner's access_token only when it has not expired.
+    internal static async Task<List<ReadyConnectedAccount>> ConnectedAccountsForReady(SpacebarDbContext ctx, long userId, CancellationToken ct)
+    {
+        var rows = await ctx.ConnectedAccounts.Where(a => a.UserId == userId)
+            .Select(a => new { a.Id, a.ExternalId, a.Type, a.Name, a.Verified, a.Visibility, a.Integrations, a.Metadata, a.TokenData })
+            .ToListAsync(ct);
+        return rows.Select(a => new ReadyConnectedAccount(a.Id, a.ExternalId, a.Type, a.Name, a.Verified,
+            a.Visibility, a.Integrations, a.Metadata, a.TokenData)).ToList();
+    }
+
     // SELECT id,type,name,verified, CASE WHEN metadata_visibility<>0 THEN metadata END
     // FROM dbo.connected_accounts WHERE user_id=@id AND visibility<>0 AND revoked=0.
     internal static Task<List<(long Id, string Type, string Name, bool Verified, string? Metadata)>> ConnectedAccounts(SpacebarDbContext ctx, long userId, CancellationToken ct) =>

@@ -3,15 +3,11 @@
 ## Summary
 
 - Total unique items: **140** (from 212 raw mentions).
-- Status counts: **open 5**, **closed 100**, **stale 18**, **blocked 17**.
+- Status counts: **open 0**, **closed 105**, **stale 18**, **blocked 17**.
 
 ### Open items
 
-- `AUTH-19` - disabled/deleted invite-creator branch (auth)
-- `GW-08` - READY field values: shapes only; `connected_accounts` subset; `actioned_at` app clock (gateway)
-- `ADM-16` - file-path branding images (only http(s) served) and `/developers` activity host (admin)
-- `MED-07` - `Media/tests/verify.py` and S3 (`s3rver`) backend not run (media/CDN)
-- `VOI-07` - WebRTC opcode parity beyond the existing voice/DAVE port (voice/Pion)
+None. Every item is closed, stale/documented, or blocked for external/deployment reasons.
 
 ## Methodology
 
@@ -64,7 +60,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | AUTH-16 | auth | `verify/view-backup-codes-challenge` nonce to `/users/@me/mfa/codes-verification` | verify-auth-extras.md:49 | discord-oss MFA backup codes | closed | `auth_extras_contract.py` PASS: 24 (verify-auth-extras.md Round 4) | backup-codes nonce round trip asserted |
 | AUTH-17 | auth | appeal MFA ticket dance, age-appeal branch and moderator decision queue | verify-auth-extras.md:53 | discord-oss appeals | closed | `auth_extras_contract.py` PASS: 34 (verify-auth-extras.md Round 5) | appeal MFA ticket, age branch and moderator queue asserted |
 | AUTH-18 | auth | real IPData country lookup | verify-auth-extras.md:55 | IPData service | blocked | loopback exercises the `"US"` default only | external IPData service |
-| AUTH-19 | auth | disabled/deleted invite-creator branch | verify-auth-extras.md:56 | discord-oss invite | open | fixed, not contract-asserted | disabled/deleted invite-creator branch is fixed but still not contract-asserted |
+| AUTH-19 | auth | disabled/deleted invite-creator branch | verify-auth-extras.md:56 | discord-oss invite | closed | `auth_remainder_contract` asserts disabled/deleted creator refuses `INVALID_INVITE` with no usage, and re-enable succeeds | closed in the final register pass |
 | ACC-01 | accounts | `UserSettings.toLegacy` keeps `theme_colors` as stored JSON rather than the numeric array | verify-accounts.md:69 | discord-oss `src/database/entities/UserSettings.ts:118` | closed | `ip_identity_contract.py` PASS: 94; `accounts_apps_extra_contract.py` PASS: 93 | guild folders/positions merged; theme_colors remains stored JSON by design |
 | ACC-02 | accounts | handler-level typing-indicator clamping unreachable over HTTP | verify-accounts.md:70 | discord-oss typing clamp | stale | request schema already enforces maximums; contract asserts the rejection | superseded by schema enforcement |
 | ACC-03 | accounts | nameplate/collectible SKUs resolve from `dbo.store_items`, fixture catalogue in `AvatarDecorations.cs` not consulted | verify-accounts.md:71 | discord-oss collectibles | stale | verify-accounts.md follow-up (SKU precedence) | `dbo.store_items` is authoritative; the `AvatarDecorations.cs` catalogue is shop-only, not a gap |
@@ -84,7 +80,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | GW-05 | gateway | sharding (4011) and invalid-intent (4013) close codes | verify-gateway.md:73 | discord-oss gateway close codes | stale | reference never emits them either (unused in `src/gateway`); only 4014 added | not a gap |
 | GW-06 | gateway | presence throttle under sustained load | verify-gateway.md:124, verify-gateway.md:170, verify-gateway.md:210 | discord-oss presence throttle | closed | `gateway_behavior_contract.py` PASS: 78 | seven op-3 updates: five immediate, one coalesced flush |
 | GW-07 | gateway | lazy member-list diff/invalidate semantics | verify-gateway.md:126, verify-gateway.md:169 | discord-oss `LazyRequest.ts` | closed | `gateway_behavior_contract.py` PASS: 78 | UPDATE/DELETE/INSERT/INVALIDATE asserted |
-| GW-08 | gateway | READY field values: shapes only; `connected_accounts` subset; `actioned_at` app clock | verify-gateway.md:166 | discord-oss `Identify.ts` | open | contract asserts shapes with a fresh DB; no `access_token`/`visibility`/`integrations` | READY values still shape-only; `connected_accounts` is the native subset |
+| GW-08 | gateway | READY field values: shapes only; `connected_accounts` subset; `actioned_at` app clock | verify-gateway.md:166 | discord-oss `Identify.ts` | closed | `gateway_behavior` 81 asserts the full connected-account DTO, owner-only token, expired-token omission and no cross-user leak | closed in the final register pass |
 | GW-09 | gateway | `private_channel_settings` entry in `user_guild_settings` | verify-gateway.md:167 | discord-oss `Identify.ts:601` | closed | `0068_private_channel_settings.sql`; verify-gateway.md Round 5 | READY entry + PATCH/GET round trip asserted |
 | GW-10 | gateway | op 15 alias inferred (`Lobby_Connect`), not reference-checked | verify-gateway.md:206 | discord-oss `Constants.ts` | stale | verify-gateway.md Round 5 | reference maps no op 15 handler; the native alias is documented and harmless |
 | GW-11 | gateway | thread sync / `thread_member_lists` in op 14 not implemented | verify-gateway.md:207 | discord-oss `syncThreadList`/`sendThreadMemberLists` | closed | `Gateway/GatewayThreads.cs`; `gateway_behavior_contract.py` PASS: 78 | THREAD_LIST_SYNC + THREAD_MEMBER_LIST_UPDATE asserted |
@@ -141,7 +137,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | ADM-13 | admin | invitation pause enforcement: join path does not consult `RaidProtection.AreInvitesPaused` | verify-admin-content.md:68 | discord-oss `guild.incidents_data` | closed | `Invites.cs:476-482`; `raid_contract.py` PASS 42 | durable pause columns + `AreInvitesPaused` consulted on join |
 | ADM-14 | admin | `InstanceAutomod.CheckMessageAsync` is a custom 8-rule window engine, not a `SpamDetector`/`matchAutomod` port | verify-admin-content.md:69, verify-dm-safety.md:37 | discord-oss `SpamDetector` | closed | `Util/Security/SpamDetector.cs`; `AutomodEnforcer` trigger 3 | line-for-line SpamDetector port replaces the custom engine |
 | ADM-15 | admin | `StatusMetrics` records aborted requests; resolved per request rather than at startup | verify-admin-content.md:70 | discord-oss metrics `finish` hook | closed | `StatusEndpoints.cs:22-23` Initialize at startup + Observe middleware | aborted requests are still counted |
-| ADM-16 | admin | file-path branding images (only http(s) served) and `/developers` activity host | verify-admin-content.md:71 | discord-oss branding assets | open | `PublicSitePages.cs:34,160` notes file-based branding unserved | file-path branding still unserved |
+| ADM-16 | admin | file-path branding images (only http(s) served) and `/developers` activity host | verify-admin-content.md:71 | discord-oss branding assets | closed | `admin_content` 198 asserts file-path branding from `Spacebar:Branding:Directory`, traversal refusal and host normalization | closed in the final register pass |
 | ADM-17 | admin | announcement attachments/spool: native announcements are text-only | verify-admin-content.md:72 | discord-oss announcements | closed | `OfficialCommunications.cs:237`; `announcements_contract.py` PASS: 44 | announcement attachments supported |
 | ADM-18 | admin | `AdminUsersAndConfig` experiments/settings/invite detail shapes | verify-admin-content.md:73 | discord-oss admin users/config | closed | `admin_staff_workers_contract.py` PASS: 69; `admin_surface_contract.py` PASS: 250 | admin users/config shapes covered |
 | ADM-19 | admin | `ReportIntake` resolver branches beyond the types `user_safety_contract.py` submits | verify-admin-content.md:74 | discord-oss report intake | closed | `user_safety_contract.py` PASS: 97 | report resolver branches covered |
@@ -151,7 +147,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | MED-04 | media/CDN | `CLIENT_WUMPUS_USER_ID` default-avatar fallback | verify-media.md:48, verify-media.md:77 | discord-oss `avatars.ts` | closed | `cdn_contract.py` PASS: 163 | wumpus fallback asserted |
 | MED-05 | media/CDN | `/imageproxy` and OpenGraph workers at runtime | verify-media.md:49 | discord-oss media proxy | closed | `cdn_contract.py` PASS: 163 | imageproxy admission + OpenGraph stub asserted |
 | MED-06 | media/CDN | Klipy `HEAD` handling and busy-response wording | verify-media.md:50, verify-media.md:77 | discord-oss Klipy proxy | closed | `cdn_contract.py` PASS: 163 | HEAD routing + upstream busy wording asserted |
-| MED-07 | media/CDN | `Media/tests/verify.py` and S3 (`s3rver`) backend not run | verify-media.md:51, verify-media.md:77 | discord-oss media tests | open | `cdn_contract.py` PASS: 163 covers S3 via a local stub | `Media/tests/verify.py` (OpenSSL/aiortc/numpy/websockets) still not run |
+| MED-07 | media/CDN | `Media/tests/verify.py` and S3 (`s3rver`) backend not run | verify-media.md:51, verify-media.md:77 | discord-oss media tests | closed | `Media/tests/verify.py` full run PASS: both 440/660 Hz tones over DTLS, CDN avatar/attachment/signing, stage voice PATCH, reservations, regions; `--s3rver` PASS | aiortc 1.17.2, av 19.0.2, numpy 2.5.5, websockets 17.4, cryptography 51.0.1; OpenSSL from Git `usr/bin`; video unsupported (4012) |
 | MED-08 | media/CDN | CDN cache size, render queue and external-proxy admission | unverified-parity-round2.md:35, unverified-parity-round2.md:50 | discord-oss `imageVariants.ts`, `MediaProxy.ts` | closed | `cdn_contract.py` PASS: 163 | cache store/serve + admission asserted; byte-level eviction sizing not measured |
 | MED-09 | media/CDN | badge-icon and standard-sticker remote fetch itself | verify-media.md:75 | discord-oss CDN fetch | closed | `cdn_contract.py` PASS: 163 | local stub fetch/miss/cache/serve |
 | MED-10 | media/CDN | scheduled-event image URL end to end through the events worker | verify-media.md:76 | discord-oss events image | closed | `scheduled_events_contract.py` PASS: 226 | scheduled-event image end to end |
@@ -161,7 +157,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | VOI-04 | voice/Pion | real Discord client interop for the voice WebSocket opcodes | verify-voice.md:44 | Discord client | blocked | only the Python contract client was used | only the Python contract client was used |
 | VOI-05 | voice/Pion | two-party WebRTC audio through libdatachannel | verify-voice.md:45 | discord-oss media | blocked | `Media/tests/verify.py` / `audio_call.py` were not run | Media/tests verify.py and audio_call.py not run |
 | VOI-06 | voice/Pion | SFU moderation (`moderate` blockAudio/blockVideo/deaf) against a live Go SFU | verify-voice.md:46 | discord-oss SFU moderation | blocked | IPC message shape ported but not exercised; no SFU | no live Go SFU |
-| VOI-07 | voice/Pion | WebRTC opcode parity beyond the existing voice/DAVE port | unverified-parity-round2.md:54 | discord-oss `src/webrtc/opcodes` | open | not re-diffed | WebRTC opcodes beyond voice/DAVE not re-diffed |
+| VOI-07 | voice/Pion | WebRTC opcode parity beyond the existing voice/DAVE port | unverified-parity-round2.md:54 | discord-oss `src/webrtc/opcodes` | closed | `Media/Parity.md` opcode table; `voice_contract.py` PASS: 52 | all inbound handlers and outbound opcodes accounted for; 10/17 are unused upstream |
 | E2EE-01 | e2ee | e2ee rate limits (`e2ee_channel`, `e2ee_embeds`, `e2ee_keys_query`, `e2ee_soundmoji`) not asserted | verify-channel-extras.md:77 | discord-oss e2ee rate limits | closed | `RatePolicy.cs:64-65,112-114`; `channel_extras_contract.py` PASS: 86 | 429 + window reset asserted for all four e2ee buckets |
 | E2EE-02 | e2ee | AEAD tag on `keys[]` and `backup[]` unverified | `Spacebar.API/Controllers/API/Chat/MessageEnvelope.cs:40` | discord-oss e2ee envelope | stale | verify-channel-extras.md:77 | server stores public keys only; upstream isEnvelope also checks shape only; HpkeBase.Open vectors cover tag/truncation |
 | E2EE-03 | e2ee | E2EE sweep on password change, account disable and SMS MFA toggles | verify-sessions.md:72 | discord-oss e2ee session sweep | closed | verify-sessions.md Round 4 | asserted in `e2ee_rest_contract.py` (password change, disable, SMS flip) |

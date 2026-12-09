@@ -103,19 +103,26 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var privateRows = await Rows("SELECT private_channel_settings FROM dbo.users WHERE id=@u", ["private_channel_settings"], ("u", User));
         var privateNode = privateRows.Count > 0 ? privateRows[0]["private_channel_settings"] : null;
         var privateChannelSettings = privateNode is not null && privateNode.GetValueKind() == JsonValueKind.Object ? privateNode.AsObject() : null;
-        List<(long Id, string Type, string Name, bool Verified, string? Metadata)> connectedAccounts;
+        List<EfAccountReads.ReadyConnectedAccount> connectedAccounts;
         await using (var ef = EfGatewayReads.Bound(db, tx))
-            connectedAccounts = await EfAccountReads.ConnectedAccounts(ef, User, ct);
+            connectedAccounts = await EfAccountReads.ConnectedAccountsForReady(ef, User, ct);
         var authenticatorTypes = await AccountEndpoints.GatewayAuthenticatorTypes(db: db, tx: tx, id: User, ct: ct);
         bool requireVerification = await AccountEndpoints.GatewayRequireVerification(db, http.RequestServices.GetRequiredService<IConfiguration>(), ct);
         bool personalization = accountPreferences.TryGetValue("consents", out var consents) && consents.ValueKind == JsonValueKind.Object &&
             consents.TryGetProperty("personalization", out var granted) && granted.ValueKind == JsonValueKind.True;
         long notificationFlags = accountPreferences.TryGetValue("notification_flags", out var flagValue) && flagValue.ValueKind == JsonValueKind.Number
             ? flagValue.GetInt64() : 0;
-        var connected = connectedAccounts.Select(account => (object)new Dictionary<string, object?> {
-            ["id"] = AccountSql.Id(account.Id), ["user_id"] = AccountSql.Id(User), ["type"] = account.Type, ["name"] = account.Name,
-            ["verified"] = account.Verified,
-            ["metadata_"] = account.Metadata is string metadata ? JsonSerializer.Deserialize<JsonElement>(metadata) : null
+        var clock = http.RequestServices.GetRequiredService<TimeProvider>();
+        var connected = connectedAccounts.Select(account => {
+            var row = new Dictionary<string, object?> {
+                ["id"] = AccountSql.Id(account.Id), ["user_id"] = AccountSql.Id(User), ["type"] = account.Type, ["name"] = account.Name,
+                ["verified"] = account.Verified, ["visibility"] = account.Visibility,
+                ["integrations"] = JsonSerializer.Deserialize<JsonElement>(account.Integrations),
+                ["metadata_"] = account.Metadata is string metadata ? JsonSerializer.Deserialize<JsonElement>(metadata) : null
+            };
+            // ConnectedAccountDTO(account, true): the owner's token, only while it is unexpired.
+            if (UserConnectionEndpoints.AccessTokenOf(account.TokenData, clock) is { } accessToken) row["access_token"] = accessToken;
+            return (object)row;
         }).ToArray();
         var joinRequests = await JoinRequests();
         var relatedUsers = new Dictionary<string, JsonNode?>();

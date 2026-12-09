@@ -225,8 +225,9 @@ class Socket:
 
 
 def sql(datasource, statement):
-    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-Q", statement],
-                            text=True, capture_output=True)
+    # stdin, not -Q: Windows argv quoting strips the double quotes inside JSON literals.
+    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1"],
+                            input=statement, text=True, capture_output=True)
     assert result.returncode == 0, (statement, result.stdout, result.stderr)
     return result.stdout.strip()
 
@@ -359,6 +360,20 @@ def main():
             {"id": member_id, "type": 1, "allow": "0", "deny": VIEW},
         ]})
 
+        # Connected accounts for the READY projection (Identify.ts:797-824, ConnectedAccountDTO):
+        # a visible member link with a live token, an invisible/revoked member link with an expired
+        # token (still listed, no access_token), and an owner link that must not leak to the member.
+        member_access = "member-" + uuid4().hex
+        owner_access = "owner-" + uuid4().hex
+
+        def connection(row_id, external, user, name, revoked, visibility, metadata_visibility, integrations, metadata, token_data):
+            sql(datasource, "INSERT INTO dbo.connected_accounts(id,external_id,user_id,friend_sync,name,revoked,show_activity,type,verified,visibility,integrations,metadata,metadata_visibility,two_way_link,token_data) VALUES "
+                f"({row_id},N'{external}',{user},0,N'{name}',{revoked},1,N'twitch',1,{visibility},N'{json.dumps(integrations)}',N'{json.dumps(metadata)}',{metadata_visibility},0,N'{json.dumps(token_data)}');")
+
+        connection(1001, "twitch-member", member_id, "MemberTwitch", 0, 1, 1, ["twitch"], {"platform": "twitch"}, {"access_token": member_access, "expires_at": 4102444800000})
+        connection(1002, "twitch-hidden", member_id, "HiddenTwitch", 1, 0, 0, [], {"hidden": True}, {"access_token": "expired-" + uuid4().hex, "expires_at": 1})
+        connection(1003, "twitch-owner", owner_id, "OwnerTwitch", 0, 1, 1, ["youtube"], {"platform": "youtube"}, {"access_token": owner_access, "expires_at": 4102444800000})
+
         member = Socket(origin, member_token)
         try:
             listed = statuses(member, gid)
@@ -383,7 +398,15 @@ def main():
             check(isinstance(member.ready["notification_settings"].get("flags"), int), member.ready["notification_settings"])
             personalization = (member.ready["consents"] or {}).get("personalization") or {}
             check(isinstance(personalization.get("consented"), bool), member.ready["consents"])
-            check(isinstance(member.ready["connected_accounts"], list), member.ready["connected_accounts"])
+            accounts = member.ready["connected_accounts"]
+            check(isinstance(accounts, list) and len(accounts) == 2, accounts)
+            visible = next(a for a in accounts if a["name"] == "MemberTwitch")
+            check(visible["visibility"] == 1 and visible["integrations"] == ["twitch"]
+                  and visible["metadata_"] == {"platform": "twitch"} and visible["access_token"] == member_access, visible)
+            hidden = next(a for a in accounts if a["name"] == "HiddenTwitch")
+            check(hidden["visibility"] == 0 and hidden["integrations"] == []
+                  and hidden["metadata_"] == {"hidden": True} and "access_token" not in hidden, hidden)
+            check(all(a.get("user_id") == member_id and a.get("access_token") != owner_access for a in accounts), accounts)
             check(isinstance(member.ready["guild_join_requests"], list), member.ready["guild_join_requests"])
             check("required_action" not in member.ready or isinstance(member.ready["required_action"], str), member.ready.get("required_action"))
             entries = member.ready["user_guild_settings"]["entries"]
