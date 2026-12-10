@@ -180,7 +180,14 @@ internal sealed partial class GatewayState
         {
             var left = previous!.DeepClone().AsObject();
             left["channel_id"] = null; left["self_video"] = false; left["self_stream"] = false;
-            left.Remove("connected_at"); // PublicVoiceState has no connected_at.
+            // VoiceStateUpdate.ts:76-90: the leave payload is still the OLD state (so connected_at
+            // keeps its value) with the previous guild's member projection, or no member for a DM.
+            if (previousGuild is long leftGuild)
+            {
+                var leftMemberState = new GatewayState(db, tx, null!, new SpacebarSessions.Identity(User, identity.DeviceId, DateTimeOffset.UtcNow, 0, 0), ct);
+                if ((await leftMemberState.Members(leftGuild, [User], null, 0, 1)).FirstOrDefault()?.Member is { } previousMember)
+                    left["member"] = previousMember;
+            }
             await VoiceEvent(previousChannel.Value, previousGuild, left, changes);
             await using (var ef = EfGatewayReads.Bound(db, tx))
             {
@@ -211,6 +218,7 @@ internal sealed partial class GatewayState
                 mute=CASE WHEN @moved=1 THEN ISNULL((SELECT mute FROM dbo.members WHERE guild_id=@g AND id=@u),0) ELSE mute END,
                 deaf=CASE WHEN @moved=1 THEN ISNULL((SELECT deaf FROM dbo.members WHERE guild_id=@g AND id=@u),0) ELSE deaf END,
                 suppress=CASE WHEN @moved=1 THEN ISNULL((SELECT CASE WHEN type=13 THEN 1 ELSE 0 END FROM dbo.channels WHERE id=@c),0) ELSE suppress END,
+                request_to_speak_timestamp=CASE WHEN @moved=1 THEN NULL ELSE request_to_speak_timestamp END,
                 connected_at=CASE WHEN @moved=1 THEN @connected ELSE connected_at END WHERE user_id=@u;
             IF @@ROWCOUNT=0 INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,token,self_mute,self_deaf,self_video,deaf,mute,self_stream,suppress,connected_at)
                 VALUES(@id,@u,@c,@g,@s,@token,@mute,@deaf,@video,
@@ -222,7 +230,14 @@ internal sealed partial class GatewayState
         JsonObject current;
         await using (var ef = EfGatewayReads.Bound(db, tx))
             current = (await EfGatewayReads.VoiceRows(ef, ct, User)).Single();
-        current.Remove("connected_at"); // PublicVoiceState has no connected_at.
+        // VoiceStateUpdate.ts:135-137: the public voice state keeps connected_at and carries the
+        // member projection for a guild channel (absent for a DM).
+        if (guild is long currentGuild)
+        {
+            var memberState = new GatewayState(db, tx, null!, new SpacebarSessions.Identity(User, identity.DeviceId, DateTimeOffset.UtcNow, 0, 0), ct);
+            if ((await memberState.Members(currentGuild, [User], null, 0, 1)).FirstOrDefault()?.Member is { } currentMember)
+                current["member"] = currentMember;
+        }
         await VoiceEvent(channel.Value, guild, current, changes);
         if (moved)
         {
@@ -303,7 +318,7 @@ internal sealed partial class GatewayState
             ["session_id"] = voice["session_id"]!.ToString(), ["deaf"] = voice["deaf"]!.GetValue<bool>(), ["mute"] = voice["mute"]!.GetValue<bool>(),
             ["self_deaf"] = voice["self_deaf"]!.GetValue<bool>(), ["self_mute"] = voice["self_mute"]!.GetValue<bool>(),
             ["self_video"] = voice["self_video"]!.GetValue<bool>(), ["self_stream"] = false, ["suppress"] = voice["suppress"]!.GetValue<bool>(),
-            ["request_to_speak_timestamp"] = null,
+            ["request_to_speak_timestamp"] = null, ["connected_at"] = connectedAt,
         };
         var changes = new List<VoiceNotification>();
         await VoiceEvent(store, db, transaction, ct, channelId, guildId, state, changes);
@@ -398,7 +413,8 @@ internal sealed partial class GatewayState
                 if (op == 18) await EfGatewayReads.SetSelfStream(ef, ct, User, channel);
                 viewers = await EfGatewayReads.StreamViewerIds(ef, ct, streamId, owner);
             }
-            var created = new { stream_key = key, rtc_server_id = AccountSql.Id(streamId), viewer_ids = viewers.Select(AccountSql.Id), region = region.Name, paused = false };
+            // StreamCreate.ts: rtc_channel_id is the stream id minus one, alongside the server id.
+            var created = new { stream_key = key, rtc_server_id = AccountSql.Id(streamId), rtc_channel_id = AccountSql.Id(streamId - 1), viewer_ids = viewers.Select(AccountSql.Id), region = region.Name, paused = false };
             var audience = op == 20 ? await VoiceAudience(store, db, tx, ct, channel, guild) : [User];
             foreach (long recipient in audience) changes.Add(new(recipient, "STREAM_CREATE", created));
             changes.Add(new(User, "STREAM_SERVER_UPDATE", new { token, stream_key = key, guild_id = (string?)null, endpoint = region.Endpoint }, identity.DeviceId));
@@ -410,7 +426,14 @@ internal sealed partial class GatewayState
                 voice = (await EfGatewayReads.VoiceRows(ef, ct, User, channel)).SingleOrDefault();
             if (voice != null)
             {
-                voice.Remove("connected_at"); // PublicVoiceState has no connected_at.
+                // StreamCreate.ts emits the public voice state (connected_at kept) with the member
+                // projection for a guild channel.
+                if (guild is long streamGuild)
+                {
+                    var streamMemberState = new GatewayState(db, tx, null!, new SpacebarSessions.Identity(User, identity.DeviceId, DateTimeOffset.UtcNow, 0, 0), ct);
+                    if ((await streamMemberState.Members(streamGuild, [User], null, 0, 1)).FirstOrDefault()?.Member is { } streamMember)
+                        voice["member"] = streamMember;
+                }
                 await VoiceEvent(channel, guild, voice, changes);
             }
         }

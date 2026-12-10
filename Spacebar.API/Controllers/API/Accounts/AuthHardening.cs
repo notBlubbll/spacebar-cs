@@ -407,7 +407,7 @@ public static partial class AccountEndpoints
         var expectedHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(phone + code)));
         await using var verify = AccountSql.Command(db, """
             DECLARE @out TABLE (id bigint);
-            UPDATE u SET mfa_enabled=1, phone=@phone, data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_pending',NULL),'$.sms_mfa_enabled',CAST(1 AS bit))
+            UPDATE u SET mfa_enabled=1, phone=@phone, flags=flags|CONVERT(bigint,16), data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_pending',NULL),'$.sms_mfa_enabled',CAST(1 AS bit))
             OUTPUT inserted.id INTO @out FROM dbo.users u
             WHERE id=@id AND mfa_enabled=0 AND webauthn_enabled=0 AND disabled=0 AND deleted=0
               AND JSON_VALUE(data,'$.sms_pending.phone') COLLATE Latin1_General_100_BIN2=@phone
@@ -439,7 +439,7 @@ public static partial class AccountEndpoints
         if (await check.ExecuteScalarAsync(ct) is not string hash) return Error(400, 60002, "SMS authentication is not enabled.");
         if (!Matches(password, hash)) throw Field("password", "INVALID_PASSWORD", "Invalid password.");
         await using var clear = AccountSql.Command(db, """
-            UPDATE dbo.users SET mfa_enabled=0, data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_mfa_enabled',NULL),'$.sms_pending',NULL) WHERE id=@id;
+            UPDATE dbo.users SET mfa_enabled=0, flags=flags&~CONVERT(bigint,16), data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_mfa_enabled',NULL),'$.sms_pending',NULL) WHERE id=@id;
             DELETE FROM dbo.sessions WHERE user_id=@id;
             """, tx, ("id", me.UserId));
         await clear.ExecuteNonQueryAsync(ct);

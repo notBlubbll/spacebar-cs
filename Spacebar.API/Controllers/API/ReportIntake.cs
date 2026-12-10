@@ -40,7 +40,8 @@ internal static class ReportIntake
 
     private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max];
 
-    private static string Iso(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture);
+    // Date#toISOString in statusPage/reports: UTC with exactly three fractional digits and a Z.
+    private static string Iso(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
     // The native attachment URL shape (Chat/MessageProjection.cs): {cdn}/attachments/{channel}/{attachment}/{filename}.
     private static string Cdn(IConfiguration configuration, IServiceProvider services, string? stored)
@@ -120,7 +121,7 @@ internal static class ReportIntake
         {
             ["id"] = Node(entry["id"]), ["type"] = Node(entry["type"]),
             ["author"] = entry["author_id"] is null ? null : new JsonObject {
-                ["id"] = Node(entry["author_id"]), ["username"] = Node(entry["username"]), ["discriminator"] = Node(entry["discriminator"]), ["avatar"] = Node(entry["avatar"]) },
+                ["id"] = Node(entry["author_id"]), ["username"] = Node(entry["username"]), ["discriminator"] = Node(entry["discriminator"]), ["global_name"] = Node(entry["global_name"]), ["avatar"] = Node(entry["avatar"]) },
             ["content"] = Truncate(content, 2000), ["sent_at"] = Node(entry["timestamp"]),
             ["files"] = Node(files), ["embeds"] = Node(entry["embeds"]), ["after"] = after
         };
@@ -258,7 +259,7 @@ internal static class ReportIntake
         Dictionary<string, object?>? message;
         await using (var lookup = AccountSql.Command(db, """
             SELECT m.id,m.channel_id,m.guild_id,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
-              (SELECT u.username,u.discriminator,u.avatar FROM dbo.users u WHERE u.id=m.author_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) author
+              (SELECT u.username,u.discriminator,JSON_VALUE(u.data,'$.global_name') AS global_name,u.avatar FROM dbo.users u WHERE u.id=m.author_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) author
             FROM dbo.messages m WHERE m.id=@m AND m.channel_id=@c;
             """, null, ("m", mid), ("c", cid)))
             message = await Read(lookup, ct);
@@ -318,7 +319,7 @@ internal static class ReportIntake
         // Up to 15 messages before and 10 after the reported one, taken independently like upstream, oldest first.
         const string columns = """
             SELECT TOP (@take) m.id,m.type,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,(SELECT COUNT(*) FROM dbo.attachments a WHERE a.message_id=m.id) files,
-              u.username,u.discriminator,u.avatar
+              u.username,u.discriminator,JSON_VALUE(u.data,'$.global_name') AS global_name,u.avatar
             FROM dbo.messages m LEFT JOIN dbo.users u ON u.id=m.author_id WHERE m.channel_id=@c AND m.id {0} @m
             ORDER BY m.id {1};
             """;
@@ -389,16 +390,16 @@ internal static class ReportIntake
     private static async Task<(Target? Target, IResult? Error)> ApplicationTarget(SqlConnection db, long? applicationId, CancellationToken ct)
     {
         if (applicationId is not long aid) return (null, UnknownApplication());
-        await using var lookup = AccountSql.Command(db, "SELECT name FROM dbo.applications WHERE id=@a;", null, ("a", aid));
+        await using var lookup = AccountSql.Command(db, "SELECT name,owner_id FROM dbo.applications WHERE id=@a;", null, ("a", aid));
         var row = await Read(lookup, ct);
-        // dbo.applications has no owner column (ownership is through teams), so no user is attributed.
-        return row is null ? (null, UnknownApplication()) : (new Target(null, null, null, aid, null, null, null, null, new JsonObject { ["name"] = row["name"]?.ToString() }), null);
+        // reports.ts attributes the application's owner as the reported user.
+        return row is null ? (null, UnknownApplication()) : (new Target(null, null, null, aid, null, null, IdOf(row, "owner_id"), null, new JsonObject { ["name"] = row["name"]?.ToString() }), null);
     }
 
     private static async Task<(Target? Target, IResult? Error)> UserTarget(SqlConnection db, long reporter, string type, long? userId, long? guildClaim, long? channelClaim, JsonElement body, CancellationToken ct)
     {
         if (userId is not long uid) return (null, UnknownUser());
-        await using var lookup = AccountSql.Command(db, "SELECT id,username,discriminator,global_name,avatar,profile_widgets FROM dbo.users WHERE id=@u;", null, ("u", uid));
+        await using var lookup = AccountSql.Command(db, "SELECT id,username,discriminator,JSON_VALUE(data,'$.global_name') AS global_name,avatar,profile_widgets FROM dbo.users WHERE id=@u;", null, ("u", uid));
         var row = await Read(lookup, ct);
         if (row is null) return (null, UnknownUser());
         var snapshot = new JsonObject { ["author"] = JsonSerializer.SerializeToNode(new Dictionary<string, object?>
@@ -423,10 +424,12 @@ internal static class ReportIntake
         await using var lookup = AccountSql.Command(db, """
             SELECT (SELECT COUNT(*) FROM dbo.channels c WHERE c.id=@c AND c.guild_id IS NULL AND c.type IN (1,3)) dm,
               (SELECT COUNT(*) FROM dbo.recipients WHERE channel_id=@c AND user_id=@me) mine,
-              (SELECT COUNT(*) FROM dbo.recipients WHERE channel_id=@c AND user_id=@them) theirs;
+              (SELECT COUNT(*) FROM dbo.recipients WHERE channel_id=@c AND user_id=@them) theirs,
+              (SELECT COUNT(*) FROM dbo.former_recipients WHERE channel_id=@c AND user_id=@them) former;
             """, null, ("c", channelId), ("me", reporter), ("them", reported));
         var row = await Read(lookup, ct);
-        if (row is null || Int(row, "dm") == 0 || Int(row, "mine") == 0 || Int(row, "theirs") == 0) return false;
+        // reports.ts: the reporter must be a recipient; the reported user may have left the DM already.
+        if (row is null || Int(row, "dm") == 0 || Int(row, "mine") == 0 || (Int(row, "theirs") == 0 && Int(row, "former") == 0)) return false;
         await using var messages = AccountSql.Command(db, """
             SELECT TOP (25) m.id,m.type,m.author_id,m.content,m.timestamp,m.nonce,m.encrypted,(SELECT COUNT(*) FROM OPENJSON(m.embeds)) embeds,
               (SELECT COUNT(*) FROM dbo.attachments a WHERE a.message_id=m.id) files,u.username,u.discriminator,u.avatar

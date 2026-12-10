@@ -39,7 +39,8 @@ public static class AdminUserDirectory
         // collides with /{userId} and the two files' routes compose without ambiguity.
         var user = app.MapGroup("/api/admin/users/{userId:long}").AddEndpointFilter(InstanceEndpoints.RequireSession);
         user.MapGet("/", Get).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
-        user.MapPatch("/", Patch).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ManageUsers));
+        // users/#user_id/index.ts gates the route on VIEW_USERS and checks per-field rights in the handler.
+        user.MapPatch("/", Patch).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
         user.MapGet("/mfa", Mfa).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
         user.MapGet("/settings", GetSettings).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
         user.MapPatch("/settings", PatchSettings).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ManageUsers));
@@ -70,6 +71,18 @@ public static class AdminUserDirectory
         public DateTime? SuspendedUntil { get; set; }
         public string? JoinStatus { get; set; }
         public string? JoinReason { get; set; }
+        public bool HidePremiumBadge { get; set; }
+        public string Bio { get; set; } = "";
+        public string? Banner { get; set; }
+        public int? AccentColor { get; set; }
+        public string? ThemeColors { get; set; }
+        public string? Pronouns { get; set; }
+        public DateTime? PremiumSince { get; set; }
+        public long? AvatarDecorationId { get; set; }
+        public string? AvatarDecorationData { get; set; }
+        public string? Collectibles { get; set; }
+        public string? ProfileCollectibles { get; set; }
+        public string? RegistrationIp { get; set; }
     }
 
     private static readonly long TagVerified = 1L << 16, TagAi = 1L << 26, TagOfficial = 1L << 22, TagSystem = 1L << 13;
@@ -96,7 +109,7 @@ public static class AdminUserDirectory
             ["verified"] = row.Verified, ["premium_type"] = row.PremiumType, ["rights"] = row.Rights.ToString(CultureInfo.InvariantCulture), ["bot"] = row.Bot,
             ["flags"] = row.Flags.ToString(CultureInfo.InvariantCulture), ["public_flags"] = row.PublicFlags.ToString(CultureInfo.InvariantCulture),
             ["badge_ids"] = row.BadgeIds is null ? null : JsonSerializer.Deserialize<JsonElement>(row.BadgeIds),
-            ["hide_premium_badge"] = null, ["account_standing"] = row.AccountStanding, ["suspended_until"] = suspended, ["join_status"] = row.JoinStatus,
+            ["hide_premium_badge"] = row.HidePremiumBadge, ["account_standing"] = row.AccountStanding, ["suspended_until"] = suspended, ["join_status"] = row.JoinStatus,
             ["join_reason"] = row.JoinReason, ["tag"] = Tag(row.PublicFlags)
         };
     }
@@ -198,6 +211,9 @@ public static class AdminUserDirectory
             Avatar = x.u.Avatar, Email = x.u.Email, CreatedAt = x.u.CreatedAt, Disabled = x.u.Disabled, Deleted = x.u.Deleted, Verified = x.u.Verified,
             PremiumType = x.u.PremiumType, Rights = x.u.Rights, Bot = x.u.Bot, Flags = x.u.Flags, PublicFlags = x.u.PublicFlags, BadgeIds = x.u.BadgeIds,
             AccountStanding = x.u.AccountStanding, SuspendedUntil = x.s.SuspendedUntil, JoinStatus = x.s.JoinStatus, JoinReason = x.s.JoinReason,
+            HidePremiumBadge = x.u.HidePremiumBadge, Bio = x.u.Bio, Banner = x.u.Banner, AccentColor = x.u.AccentColor, ThemeColors = x.u.ThemeColors,
+            Pronouns = x.u.Pronouns, PremiumSince = x.u.PremiumSince, AvatarDecorationId = x.u.AvatarDecorationId, AvatarDecorationData = x.u.AvatarDecorationData,
+            Collectibles = x.u.Collectibles, ProfileCollectibles = x.u.ProfileCollectibles, RegistrationIp = x.u.RegistrationIp,
         });
     }
 
@@ -315,13 +331,6 @@ public static class AdminUserDirectory
             reason = $"Bulk {(action == "delete" ? "deleted" : "disabled")} from the admin dashboard by {name ?? actorId.ToString(CultureInfo.InvariantCulture)}";
         }
 
-        if (action == "delete")
-            // Account removal in this port lives in Accounts/Lifecycle/AccountDeletionSql.cs behind the
-            // per-account managed-delete route (DELETE /users/{id}/delete), which checks the caller's own
-            // session and rights. It is not callable from here without a forwarding helper (see the
-            // findings file); disabling is performed instead of silently leaving accounts untouched.
-            return AdminAccess.BadRequest("Bulk account deletion is not available; disable the accounts or delete them one at a time through DELETE /users/{id}/delete.");
-
         // bulkRemoveAccounts(): unknown, self and protected-staff accounts are skipped.
         var known = (await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => ids.Contains(u.Id)).Select(u => u.Id).ToListAsync(ct))).ToHashSet();
         var skipped = new List<object>();
@@ -335,6 +344,27 @@ public static class AdminUserDirectory
         }
         var processed = new List<string>();
         long messagesDeleted = 0, sessionsEnded = 0;
+        if (action == "delete")
+        {
+            // removeAccount(): the same per-account deletion the managed route uses, so its events,
+            // E2EE revocation and instance-ban option are identical. The summary is upstream's.
+            var deletionBody = JsonSerializer.SerializeToElement(new { reason, persistInstanceBan = ban });
+            var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
+            foreach (var id in targets)
+            {
+                var messageCount = await EfAdminReads.Read(db, null, ctx => ctx.Messages.AsNoTracking().LongCountAsync(m => m.AuthorId == id, ct));
+                var sessionCount = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking().LongCountAsync(s => s.UserId == id, ct));
+                var result = await AccountEndpoints.AdminDeleteAccount(id, deletionBody, http, database, snowflakes, ct);
+                if (result is IStatusCodeHttpResult { StatusCode: 204 })
+                {
+                    messagesDeleted += messageCount;
+                    sessionsEnded += sessionCount;
+                    processed.Add(AdminAccess.Id(id));
+                }
+                else skipped.Add(new { id = AdminAccess.Id(id), reason = "failed" });
+            }
+            return Results.Json(new { processed, skipped, messages_deleted = messagesDeleted, sessions_ended = sessionsEnded });
+        }
         if (targets.Count > 0)
         {
             const long disabledFlag = 1L << 18;
@@ -382,12 +412,102 @@ public static class AdminUserDirectory
                  Avatar = u.Avatar, Email = u.Email, CreatedAt = u.CreatedAt, Disabled = u.Disabled, Deleted = u.Deleted, Verified = u.Verified,
                  PremiumType = u.PremiumType, Rights = u.Rights, Bot = u.Bot, Flags = u.Flags, PublicFlags = u.PublicFlags, BadgeIds = u.BadgeIds,
                  AccountStanding = u.AccountStanding, SuspendedUntil = s.SuspendedUntil, JoinStatus = s.JoinStatus, JoinReason = s.JoinReason,
+                 HidePremiumBadge = u.HidePremiumBadge, Bio = u.Bio, Banner = u.Banner, AccentColor = u.AccentColor, ThemeColors = u.ThemeColors,
+                 Pronouns = u.Pronouns, PremiumSince = u.PremiumSince, AvatarDecorationId = u.AvatarDecorationId, AvatarDecorationData = u.AvatarDecorationData,
+                 Collectibles = u.Collectibles, ProfileCollectibles = u.ProfileCollectibles, RegistrationIp = u.RegistrationIp,
              }).FirstOrDefaultAsync(ct));
         if (row is null) throw new AdminAccess.NotFound(10013, "Unknown User");
-        return Results.Json(Project(row));
+
+        // #user_id/index.ts: the admin projection plus the profile fields, the account's servers,
+        // session count and addresses, and its instance bans.
+        var detail = (Dictionary<string, object?>)Project(row);
+        detail["bio"] = row.Bio;
+        detail["premium_since"] = Utc(row.PremiumSince);
+        detail["pronouns"] = row.Pronouns ?? "";
+        detail["banner"] = row.Banner;
+        detail["accent_color"] = row.AccentColor;
+        detail["theme_colors"] = JsonValue(row.ThemeColors);
+        detail["avatar_decoration_sku_id"] = Sku(JsonValue(row.AvatarDecorationData)) ?? row.AvatarDecorationId;
+        detail["nameplate_sku_id"] = Sku(JsonValue(row.Collectibles), "nameplate");
+        detail["collectibles_sku_ids"] = Skus(JsonValue(row.ProfileCollectibles));
+        detail["profile_collectibles"] = JsonValue(row.ProfileCollectibles);
+        detail["registration_ip"] = IpIdentity.IsHash(row.RegistrationIp) ? row.RegistrationIp : null;
+        detail["registration_ip_fingerprint"] = IpIdentity.Fingerprint(row.RegistrationIp);
+
+        var memberships = await EfAdminReads.Read(db, null, ctx => ctx.Members.AsNoTracking()
+            .Where(m => m.Id == userId).Select(m => new { m.GuildId, m.JoinedAt }).ToListAsync(ct));
+        var guildIds = memberships.Select(m => m.GuildId).ToList();
+        var guilds = await EfAdminReads.Read(db, null, ctx => ctx.Guilds.AsNoTracking()
+            .Where(g => guildIds.Contains(g.Id)).Select(g => new { g.Id, g.Name, g.Icon, g.OwnerId }).ToListAsync(ct));
+        var sessions = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking()
+            .Where(s => s.UserId == userId).Select(s => new { s.SessionId, s.LastSeenIp, s.LastSeen, s.CreatedAt }).ToListAsync(ct));
+        var bans = await EfAdminReads.Read(db, null, ctx => ctx.InstanceBans.AsNoTracking()
+            .Where(b => b.UserId == userId).Select(b => new { b.Id, b.Reason, b.CreatedAt, b.IsFromOtherInstanceBan, b.IpAddress }).ToListAsync(ct));
+
+        detail["guilds"] = guilds.Select(g => (object)new { id = AdminAccess.Id(g.Id), name = g.Name, icon = g.Icon, owner = g.OwnerId == userId }).ToList();
+        detail["session_count"] = sessions.Count;
+        detail["instance_bans"] = bans.Select(b => (object)new
+        {
+            id = AdminAccess.Id(b.Id), reason = b.Reason, created_at = Utc(b.CreatedAt), spread = b.IsFromOtherInstanceBan,
+            ip = b.IpAddress, fingerprint = IpIdentity.Fingerprint(b.IpAddress),
+        }).ToList();
+
+        var seen = new Dictionary<string, (string Ip, string? Fingerprint, int Sessions, DateTime? LastSeen, bool Registration)>(StringComparer.Ordinal);
+        void Note(string? ip, DateTime? at, bool registration)
+        {
+            if (!IpIdentity.IsHash(ip)) return;
+            var entry = seen.TryGetValue(ip!, out var found) ? found : (ip!, IpIdentity.Fingerprint(ip), 0, null, false);
+            if (registration) entry.Registration = true;
+            else entry.Sessions++;
+            if (at is { } stamp && (entry.LastSeen is null || stamp > entry.LastSeen)) entry.LastSeen = stamp;
+            seen[ip!] = entry;
+        }
+        Note(detail["registration_ip"] as string, Utc(row.CreatedAt), true);
+        foreach (var session in sessions) Note(session.LastSeenIp, Utc(session.LastSeen ?? session.CreatedAt), false);
+        var accountsByIp = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var ip in seen.Keys)
+            // listIps(): an account counts when it registered from the address or signed in from it.
+            accountsByIp[ip] = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking()
+                .CountAsync(u => u.RegistrationIp == ip || ctx.Sessions.Any(s => s.UserId == u.Id && s.LastSeenIp == ip), ct));
+        detail["ips"] = seen.Values
+            .OrderByDescending(entry => entry.LastSeen ?? DateTime.MinValue)
+            .Select(entry => (object)new
+            {
+                ip = entry.Ip, fingerprint = entry.Fingerprint, sessions = entry.Sessions,
+                last_seen = entry.LastSeen, registration = entry.Registration,
+                accounts = accountsByIp.GetValueOrDefault(entry.Ip, 1),
+                ban_id = bans.Where(b => b.IpAddress == entry.Ip).Select(b => (string?)AdminAccess.Id(b.Id)).FirstOrDefault(),
+            }).ToList();
+
+        return Results.Json(detail);
         });
 
-    // AdminUserUpdateSchema: tag (applied to public_flags and flags), rights, flags.
+    private static DateTime? Utc(DateTime? value) => value is { } stamp ? DateTime.SpecifyKind(stamp, DateTimeKind.Utc) : null;
+    private static DateTime? Utc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
+
+    private static JsonElement? JsonValue(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        try { using var document = JsonDocument.Parse(text); return document.RootElement.Clone(); }
+        catch (JsonException) { return null; }
+    }
+
+    private static object? Sku(JsonElement? value, string? objectName = null)
+    {
+        if (value is not { ValueKind: JsonValueKind.Object } element) return null;
+        if (objectName is not null && (!element.TryGetProperty(objectName, out element) || element.ValueKind != JsonValueKind.Object)) return null;
+        return element.TryGetProperty("sku_id", out var sku) && sku.ValueKind == JsonValueKind.String ? sku.GetString() : null;
+    }
+
+    private static List<string?> Skus(JsonElement? value) =>
+        value is { ValueKind: JsonValueKind.Array } array
+            ? array.EnumerateArray().Select(item => Sku(item) as string).ToList()
+            : [];
+
+    // AdminUserUpdateSchema: tag (applied to public_flags and flags), rights, flags, and the
+    // profile/moderation fields below (bio, pronouns, accent_color, theme_colors, global_name,
+    // premium_type, hide_premium_badge, badge_ids, username, account_standing, disabled,
+    // verified, suspended_until, join_status).
     private static async Task<IResult> Patch(long userId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
         {
@@ -395,8 +515,14 @@ public static class AdminUserDirectory
         var target = await Viewable(db, http, userId, "edit", ct);
         if (!body.EnumerateObject().Any()) throw new AdminAccess.Invalid("No fields to update");
 
+        var actor = AdminAccess.Actor(http);
+        // ADMIN_USER_FIELD_RIGHTS: the route only needs VIEW_USERS; each field then needs its own right.
+        var missing = body.EnumerateObject().Select(property => FieldRight(property.Name)).Distinct()
+            .Where(right => !actor.IsOperator && (actor.Effective & right) == 0).ToList();
+        if (missing.Count > 0) throw new AdminAccess.Denied($"You are missing the following rights {string.Join(", ", missing.Select(RightName))}");
+
         // assertCanManage(): only operators may manage other staff accounts.
-        if (userId != ClientCompatibility.UserId(http) && !AdminAccess.Actor(http).IsOperator && (target.Raw & AdminAccess.StaffRights) != 0)
+        if (userId != ClientCompatibility.UserId(http) && !actor.IsOperator && (target.Raw & AdminAccess.StaffRights) != 0)
             throw new AdminAccess.Invalid("Only operators can manage other staff accounts", 403);
 
         var fields = new Dictionary<string, object?>();
@@ -411,6 +537,11 @@ public static class AdminUserDirectory
             };
             var stored = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => new { u.PublicFlags, u.Flags }).FirstOrDefaultAsync(ct))
                 ?? throw new AdminAccess.NotFound(10013, "Unknown User");
+            // Only operators can give or remove the official and system tags.
+            var wantedTag = tag.GetString()!;
+            var storedTag = Tag(stored.PublicFlags);
+            if (!actor.IsOperator && (wantedTag is "official" or "system" || storedTag is "official" or "system"))
+                throw new AdminAccess.Denied("Only operators can give or remove the official and system tags");
             publicFlags = stored.PublicFlags & ~TagMask | wanted;
             flags = stored.Flags & ~TagMask | wanted;
             fields["public_flags"] = publicFlags.Value;
@@ -422,8 +553,11 @@ public static class AdminUserDirectory
                 || rightsProp.ValueKind == JsonValueKind.Number && rightsProp.TryGetInt64(out parsed))
                 rights = parsed;
             else throw new AdminAccess.Invalid("rights must be an integer bitfield");
-            // Only an operator may grant OPERATOR or any right the caller does not hold.
-            var actor = AdminAccess.Actor(http);
+            // Rights.ts: only an operator may change rights, and nobody may remove their own OPERATOR.
+            if (!actor.IsOperator)
+                throw new AdminAccess.Denied("Only operators can change rights");
+            if (userId == ClientCompatibility.UserId(http) && (rights.Value & AdminAccess.Operator) == 0)
+                throw new AdminAccess.Invalid("You can't remove OPERATOR from yourself");
             if (!actor.IsOperator && (rights.Value & ~actor.Effective) != 0)
                 throw new AdminAccess.Invalid("You can only grant rights you hold yourself", 403);
             fields["rights"] = rights.Value;
@@ -438,14 +572,251 @@ public static class AdminUserDirectory
             var kept = flags ?? await StoredFlags(db, userId, ct);
             fields["flags"] = (parsedFlags & ~TagMask) | (kept & TagMask);
         }
-        if (fields.Count == 0) throw new AdminAccess.Invalid("No fields to update");
-        await EfAdminReads.Update(db, null, ctx => ctx.Users.Where(u => u.Id == userId), s =>
+        var actorId = ClientCompatibility.UserId(http);
+
+        // The profile / moderation fields AdminUserUpdateSchema accepts and this port stores.
+        if (body.TryGetProperty("disabled", out var disabledProp))
         {
-            foreach (var (key, value) in fields) AssignUser(s, key, value);
-        }, ct);
+            if (disabledProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AdminAccess.Invalid("disabled must be a boolean");
+            var disabled = disabledProp.GetBoolean();
+            if (disabled && userId == actorId) throw new AdminAccess.Invalid("You can't disable your own account");
+            fields["disabled"] = disabled;
+            const long disabledFlag = 1L << 18;
+            var current = fields.TryGetValue("flags", out var written) ? (long)written! : await StoredFlags(db, userId, ct);
+            fields["flags"] = disabled ? current | disabledFlag : current & ~disabledFlag;
+        }
+        if (body.TryGetProperty("verified", out var verifiedProp))
+        {
+            if (verifiedProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AdminAccess.Invalid("verified must be a boolean");
+            fields["verified"] = verifiedProp.GetBoolean();
+        }
+        if (body.TryGetProperty("premium_type", out var premiumProp))
+        {
+            if (premiumProp.ValueKind != JsonValueKind.Number || !premiumProp.TryGetInt32(out var premium) || premium is < 0 or > 3)
+                throw new AdminAccess.Invalid("premium_type must be 0, 1, 2 or 3");
+            var had = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.PremiumType).FirstAsync(ct));
+            fields["premium_type"] = premium;
+            fields["premium"] = premium > 0;
+            if (premium > 0 && had == 0) fields["premium_since"] = DateTime.UtcNow;
+        }
+        if (body.TryGetProperty("hide_premium_badge", out var hideProp))
+        {
+            if (hideProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AdminAccess.Invalid("hide_premium_badge must be a boolean");
+            fields["hide_premium_badge"] = hideProp.GetBoolean();
+        }
+        if (body.TryGetProperty("bio", out var bioProp))
+        {
+            if (bioProp.ValueKind != JsonValueKind.String || bioProp.GetString()!.Length > 190) throw new AdminAccess.Invalid("bio must be a string of at most 190 characters");
+            fields["bio"] = bioProp.GetString()!;
+        }
+        if (body.TryGetProperty("pronouns", out var pronounsProp))
+        {
+            if (pronounsProp.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) || (pronounsProp.ValueKind == JsonValueKind.String && pronounsProp.GetString()!.Length > 40))
+                throw new AdminAccess.Invalid("pronouns must be a string of at most 40 characters or null");
+            fields["pronouns"] = pronounsProp.ValueKind == JsonValueKind.Null ? null : pronounsProp.GetString();
+        }
+        if (body.TryGetProperty("accent_color", out var accentProp))
+        {
+            if (accentProp.ValueKind == JsonValueKind.Null) fields["accent_color"] = null;
+            else if (accentProp.ValueKind == JsonValueKind.Number && accentProp.TryGetInt32(out var accent) && accent is >= 0 and <= 16777215) fields["accent_color"] = accent;
+            else throw new AdminAccess.Invalid("accent_color must be an integer between 0 and 16777215");
+        }
+        if (body.TryGetProperty("theme_colors", out var themeProp))
+        {
+            if (themeProp.ValueKind == JsonValueKind.Null) fields["theme_colors"] = null;
+            else if (themeProp.ValueKind == JsonValueKind.Array && themeProp.GetArrayLength() == 2
+                && themeProp.EnumerateArray().All(color => color.ValueKind == JsonValueKind.Number && color.TryGetInt32(out var n) && n is >= 0 and <= 16777215))
+                fields["theme_colors"] = themeProp.GetRawText();
+            else throw new AdminAccess.Invalid("Theme colors must be integers between 0 and 16777215");
+        }
+        if (body.TryGetProperty("badge_ids", out var badgeProp))
+        {
+            if (badgeProp.ValueKind != JsonValueKind.Array || badgeProp.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                throw new AdminAccess.Invalid("badge_ids must be a list of badge ids");
+            var ids = badgeProp.EnumerateArray().Select(item => item.GetString()!).Distinct().ToList();
+            var known = ids.Count == 0 ? [] : await EfAdminReads.Read(db, null, ctx => ctx.Badges.AsNoTracking().Where(b => ids.Contains(b.Id)).Select(b => b.Id).ToListAsync(ct));
+            var unknown = ids.Where(id => !known.Contains(id)).ToList();
+            if (unknown.Count > 0) throw new AdminAccess.Invalid($"Unknown badge: {string.Join(", ", unknown)}");
+            fields["badge_ids"] = JsonSerializer.Serialize(ids);
+        }
+        if (body.TryGetProperty("username", out var usernameProp))
+        {
+            if (usernameProp.ValueKind != JsonValueKind.String) throw new AdminAccess.Invalid("username must be a string");
+            var username = usernameProp.GetString()!.Trim();
+            if (username.Length is < 2 or > 32) throw new AdminAccess.Invalid("Username must contain between 2 and 32 characters");
+            var discriminator = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => u.Discriminator).FirstAsync(ct));
+            if (await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().AnyAsync(u => u.Id != userId && u.Username == username && u.Discriminator == discriminator, ct)))
+                throw new AdminAccess.Invalid("This username is already in use");
+            fields["username"] = username;
+        }
+        if (body.TryGetProperty("account_standing", out var standingProp))
+        {
+            if (standingProp.ValueKind == JsonValueKind.Null) fields["account_standing"] = null;
+            else if (standingProp.ValueKind == JsonValueKind.Number && standingProp.TryGetInt32(out var standing) && standing is >= 0 and <= 400) fields["account_standing"] = standing;
+            else throw new AdminAccess.Invalid("account_standing must be an integer between 0 and 400");
+        }
+
+        var suspendedSet = false;
+        DateTime? suspendedUntil = null;
+        if (body.TryGetProperty("suspended_until", out var suspendedProp))
+        {
+            if (suspendedProp.ValueKind == JsonValueKind.Null) suspendedSet = true;
+            else if (suspendedProp.ValueKind == JsonValueKind.String
+                && DateTime.TryParse(suspendedProp.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var until))
+            {
+                if (userId == actorId) throw new AdminAccess.Invalid("You can't suspend yourself");
+                suspendedUntil = DateTime.SpecifyKind(until, DateTimeKind.Utc);
+                suspendedSet = true;
+            }
+            else throw new AdminAccess.Invalid("Choose a valid suspension end");
+        }
+        var joinSet = false;
+        string? joinStatus = null;
+        if (body.TryGetProperty("join_status", out var joinProp))
+        {
+            if (joinProp.ValueKind == JsonValueKind.Null) joinSet = true;
+            else if (joinProp.ValueKind == JsonValueKind.String && joinProp.GetString() is "pending" or "approved" or "rejected")
+            {
+                joinStatus = joinProp.GetString();
+                joinSet = true;
+            }
+            else throw new AdminAccess.Invalid("join_status must be pending, approved, rejected or null");
+        }
+        var globalNameSet = body.TryGetProperty("global_name", out var globalNameProp);
+        if (globalNameSet && globalNameProp.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            throw new AdminAccess.Invalid("global_name must be a string or null");
+
+        // Avatar/banner uploads and the collectible SKU fields reuse the account profile helpers
+        // (ProfileMedia.cs and the SKU resolution in UserEndpoints.cs).
+        var images = new List<(string Category, string Hash, byte[] Bytes)>();
+        foreach (var field in new[] { "avatar", "banner" })
+        {
+            if (!body.TryGetProperty(field, out var value)) continue;
+            if (value.ValueKind == JsonValueKind.Null) { fields[field] = null; continue; }
+            var decoded = await AccountEndpoints.AdminDecodeProfileImage(http, field, value);
+            if (decoded.Error is not null) return decoded.Error;
+            images.Add(decoded.Value);
+            fields[field] = decoded.Value.Hash;
+        }
+        long? decorationId = null;
+        var decorationChanged = false;
+        if (body.TryGetProperty("avatar_decoration_sku_id", out var decorationProp))
+        {
+            decorationChanged = true;
+            if (decorationProp.ValueKind != JsonValueKind.Null)
+            {
+                if (decorationProp.ValueKind != JsonValueKind.String
+                    || !long.TryParse(decorationProp.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out var sku) || sku <= 0)
+                    throw new AdminAccess.Invalid("Invalid SKU.");
+                decorationId = sku;
+            }
+        }
+        var nameplateSet = body.TryGetProperty("nameplate_sku_id", out var nameplateProp);
+        string? nameplateSku = null;
+        if (nameplateSet && nameplateProp.ValueKind != JsonValueKind.Null)
+        {
+            if (nameplateProp.ValueKind != JsonValueKind.String || nameplateProp.GetString()!.Length > 64) throw new AdminAccess.Invalid("Invalid SKU");
+            nameplateSku = nameplateProp.GetString();
+            if (nameplateSku!.Length == 0) nameplateSku = null;
+        }
+        var collectiblesSet = body.TryGetProperty("collectibles_sku_ids", out var collectiblesProp);
+        if (decorationChanged || nameplateSet || collectiblesSet)
+        {
+            await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
+            if (decorationChanged)
+            {
+                fields["avatar_decoration_id"] = decorationId;
+                if (decorationId is long decoration)
+                {
+                    var data = await AccountEndpoints.AdminDecorationData(db, tx, userId, decoration, ct);
+                    if (data.Error is not null) return data.Error;
+                    fields["avatar_decoration_data"] = data.Value;
+                }
+                else fields["avatar_decoration_data"] = null;
+            }
+            if (nameplateSet)
+            {
+                var plate = await AccountEndpoints.AdminNameplate(db, tx, userId, nameplateSku, ct);
+                if (plate.Error is not null) return plate.Error;
+                fields["collectibles"] = plate.Value;
+            }
+            if (collectiblesSet)
+            {
+                var effects = await AccountEndpoints.AdminProfileCollectibles(db, tx, userId, true, collectiblesProp, false, null, ct);
+                if (effects.Error is not null) return effects.Error;
+                fields["profile_collectibles"] = effects.Value;
+            }
+            await tx.CommitAsync(ct);
+        }
+
+        if (fields.Count == 0 && !suspendedSet && !joinSet && !globalNameSet) throw new AdminAccess.Invalid("No fields to update");
+        if (fields.Count > 0)
+            await EfAdminReads.Update(db, null, ctx => ctx.Users.Where(u => u.Id == userId), s =>
+            {
+                foreach (var (key, value) in fields) AssignUser(s, key, value);
+            }, ct);
+        if (images.Count > 0)
+        {
+            var store = new MediaStore(http.RequestServices.GetRequiredService<IConfiguration>(),
+                http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
+            foreach (var image in images) await store.Write($"{image.Category}/{userId}/{image.Hash}", image.Bytes, ct);
+        }
+        if (suspendedSet || joinSet)
+        {
+            await EfAdminReads.Write(db, null, async ctx =>
+            {
+                var state = await ctx.AutomodUserStates.FirstOrDefaultAsync(s => s.UserId == userId, ct);
+                if (state is null)
+                {
+                    state = new Data.Entities.AutomodUserState { UserId = userId };
+                    ctx.AutomodUserStates.Add(state);
+                }
+                if (suspendedSet) state.SuspendedUntil = suspendedUntil;
+                if (joinSet) state.JoinStatus = joinStatus;
+                state.UpdatedAt = DateTime.UtcNow;
+                return await ctx.SaveChangesAsync(ct);
+            });
+        }
+        if (globalNameSet)
+        {
+            await using var raw = AccountSql.Command(db,
+                "UPDATE dbo.users SET data = JSON_MODIFY(COALESCE(NULLIF(data, ''), '{}'), '$.global_name', @name) WHERE id = @id;",
+                null, ("name", globalNameProp.ValueKind == JsonValueKind.Null ? DBNull.Value : globalNameProp.GetString()), ("id", userId));
+            await raw.ExecuteNonQueryAsync(ct);
+        }
+        // index.ts: disabled, a suspended standing, a future suspension or a rejected join ends sessions.
+        var endSessions = fields.TryGetValue("disabled", out var nowDisabled) && nowDisabled is true
+            || suspendedSet && suspendedUntil is { } suspensionEnd && suspensionEnd > DateTime.UtcNow
+            || joinSet && joinStatus == "rejected";
+        if (endSessions)
+        {
+            var ended = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking()
+                .Where(s => s.UserId == userId && !s.IsAdminSession).Select(s => s.SessionId).ToListAsync(ct));
+            await EfAdminReads.Write(db, null, ctx => ctx.Sessions.Where(s => s.UserId == userId && !s.IsAdminSession).ExecuteDeleteAsync(ct));
+            var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+            foreach (var session in ended) events.PublishToSession(userId, session, "SB_SESSION_REMOVE", new { });
+        }
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(userId, "USER_UPDATE", new { id = AdminAccess.Id(userId) });
         return await Get(userId, http, database, ct);
         });
+
+    // users/#user_id/index.ts ADMIN_USER_FIELD_RIGHTS; anything else needs MANAGE_USERS.
+    private static long FieldRight(string field) => field switch
+    {
+        "disabled" or "suspended_until" or "account_standing" or "join_status" => AdminAccess.ModerateUsers,
+        "verified" => AdminAccess.SupportUsers,
+        "rights" => AdminAccess.Operator,
+        _ => AdminAccess.ManageUsers,
+    };
+
+    private static string RightName(long right) => right switch
+    {
+        AdminAccess.Operator => "OPERATOR",
+        AdminAccess.ManageUsers => "MANAGE_USERS",
+        AdminAccess.ModerateUsers => "MODERATE_USERS",
+        AdminAccess.SupportUsers => "SUPPORT_USERS",
+        _ => "MANAGE_USERS",
+    };
 
     private static void AssignUser(EfAdminReads.Sets<Data.Entities.User> sets, string key, object? value)
     {
@@ -454,6 +825,25 @@ public static class AdminUserDirectory
             case "public_flags": sets.Set(u => u.PublicFlags, (long)value!); break;
             case "flags": sets.Set(u => u.Flags, (long)value!); break;
             case "rights": sets.Set(u => u.Rights, (long)value!); break;
+            case "disabled": sets.Set(u => u.Disabled, (bool)value!); break;
+            case "verified": sets.Set(u => u.Verified, (bool)value!); break;
+            case "premium_type": sets.Set(u => u.PremiumType, (int)value!); break;
+            case "premium": sets.Set(u => u.Premium, (bool)value!); break;
+            case "premium_since": sets.Set(u => u.PremiumSince, (DateTime?)value); break;
+            case "hide_premium_badge": sets.Set(u => u.HidePremiumBadge, (bool)value!); break;
+            case "bio": sets.Set(u => u.Bio, (string)value!); break;
+            case "pronouns": sets.Set(u => u.Pronouns, (string?)value); break;
+            case "accent_color": sets.Set(u => u.AccentColor, (int?)value); break;
+            case "theme_colors": sets.Set(u => u.ThemeColors, (string?)value); break;
+            case "badge_ids": sets.Set(u => u.BadgeIds, (string?)value); break;
+            case "username": sets.Set(u => u.Username, (string)value!); break;
+            case "account_standing": sets.Set(u => u.AccountStanding, (int?)value); break;
+            case "avatar": sets.Set(u => u.Avatar, (string?)value); break;
+            case "banner": sets.Set(u => u.Banner, (string?)value); break;
+            case "avatar_decoration_id": sets.Set(u => u.AvatarDecorationId, (long?)value); break;
+            case "avatar_decoration_data": sets.Set(u => u.AvatarDecorationData, (string?)value); break;
+            case "collectibles": sets.Set(u => u.Collectibles, (string?)value); break;
+            case "profile_collectibles": sets.Set(u => u.ProfileCollectibles, (string?)value); break;
             default: throw new AdminAccess.Invalid($"Unknown field: {key}");
         }
     }

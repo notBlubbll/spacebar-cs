@@ -25,7 +25,6 @@ internal static class EfAccountReads
         "theme_colors", "badge_ids", "avatar_decoration_data", "display_name_styles", "typing_indicator_style", "collectibles", "primary_guild", "pride_badges"
     };
     private static readonly HashSet<string> SessionJsonFields = new(StringComparer.Ordinal) { "activities", "client_status", "last_seen_location_info" };
-    private static readonly HashSet<string> RelationshipJsonFields = new(StringComparer.Ordinal) { "avatar_decoration_data" };
     private static readonly HashSet<string> NoJsonFields = new(StringComparer.Ordinal);
 
     // Same per-cell conversions as AccountSql.Row: id/*_id columns become invariant
@@ -127,47 +126,6 @@ internal static class EfAccountReads
             ("last_seen", (object?)s.LastSeen), ("last_seen_ip", (object?)s.LastSeenIp),
             ("last_seen_location", (object?)s.LastSeenLocation), ("last_seen_location_info", (object?)s.LastSeenLocationInfo),
             ("session_nickname", (object?)s.SessionNickname))).ToList();
-    }
-
-    // EF twin of RelationshipEndpoints.RelationshipRows for the standalone list GET:
-    // dbo.relationships JOIN dbo.users ordered by r.id, @target optional. Columns after
-    // the first eight move from the row into a nested user object exactly like the raw
-    // helper does; the raw helper itself stays for the Nickname/ChangeRelationship
-    // in-transaction readbacks.
-    internal static async Task<List<Dictionary<string,object?>>> RelationshipList(HttpContext http, long self, long? target, CancellationToken ct)
-    {
-        var ctx = Context(http);
-        var rows = await ctx.Relationships
-            .Where(r => r.FromId == self && (target == null || r.ToId == target))
-            .Join(ctx.Users, r => r.ToId, u => u.Id, (r, u) => new { r, u })
-            .OrderBy(x => x.r.Id)
-            .Select(x => new
-            {
-                Id = x.r.ToId, x.r.Type, x.r.Nickname, x.r.Note, x.r.Since, x.r.UserIgnored,
-                x.r.StrangerRequest, x.r.IsSpamRequest,
-                x.u.Username, x.u.Avatar, x.u.Discriminator, x.u.PublicFlags, x.u.Bot, x.u.System,
-                x.u.AccentColor, x.u.Banner, x.u.AvatarDecorationData
-            })
-            .ToListAsync(ct);
-        var list = new List<Dictionary<string,object?>>();
-        foreach (var x in rows)
-        {
-            var row = Row(RelationshipJsonFields,
-                ("id", (object?)x.Id), ("type", (object?)x.Type), ("nickname", (object?)x.Nickname),
-                ("note", (object?)x.Note), ("since", (object?)x.Since), ("user_ignored", (object?)x.UserIgnored),
-                ("stranger_request", (object?)x.StrangerRequest), ("is_spam_request", (object?)x.IsSpamRequest),
-                ("username", (object?)x.Username), ("avatar", (object?)x.Avatar), ("discriminator", (object?)x.Discriminator),
-                ("public_flags", (object?)x.PublicFlags), ("bot", (object?)x.Bot), ("system", (object?)x.System),
-                ("accent_color", (object?)x.AccentColor), ("banner", (object?)x.Banner),
-                ("avatar_decoration_data", (object?)x.AvatarDecorationData));
-            var user = new Dictionary<string,object?> { ["id"]=row["id"] };
-            foreach (var name in new[] { "username","avatar","discriminator","public_flags","bot","system","accent_color","banner","avatar_decoration_data" })
-            {
-                user[name]=row[name]; row.Remove(name);
-            }
-            row["user"]=user; list.Add(row);
-        }
-        return list;
     }
 
     // EF twin of FriendByName's plain user-resolution lookup (SELECT id FROM dbo.users WHERE

@@ -81,7 +81,9 @@ def contract(origin, datasource):
         ('later','Later','maintenance','scheduled','[]','[]',SYSUTCDATETIME(),SYSUTCDATETIME());""")
     for path, key, selected in [('incidents/unresolved', 'incidents', 'issue'), ('scheduled-maintenances/active', 'scheduled_maintenances', 'now')]:
         result = call('GET', '/'+path+'.json', token=None)
-        assert set(result) == {'page', key} and set(result['page']) == {'id', 'name', 'url', 'updated_at'}
+        assert set(result) == {'page', key} and {'id', 'name', 'updated_at'} <= set(result['page']) <= {'id', 'name', 'url', 'updated_at'}
+        # statusPage.ts page.url is general.frontPage, and JSON.stringify drops it when unset.
+        assert 'url' not in result['page'], result['page']
         assert [i['id'] for i in result[key]] == [selected] and result[key][0]['incident_updates'] == []
 
     base = '/guilds/'+g

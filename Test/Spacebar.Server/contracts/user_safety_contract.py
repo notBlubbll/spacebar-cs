@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -221,10 +222,14 @@ def run_contract(origin, datasource):
     assert sql(datasource, f"SELECT appeal_signal FROM dbo.user_violations WHERE id = {violation_id};") == "1"
     assert sql(datasource, f"SELECT appeal_user_input FROM dbo.user_violations WHERE id = {violation_id};") == "I did not spam anyone"
     assert call("GET", "/safety-hub/@me", target)["classifications"][0]["appeal_status"] == {"status": 1}
-    call("POST", f"/safety-hub/request-review/{violation_id}", target, {}, expected=400)
+    # A plain HTTPError keeps the HTTP status as the body code and appends the request line.
+    refused = call("POST", f"/safety-hub/request-review/{violation_id}", target, {}, expected=400)
+    assert refused["code"] == 400 and refused["request"].startswith("POST /api/v9/safety-hub/request-review/"), refused
     # Someone else's violation is "unknown" (existence is not leaked), as is a missing one.
-    call("POST", f"/safety-hub/request-review/{violation_id}", reporter, {}, expected=404)
-    call("POST", "/safety-hub/request-review/1", target, {}, expected=404)
+    foreign = call("POST", f"/safety-hub/request-review/{violation_id}", reporter, {}, expected=404)
+    assert foreign["code"] == 404 and foreign["request"].startswith("POST /api/v9/safety-hub/request-review/"), foreign
+    missing = call("POST", "/safety-hub/request-review/1", target, {}, expected=404)
+    assert missing["code"] == 404, missing
 
     # ---------------------------------------------------------------- 3. consent
     assert call("GET", "/users/@me/consent", reporter) == {"usage_statistics": {"consented": False}, "personalization": {"consented": False}}
@@ -254,6 +259,15 @@ def run_contract(origin, datasource):
         identify(ws_reporter, reporter)
         call("PUT", f"/users/@me/relationships/{reporter_id}", target, {}, expected=204)
         assert outgoing_state(reporter, target_id) == 1 and outgoing_state(target, reporter_id) == 1
+        # Relationship.toPublicRelationship: the nested user is toPartialUser(), the accepted
+        # request has no note (null is omitted, not serialized), and since is a JS Date.
+        row = next(r for r in call("GET", "/users/@me/relationships", reporter) if r["user"]["id"] == str(target_id))
+        assert {"id", "username", "discriminator", "global_name", "avatar", "avatar_decoration_data",
+                "collectibles", "display_name_styles", "typing_indicator_style", "primary_guild",
+                "pride_badges", "bot", "system", "banner", "accent_color", "public_flags"} <= set(row["user"]), row
+        assert "note" not in row and row["nickname"] is None, row
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", row["since"]), row
+        assert set(row) <= {"id", "type", "nickname", "note", "user", "user_ignored", "stranger_request", "is_spam_request", "since"}, row
         dm = wait_for(ws_target, "CHANNEL_CREATE")
         # discord-oss newFriends.ts emits DmChannelDTO.excludedRecipients([viewer]), so each
         # side receives the OTHER participant with a string snowflake id.
@@ -341,6 +355,18 @@ def run_contract(origin, datasource):
     call("PUT", f"/users/@me/relationships/{target_id}", reporter, {}, expected=204)
     assert outgoing_state(target, reporter_id) == 3
     call("PUT", f"/users/@me/relationships/{reporter_id}", target, {}, expected=204)
+
+    # ---------------------------------------------------------------- request notes
+    # relationships.ts: the note is newline-collapsed on the sender's request, copied to the
+    # recipient's incoming row, then cleared when the request is accepted.
+    note_sender, note_sender_id = register("NoteSender")
+    note_target, note_target_id = register("NoteTarget")
+    call("PUT", f"/users/@me/relationships/{note_target_id}", note_sender, {"note": "hello\nworld"}, expected=204)  # notes.ts sendStatus(204)
+    incoming = next(r for r in call("GET", "/users/@me/relationships", note_target) if r["user"]["id"] == str(note_sender_id))
+    assert incoming["type"] == 3 and incoming["note"] == "hello world", incoming
+    call("PUT", f"/users/@me/relationships/{note_sender_id}", note_target, {}, expected=204)
+    accepted = next(r for r in call("GET", "/users/@me/relationships", note_target) if r["user"]["id"] == str(note_sender_id))
+    assert accepted["type"] == 1 and "note" not in accepted, accepted
 
     # ---------------------------------------------------------------- 5. notes
     # An absent note is an empty note, not a 404.

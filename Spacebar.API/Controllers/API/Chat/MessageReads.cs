@@ -90,7 +90,6 @@ public static partial class ChatEndpoints
             };
             if (Str(row,2) is string guild) m["guild_id"] = guild;
             if (Utc(row,10) is string pinned) m["pinned_at"] = pinned;
-            if (Str(row,14) is string nonce) m["nonce"] = nonce;
             if (Node(row,15) is {} reference) m["message_reference"] = reference;
             if (Node(row,16) is {} poll) m["poll"] = poll;
             if (Str(row,17) is string webhook) m["webhook_id"] = webhook;
@@ -110,7 +109,11 @@ public static partial class ChatEndpoints
             // Message.toJSON emits encrypted only when the row has an envelope. The active-device
             // key-slot check runs at write (MessageEnvelope.RequireKeySlots); a later device change
             // does not rewrite a stored envelope, matching discord-oss Message.toJSON.
-            if (Node(row,36) is {} encrypted) m["encrypted"] = encrypted;
+            var encrypted = Node(row,36) as JsonObject;
+            if (encrypted is {}) m["encrypted"] = encrypted;
+            // Message.toJSON: nonce is emitted only for an encrypted message whose envelope
+            // names no mid. The create and nonce-dedupe routes append it to their own response.
+            if (Str(row,14) is string nonce && encrypted != null && encrypted["mid"] == null) m["nonce"] = nonce;
             return m;
         }, ("@ids",Ids(ids)),("@channels",Ids(channels)),("@includeEphemeral",includeEphemeral));
         if (!replies) return messages;
@@ -153,10 +156,7 @@ public static partial class ChatEndpoints
                     a["proxy_url"] = a["url"]!.ToString();
                 }
             foreach (var reaction in (m["reactions"] as JsonArray ?? []).OfType<JsonObject>())
-            {
-                reaction["me"] = (reaction["user_ids"] as JsonArray)?.Any(id => id?.ToString() == Id(viewer)) ?? false;
-                reaction.Remove("user_ids");
-            }
+                ProjectReaction(reaction, viewer);
             foreach (var answer in (m["poll"]?["results"]?["answer_counts"] as JsonArray ?? []).OfType<JsonObject>())
             {
                 answer["me_voted"] = (answer["voters"] as JsonArray)?.Any(id => id?.ToString() == Id(viewer)) ?? false;
@@ -235,11 +235,16 @@ public static partial class ChatEndpoints
         var mentions = QueryIds(r,"mentions");
         var min = QueryId(r,"min_id");
         var max = QueryId(r,"max_id");
+        // MessageSearch.searchMessages: structured filters (has/author_type/mention_everyone/
+        // pinned/nsfw + one LIKE per content word) on top of authors/mentions/id bounds.
+        var options = QuerySearchOptions(r, r.Route("guildId") == null);
+        var content = r.Query("content");
+        if (content?.Length > 8000) throw Invalid("Search text exceeds the SQL Server search limit");
+        var (conditions, conditionArgs) = SearchConditions(options);
         string filter = $"""
             FROM dbo.messages m WHERE {VisibleMessage}
             AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
             AND (@g IS NULL OR m.guild_id=@g)
-            AND (@content IS NULL OR CHARINDEX(@content,m.content)>0)
             AND (@authors=N'[]' OR m.author_id IN (SELECT id FROM OPENJSON(@authors) WITH (id bigint '$')))
             AND (@min IS NULL OR m.id>@min)
             AND (@max IS NULL OR m.id<@max)
@@ -248,14 +253,13 @@ public static partial class ChatEndpoints
                 OR EXISTS (SELECT 1 FROM dbo.message_role_mentions mr JOIN dbo.member_roles rr ON rr.role_id=mr.role_id
                     JOIN dbo.members mb ON mb.[index]=rr.[index] JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=mb.id
                     WHERE mr.message_id=m.id AND mb.guild_id=m.guild_id))
+            {conditions}
             """;
-        var content = r.Query("content");
-        if (content?.Length > 8000) throw Invalid("Search text exceeds the SQL Server search limit");
         (string,object?)[] args = [("@channels",Ids(channels)),("@g",guild),("@authors",Ids(authors)),("@mentions",Ids(mentions)),
-            ("@content",content),("@min",min),("@max",max),("@offset",offset),("@limit",limit)];
-        // Upstream caps the counted hits at SEARCH_COUNT_CAP (10000).
+            ("@min",min),("@max",max),("@offset",offset),("@limit",limit),.. conditionArgs];
+        // Upstream caps the counted hits at SEARCH_COUNT_CAP (10000) and orders by id.
         var count = Math.Min(Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) " + filter,args)),10000);
-        var page = await r.Rows($"SELECT m.id {filter} ORDER BY m.[timestamp] {order},m.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY",
+        var page = await r.Rows($"SELECT m.id {filter} ORDER BY m.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY",
             row => row.GetInt64(0),args);
         var results = (await ForViewer(r,await LoadMessages(r,page,channels,false))).Select(message =>
         {

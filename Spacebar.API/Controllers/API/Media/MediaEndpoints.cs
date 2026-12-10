@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapted from spacebarchat/server fb69198a src/cdn/routes and extra/admin-api/Spacebar.Cdn/Controllers.
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
@@ -85,9 +86,11 @@ public static class MediaEndpoints
             });
             foreach (var (path, hashes) in new[] { ("avatars", Avatars), ("group-avatars", Groups) })
                 routes.MapMethods($"/embed/{path}/{{id}}", ReadMethods, (HttpContext ctx, string id) => {
+                    // embed.ts: split the id at "." and accept any digit string below the table
+                    // length ("01" is avatar 1, not a 404).
                     var index = Original(id);
-                    var stream = index.Length == 1 && index[0] >= '0' && index[0] < '0' + hashes.Length
-                        ? typeof(MediaEndpoints).Assembly.GetManifestResourceStream("Spacebar.Media." + hashes[index[0] - '0'] + ".png") : null;
+                    var stream = int.TryParse(index, NumberStyles.None, CultureInfo.InvariantCulture, out int slot) && slot >= 0 && slot < hashes.Length
+                        ? typeof(MediaEndpoints).Assembly.GetManifestResourceStream("Spacebar.Media." + hashes[slot] + ".png") : null;
                     return MediaContent.Serve(ctx, stream);
                 });
             MediaAttachments.MapCdn(routes, store);

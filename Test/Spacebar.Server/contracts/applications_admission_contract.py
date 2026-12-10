@@ -10,7 +10,9 @@ Usage (from repo root, after a normal build):
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,6 +49,29 @@ def http(origin, method, path, token=None, body=None):
                 return response.status, parsed
             time.sleep(min(30, float(parsed.get("retry_after", 1)) if isinstance(parsed, dict) else 1))
     raise AssertionError((method, path, "still rate limited"))
+
+
+def token_hash(value):
+    return base64.urlsafe_b64encode(hashlib.sha256(value.encode()).digest()).rstrip(b"=").decode()
+
+
+def multipart(origin, path, token, filename, data):
+    boundary = "----ZircordCheck" + uuid4().hex
+    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n").encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if token:
+        headers["Authorization"] = token
+    request = Request(origin + "/api/v9" + path, data=head + data + tail, method="POST", headers=headers)
+    try:
+        response = OPENER.open(request, timeout=20)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        parsed = json.loads(raw) if raw and "application/json" in response.headers.get("Content-Type", "") else None
+        return response.status, parsed
 
 
 @contextmanager
@@ -90,6 +115,12 @@ def sql(datasource, query):
     subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query], check=True)
 
 
+def sql_scalar(datasource, query):
+    done = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + query],
+                          check=True, capture_output=True, text=True)
+    return next(line.strip() for line in done.stdout.splitlines() if line.strip())
+
+
 def run_contract(origin, datasource):
     checks = 0
 
@@ -120,6 +151,15 @@ def run_contract(origin, datasource):
     checks += 1
     assert call("GET", f"/applications/{app_id}/entitlements", owner) == []
     assert call("GET", f"/applications/{app_id}/skus", owner) == []
+    # Malformed path ids keep the handler's own answer: the pinned collection handlers
+    # ignore the id (200 []), and the per-entitlement/subscription routes answer 404.
+    assert call("GET", "/applications/not-a-number/entitlements", owner) == []
+    assert call("GET", "/applications/not-a-number/skus", owner) == []
+    for method, suffix in (("GET", ""), ("DELETE", ""), ("POST", "/consume")):
+        call(method, f"/applications/{app_id}/entitlements/not-a-number{suffix}", owner, expected=404, code=10004)
+    probe_sku = "990000000000000123"
+    sql(datasource, f"INSERT dbo.store_skus(id, application_id) VALUES (N'{probe_sku}', {app_id});")
+    call("GET", f"/skus/{probe_sku}/subscriptions/not-a-number", owner, expected=404, code=10004)
     call("GET", f"/applications/{app_id}/proxy-config", owner, expected=404, code=10002)
     listed_public = call("GET", f"/applications/public?application_ids={app_id},999,nope", owner)
     assert listed_public == [] or listed_public[0]["id"] == app_id, listed_public
@@ -133,7 +173,64 @@ def run_contract(origin, datasource):
     edited = call("PATCH", f"/applications/{app_id}", owner, {"flags": 8192})
     assert edited["flags"] == 8192, edited
     checks += 1
-    call("PATCH", f"/applications/{app_id}", owner, {"flags": 1}, expected=403, code=50013)
+    masked_non_editable = call("PATCH", f"/applications/{app_id}", owner, {"flags": 1})
+    assert masked_non_editable["flags"] == 0, masked_non_editable
+    checks += 1
+    # ApplicationModifySchema: tags are trimmed/deduped (<=5, each <=20), redirect_uris are
+    # validated and deduped, and discoverability_state only accepts the documented 2|3.
+    tagged = call("PATCH", f"/applications/{app_id}", owner, {"tags": ["  alpha ", "alpha", "beta"]})
+    assert tagged["tags"] == ["alpha", "beta"], tagged
+    checks += 1
+    call("PATCH", f"/applications/{app_id}", owner, {"tags": ["x" * 21]}, expected=400, code=50035)
+    call("PATCH", f"/applications/{app_id}", owner, {"tags": ["ok"] * 6}, expected=400, code=50035)
+    discovered = call("PATCH", f"/applications/{app_id}", owner, {"discoverability_state": 2})
+    assert discovered["discoverability_state"] == 2, discovered
+    checks += 1
+    call("PATCH", f"/applications/{app_id}", owner, {"discoverability_state": 1}, expected=400, code=50035)
+    configured = call("PATCH", f"/applications/{app_id}", owner,
+                      {"redirect_uris": ["https://example.org/a", "https://example.org/a", "http://localhost:8080/cb"]})
+    assert configured["redirect_uris"] == ["https://example.org/a", "http://localhost:8080/cb"], configured
+    checks += 1
+    call("PATCH", f"/applications/{app_id}", owner, {"redirect_uris": ["javascript:alert(1)"]}, expected=400, code=50035)
+    # Non-editable flag bits are masked out (upstream does not reject them).
+    # RELEASED is dropped unless EMBEDDED is set; PUBLIC_CLIENT (1<<8) is editable.
+    released_only = call("PATCH", f"/applications/{app_id}", owner, {"flags": (1 << 8) | (1 << 1)})
+    assert released_only["flags"] == (1 << 8), released_only
+    checks += 1
+
+    # integration_types_config: at least one context, per-context scopes, numeric permissions,
+    # permissions forced to 0 without the bot scope, and projected as stored.
+    configured_types = call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {
+        "0": {"oauth2_install_params": {"scopes": ["bot", "applications.commands"], "permissions": "8"}},
+        "1": {"oauth2_install_params": {"scopes": ["applications.commands"], "permissions": "16"}}}})
+    config = configured_types["integration_types_config"]
+    assert config["0"]["oauth2_install_params"] == {"scopes": ["bot", "applications.commands"], "permissions": "8"}, config
+    assert config["1"]["oauth2_install_params"] == {"scopes": ["applications.commands"], "permissions": "0"}, config
+    assert configured_types["install_params"] == config["0"]["oauth2_install_params"], configured_types
+    checks += 1
+    call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {}}, expected=400, code=50035)
+    call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {"1": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "0"}}}}, expected=400, code=50035)
+    call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {"2": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "0"}}}}, expected=400, code=50035)
+    call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {"0": {"oauth2_install_params": {"scopes": [], "permissions": "0"}}}}, expected=400, code=50035)
+    call("PATCH", f"/applications/{app_id}", owner, {"integration_types_config": {"0": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "x"}}}}, expected=400, code=50035)
+
+    # Official spec fields backed by 0081_application_spec_fields.sql.
+    spec_fields = call("PATCH", f"/applications/{app_id}", owner, {"max_participants": 12, "role_connections_verification_url": "https://example.org/verify"})
+    assert spec_fields["max_participants"] == 12 and spec_fields["role_connections_verification_url"] == "https://example.org/verify", spec_fields
+    checks += 1
+    call("PATCH", f"/applications/{app_id}", owner, {"role_connections_verification_url": "not a url"}, expected=400, code=50035)
+    cleared_participants = call("PATCH", f"/applications/{app_id}", owner, {"max_participants": None})
+    assert cleared_participants["max_participants"] is None, cleared_participants
+    checks += 1
+
+    # Enabling EMBEDDED provisions the embedded-activity row and the PRIMARY_ENTRY_POINT command.
+    activity_app = call("POST", "/applications", owner, {"name": "ActivityApp-" + uuid4().hex[:8]})
+    activity_flags = call("PATCH", f"/applications/{activity_app['id']}", owner, {"flags": (1 << 17) | (1 << 1)})
+    assert activity_flags["flags"] & ((1 << 17) | (1 << 1)) == ((1 << 17) | (1 << 1)), activity_flags
+    assert sql_scalar(datasource, f"SELECT COUNT(*) FROM dbo.embedded_activities WHERE application_id={activity_app['id']}") == "1"
+    entry = sql_scalar(datasource, f"SELECT CONCAT(name,N'|',handler,N'|',type) FROM dbo.application_commands WHERE application_id={activity_app['id']} AND type=4")
+    assert entry == "launch|2|4", entry
+    checks += 1
 
     bot_token = call("POST", f"/applications/{app_id}/bot", owner, {})["token"]
     with_bot = call("GET", f"/applications/{app_id}", owner)
@@ -337,10 +434,144 @@ def run_contract(origin, datasource):
     assert visible["application_status"] == "APPROVED", visible
     checks += 1
 
+    # --- official application store, attachment, role-connection metadata and SKU subscription routes ---
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    status, uploaded = multipart(origin, f"/applications/{app_id}/attachment", owner, "pixel.png", png)
+    assert status == 200, (status, uploaded)
+    attachment = uploaded["attachment"]
+    assert attachment["filename"] == "pixel.png" and attachment["size"] == len(png), attachment
+    assert attachment["content_type"] == "image/png" and attachment["width"] == 1 and attachment["height"] == 1, attachment
+    assert attachment["url"] == attachment["proxy_url"] and f"/cdn/attachments/{app_id}/" in attachment["url"], attachment
+    status, denied_upload = multipart(origin, f"/applications/{app_id}/attachment", outsider, "pixel.png", png)
+    assert status == 400 and denied_upload["code"] == 20012, (status, denied_upload)
+    checks += 1
+
+    sku = "920000000000000001"
+    sql(datasource, f"INSERT dbo.store_skus(id,application_id,type,name,slug) VALUES (N'{sku}',{app_id},8,N'Admission SKU',N'admission-sku');")
+    granted = call("POST", f"/applications/{app_id}/entitlements", owner,
+                   {"sku_id": sku, "owner_id": owner_id, "owner_type": 2})
+    assert granted["sku_id"] == sku and granted["application_id"] == app_id and granted["user_id"] == owner_id, granted
+    assert granted["guild_id"] is None and granted["type"] == 8 and granted["deleted"] is False and granted["consumed"] is False, granted
+    entitlement_id = granted["id"]
+    call("POST", f"/applications/{app_id}/entitlements", outsider,
+         {"sku_id": sku, "owner_id": owner_id, "owner_type": 2}, expected=400, code=20012)
+    call("POST", f"/applications/{app_id}/entitlements", owner,
+         {"sku_id": "1", "owner_id": owner_id, "owner_type": 2}, expected=404, code=10027)
+    call("POST", f"/applications/{app_id}/entitlements", owner,
+         {"sku_id": sku, "owner_id": "999999999999999999", "owner_type": 2}, expected=404, code=10013)
+    call("POST", f"/applications/{app_id}/entitlements", owner,
+         {"sku_id": sku, "owner_id": owner_id, "owner_type": 3}, expected=400, code=50035)
+    single = call("GET", f"/applications/{app_id}/entitlements/{entitlement_id}", owner)
+    assert single == granted, (single, granted)
+    call("GET", f"/applications/{app_id}/entitlements/999999999999999999", owner, expected=404, code=10004)
+    call("POST", f"/applications/{app_id}/entitlements/{entitlement_id}/consume", owner, expected=204)
+    consumed = call("GET", f"/applications/{app_id}/entitlements/{entitlement_id}", owner)
+    assert consumed["consumed"] is True, consumed
+    call("DELETE", f"/applications/{app_id}/entitlements/{entitlement_id}", owner, expected=204)
+    call("GET", f"/applications/{app_id}/entitlements/{entitlement_id}", owner, expected=404, code=10004)
+    call("DELETE", f"/applications/{app_id}/entitlements/{entitlement_id}", owner, expected=404, code=10004)
+
+    assert call("GET", f"/applications/{app_id}/role-connections/metadata", owner) is None
+    metadata = [
+        {"type": 1, "key": "rank", "name": "Rank", "description": "Player rank",
+         "name_localizations": {"fr": "Rang"}, "description_localizations": None},
+        {"type": 7, "key": "verified", "name": "Verified", "description": "Is verified"},
+    ]
+    saved_metadata = call("PUT", f"/applications/{app_id}/role-connections/metadata", owner, metadata)
+    assert saved_metadata[0]["key"] == "rank" and saved_metadata[0]["name_localizations"] == {"fr": "Rang"}, saved_metadata
+    assert saved_metadata[0]["description_localizations"] is None and saved_metadata[1]["name_localizations"] is None, saved_metadata
+    assert call("GET", f"/applications/{app_id}/role-connections/metadata", owner) == saved_metadata
+    call("PUT", f"/applications/{app_id}/role-connections/metadata", outsider, metadata, expected=400, code=20012)
+    call("PUT", f"/applications/{app_id}/role-connections/metadata", owner,
+         [{"type": 1, "key": f"k{i}", "name": "N", "description": "D"} for i in range(6)], expected=400, code=50035)
+    call("PUT", f"/applications/{app_id}/role-connections/metadata", owner,
+         [{"type": 9, "key": "bad", "name": "N", "description": "D"}], expected=400, code=50035)
+    call("PUT", f"/applications/{app_id}/role-connections/metadata", owner,
+         [{"type": 1, "key": "", "name": "N", "description": "D"}], expected=400, code=50035)
+    call("PUT", f"/applications/{app_id}/role-connections/metadata", owner,
+         [{"type": 1, "key": "dup", "name": "N", "description": "D"},
+          {"type": 1, "key": "dup", "name": "N", "description": "D"}], expected=400, code=50035)
+
+    keys = call("GET", "/oauth2/keys")
+    jwk = keys["keys"][0]
+    assert jwk["kty"] == "EC" and jwk["crv"] == "P-521" and jwk["alg"] == "ES512" and jwk["use"] == "sig", jwk
+    assert jwk["kid"] and jwk["x"] and jwk["y"] and "d" not in jwk, jwk
+    role_token = "rc_" + uuid4().hex
+    sql(datasource, f"""INSERT dbo.oauth2_tokens
+        (id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+        VALUES (940000000000000003,{owner_id},{app_id},NULL,N'[' + CHAR(34) + N'role_connections.write' + CHAR(34) + N']',
+        N'{token_hash(role_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));""")
+    role_path = f"/users/@me/applications/{app_id}/role-connection"
+    assert call("GET", role_path, "Bearer " + role_token).get("metadata") == {}
+    updated_connection = call("PUT", role_path, "Bearer " + role_token,
+                              {"platform_name": "Admission", "platform_username": "owner", "metadata": {"rank": "gold"}})
+    assert updated_connection["platform_name"] == "Admission" and updated_connection["metadata"] == {"rank": "gold"}, updated_connection
+    assert call("GET", role_path, "Bearer " + role_token) == updated_connection
+    call("PUT", role_path, "Bearer " + role_token, {"metadata": {str(i): "x" for i in range(6)}}, expected=400, code=50035)
+    read_token = "rd_" + uuid4().hex
+    sql(datasource, f"""INSERT dbo.oauth2_tokens
+        (id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+        VALUES (940000000000000004,{owner_id},{app_id},NULL,N'[' + CHAR(34) + N'identify' + CHAR(34) + N']',
+        N'{token_hash(read_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));""")
+    call("GET", role_path, "Bearer " + read_token, expected=403, code=50001)
+    call("GET", role_path, expected=400, code=40001)
+    call("DELETE", role_path, "Bearer " + role_token, expected=204)
+    assert call("GET", role_path, "Bearer " + role_token).get("metadata") == {}
+
+    # The spec marks attachment/entitlement reads, consume and delete as BotToken or OAuth2.
+    oauth_entitlement = call("POST", f"/applications/{app_id}/entitlements", owner,
+                             {"sku_id": sku, "owner_id": owner_id, "owner_type": 2})
+    entitlement_token = "oe_" + uuid4().hex
+    sql(datasource, f"""INSERT dbo.oauth2_tokens
+        (id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+        VALUES (940000000000000005,{owner_id},{app_id},NULL,N'[' + CHAR(34) + N'applications.entitlements' + CHAR(34) + N']',
+        N'{token_hash(entitlement_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));""")
+    entitlement_path = f"/applications/{app_id}/entitlements/{oauth_entitlement['id']}"
+    assert call("GET", entitlement_path, "Bearer " + entitlement_token) == oauth_entitlement
+    status, oauth_upload = multipart(origin, f"/applications/{app_id}/attachment", "Bearer " + entitlement_token, "oauth.png", png)
+    assert status == 200 and oauth_upload["attachment"]["filename"] == "oauth.png", (status, oauth_upload)
+    call("GET", entitlement_path, "Bearer " + read_token, expected=403, code=50001)
+    other_app = call("POST", "/applications", owner, {"name": "OAuthOther" + uuid4().hex[:6]})["id"]
+    mismatch_token = "om_" + uuid4().hex
+    sql(datasource, f"""INSERT dbo.oauth2_tokens
+        (id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+        VALUES (940000000000000006,{owner_id},{other_app},NULL,N'[' + CHAR(34) + N'applications.entitlements' + CHAR(34) + N']',
+        N'{token_hash(mismatch_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));""")
+    call("GET", entitlement_path, "Bearer " + mismatch_token, expected=403, code=50001)
+    call("POST", entitlement_path + "/consume", "Bearer " + entitlement_token, expected=204)
+    call("DELETE", entitlement_path, "Bearer " + entitlement_token, expected=204)
+    call("GET", entitlement_path, "Bearer " + entitlement_token, expected=404, code=10004)
+
+    subscription_id = "930000000000000001"
+    sql(datasource, f"""INSERT dbo.store_subscriptions
+        (id,user_id,sku_ids,renewal_sku_ids,entitlement_ids,current_period_start,current_period_end,status,canceled_at,country)
+        VALUES ({subscription_id},{owner_id},N'[' + CHAR(34) + N'{sku}' + CHAR(34) + N']',NULL,N'[]',SYSUTCDATETIME(),DATEADD(day,30,SYSUTCDATETIME()),0,NULL,N'US');""")
+    subscriptions = call("GET", f"/skus/{sku}/subscriptions?user_id={owner_id}", owner)
+    assert len(subscriptions) == 1 and subscriptions[0]["id"] == subscription_id, subscriptions
+    assert subscriptions[0]["user_id"] == owner_id and subscriptions[0]["sku_ids"] == [sku], subscriptions[0]
+    assert subscriptions[0]["renewal_sku_ids"] is None and subscriptions[0]["entitlement_ids"] == [], subscriptions[0]
+    assert subscriptions[0]["status"] == 0 and subscriptions[0]["canceled_at"] is None and subscriptions[0]["country"] == "US", subscriptions[0]
+    assert subscriptions[0]["current_period_start"].endswith("Z") and subscriptions[0]["current_period_end"].endswith("Z"), subscriptions[0]
+    one_subscription = call("GET", f"/skus/{sku}/subscriptions/{subscription_id}?user_id={owner_id}", owner)
+    assert one_subscription == subscriptions[0], (one_subscription, subscriptions[0])
+    call("GET", f"/skus/1/subscriptions", owner, expected=404, code=10027)
+    call("GET", f"/skus/{sku}/subscriptions/999999999999999999", owner, expected=404, code=10004)
+    call("GET", f"/skus/{sku}/subscriptions?user_id=nope", owner, expected=400, code=50035)
+    call("GET", f"/skus/{sku}/subscriptions?user_id={owner_id}", outsider, expected=400, code=20012)
+    subscription_token = "os_" + uuid4().hex
+    sql(datasource, f"""INSERT dbo.oauth2_tokens
+        (id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+        VALUES (940000000000000007,{owner_id},{app_id},NULL,N'[' + CHAR(34) + N'applications.store.update' + CHAR(34) + N']',
+        N'{token_hash(subscription_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));""")
+    assert call("GET", f"/skus/{sku}/subscriptions", "Bearer " + subscription_token) == subscriptions
+    assert call("GET", f"/skus/{sku}/subscriptions/{subscription_id}", "Bearer " + subscription_token) == subscriptions[0]
+    call("GET", f"/skus/{sku}/subscriptions?user_id=999999999999999999", "Bearer " + subscription_token, expected=403, code=50001)
+    call("GET", f"/skus/{sku}/subscriptions", "Bearer " + read_token, expected=403, code=50001)
+
     call("DELETE", f"/guilds/{gid}", owner, expected=204)
     call("DELETE", f"/guilds/{bare_id}", owner, expected=204)
     call("DELETE", f"/guilds/{apply_id}", owner, expected=204)
-    print(f"PASS: {checks} application-command, permission-overwrite, bot-provisioning, and admission checks")
+    print(f"PASS: {checks} application-command, permission-overwrite, bot-provisioning, admission, store and role-connection checks")
 
 
 def main(dll):

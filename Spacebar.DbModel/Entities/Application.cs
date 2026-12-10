@@ -117,4 +117,11 @@ public class Application
 
     [Column("widget_public")]
     public bool WidgetPublic { get; set; }
+
+    // 0081_application_spec_fields.sql. Nullable; omitted inserts stay NULL.
+    [Column("max_participants")]
+    public int? MaxParticipants { get; set; }
+
+    [Column("role_connections_verification_url")]
+    public string? RoleConnectionsVerificationUrl { get; set; }
 }

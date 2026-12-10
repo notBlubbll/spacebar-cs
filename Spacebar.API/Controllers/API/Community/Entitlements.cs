@@ -34,22 +34,27 @@ public static partial class AccountEndpoints
         var me = api.MapGroup("/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         me.MapGet("/entitlements", UserEntitlements);
         me.MapGet("/entitlements/gifts", GiftEntitlements);
-        me.MapGet("/applications/{appId:long}/entitlements", UserApplicationEntitlements);
-        me.MapDelete("/entitlements/{entitlementId:long}", RevokeEntitlement);
+        // The pinned handlers ignore the path id, so a non-numeric id is [] (200), not a route miss.
+        me.MapGet("/applications/{appId}/entitlements", UserApplicationEntitlements);
+        me.MapDelete("/entitlements/{entitlementId}", RevokeEntitlement);
         // The pinned guild fixture answers for any guild id without a membership check; keep that
         // permissive shape so an outsider still gets the empty list rather than a 403.
-        api.MapGet("/guilds/{guildId:long}/entitlements", GuildEntitlements).AddEndpointFilter(InstanceEndpoints.RequireSession);
+        api.MapGet("/guilds/{guildId}/entitlements", GuildEntitlements).AddEndpointFilter(InstanceEndpoints.RequireSession);
     }
 
     private static Task<IResult> UserEntitlements(HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
         ListEntitlements(http, database, "user_id=@owner", ct, ("owner", ClientCompatibility.UserId(http)));
 
-    private static Task<IResult> UserApplicationEntitlements(long appId, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
-        ListEntitlements(http, database, "user_id=@owner AND application_id=@app", ct,
-            ("owner", ClientCompatibility.UserId(http)), ("app", appId));
+    private static Task<IResult> UserApplicationEntitlements(string appId, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        long.TryParse(appId, NumberStyles.None, CultureInfo.InvariantCulture, out var application) && application > 0
+            ? ListEntitlements(http, database, "user_id=@owner AND application_id=@app", ct,
+                ("owner", ClientCompatibility.UserId(http)), ("app", application))
+            : Task.FromResult<IResult>(Results.Json(Array.Empty<object>()));
 
-    private static Task<IResult> GuildEntitlements(long guildId, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
-        ListEntitlements(http, database, "guild_id=@guild", ct, ("guild", guildId));
+    private static Task<IResult> GuildEntitlements(string guildId, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+        long.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out var guild) && guild > 0
+            ? ListEntitlements(http, database, "guild_id=@guild", ct, ("guild", guild))
+            : Task.FromResult<IResult>(Results.Json(Array.Empty<object>()));
 
     // Gift entitlements are the gift types (or anything flagged as a gift code); a fresh account
     // has none, which is the pinned fixture.
@@ -79,12 +84,15 @@ public static partial class AccountEndpoints
 
     // Marks one of the caller's grants deleted. There is no upstream revoke route; this is the
     // native counterpart of the grant handlers and keeps the row for audit instead of deleting it.
-    private static async Task<IResult> RevokeEntitlement(long entitlementId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> RevokeEntitlement(string entitlementId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
+        // Native-only route: a malformed id is the same 404 as an unknown numeric one.
+        if (!long.TryParse(entitlementId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+            return Results.NotFound(new { code = 10004, message = "Unknown Entitlement" });
         await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db,
             "UPDATE dbo.entitlements SET deleted=1 WHERE id=@id AND user_id=@owner AND deleted=0;", null,
-            ("id", entitlementId), ("owner", ClientCompatibility.UserId(http)));
+            ("id", id), ("owner", ClientCompatibility.UserId(http)));
         return await cmd.ExecuteNonQueryAsync(ct) == 0
             ? Results.NotFound(new { code = 10004, message = "Unknown Entitlement" })
             : Results.NoContent();

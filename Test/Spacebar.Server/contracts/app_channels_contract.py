@@ -59,7 +59,7 @@ def contract(origin, datasource):
         assert result["code"] == code, (method, path, result)
         return result
 
-    owner, _, _ = register(origin, "AppChOwn")
+    owner, owner_id, _ = register(origin, "AppChOwn")
     member, member_id, _ = register(origin, "AppChMem")
     outsider, outsider_id, _ = register(origin, "AppChOut")
     guild = call("POST", "/guilds", owner, {"name": "AppChannels"}, expected=201)
@@ -138,6 +138,83 @@ def contract(origin, datasource):
     assert all(isinstance(row.get("permission_overwrites"), list) for row in member_rows), member_rows
     lurker_ids = {row["id"] for row in call("GET", f"/guilds/{gid}/channels", outsider)}
     assert {text["id"], hidden_everyone["id"]} <= lurker_ids, lurker_ids
+
+    # --- Official channel permission reads (discord-api-spec) -------------------------------
+    def stored_role_permissions(role_id):
+        return int(sql_scalar(datasource, f"SET NOCOUNT ON; SELECT permissions FROM dbo.roles WHERE guild_id={gid} AND id={role_id}"))
+
+    def overwrite(bits, allow, deny):
+        # discord-oss channelPermission: (bits & ~deny) | (allow & ~ADMINISTRATOR)
+        return (bits & ~deny) | (allow & ~8)
+
+    def permission(method_path, token, expected=200):
+        return int(call("GET", method_path, token, expected=expected)["permissions"])
+
+    everyone_bits = stored_role_permissions(gid)
+    perm_channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "perm", "type": 0}, expected=201)["id"]
+    perm_role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "PermRole", "permissions": "68608"})["id"]
+    role_bits = stored_role_permissions(perm_role)
+    call("PUT", f"/guilds/{gid}/members/{member_id}/roles/{perm_role}", owner, expected=204)
+
+    # Role view: the target role plus @everyone, no other roles and no member overwrite.
+    expected_role = everyone_bits | role_bits
+    actual_role = permission(f"/channels/{perm_channel}/permissions/role/{perm_role}", owner)
+    assert actual_role == expected_role, (actual_role, expected_role, everyone_bits, role_bits)
+    actual_explicit = permission(f"/channels/{perm_channel}/permissions/role/{perm_role}?implicit=false", owner)
+    assert actual_explicit == expected_role, (actual_explicit, expected_role)
+    # @everyone is addressed by the guild id.
+    actual_everyone = permission(f"/channels/{perm_channel}/permissions/role/{gid}", owner)
+    assert actual_everyone == everyone_bits, (actual_everyone, everyone_bits)
+
+    role_allow, role_deny = 1 << 13, 1 << 11
+    call("PUT", f"/channels/{perm_channel}/permissions/{perm_role}", owner,
+         {"type": 0, "allow": str(role_allow), "deny": str(role_deny)}, expected=204)
+    expected_role = overwrite(expected_role, role_allow, role_deny)
+    assert permission(f"/channels/{perm_channel}/permissions/role/{perm_role}", owner) == expected_role
+
+    member_allow, member_deny = 1 << 14, 1 << 16
+    call("PUT", f"/channels/{perm_channel}/permissions/{member_id}", owner,
+         {"type": 1, "allow": str(member_allow), "deny": str(member_deny)}, expected=204)
+    expected_member = overwrite(expected_role, member_allow, member_deny)
+    assert permission(f"/channels/{perm_channel}/permissions/member/{member_id}", owner) == expected_member
+    # The member overwrite is invisible to the role view.
+    assert permission(f"/channels/{perm_channel}/permissions/role/{perm_role}", owner) == expected_role
+    # The guild owner is administrator: every defined bit, overwrites bypassed.
+    assert permission(f"/channels/{perm_channel}/permissions/member/{owner_id}", owner) == (1 << 53) - 1
+
+    # Threads compute against their parent's overwrites.
+    perm_thread = call("POST", f"/channels/{perm_channel}/threads", owner, {"name": "perm-thread", "type": 11})["id"]
+    assert permission(f"/channels/{perm_thread}/permissions/role/{perm_role}", owner) == expected_role
+    assert permission(f"/channels/{perm_thread}/permissions/member/{member_id}", owner) == expected_member
+
+    # implicit (default) masks other permissions when VIEW_CHANNEL is missing; implicit=false
+    # returns the raw computed bitfield.
+    masked = call("POST", f"/guilds/{gid}/channels", owner, {"name": "masked", "type": 0}, expected=201)["id"]
+    call("PUT", f"/channels/{masked}/permissions/{gid}", owner,
+         {"type": 0, "allow": str(1 << 11), "deny": str(1 << 10)}, expected=204)
+    raw_masked = overwrite(everyone_bits | role_bits, 1 << 11, 1 << 10)
+    assert raw_masked & (1 << 10) == 0 and raw_masked & (1 << 11) != 0
+    assert permission(f"/channels/{masked}/permissions/member/{member_id}", owner) == 0
+    assert permission(f"/channels/{masked}/permissions/member/{member_id}?implicit=false", owner) == raw_masked
+    assert permission(f"/channels/{masked}/permissions/role/{perm_role}", owner) == 0
+    assert permission(f"/channels/{masked}/permissions/role/{perm_role}?implicit=false", owner) == raw_masked
+
+    # Caller gating: VIEW_CHANNEL everywhere, CONNECT on voice/stage.
+    voice = call("POST", f"/guilds/{gid}/channels", owner, {"name": "perm-voice", "type": 2}, expected=201)["id"]
+    call("PUT", f"/channels/{voice}/permissions/{gid}", owner,
+         {"type": 0, "allow": str(1 << 10), "deny": str(1 << 20)}, expected=204)
+    expect_code("GET", f"/channels/{voice}/permissions/member/{member_id}", member, None, 403, 50013)
+    expect_code("GET", f"/channels/{voice}/permissions/role/{perm_role}", member, None, 403, 50013)
+    assert permission(f"/channels/{voice}/permissions/member/{member_id}", owner) >= 0
+    expect_code("GET", f"/channels/{hidden_everyone['id']}/permissions/member/{member_id}", outsider, None, 403, 50001)
+    expect_code("GET", f"/channels/{hidden_member['id']}/permissions/member/{member_id}", member, None, 403, 50001)
+
+    # Error surface: unknown target member/role/channel, bad implicit, non-member target.
+    expect_code("GET", f"/channels/{perm_channel}/permissions/member/999999999999999999", owner, None, 404, 10007)
+    expect_code("GET", f"/channels/{perm_channel}/permissions/role/999999999999999999", owner, None, 404, 10011)
+    expect_code("GET", f"/channels/999999999999999999/permissions/member/{member_id}", owner, None, 404, 10003)
+    expect_code("GET", f"/channels/{perm_channel}/permissions/member/{member_id}?implicit=maybe", owner, None, 400, 50035)
+    expect_code("GET", f"/channels/{perm_channel}/permissions/member/{outsider_id}", owner, None, 404, 10007)
     category = call("POST", f"/guilds/{gid}/channels", owner, {"name": "cat", "type": 4}, expected=201)
     nested = call("POST", f"/guilds/{gid}/channels", owner, {"name": "nested", "type": 0, "parent_id": category["id"]}, expected=201)
     listed = {row["id"]: row for row in call("GET", f"/guilds/{gid}/channels", owner)}

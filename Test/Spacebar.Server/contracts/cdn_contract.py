@@ -556,6 +556,14 @@ def run_checks(origin, datasource, directory, media):
     check("archived wumpus avatar falls back too", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
     status, _, _ = request(origin, "GET", "/avatars/47835198259242070/abc123")
     check("a non-wumpus missing avatar is 404", status == 404, status)
+    # embed.ts parses the id as a number, so a leading zero still addresses the same default.
+    for index in ("0", "01", "1.png"):
+        status, payload, _ = request(origin, "GET", f"/embed/avatars/{index}", raw=True)
+        check(f"GET /embed/avatars/{index} serves a bundled default", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
+    status, _, _ = request(origin, "GET", "/embed/avatars/6")
+    check("GET /embed/avatars/6 is out of range", status == 404, status)
+    status, _, _ = request(origin, "GET", "/embed/avatars/nope")
+    check("GET /embed/avatars with a non-numeric id is 404", status == 404, status)
 
     # ---- clone_to_message honours the upstream query overrides ------------------------
     name = "CdnClone" + uuid4().hex[:8]

@@ -139,6 +139,7 @@ app.MapEmbeddedActivities();
 app.MapStreamPreviews();
 app.MapGuildMiscExtra();
 app.MapExtras();
+app.MapDiscordSpec();
 app.MapSlackWebhooks();
 app.MapStubCosmetics();
 app.MapEmailPhoneVerification();

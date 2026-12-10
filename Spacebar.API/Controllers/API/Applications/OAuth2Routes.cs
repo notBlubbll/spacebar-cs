@@ -104,17 +104,40 @@ internal static class OAuth2Routes
     internal static string Hash(string token) => WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
     internal static string RandomToken(int bytes = 32) => WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(bytes));
 
+    // discord-oss src/api/util/utility/redirectUri.ts isAllowedRedirectUri: any absolute URI with a
+    // syntactically valid scheme except the script/data/file family, at most 2048 characters, and no
+    // control characters or spaces.
+    internal static bool IsAllowedRedirectUri(string uri)
+    {
+        if (uri.Length is 0 or > 2048 || uri.Any(c => c <= 0x20 || c == 0x7f) ||
+            !Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
+            return false;
+        return parsed.Scheme is not ("javascript" or "data" or "vbscript" or "file" or "blob" or "about" or "filesystem");
+    }
+
+    internal static string[] ConfiguredRedirects(GuildRow app)
+    {
+        try { return app["redirect_uris"] is JsonElement { ValueKind: JsonValueKind.Array } json ? json.EnumerateArray().Select(x => x.GetString() ?? "").ToArray() : []; }
+        catch (JsonException) { return []; }
+    }
+
     internal static string ValidateRedirect(GuildRow app, string redirect)
     {
-        if (redirect.Length is 0 or > 2048 || redirect.Any(c => c <= 0x20 || c == 0x7f) ||
-            !Uri.TryCreate(redirect, UriKind.Absolute, out var uri) ||
-            uri.Scheme is "javascript" or "data" or "vbscript" or "file" or "blob" or "about" or "filesystem")
+        if (!IsAllowedRedirectUri(redirect) || !ConfiguredRedirects(app).Contains(redirect, StringComparer.Ordinal))
             throw new GuildError(400, 50035, "Invalid OAuth2 redirect_uri");
-        string[] configured;
-        try { configured = app["redirect_uris"] is JsonElement { ValueKind: JsonValueKind.Array } json ? json.EnumerateArray().Select(x => x.GetString() ?? "").ToArray() : []; }
-        catch (JsonException) { configured = []; }
-        if (!configured.Contains(redirect, StringComparer.Ordinal)) throw new GuildError(400, 50035, "Invalid OAuth2 redirect_uri");
         return redirect;
+    }
+
+    // authorize.ts redirectFor: an explicit redirect_uri must be registered and allowed; when it is
+    // omitted the sole registered redirect is used, otherwise null (the caller answers the
+    // /oauth2/authorized page instead of a callback).
+    internal static string? ResolveRedirect(GuildRow app, string? requested)
+    {
+        // The query collection cannot distinguish an absent parameter from an empty one, so an
+        // empty string is treated as absent (upstream throws for an explicit empty value).
+        if (!string.IsNullOrEmpty(requested)) return ValidateRedirect(app, requested);
+        var configured = ConfiguredRedirects(app);
+        return configured.Length == 1 && IsAllowedRedirectUri(configured[0]) ? configured[0] : null;
     }
 
     internal static string? ValidateChallenge(string challenge, string method)
@@ -314,9 +337,14 @@ internal static class OAuth2Routes
         return Results.Json(await InsertToken(db, tx, ids, client.OwnerId, client.Id, null, scopes, refresh: false, codeHash: null, ct));
     }
 
-    private static async Task<object> InsertToken(SqlConnection db, SqlTransaction tx, SpacebarSnowflake ids, long userId, long appId, long? authorizationId, string[] scopes, bool refresh, string? codeHash, CancellationToken ct)
+    private static Task<object> InsertToken(SqlConnection db, SqlTransaction tx, SpacebarSnowflake ids, long userId, long appId, long? authorizationId, string[] scopes, bool refresh, string? codeHash, CancellationToken ct) =>
+        IssueTokenFor(db, tx, ids.Next(), userId, appId, authorizationId, scopes, refresh, codeHash, ct);
+
+    // Shared with the implicit-grant branch of /oauth2/authorize (response_type=token), which
+    // already holds a transaction and mints its own snowflake.
+    internal static async Task<object> IssueTokenFor(SqlConnection db, SqlTransaction tx, long id, long userId, long appId, long? authorizationId, string[] scopes, bool refresh, string? codeHash, CancellationToken ct)
     {
-        string access = RandomToken(); string? refreshRaw = refresh ? RandomToken() : null; long id = ids.Next();
+        string access = RandomToken(); string? refreshRaw = refresh ? RandomToken() : null;
         await AccountSql.Command(db, "INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at) VALUES(@id,@u,@a,@auth,@scopes,@access,@refresh,@code,DATEADD(second,604800,SYSUTCDATETIME()))", tx,
             ("id",id),("u",userId),("a",appId),("auth",authorizationId),("scopes",JsonSerializer.Serialize(scopes)),("access",Hash(access)),("refresh",refreshRaw is null ? null : Hash(refreshRaw)),("code",codeHash)).ExecuteNonQueryAsync(ct);
         if (refreshRaw is not null) await AccountSql.Command(db,"INSERT dbo.oauth2_refresh_tokens(token_hash,oauth2_token_id) VALUES(@hash,@id)",tx,("hash",Hash(refreshRaw)),("id",id)).ExecuteNonQueryAsync(ct);

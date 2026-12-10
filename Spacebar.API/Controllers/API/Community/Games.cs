@@ -70,7 +70,8 @@ public static partial class CommunityEndpoints
         http.Response.Headers.ETag = list.Etag;
         http.Response.Headers.Vary = "Accept-Encoding";
         if (http.Request.Headers.IfNoneMatch.ToString() == list.Etag) return Results.StatusCode(304);
-        var gzip = http.Request.Headers.AcceptEncoding.ToString().Contains("gzip", StringComparison.OrdinalIgnoreCase);
+        // /\bgzip\b/.test(accept-encoding): a word match, not a substring (so "xgzip" does not count).
+        var gzip = System.Text.RegularExpressions.Regex.IsMatch(http.Request.Headers.AcceptEncoding.ToString(), @"\bgzip\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (gzip) http.Response.Headers.ContentEncoding = "gzip";
         return Results.Bytes(gzip ? list.Gzip : list.Body, "application/json");
     }

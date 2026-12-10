@@ -28,6 +28,37 @@ public static partial class ChatEndpoints
         emoji["id"] != null ? x["emoji"]?["id"]?.ToString() == emoji["id"]!.ToString() :
         x["emoji"]?["id"] == null && x["emoji"]?["name"]?.ToString() == emoji["name"]?.ToString());
     private static ChatError UnknownReaction() => new(404,10014,"Unknown reaction");
+    // reactions.ts getType: the numeric type segment/query wins (1 = burst), otherwise ?burst=true.
+    private static bool ReactionBurst(Request r, string? routeType)
+    {
+        if (routeType != null)
+            return int.TryParse(routeType, NumberStyles.Integer, CultureInfo.InvariantCulture, out var segment) && segment == 1;
+        return (int.TryParse(r.Query("type"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var query) && query == 1)
+            || r.Query("burst") == "true";
+    }
+    // reactions.ts usersOf: burst reactors live in burst_user_ids, normal ones in user_ids.
+    private static JsonArray ReactionUsers(JsonObject reaction, bool burst)
+    {
+        var key = burst ? "burst_user_ids" : "user_ids";
+        if (reaction[key] is JsonArray existing) return existing;
+        var created = new JsonArray();
+        reaction[key] = created;
+        return created;
+    }
+    private static void Recount(JsonObject reaction) =>
+        reaction["count"] = ArrayField(reaction,"user_ids").Count + ArrayField(reaction,"burst_user_ids").Count;
+    // BurstColors.getBurstColors: the deterministic fallback palette (FNV-1a of the emoji key),
+    // used when the emoji art cannot be read. The image-palette branch needs the external brand
+    // assets and an image decoder, which this server does not have.
+    private static JsonArray BurstColors(JsonObject emoji)
+    {
+        string code = string.Join("-", (emoji["name"]?.ToString() ?? "").EnumerateRunes().Select(x => x.Value.ToString("x")));
+        var key = emoji["id"]?.ToString() is string id ? "id:" + id : "unicode:" + code;
+        uint hash = 2166136261;
+        foreach (var rune in key.EnumerateRunes()) hash = unchecked((hash ^ (uint)rune.Value) * 16777619);
+        string[][] palettes = [["#f9c23c","#f28c28"],["#ed6a9a","#9b72cf"],["#5ac8a8","#50a7e5"],["#a38bea","#638be6"]];
+        return new JsonArray(palettes[(int)(hash % 4)].Select(c => (JsonNode?)JsonValue.Create(c)).ToArray());
+    }
     private static async Task<IResult> ListReactions(Request r)
     {
         var ch = await r.GetChannel();
@@ -35,19 +66,29 @@ public static partial class ChatEndpoints
         // still has to exist, which Reactions() enforces with Unknown Message).
         var reaction = FindReaction(await Reactions(r,ch,EfChatReads.Context(r.Services)),Emoji(r));
         if (reaction == null) return Results.Json(Array.Empty<object>());
+        var burst = ReactionBurst(r, null);
         var limit = r.Number("limit",25,1,100);
         var after = QueryId(r,"after") ?? 0;
+        // reactions.ts usersOf: ?type=1 (or ?burst=true) lists the burst reactors.
         var users = await r.Rows($"""
             SELECT TOP (@limit) {UserFields} FROM dbo.users u WHERE u.id>@after AND u.id IN
               (SELECT id FROM OPENJSON(@ids) WITH (id bigint '$')) ORDER BY u.id
-            """,ReadUser,("@limit",limit),("@after",after),("@ids",ArrayField(reaction,"user_ids").ToJsonString()));
+            """,ReadUser,("@limit",limit),("@after",after),("@ids",ArrayField(reaction,burst ? "burst_user_ids" : "user_ids").ToJsonString()));
         return Results.Json(users);
     }
-    private static async Task<IResult> ChangeReaction(Request r)
+    // The official /reactions/{emoji_name}/@me pair is a literal path; the {target} template
+    // below already accepts "@me", but the spec route is registered explicitly so the wire
+    // surface matches exactly. Both funnel into the same writer.
+    private static Task<IResult> ChangeReaction(Request r) => ChangeReaction(r, null);
+    private static Task<IResult> ChangeSelfReaction(Request r) => ChangeReaction(r, "@me");
+    private static async Task<IResult> ChangeReaction(Request r, string? explicitTarget)
     {
         var ch = await r.GetChannel();
         var putting = r.Method == "PUT";
-        var target = r.Route("target");
+        var target = explicitTarget ?? r.Route("target");
+        // The /:emoji/:type/:user_id delete names the type in the path; every other route uses
+        // ?type= or ?burst=true (reactions.ts getType).
+        var burst = ReactionBurst(r, r.Route("burst"));
         if (putting)
         {
             if (target != "@me") throw Invalid("Only @me may add a reaction");
@@ -80,18 +121,20 @@ public static partial class ChatEndpoints
                 }
                 if (reaction == null)
                 {
-                    reaction = new JsonObject { ["emoji"]=emoji.DeepClone(),["user_ids"]=new JsonArray() };
+                    reaction = new JsonObject { ["emoji"]=emoji.DeepClone(),["user_ids"]=new JsonArray(),
+                        ["burst_user_ids"]=new JsonArray(),["burst_colors"]=new JsonArray() };
                     reactions.Add(reaction);
                 }
-                var users = reaction["user_ids"]!.AsArray();
+                var users = ReactionUsers(reaction, burst);
                 if (users.Any(u => u?.ToString() == Id(r.User))) return Results.NoContent();
                 users.Add(Id(r.User));
-                reaction["count"] = users.Count;
+                if (burst && ArrayField(reaction,"burst_colors").Count == 0) reaction["burst_colors"] = BurstColors(emoji);
+                Recount(reaction);
                 name = "MESSAGE_REACTION_ADD";
-                // Upstream add payload: type/burst markers plus the reacted message's author.
-                data["type"] = 0;
-                data["burst"] = false;
-                data["burst_colors"] = new JsonArray();
+                // Upstream add payload: type/burst markers, burst colors and the message author.
+                data["type"] = burst ? 1 : 0;
+                data["burst"] = burst;
+                data["burst_colors"] = burst ? (reaction["burst_colors"]?.DeepClone() ?? new JsonArray()) : new JsonArray();
                 data["message_author_id"] = Id(await EfChatReads.MessageAuthorById(ef,r.Ct,r.MessageId) ?? 0);
                 data["user_id"] = Id(r.User);
                 if (await Member(r,ch,r.User) is {} member) data["member"] = member;
@@ -107,14 +150,15 @@ public static partial class ChatEndpoints
                 else
                 {
                     var uid = target == "@me" ? r.User : Snowflake(target,"user_id");
-                    var users = reaction["user_ids"]!.AsArray();
+                    var users = ReactionUsers(reaction, burst);
                     var user = users.FirstOrDefault(u => u?.ToString() == Id(uid)) ?? throw UnknownReaction();
                     users.Remove(user);
-                    reaction["count"] = users.Count;
-                    if (users.Count == 0) reactions.Remove(reaction);
+                    Recount(reaction);
+                    if (ArrayField(reaction,"user_ids").Count == 0 && ArrayField(reaction,"burst_user_ids").Count == 0)
+                        reactions.Remove(reaction);
                     name = "MESSAGE_REACTION_REMOVE";
-                    data["type"] = 0;
-                    data["burst"] = false;
+                    data["type"] = burst ? 1 : 0;
+                    data["burst"] = burst;
                     data["user_id"] = Id(uid);
                 }
             }

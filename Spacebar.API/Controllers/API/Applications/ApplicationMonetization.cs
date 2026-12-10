@@ -11,7 +11,9 @@ public static partial class ApplicationEndpoints
 {
     private static async Task<IResult> ApplicationEntitlements(Request r)
     {
-        var appId = r.Id("appId");
+        // The pinned handler ignores the id; a malformed one is the same [] as an unknown one.
+        if (!long.TryParse(r.Http.Request.RouteValues["appId"]?.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var appId) || appId <= 0)
+            return Results.Json(Array.Empty<object>());
         // The pinned handler destructures exclude_consumed but never applies it (TODO); the
         // native listing honours it now that there are rows to filter.
         var excludeConsumed = r.Http.Request.Query["exclude_consumed"].ToString() == "true";
@@ -30,7 +32,8 @@ public static partial class ApplicationEndpoints
 
     private static async Task<IResult> ApplicationSkus(Request r)
     {
-        var appId = r.Id("appId");
+        if (!long.TryParse(r.Http.Request.RouteValues["appId"]?.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var appId) || appId <= 0)
+            return Results.Json(Array.Empty<object>());
         await using var cmd = AccountSql.Command(r.Connection,
             """
             SELECT id, CONVERT(varchar(20), application_id) application_id, type, product_line, name, slug,

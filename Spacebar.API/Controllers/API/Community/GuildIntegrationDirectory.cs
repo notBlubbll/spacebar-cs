@@ -88,15 +88,27 @@ public static partial class GuildEndpoints
             var user = await PublicUser(r, integration);
             await r.Db.Write("DELETE FROM dbo.members WHERE guild_id=@g AND id=@i; UPDATE dbo.guilds SET member_count=CASE WHEN member_count>0 THEN member_count-1 ELSE 0 END WHERE id=@g",
                 ("g", gid), ("i", integration));
-            // AuditLogEvents.INTEGRATION_DELETE (1) with the upstream diff shape, then MEMBER_KICK (20).
+            // AuditLogEvents.INTEGRATION_DELETE (82) with the upstream diff shape, then MEMBER_KICK (20);
+            // both rows target the integration id like integrations.ts.
             await r.Db.Write("""
                 INSERT dbo.audit_logs(id,guild_id,target_id,user_id,action_type,changes,options,reason)
-                VALUES(@a,@g,NULL,@u,1,@c1,N'{}',@reason),(@b,@g,NULL,@u,20,N'[]',N'{}',@reason)
-                """, ("a", r.Next()), ("b", r.Next()), ("g", Snow(gid)), ("u", r.User),
+                VALUES(@a,@g,@i,@u,82,@c1,N'{}',@reason),(@b,@g,@i,@u,20,N'[]',N'{}',@reason)
+                """, ("a", r.Next()), ("b", r.Next()), ("i", integration), ("g", Snow(gid)), ("u", r.User),
                 ("c1", JsonSerializer.Serialize(new object[] { new { key = "type", old_value = "discord", new_value = (string?)null }, new { key = "name", old_value = name, new_value = (string?)null } })),
                 ("reason", reason.Length == 0 ? null : reason));
             r.Emit(audience, "GUILD_INTEGRATIONS_UPDATE", new { guild_id = Snow(gid) });
             r.Emit(audience, "GUILD_MEMBER_REMOVE", new { guild_id = Snow(gid), user });
+            // integrations.ts:83 emitCommandIndexUpdate(integrationId, guildId): recount the commands
+            // of the bot applications still in the guild and broadcast the new index version.
+            var counts = await r.Db.Rows("""
+                SELECT c.type, COUNT_BIG(*) AS n FROM dbo.application_commands c
+                JOIN dbo.applications a ON a.id=c.application_id
+                JOIN dbo.members m ON m.id=a.bot_user_id AND m.guild_id=@g
+                WHERE c.guild_id IS NULL OR c.guild_id=@g GROUP BY c.type
+                """, ("g", gid));
+            var index = new Dictionary<string, int> { ["1"] = 0, ["2"] = 0, ["3"] = 0 };
+            foreach (var count in counts) index[Convert.ToString(count["type"], System.Globalization.CultureInfo.InvariantCulture)!] = Convert.ToInt32(count["n"], System.Globalization.CultureInfo.InvariantCulture);
+            r.Emit(audience, "GUILD_APPLICATION_COMMAND_INDEX_UPDATE", new { guild_id = Snow(gid), application_command_counts = index, version = Snow(r.Next()) });
             return Results.NoContent();
         }
     }

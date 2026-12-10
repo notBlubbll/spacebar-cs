@@ -23,28 +23,40 @@ public static partial class AccountEndpoints
         auth.MapPatch("/users/@me/relationships/{userId:long}", Nickname);
         auth.MapGet("/users/{userId:long}/relationships", GetMutual);
     }
-    private static async Task<IResult> GetRelationships(HttpContext http,CancellationToken ct)
+    private static async Task<IResult> GetRelationships(HttpContext http,SpacebarDatabase database,CancellationToken ct)
     {
-        return Results.Json(await EfAccountReads.RelationshipList(http,Me(http).UserId,null,ct));
+        // The same raw projection as the relationship events (toPublicRelationship), so the list
+        // and the gateway payload cannot drift.
+        await using var db=await database.OpenAsync(ct);
+        return Results.Json(await RelationshipRows(db,Me(http).UserId,null,null,ct));
     }
     private static async Task<List<Dictionary<string,object?>>> RelationshipRows(SqlConnection db,long self,long? target,SqlTransaction? tx,CancellationToken ct)
     {
         await using var cmd=AccountSql.Command(db,"""
             SELECT r.to_id AS id,r.type,r.nickname,r.note,r.since,r.user_ignored,r.stranger_request,r.is_spam_request,
-              u.username,u.avatar,u.discriminator,u.public_flags,u.bot,u.system,u.accent_color,u.banner,u.avatar_decoration_data
+              u.username,u.avatar,u.discriminator,JSON_VALUE(u.data,'$.global_name') AS global_name,u.public_flags,u.bot,u.system,
+              u.accent_color,u.banner,u.avatar_decoration_data,u.collectibles,u.display_name_styles,u.typing_indicator_style,
+              u.primary_guild,u.pride_badges
             FROM dbo.relationships r JOIN dbo.users u ON u.id=r.to_id WHERE r.from_id=@me AND (@target IS NULL OR r.to_id=@target) ORDER BY r.id;
             """,tx,("me",self),("target",target));
         await using var reader=await cmd.ExecuteReaderAsync(ct);
         var rows=new List<Dictionary<string,object?>>();
         while (await reader.ReadAsync(ct))
         {
-            var row=AccountSql.Row(reader,"avatar_decoration_data");
+            var row=AccountSql.Row(reader,"avatar_decoration_data","collectibles","display_name_styles","typing_indicator_style","primary_guild","pride_badges");
+            // Relationship.toPublicRelationship: note is omitted when null, every other
+            // nullable field stays; since is a JS Date (ISO UTC, milliseconds).
+            if (row["note"] is null) row.Remove("note");
+            if (row["since"] is DateTimeOffset since) row["since"]=IsoTimestamp(since.UtcDateTime);
             var user=new Dictionary<string,object?> { ["id"]=row["id"] };
             for (int i=8; i<reader.FieldCount; i++)
             {
                 var name=reader.GetName(i);
                 user[name]=row[name]; row.Remove(name);
             }
+            // toPartialUser: pride_badges is present whenever the entity has a value; a NULL
+            // column is null (not undefined), which the upstream default turns into [].
+            if (user["pride_badges"] is null) user["pride_badges"]=JsonSerializer.Deserialize<JsonElement>("[]");
             row["user"]=user; rows.Add(row);
         }
         return rows;
@@ -227,7 +239,7 @@ public static partial class AccountEndpoints
                 // openNewFriendDirectMessage), announced once the relationship rows are committed. Both rows
                 // become FRIEND with a fresh since and no request note (pinned relationships.ts).
                 // acceptedNote is the request note still on the accepter's row before it is cleared.
-                acceptedNote=(await RelationshipRows(db,self,target,tx,ct)).Single()["note"] as string;
+                acceptedNote=(await RelationshipRows(db,self,target,tx,ct)).Single().GetValueOrDefault("note") as string;
                 await Set(self,target,Friend,writeNote:true,stampSince:true); await Set(target,self,Friend,writeNote:true,stampSince:true);
                 friendDm=await OpenFriendDm(db,tx,snowflakes,self,target,ct);
                 becameFriends=true;

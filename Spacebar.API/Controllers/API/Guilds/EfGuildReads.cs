@@ -67,7 +67,7 @@ internal static class EfGuildReads
                 x.g.PreferredLocale, x.g.MaxMembers, x.g.MaxPresences, x.g.MaxVideoChannelUsers,
                 x.g.MemberCount, x.g.Large, x.g.MfaLevel, x.g.PremiumTier, x.g.PremiumSubscriptionCount,
                 x.g.PremiumProgressBarEnabled, x.g.NsfwLevel, x.g.WidgetChannelId, x.g.WidgetEnabled,
-                x.g.WelcomeScreen, x.m.JoinedAt
+                x.g.WelcomeScreen, x.g.VanityUrlCode, x.m.JoinedAt
             })
             .FirstOrDefaultAsync(Ct(r))
             ?? throw GuildError.Guild();
@@ -93,7 +93,7 @@ internal static class EfGuildReads
             ("premium_progress_bar_enabled", (object?)row.PremiumProgressBarEnabled),
             ("nsfw_level", (object?)row.NsfwLevel), ("widget_channel_id", (object?)row.WidgetChannelId),
             ("widget_enabled", (object?)row.WidgetEnabled), ("welcome_screen", (object?)row.WelcomeScreen),
-            ("joined_at", (object?)row.JoinedAt));
+            ("vanity_url_code", (object?)row.VanityUrlCode), ("joined_at", (object?)row.JoinedAt));
         if (related)
         {
             guild["roles"] = await RoleRows(ctx, r, guildId);

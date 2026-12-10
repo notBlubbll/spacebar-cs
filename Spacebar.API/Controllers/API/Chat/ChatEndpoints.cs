@@ -62,6 +62,10 @@ public static partial class ChatEndpoints
             Map("DELETE", path + "/{messageId}", ChangePin);
         }
         Map("GET", reactions + "/{emoji}", ListReactions);
+        // Official spec literals (discord-api-spec): self add/remove. Registered before the
+        // {target} twin so the @me path is unambiguously its own endpoint.
+        Map("PUT", reactions + "/{emoji}/@me", ChangeSelfReaction);
+        Map("DELETE", reactions + "/{emoji}/@me", ChangeSelfReaction);
         Map("PUT", reactions + "/{emoji}/{target}", ChangeReaction);
         Map("DELETE", reactions + "/{emoji}/{target}", ChangeReaction);
         Map("DELETE", reactions + "/{emoji}/{burst}/{target}", ChangeReaction);

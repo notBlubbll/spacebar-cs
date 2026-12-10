@@ -22,6 +22,7 @@ public static partial class GuildEndpoints
             row["roles"] = MemberRoleIds(row, r.Guild);
             return Results.Json(row);
         });
+        Map(app, "PATCH", GuildPath + "/members/@me", EditMember);
         Map(app, "PATCH", MemberPath, EditMember);
         Map(app, "PATCH", MemberPath + "/nick", EditMember);
         Map(app, "PATCH", GuildPath + "/profile/{memberId}", EditMember);
@@ -61,9 +62,13 @@ public static partial class GuildEndpoints
     private static int QueryLimit(GuildRequest r, int max)
     {
         var query = r.Http.Request.Query;
-        if (!query.ContainsKey("limit")) return 1;
-        if (!int.TryParse(query["limit"].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var limit) || limit < 1 || limit > max) throw GuildError.Invalid("limit");
-        return limit;
+        // discord-oss members/{index,search}.ts: const limit = Number(req.query.limit) || 1; then a
+        // range check. A non-numeric, empty or zero value therefore means 1, not a 400.
+        double limit = 1;
+        if (query.ContainsKey("limit") && double.TryParse(query["limit"].ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var requested) && requested != 0 && double.IsFinite(requested))
+            limit = requested;
+        if (limit > max || limit < 1) throw GuildError.Invalid("limit");
+        return (int)limit;
     }
 
     private static async Task<IResult> ListMembers(GuildRequest r)
@@ -71,19 +76,27 @@ public static partial class GuildEndpoints
         long gid = r.Guild;
         await r.Authority(gid);
         var q = r.Http.Request.Query;
-        long after = q.ContainsKey("after") && q["after"] != "0" ? Id(q["after"].ToString(), "after") : 0;
+        // discord-oss members/index.ts: after = /^\d+$/.test(...) ? value : "0" (malformed is ignored).
+        long after = long.TryParse(q["after"].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var afterId) && q["after"].ToString().All(char.IsAsciiDigit) ? afterId : 0;
         bool search = r.Http.Request.Path.Value!.EndsWith("/search", StringComparison.OrdinalIgnoreCase);
+        // members/search.ts: query is optional; a missing or non-string value matches every member.
         string needle = q["query"].ToString();
-        if (search && (!q.ContainsKey("query") || needle.Length > 100)) throw GuildError.Invalid("query");
         // discord-oss members/search.ts matches a case-insensitive prefix on username/global_name/nick
         // (LIKE with the wildcard characters escaped) and orders by joined_at, unlike the plain list.
         if (search) needle = needle.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
-        var rows = await r.Db.Rows(MemberSelect + """
+        int limit = QueryLimit(r, 1000);
+        // search.ts fetches every match ordered by joined_at and slices in memory; the list route
+        // keeps the DB-side TOP with id ordering.
+        string select = search ? MemberSelect.Replace("TOP(@limit) ", "") : MemberSelect;
+        string order = search ? "m.joined_at" : "m.id";
+        var rows = await r.Db.Rows(select + $"""
 
             AND m.id>@after AND (@search=0 OR u.username COLLATE Latin1_General_100_CI_AS LIKE @needle + N'%' ESCAPE '\'
+                OR JSON_VALUE(u.data,'$.global_name') COLLATE Latin1_General_100_CI_AS LIKE @needle + N'%' ESCAPE '\'
                 OR m.nick COLLATE Latin1_General_100_CI_AS LIKE @needle + N'%' ESCAPE '\')
-            ORDER BY CASE WHEN @search=1 THEN m.joined_at END,m.id
-            """, ("g", gid), ("after", after), ("limit", QueryLimit(r, 1000)), ("search", search), ("needle", needle));
+            ORDER BY {order}
+            """, ("g", gid), ("after", after), ("limit", limit), ("search", search), ("needle", needle));
+        if (search && rows.Count > limit) rows = rows.Take(limit).ToList();
         // Upstream member list/search strip the @everyone role from each member.
         foreach (var row in rows) row["roles"] = MemberRoleIds(row, gid);
         return Results.Json(rows);
@@ -242,11 +255,15 @@ public static partial class GuildEndpoints
 
     private static async Task<IResult> EditMember(GuildRequest r)
     {
-        long gid = r.Guild, member = r.Member;
+        // The literal /members/@me registration has no memberId route value: it always targets self.
+        bool selfMe = !r.Http.Request.RouteValues.ContainsKey("memberId");
+        long gid = r.Guild, member = selfMe ? r.User : r.Member;
         var auth = await r.Authority(gid);
         var body = await r.Body();
         bool nicknameOnly = r.Http.Request.Path.Value!.TrimEnd('/').EndsWith("/nick", StringComparison.OrdinalIgnoreCase);
         if (nicknameOnly) { Only(body, "nick"); if (!body.TryGetProperty("nick", out _)) throw GuildError.Invalid("nick"); }
+        // update_my_guild_member documents exactly nick/avatar/bio/banner for the self route.
+        else if (selfMe) Only(body, "nick", "avatar", "bio", "banner");
         else if (r.Http.Request.Path.Value!.Contains("/profile/", StringComparison.OrdinalIgnoreCase)) Only(body, "nick", "avatar", "bio", "banner", "pronouns", "theme_colors");
         else Only(body, "nick", "roles", "bio", "avatar", "communication_disabled_until", "mute", "deaf", "channel_id");
         bool self = member == r.User;
@@ -308,6 +325,11 @@ public static partial class GuildEndpoints
                     fields["nick"] = string.IsNullOrEmpty(nick) ? null : nick; break;
                 case "bio": case "avatar": case "banner": case "pronouns": case "theme_colors":
                     if (!self && !await r.HasRight(1UL << 7)) throw GuildError.Denied();
+                    if (p.Name is "avatar" or "banner")
+                    {
+                        fields[p.Name] = p.Value.ValueKind == JsonValueKind.Null ? null : await SaveMemberImage(r, gid, member, p.Name, p.Value);
+                        break;
+                    }
                     fields[p.Name] = p.Name switch {
                         "bio" => String(p.Value, "bio", 0, 190),
                         _ when p.Value.ValueKind == JsonValueKind.Null => null,
@@ -497,4 +519,26 @@ public static partial class GuildEndpoints
             VALUES(@id,@g,@u,@target,@action,@changes,NULL,@reason)
             """, ("id", r.Next()), ("g", gid), ("u", r.User), ("target", target), ("action", action),
             ("changes", JsonSerializer.Serialize(changes ?? Array.Empty<object>())), ("reason", Reason(r)));
+
+    // Member avatar/banner uploads: same data-URI validation and metadata stripping as the account
+    // profile media, stored under the upstream guild-member CDN key. The member row keeps the hash.
+    private static async Task<string> SaveMemberImage(GuildRequest r, long gid, long member, string field, JsonElement value)
+    {
+        var invalid = GuildError.Invalid(field);
+        if (value.ValueKind != JsonValueKind.String || value.GetString() is not string uri) throw invalid;
+        int comma = uri.IndexOf(',');
+        if (comma is <= 0 or > 64 || !uri.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase) || !uri[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) throw invalid;
+        var policy = await CdnPolicy.Load(r.Http);
+        if (uri.Length - comma - 1 > (policy.Max + 2L) / 3 * 4) throw invalid;
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(uri[(comma + 1)..]); } catch (FormatException) { throw invalid; }
+        if (bytes.Length == 0 || bytes.Length > policy.Max) throw invalid;
+        var info = MediaContent.Detect(bytes);
+        if (!info.Mime.StartsWith("image/", StringComparison.Ordinal)) throw invalid;
+        string hash = (info.Animated ? "a_" : "") + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(bytes));
+        var services = r.Http.RequestServices;
+        var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IWebHostEnvironment>().ContentRootPath);
+        await store.Write($"guilds/{gid}/users/{member}/{(field == "avatar" ? "avatars" : "banners")}/{hash}", info.StripMetadata(bytes), r.Http.RequestAborted);
+        return hash;
+    }
 }

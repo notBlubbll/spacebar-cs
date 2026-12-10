@@ -99,9 +99,9 @@ def setting(datasource, key, value):
     sql(datasource, f"UPDATE dbo.config SET [value]=N'{value}' WHERE [key]=N'{key}'; IF @@ROWCOUNT=0 INSERT dbo.config([key],[value]) VALUES(N'{key}',N'{value}');")
 
 
-def http(origin, method, path, token=None, body=None):
+def http(origin, method, path, token=None, body=None, headers=None):
     data = None if body is None else json.dumps(body).encode()
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **(headers or {})}
     if token:
         headers["Authorization"] = token
     request = Request(origin + "/api/v9" + path, data=data, method=method, headers=headers)
@@ -311,15 +311,15 @@ def solve_pow(salt: str, difficulty: int) -> str:
 def run_phase(origin, datasource):
     checks = 0
 
-    def call(method, path, token=None, body=None, expected=200):
+    def call(method, path, token=None, body=None, expected=200, headers=None):
         nonlocal checks
-        status, result = http(origin, method, path, token, body)
+        status, result = http(origin, method, path, token, body, headers)
         assert status == expected, (method, path, status, result)
         checks += 1
         return result
 
-    def expect_error(method, path, token=None, body=None, expected=400):
-        status, result = http(origin, method, path, token, body)
+    def expect_error(method, path, token=None, body=None, expected=400, headers=None):
+        status, result = http(origin, method, path, token, body, headers)
         assert status == expected, (method, path, status, result)
         return result
 
@@ -331,6 +331,32 @@ def run_phase(origin, datasource):
     strong = call("POST", "/auth/password/validate", body={"password": "Tr0ub4dor&Zebra!Fox" + uuid4().hex[:6]})
     assert strong["valid"] is True and strong["password_strength"] >= 3, strong
     print("PASS: POST /auth/password/validate (too-short / common-password guard / strong password)")
+
+    # ---- whoami + session list shapes ---------------------------------------------------------
+    who_token, who_id, _ = register(origin, "Who")
+    who = call("GET", "/auth/whoami", who_token)
+    assert set(who) == {"id", "device_id", "flags", "rights", "logged_in_since"}, who
+    assert who["id"] == who_id and isinstance(who["device_id"], str), who
+    assert isinstance(who["flags"], int) and isinstance(who["rights"], int), who
+    # whoami.ts: new Date(token.iat * 1000).toISOString() - millisecond precision, UTC Z.
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", who["logged_in_since"]), who
+    sessions = call("GET", "/auth/sessions", who_token)
+    assert set(sessions) == {"user_sessions"} and len(sessions["user_sessions"]) == 1, sessions
+    compact = sessions["user_sessions"][0]
+    # Session.getDiscordDeviceInfo: {id_hash, approx_last_used_time, client_info}.
+    assert set(compact) == {"id_hash", "approx_last_used_time", "client_info"}, compact
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", compact["approx_last_used_time"]), compact
+    # client_info members that are undefined upstream are dropped, never serialized as null.
+    assert set(compact["client_info"]) <= {"os", "platform", "location"}, compact
+    assert all(value is not None for value in compact["client_info"].values()), compact
+    extended = call("GET", "/auth/sessions?extended=true", who_token)["user_sessions"][0]
+    # Session.getExtendedDeviceInfo never exposes the hashed IP or the session nickname.
+    assert {"id", "id_hash", "status", "activities", "client_status", "approx_last_used_time", "client_info"} <= set(extended), extended
+    assert "last_seen_ip" not in extended and "session_nickname" not in extended, extended
+    assert extended["id_hash"] == compact["id_hash"], (extended, compact)
+    assert all(extended[name] is not None for name in ("last_seen", "last_seen_location", "last_seen_location_info") if name in extended), extended
+    checks += 1
+    print("PASS: /auth/whoami logged_in_since and both /auth/sessions shapes (no undefined-as-null members)")
 
     # ---- unique-username (unauthed) + pomelo (authed) -----------------------------------------
     token_a, id_a, name_a = register(origin, "A")
@@ -625,6 +651,10 @@ def run_phase(origin, datasource):
     enable_result = call("POST", "/users/@me/mfa/sms/enable", token_c, {"phone": phone, "password": pw_c, "code": send_step["dev_code"]})
     new_token_c = enable_result["token"]
     assert new_token_c, enable_result
+    # The enable sets the MFA_SMS user flag (bit 16). authenticator_types still lists SMS (3)
+    # only when TOTP is also enabled (SecurityKey.authenticatorTypes requires totp_secret).
+    sms_self = call("GET", "/users/@me", new_token_c)
+    assert (int(sms_self["flags"]) & 16) == 16 and 3 not in sms_self["authenticator_types"], sms_self
     checks += 1
     print("PASS: /users/@me/mfa/sms/enable two-step (dev-mode code echoed, then verified) flips mfa_enabled on")
 
@@ -911,6 +941,8 @@ def run_phase(origin, datasource):
 
     disable_result = call("POST", "/users/@me/mfa/sms/disable", new_token_c, {"password": pw_c})
     assert disable_result["token"], disable_result
+    sms_off = call("GET", "/users/@me", disable_result["token"])
+    assert (int(sms_off["flags"]) & 16) == 0, sms_off
     status, relogin = http(origin, "POST", "/auth/login", body={"login": name_c.lower() + "@example.org", "password": pw_c})
     assert status == 200 and relogin.get("token") and not relogin.get("mfa"), (status, relogin)
     checks += 1
@@ -922,6 +954,36 @@ def run_phase(origin, datasource):
     assert expect_error("PATCH", "/users/@me/mfa/webauthn/credentials/999999999999999", None, {"name": "x"})["code"] == 40001
     checks += 1
     print("PASS: PATCH webauthn credential rename is auth-gated and 404s a real-but-unowned key id")
+
+    # ---- requireAccountPassword: MFA step for disable/delete, owned-guild refusal --------------
+    name_e = "AuthMfaE" + uuid4().hex[:6]
+    pw_e = "Check!9" + uuid4().hex
+    status, reg_e = http(origin, "POST", "/auth/register", body={
+        "username": name_e, "email": name_e.lower() + "@example.org", "password": pw_e,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, reg_e
+    token_e = reg_e["token"]
+    enabled_e = call("POST", "/users/@me/mfa/totp/enable", token_e, {"password": pw_e, "secret": "JBSWY3DPEHPK3PXP", "code": totp("JBSWY3DPEHPK3PXP")})
+    e_session = enabled_e["token"]
+    challenge_e = call("POST", "/auth/login", body={"login": name_e.lower() + "@example.org", "password": pw_e})
+    assert challenge_e.get("mfa") is True and challenge_e.get("ticket"), challenge_e
+    # The enable above spent this 30-second TOTP step; /mfa/finish is replay-protected, so wait
+    # for the next step before presenting the code.
+    time.sleep(30 - (time.time() % 30) + 0.5)
+    recent_e = call("POST", "/mfa/finish", e_session, {"ticket": challenge_e["ticket"], "mfa_type": "totp", "data": totp("JBSWY3DPEHPK3PXP")})
+    mfa_headers = {"X-Discord-MFA-Authorization": recent_e["token"]}
+    refused = expect_error("POST", "/users/@me/disable", e_session, {"password": pw_e}, expected=401)
+    assert refused["code"] == 60003, refused
+    refused_delete = expect_error("POST", "/users/@me/delete", e_session, {"password": pw_e}, expected=401)
+    assert refused_delete["code"] == 60003, refused_delete
+    # delete.ts refuses while the account owns a guild (40011), then succeeds once it is gone.
+    owned_guild = call("POST", "/guilds", e_session, {"name": "Mfa Owner"}, expected=201)
+    owned = expect_error("POST", "/users/@me/delete", e_session, {"password": pw_e}, headers=mfa_headers, expected=400)
+    assert owned["code"] == 40011, owned
+    call("DELETE", f"/guilds/{owned_guild['id']}", e_session, expected=204)
+    call("POST", "/users/@me/delete", e_session, {"password": pw_e}, headers=mfa_headers, expected=204)
+    checks += 1
+    print("PASS: disable/delete require a recent MFA step, and delete refuses an owned guild with 40011")
 
     # ---- appeal -------------------------------------------------------------------------------
     name_d = "AuthApealD" + uuid4().hex[:6]

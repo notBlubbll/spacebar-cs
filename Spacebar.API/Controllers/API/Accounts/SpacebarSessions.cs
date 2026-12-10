@@ -400,6 +400,21 @@ public sealed partial class SpacebarSessions : IDisposable
         public CompactSessionDeniedException() : base("Account suspended") { }
     }
 
+    // Public half of the instance signing key, for the OAuth2 JWKS endpoint. Read-only: it
+    // never provisions a key. The key is ECDSA P-521, so the JWK is an EC key (ES512).
+    internal (string Kid, string X, string Y)? SigningPublicJwk()
+    {
+        var key = GetSigningKey(forSigning: false);
+        if (key is null) return null;
+        lock (keyLock)
+        {
+            var parameters = key.Key.ExportParameters(false);
+            return (key.Fingerprint,
+                WebEncoders.Base64UrlEncode(parameters.Q.X!),
+                WebEncoders.Base64UrlEncode(parameters.Q.Y!));
+        }
+    }
+
     public void Dispose()
     {
         signingKey?.Key.Dispose();

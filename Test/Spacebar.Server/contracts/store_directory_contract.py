@@ -100,6 +100,7 @@ def run_contract(origin, datasource):
     assert orbs["sku_id"] == ORBS and orbs["name"] == "Orbs Exclusives", orbs
     assert orbs["products"][0]["sku_id"] == BADGE and orbs["products"][0]["type"] == 3000, orbs["products"][0]
     assert orbs["products"][0]["hide_badge"] is False and orbs["products"][0]["premium_type"] == 2
+    assert orbs["position"] == 0 and orbs["customized"] is False, orbs
     assert orbs["products"][0]["prices"]["0"]["country_prices"]["prices"][0]["currency"] == "discord_orb"
     checks += 1
     _, categories_v1 = call("GET", "/collectibles-categories", owner)
@@ -198,6 +199,14 @@ def run_contract(origin, datasource):
     assert len(after_revoke) == 2, after_revoke
     _, gone = call("DELETE", f"/users/@me/entitlements/{mine[1]['id']}", owner, expected=404)
     assert gone["code"] == 10004 and gone["message"] == "Unknown Entitlement", gone
+    # The pinned collection handlers ignore the id, so a malformed one is 200 []; the native
+    # revoke route keeps its own 404 shape for a malformed entitlement id.
+    for path in ("/applications/not-a-number/entitlements", "/applications/not-a-number/skus",
+                 "/users/@me/applications/not-a-number/entitlements", "/guilds/not-a-number/entitlements"):
+        _, ignored = call("GET", path, owner)
+        assert ignored == [], (path, ignored)
+    _, bad_revoke = call("DELETE", "/users/@me/entitlements/not-a-number", owner, expected=404)
+    assert bad_revoke["code"] == 10004 and bad_revoke["message"] == "Unknown Entitlement", bad_revoke
     checks += 1
     badge_row = sql(datasource, f"SELECT description + N'|' + icon FROM dbo.badges WHERE icon=N'83d8a1eb09a8d64e59233eec5d4d5c2d';")
     assert badge_row == "Orbs Apprentice|83d8a1eb09a8d64e59233eec5d4d5c2d", badge_row
@@ -219,6 +228,11 @@ def run_contract(origin, datasource):
     collection = asked["collections"][0]
     assert collection["id"] == ORBS and collection["is_orbs_exclusive"] is True and collection["application_id"] == COLLECTIBLES, collection
     assert collection["created_at"] == "2076-03-12T17:48:10.722Z" and collection["products"][0]["sku_ids"] == [BADGE], collection
+    # storefrontCollection copies every category field outside CATEGORY_FIELDS into tenant metadata.
+    meta = collection["tenant_metadata"]["collectibles"]
+    assert meta["hero_ranking"] == [BADGE], meta
+    assert collection["products"][0]["tenant_metadata"]["collectibles"]["hide_badge"] is False
+    assert collection["products"][0]["skus"][0]["tenant_metadata"]["collectibles"]["option_selector_display_value"] is None
     checks += 1
     _, foreign = call("GET", "/storefront/collections/applications?application_id=1", owner)
     assert foreign == {"collections": [], "total": 0}, foreign
@@ -228,6 +242,19 @@ def run_contract(origin, datasource):
     checks += 1
     _, empty_listings = call("GET", "/store/published-listings/skus", owner)
     assert empty_listings == []
+    # skus/#sku_id/subscription-plans.ts uses res.sendStatus(404): Express's text/plain body.
+    request = Request(origin + "/api/v9/store/published-listings/skus/123/subscription-plans", headers={"Authorization": owner})
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        assert response.status == 404 and response.headers.get("Content-Type", "").startswith("text/plain")
+        assert response.read().decode() == "Not Found"
+    _, plans = call("GET", "/store/published-listings/skus/521842865731534868/subscription-plans", owner)
+    assert [row["id"] for row in plans] == ["511651856145973248", "511651860671627264"], plans
+    _, app_plans = call("GET", "/store/published-listings/applications/not-a-number/subscription-plans", owner)
+    assert app_plans[0]["fallback_price"] == 499 and app_plans[0]["currency"] == "eur", app_plans
     checks += 1
     _, listings = call("GET", f"/store/published-listings/skus?application_id={POWERUPS}", owner)
     assert len(listings) == 12, len(listings)
@@ -494,6 +521,35 @@ def run_contract(origin, datasource):
     _, custom_product = call("GET", f"/collectibles-products/{item_id}", owner)
     assert custom_product["category_sku_id"] == other_pack["id"] and custom_product["items"][0]["asset"] == f"nameplates/custom/{item_id}/", custom_product
     checks += 1
+    # The storefront nests a custom pack's products and SKUs: tenant metadata carries the whole
+    # category, the SKU's item, and the upstream normalized slug.
+    _, custom_front = call("GET", f"/storefront/collections?collection_ids={other_pack['id']}", owner)
+    custom_collection = custom_front["collections"][0]
+    custom_meta = custom_collection["tenant_metadata"]["collectibles"]
+    assert custom_collection["is_orbs_exclusive"] is False and custom_meta["hero_ranking"] == [item_id], custom_collection
+    assert custom_meta["styles"]["background_colors"] == [5793266, 2303786], custom_meta
+    custom_sku = custom_collection["products"][0]["skus"][0]
+    sku_meta = custom_sku["tenant_metadata"]["collectibles"]
+    assert custom_sku["slug"] == "nameplate" and custom_sku["type"] == 2 and custom_sku["product_line"] == 7, custom_sku
+    assert sku_meta["item"]["type"] == 2 and sku_meta["option_selector_display_value"] is None, sku_meta
+    assert sku_meta["is_first_party"] is True and sku_meta["source_type"] == 1, sku_meta
+    assert custom_collection["products"][0]["tenant_metadata"]["collectibles"]["hide_badge"] is True
+    checks += 1
+    # A builtin override fans its name, position and uploaded art into the public catalogue.
+    _, styled = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {
+        "name": "Styled Orbs", "summary": "Styled", "position": 7, "banner_data": png, "logo_data": png,
+    })
+    assert styled["customized"] is True and styled["position"] == 7, styled
+    _, styled_public = call("GET", "/collectibles-categories/v2", owner)
+    styled_orbs = next(row for row in styled_public["categories"] if row["sku_id"] == ORBS)
+    assert styled_orbs["name"] == "Styled Orbs" and styled_orbs["hero_block_title"] == "Styled Orbs"
+    assert styled_orbs["position"] == 7 and styled_orbs["customized"] is True
+    assert styled_orbs["hero_banner_url"] == styled_orbs["catalog_banner_url"] == styled_orbs["featured_block_url"] == styled["banner"]
+    assert styled_orbs["hero_logo_url"] == styled_orbs["logo_url"] == styled["logo"]
+    _, styled_front = call("GET", f"/storefront/collections?collection_ids={ORBS}", owner)
+    assert styled_front["collections"][0]["name"] == "Styled Orbs"
+    call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"reset": True, "hidden": False})
+    checks += 1
     # shop/search.ts over the custom catalog: only searchable item types, filters, ordering and paging.
     _, searched = call("GET", "/shop/search?item_types=NAMEPLATE&search=nameplate&sort_type=alphabetical&sort_direction=asc", owner)
     assert searched["skus"] == [item_id] and searched["pagination"] == {"offset": 0, "limit": 50, "total": 1, "has_more": False}, searched
@@ -592,6 +648,35 @@ def run_contract(origin, datasource):
     call("DELETE", f"/admin/sticker-packs/{hidden_pack['id']}", owner, expected=204)
     call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}/stickers/{sticker_id}", owner, expected=204)
     call("DELETE", f"/admin/sticker-packs/{sticker_pack_id}", owner, expected=204)
+    checks += 1
+
+    # Teams are owner-listed (teams.ts); an invited developer keeps access to the native
+    # per-team route but does not appear in GET /teams.
+    sql(datasource, f"UPDATE dbo.users SET mfa_enabled=1 WHERE id={user_id};")
+    _, other_who = call("GET", "/users/@me", other)
+    other_id = other_who["id"]
+    call("POST", "/teams", other, {"name": "No MFA"}, expected=400)
+    call("POST", "/teams", owner, {"name": ""}, expected=400)
+    call("POST", "/teams", owner, {"name": "n" * 101}, expected=400)
+    _, team = call("POST", "/teams", owner, {"name": "Shop Team"})
+    assert set(team) == {"id", "name", "owner_user_id"} and team["owner_user_id"] == user_id, team
+    _, owner_teams = call("GET", "/teams", owner)
+    assert [row["id"] for row in owner_teams] == [team["id"]], owner_teams
+    assert owner_teams[0]["members"][0]["user_id"] == user_id and owner_teams[0]["members"][0]["role"] == "admin"
+    _, other_teams = call("GET", "/teams", other)
+    assert other_teams == [], other_teams
+    _, invited = call("POST", f"/teams/{team['id']}/members", owner, {"user_id": other_id})
+    assert invited["membership_state"] == 1 and invited["role"] == "developer", invited
+    _, other_teams_after_invite = call("GET", "/teams", other)
+    assert other_teams_after_invite == [], other_teams_after_invite
+    call("GET", f"/teams/{team['id']}", other, expected=404)
+    _, accepted = call("PATCH", f"/teams/{team['id']}/members/{other_id}", other, {"membership_state": 2})
+    assert accepted["membership_state"] == 2, accepted
+    _, visible = call("GET", f"/teams/{team['id']}", other)
+    assert visible["id"] == team["id"] and visible["owner_user_id"] == user_id, visible
+    _, members = call("GET", f"/teams/{team['id']}/members", other)
+    assert [row["user_id"] for row in members] == [user_id, other_id], members
+    call("DELETE", f"/teams/{team['id']}", owner, expected=204)
     checks += 1
 
     print(f"PASS: {checks} store, directory, gif and badge checks")

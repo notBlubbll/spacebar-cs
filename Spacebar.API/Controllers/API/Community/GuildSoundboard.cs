@@ -26,7 +26,9 @@ public static partial class CommunityEndpoints
         Route(api, "POST", guild, CreateSound);
         Route(api, "PATCH", guild + "/{sound_id:long}", UpdateSound);
         Route(api, "DELETE", guild + "/{sound_id:long}", DeleteSound);
-        Route(api, "GET", "/soundboard-default-sounds", DefaultSounds, anonymous: true);
+        // The official discord-api-spec marks GET /soundboard-default-sounds BotToken/OAuth2;
+        // the catalog is not public data like /gateway or /sticker-packs.
+        Route(api, "GET", "/soundboard-default-sounds", DefaultSounds);
         Route(api, "POST", "/channels/{channel_id:long}/send-soundboard-sound", PlaySound);
         Route(api, "GET", "/soundboard-sounds/{sound_id:long}/guild/{guild_id:long}", SoundGuild);
     }

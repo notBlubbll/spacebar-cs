@@ -145,6 +145,61 @@ def contract(origin, datasource):
         again = call("GET", f"/channels/{channel}/messages/{mid}", owner)
         assert again.get("reactions") in ([], None)
         checks += 1
+        # Burst/super reactions keep a separate burst_user_ids list, a type marker and burst
+        # colors (discord-oss reactions.ts getType/usersOf/recount).
+        super_msg = call("POST", f"/channels/{channel}/messages", owner, {"content": "super"})["id"]
+        call("PUT", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D/@me?type=1", owner, expected=204)
+        super_add = wait_for(ws, "MESSAGE_REACTION_ADD")
+        assert super_add["message_id"] == super_msg and super_add["type"] == 1 and super_add["burst"] is True
+        assert super_add["user_id"] == oid and super_add["message_author_id"] == oid
+        assert len(super_add["burst_colors"]) == 2 and all(c.startswith("#") for c in super_add["burst_colors"]), super_add
+        checks += 1
+        shown = call("GET", f"/channels/{channel}/messages/{super_msg}", owner)["reactions"][0]
+        assert shown["me_burst"] is True and shown["me"] is False and shown["count"] == 1
+        assert shown["count_details"] == {"burst": 1, "normal": 0} and shown["burst_colors"] == super_add["burst_colors"]
+        checks += 1
+        # A normal reaction from the same user is a separate list and adds to the total.
+        call("PUT", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D/@me", owner, expected=204)
+        normal_add = wait_for(ws, "MESSAGE_REACTION_ADD")
+        assert normal_add["type"] == 0 and normal_add["burst"] is False and normal_add["burst_colors"] == []
+        checks += 1
+        burst_users = call("GET", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D?type=1", owner)
+        assert [u["id"] for u in burst_users] == [oid], burst_users
+        checks += 1
+        # DELETE /:emoji/:type/:user_id removes only the burst entry.
+        call("DELETE", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D/1/{oid}", owner, expected=204)
+        super_remove = wait_for(ws, "MESSAGE_REACTION_REMOVE")
+        assert super_remove["type"] == 1 and super_remove["burst"] is True and super_remove["user_id"] == oid
+        assert "burst_colors" not in super_remove
+        checks += 1
+        left = call("GET", f"/channels/{channel}/messages/{super_msg}", owner)["reactions"][0]
+        assert left["count_details"] == {"burst": 0, "normal": 1} and left["me_burst"] is False and left["me"] is True
+        checks += 1
+        # ?burst=true is the other spelling of the burst type.
+        call("PUT", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D/@me?burst=true", owner, expected=204)
+        assert wait_for(ws, "MESSAGE_REACTION_ADD")["burst"] is True
+        call("DELETE", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D/@me?burst=true", owner, expected=204)
+        assert wait_for(ws, "MESSAGE_REACTION_REMOVE")["burst"] is True
+        checks += 1
+
+        # Official discord-api-spec literals: PUT/DELETE .../reactions/{emoji}/@me.
+        thumb = "%F0%9F%91%8D"
+        call("PUT", f"/channels/{channel}/messages/{mid}/reactions/{thumb}/@me", owner, expected=204)
+        added = wait_for(ws, "MESSAGE_REACTION_ADD")
+        assert added["message_id"] == mid and added["user_id"] == oid and added["emoji"]["name"] == "\U0001f44d", added
+        checks += 1
+        call("DELETE", f"/channels/{channel}/messages/{mid}/reactions/{thumb}/@me", owner, expected=204)
+        removed = wait_for(ws, "MESSAGE_REACTION_REMOVE")
+        assert removed["message_id"] == mid and removed["user_id"] == oid, removed
+        checks += 1
+        # Removing a reaction that is not there is Unknown Reaction; a bad message id is Unknown Message.
+        assert call("DELETE", f"/channels/{channel}/messages/{mid}/reactions/{thumb}/@me", owner, expected=404)["code"] == 10014
+        checks += 1
+        assert call("PUT", f"/channels/{channel}/messages/999999999999999999/reactions/{thumb}/@me", owner, expected=404)["code"] == 10008
+        checks += 1
+        # A non-member cannot SEE the channel, so the self-react write is denied before any reaction work.
+        assert call("PUT", f"/channels/{channel}/messages/{mid}/reactions/{thumb}/@me", peer, expected=403)["code"] == 50013
+        checks += 1
 
         # Two real pins, then a config cap of 1 must reject the next one (code 30003).
         first = call("POST", f"/channels/{channel}/messages", owner, {"content": "pin-a"})["id"]
@@ -183,6 +238,29 @@ def contract(origin, datasource):
         assert sql_scalar(datasource, read_state) == "0", "threads/ack did not clear the thread read state"
         checks += 1
 
+        # Official discord-api-spec literals: PUT/DELETE .../thread-members/@me. The creator is
+        # already a member, so leave first, then join (twice: idempotent), then leave again.
+        def thread_members():
+            return int(sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.thread_members WHERE id={thread} AND member_idx=(SELECT [index] FROM dbo.members WHERE guild_id={guild} AND id={oid})"))
+        assert thread_members() == 1, "thread creator should start as a member"
+        call("DELETE", f"/channels/{thread}/thread-members/@me", owner, expected=204)
+        assert thread_members() == 0
+        checks += 1
+        call("PUT", f"/channels/{thread}/thread-members/@me", owner, expected=204)
+        assert thread_members() == 1
+        checks += 1
+        call("PUT", f"/channels/{thread}/thread-members/@me", owner, expected=204)
+        assert thread_members() == 1
+        checks += 1
+        call("DELETE", f"/channels/{thread}/thread-members/@me", owner, expected=204)
+        assert thread_members() == 0
+        checks += 1
+        assert call("DELETE", f"/channels/{thread}/thread-members/@me", owner, expected=404)["code"] == 10007
+        checks += 1
+        # peer is not in the guild, so the thread itself is not visible.
+        assert call("PUT", f"/channels/{thread}/thread-members/@me", peer, expected=403)["code"] == 50013
+        checks += 1
+
         doomed = call("POST", f"/channels/{channel}/messages", owner, {"content": "gone"})["id"]
         call("DELETE", f"/channels/{channel}/messages/{doomed}", owner, expected=204)
         assert call("GET", f"/channels/{channel}/messages/{doomed}", owner, expected=404)["code"] == 10008
@@ -195,6 +273,7 @@ def contract(origin, datasource):
         call("POST", f"/channels/{channel}/messages/bulk-delete", owner, {"messages": [kept, also]}, expected=204)
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.messages WHERE id IN ({kept},{also})") == "0"
         checks += 1
+        ws.send(json.dumps({"op": 1, "d": None}))
         dm = call("POST", "/users/@me/channels", owner, {"recipients": [pid]})["id"]
         # A DM created around a system message carries HAS_ONLY_SYSTEM_MESSAGES (1<<23); the first
         # user message clears it (discord-oss markDirectMessageStarted).
@@ -224,6 +303,7 @@ def contract(origin, datasource):
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT closed FROM dbo.recipients WHERE channel_id={dm} AND user_id={pid}") == "1"
         checks += 1
 
+        ws.send(json.dumps({"op": 1, "d": None}))
         # preload-messages keeps an ephemeral row only for the requester (discord-oss
         # preload-messages.ts flags&64 OR interaction_metadata.user_id = requester).
         sql(datasource, f"""INSERT dbo.messages(id,channel_id,guild_id,author_id,content,[timestamp],flags,interaction_metadata,reactions,embeds,tts,mention_everyone,type)
@@ -233,6 +313,7 @@ def contract(origin, datasource):
         assert [m["id"] for m in preloaded] == ["990000000000000002"], preloaded
         checks += 1
 
+        ws.send(json.dumps({"op": 1, "d": None}))
         # Crosspost delete blanks the copy and sets SOURCE_MESSAGE_DELETED (bit 3).
         followed = call("POST", f"/guilds/{guild}/channels", owner, {"name": "follow", "type": 0}, expected=201)["id"]
         call("POST", f"/channels/{news}/followers", owner, {"webhook_channel_id": followed}, expected=200)
@@ -248,6 +329,7 @@ def contract(origin, datasource):
         stats = call("GET", f"/channels/{news}/follower-stats", owner)
         assert stats["channels_following"] >= 1 and stats["guilds_following"] >= 1 and stats["subscribers_gained_since_last_post"] == 0
         checks += 1
+        ws.send(json.dumps({"op": 1, "d": None}))
         when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
         later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
         job = call("POST", "/users/@me/scheduled-messages", owner, {"channel_id": channel, "content": "later", "send_at": when}, expected=201)
@@ -258,6 +340,11 @@ def contract(origin, datasource):
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.scheduled_messages WHERE id={job['id']}") == "0"
         checks += 1
 
+        ws.send(json.dumps({"op": 1, "d": None}))
+    # The archiver test needs its own connection: the long HTTP stretch above can outlive
+    # the gateway keepalive of the original socket.
+    with connect(wsurl, compression=None) as archiver_ws:
+        identify(archiver_ws, owner)
         # Inactive public thread archives; a fresh last_message_id does not; PINNED (flags bit 1) does not.
         stale = call("POST", f"/channels/{channel}/threads", owner, {"name": "stale", "type": 11, "auto_archive_duration": 60})["id"]
         fresh = call("POST", f"/channels/{channel}/threads", owner, {"name": "fresh", "type": 11, "auto_archive_duration": 60})["id"]
@@ -277,12 +364,12 @@ def contract(origin, datasource):
         archived_ids = set()
         event = None
         while time.monotonic() < deadline and (stale not in archived_ids or event is None or event.get("id") != stale):
-            ws.send(json.dumps({"op": 1, "d": None}))
+            archiver_ws.send(json.dumps({"op": 1, "d": None}))
             status, listing = http(origin, "GET", f"/channels/{channel}/threads/archived/public", owner)
             assert status == 200, (status, listing)
             archived_ids = {t["id"] for t in listing["threads"]}
             try:
-                seen = wait_for(ws, "THREAD_UPDATE", timeout=2)
+                seen = wait_for(archiver_ws, "THREAD_UPDATE", timeout=2)
                 if seen.get("id") == stale and (seen.get("thread_metadata") or {}).get("archived") is True:
                     event = seen
             except Exception:
@@ -300,9 +387,84 @@ def contract(origin, datasource):
         assert meta["archived"] is True and meta["auto_archive_duration"] == 60
         checks += 1
         if event is None or event.get("id") != stale:
-            event = wait_for(ws, "THREAD_UPDATE", timeout=5)
+            event = wait_for(archiver_ws, "THREAD_UPDATE", timeout=5)
         assert event["id"] == stale and event["thread_metadata"]["archived"] is True
         checks += 1
+
+    # --- Search filters (discord-oss src/api/util/utility/MessageSearch.ts) ---
+    from urllib.parse import quote
+    def search_ids(path):
+        result = call("GET", path, owner)
+        return [entry[0]["id"] for entry in result["messages"]]
+
+    alpha = call("POST", f"/channels/{channel}/messages", owner, {"content": "alpha beta gamma"})["id"]
+    alpha_only = call("POST", f"/channels/{channel}/messages", owner, {"content": "alpha"})["id"]
+    beta_only = call("POST", f"/channels/{channel}/messages", owner, {"content": "beta"})["id"]
+    link = call("POST", f"/channels/{channel}/messages", owner, {"content": "see https://example.org/x"})["id"]
+    embedded = call("POST", f"/channels/{channel}/messages", owner, {"content": "embedded", "embeds": [{"title": "t"}]})["id"]
+    polled = call("POST", f"/channels/{channel}/messages", owner, {"content": "poll-mark"})["id"]
+    sql(datasource, f"UPDATE dbo.messages SET poll=N'{{}}' WHERE id={polled}")
+    everyone = call("POST", f"/channels/{channel}/messages", owner, {"content": "@everyone ping"})["id"]
+
+    # Every content word must match (split on whitespace, one LIKE per word).
+    assert search_ids(f"/channels/{channel}/messages/search?content={quote('alpha beta')}") == [alpha]
+    checks += 1
+    # has: positives are one OR group, a "-" prefix is a NOT group.
+    assert link in search_ids(f"/channels/{channel}/messages/search?has=link")
+    assert link not in search_ids(f"/channels/{channel}/messages/search?has=-link")
+    assert embedded in search_ids(f"/channels/{channel}/messages/search?has=embed")
+    assert polled in search_ids(f"/channels/{channel}/messages/search?has=poll")
+    checks += 1
+    # author_type (bot/user/webhook), including negation.
+    assert alpha in search_ids(f"/channels/{channel}/messages/search?author_type=user")
+    assert search_ids(f"/channels/{channel}/messages/search?author_type=-user") == []
+    checks += 1
+    # mention_everyone true/false.
+    assert everyone in search_ids(f"/channels/{channel}/messages/search?mention_everyone=true")
+    assert everyone not in search_ids(f"/channels/{channel}/messages/search?mention_everyone=false")
+    checks += 1
+    # pinned.
+    pinned_ids = search_ids(f"/channels/{channel}/messages/search?pinned=true")
+    assert first in pinned_ids and second in pinned_ids and alpha not in pinned_ids
+    checks += 1
+    # nsfw gate: guild search defaults to excluding nsfw channels, include_nsfw restores them,
+    # and the channel route defaults to including.
+    sql(datasource, f"UPDATE dbo.channels SET nsfw=1 WHERE id={channel}")
+    assert search_ids(f"/guilds/{guild}/messages/search?content=alpha") == []
+    assert alpha in search_ids(f"/guilds/{guild}/messages/search?content=alpha&include_nsfw=true")
+    assert alpha in search_ids(f"/channels/{channel}/messages/search?content=alpha")
+    sql(datasource, f"UPDATE dbo.channels SET nsfw=0 WHERE id={channel}")
+    checks += 1
+    # Only types 0/19/20/23 are searchable and ephemeral rows are never returned.
+    sql(datasource, f"""INSERT dbo.messages(id,channel_id,guild_id,author_id,content,[timestamp],flags,reactions,embeds,tts,mention_everyone,type)
+      VALUES (990000000000000020,{channel},{guild},{oid},'search-type7',SYSUTCDATETIME(),0,N'[]',N'[]',0,0,7),
+             (990000000000000021,{channel},{guild},{oid},'search-ephemeral',SYSUTCDATETIME(),64,N'[]',N'[]',0,0,0);""")
+    assert search_ids(f"/channels/{channel}/messages/search?content=search-type7") == []
+    assert search_ids(f"/channels/{channel}/messages/search?content=search-ephemeral") == []
+    checks += 1
+    # Default order is m.id descending.
+    ordered = search_ids(f"/channels/{channel}/messages/search?content=alpha")
+    assert ordered == sorted(ordered, key=int, reverse=True)
+    checks += 1
+    # The tabs route applies the same filters.
+    tabs = call("POST", f"/channels/{channel}/messages/search/tabs", owner,
+                {"tabs": {"links": {"has": ["link"]}, "alpha": {"content": "alpha beta"}, "nousers": {"author_type": ["-user"]}}})
+    assert link in [entry[0]["id"] for entry in tabs["tabs"]["links"]["messages"]]
+    assert [entry[0]["id"] for entry in tabs["tabs"]["alpha"]["messages"]] == [alpha]
+    assert tabs["tabs"]["nousers"]["messages"] == []
+    checks += 1
+    # The author may save their own message without READ_MESSAGE_HISTORY
+    # (SavedMessages.canReadMessage).
+    # The reduced rights above dropped CREATE_INVITES; restore it for the invite only.
+    sql(datasource, f"UPDATE dbo.users SET rights=rights|32768 WHERE id={oid}")
+    invite = call("POST", f"/channels/{channel}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)["code"]
+    call("POST", f"/invites/{invite}", peer)
+    sql(datasource, f"UPDATE dbo.users SET rights=rights&~32768 WHERE id={oid}")
+    nohist = call("POST", f"/guilds/{guild}/channels", owner, {"name": "no-history", "type": 0,
+        "permission_overwrites": [{"id": guild, "type": 0, "allow": str((1 << 10) | (1 << 11)), "deny": str(1 << 16)}]}, expected=201)["id"]
+    peer_msg = call("POST", f"/channels/{nohist}/messages", peer, {"content": "own but unreadable"})["id"]
+    call("PUT", f"/users/@me/saved-messages/{nohist}/{peer_msg}", peer, expected=200)
+    checks += 1
 
     # Group-DM name/icon changes post CHANNEL_NAME_CHANGE (4) / CHANNEL_ICON_CHANGE (5) system
     # messages (discord-oss #channel_id/index.ts:423-430, Channel.sendSystemMessage).

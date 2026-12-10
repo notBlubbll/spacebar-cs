@@ -615,6 +615,15 @@ def main():
                     elif frame.get("t") == "VOICE_STATE_UPDATE" and data.get("user_id") == member_id and data.get("channel_id") == lobby:
                         found["voice"] = data
                 check(set(found) == {"member", "presence", "voice"}, found)
+                # VoiceStateUpdate.ts:135-137 / VoiceChannels.ts:67-70: the public voice state keeps
+                # connected_at and carries the member projection for a guild channel.
+                voice_payload = found["voice"]
+                check(isinstance(voice_payload.get("connected_at"), int)
+                      and (voice_payload.get("member") or {}).get("user", {}).get("id") == member_id
+                      and voice_payload.get("session_id") and voice_payload.get("self_mute") is True
+                      and voice_payload.get("suppress") is False
+                      and voice_payload.get("request_to_speak_timestamp") is None, voice_payload)
+                print("PASS: VOICE_STATE_UPDATE carries connected_at and the guild member projection")
                 leaked = plain.drain(3)
                 check(not any(f.get("t") in ("GUILD_MEMBER_ADD", "PRESENCE_UPDATE", "VOICE_STATE_UPDATE") for f in leaked), leaked)
                 print("PASS: member/presence/voice dispatches reach an all-intents bot and are dropped for a GUILDS-only bot")
@@ -798,6 +807,8 @@ def main():
             sync = wait_for(threader, "THREAD_LIST_SYNC")
             check(sync["guild_id"] == gid and any(t.get("id") == thread for t in sync["threads"]), sync)
             check(any(m.get("user_id") == owner_id for m in sync["members"]), sync["members"])
+            # ThreadSync.ts:46-56: a thread with no messages has no recent message.
+            check(sync["most_recent_messages"] == [], sync["most_recent_messages"])
             members_update = wait_for(threader, "THREAD_MEMBER_LIST_UPDATE")
             row = next((m for m in members_update["members"] if m.get("user_id") == owner_id), None)
             check(members_update["thread_id"] == thread and row is not None, members_update)
@@ -805,6 +816,32 @@ def main():
             print("PASS: op 14 threads:true sends THREAD_LIST_SYNC and thread_member_lists sends THREAD_MEMBER_LIST_UPDATE")
         finally:
             threader.close()
+
+        # ThreadSync.ts:46-56: most_recent_messages is one public message per thread's
+        # last_message_id (deduplicated), in id order, in the same shape as REST history.
+        thread_messages = [
+            call(origin, "POST", f"/channels/{thread}/messages", owner_token, {"content": f"thread message {n}"}, expected=200)["id"]
+            for n in range(3)
+        ]
+        empty_thread = call(origin, "POST", f"/channels/{text}/threads", owner_token, {"name": "Empty-" + uuid4().hex[:6], "type": 11}, expected=200)["id"]
+        later_thread = call(origin, "POST", f"/channels/{text}/threads", owner_token, {"name": "Later-" + uuid4().hex[:6], "type": 11}, expected=200)["id"]
+        later_message = call(origin, "POST", f"/channels/{later_thread}/messages", owner_token, {"content": "later thread message"}, expected=200)["id"]
+        recent = Socket(origin, owner_token)
+        try:
+            recent.send(14, {"guild_id": gid, "threads": True})
+            synced = wait_for(recent, "THREAD_LIST_SYNC")
+            rows = synced["most_recent_messages"]
+            expected = [str(x) for x in sorted(int(i) for i in [thread_messages[-1], later_message])]
+            check([row["id"] for row in rows] == expected, (rows, expected))
+            by_id = {row["id"]: row for row in rows}
+            check(by_id[thread_messages[-1]]["channel_id"] == thread
+                  and by_id[thread_messages[-1]]["content"] == "thread message 2", by_id)
+            check(by_id[later_message]["channel_id"] == later_thread, by_id)
+            check(all({"id", "channel_id", "author", "content", "timestamp", "type", "attachments", "embeds"} <= set(row) for row in rows), rows)
+            check(all(row.get("channel_id") != empty_thread for row in rows), rows)
+            print("PASS: THREAD_LIST_SYNC most_recent_messages is one ordered public message per thread with a last message")
+        finally:
+            recent.close()
 
         # ---- private-channel settings: users.private_channel_settings + READY entry ----
         # users/@me/guilds/#guild_id/settings.ts:22-27,41-60 with guild_id "@me"; Member.ts:609-640.

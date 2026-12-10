@@ -85,16 +85,39 @@ public static partial class ApplicationEndpoints
         return Registry.Find(hookId, token);
     }
 
+    // A real webhook token is stable across executions, so there is no per-execution response
+    // id to remember: @original addresses the latest message this webhook produced in the target
+    // channel, which is the message the most recent execute returned to its caller.
+    private static async Task<GuildRow> OriginalHookMessageRow(Request r, long channel, long hook)
+    {
+        await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
+        long id = await ef.Messages.AsNoTracking()
+            .Where(m => m.WebhookId == hook && m.ChannelId == channel && (m.Flags & 64) == 0)
+            .OrderByDescending(m => m.Id).Select(m => (long?)m.Id).FirstOrDefaultAsync(r.Ct)
+            ?? throw new GuildError(404, 10008, "Unknown Message");
+        return await HookMessageRow(r, channel, id, hook);
+    }
+
     private static async Task<IResult> HookMessage(Request r)
     {
         bool hasMessage = r.Http.Request.RouteValues.ContainsKey("messageId");
         if ((hasMessage || r.Method == "POST") && InteractionFollowup(r) is { } followup) return await InteractionHookMessage(r, followup, hasMessage);
-        var hook = await AccessHook(r);
+        bool original = hasMessage && r.Http.Request.RouteValues["messageId"] is "@original";
+        GuildRow hook;
+        // A token that does not belong to this webhook is an unknown resource on the @original
+        // path (the sibling token routes keep AccessHook's 50027 Invalid webhook token error).
+        try { hook = await AccessHook(r); }
+        catch (GuildError) when (original) { throw UnknownHook(); }
         if (hook.Int("type") != 1) throw GuildError.Denied();
         await AssertHookOwnerActive(r, hook);
         var channel = await TargetChannel(r, hook);
-        long? message = hasMessage ? RouteMessageId(r) : null;
-        var existing = message == null ? null : await EfApplicationReads.HookMessageRow(r.Http, channel.Id(), message.Value, hook.Id(), r.Ct);
+        long? message = null;
+        GuildRow? existing = null;
+        if (hasMessage)
+        {
+            if (original) { existing = await OriginalHookMessageRow(r, channel.Id(), hook.Id()); message = existing.Id(); }
+            else { message = RouteMessageId(r); existing = await EfApplicationReads.HookMessageRow(r.Http, channel.Id(), message.Value, hook.Id(), r.Ct); }
+        }
         if (r.Method == "GET") return await MessageResponse(r, await ProjectMessage(r, existing!, hook));
         if (r.Method == "DELETE")
         {
@@ -151,7 +174,7 @@ public static partial class ApplicationEndpoints
     private static async Task<IResult> SaveHookMessage(Request r, GuildRow hook, GuildRow channel, GuildRow? existing, JsonElement body, IFormFileCollection? uploads, bool defaultWait)
     {
         bool wait = !r.Http.Request.Query.ContainsKey("wait") ? defaultWait : r.Http.Request.Query["wait"].ToString() switch { "true" => true, "false" => false, _ => throw GuildError.Invalid("wait") };
-        GuildInput.Only(body, "content", "username", "avatar_url", "tts", "embeds", "allowed_mentions", "components", "attachments", "flags", "nonce");
+        GuildInput.Only(body, "content", "username", "avatar_url", "tts", "embeds", "allowed_mentions", "components", "attachments", "flags", "nonce", "poll");
         bool create = existing == null;
         long channelId = channel.Id(), guildId = channel.Id("guild_id"), id = existing?.Id() ?? r.Next();
         if (create && await r.Setting("limits_absoluteRate_sendMessage_enabled", true))
@@ -198,14 +221,16 @@ public static partial class ApplicationEndpoints
         int flags = body.TryGetProperty("flags", out var f) ? GuildInput.Number(f, "flags", 0, int.MaxValue) : existing?.Int("flags") ?? 0;
         if ((flags & ~(4 | 4096 | 32768)) != 0) throw GuildError.Invalid("flags");
         string? nonce = body.TryGetProperty("nonce", out var n) ? GuildInput.String(n, "nonce", 0, 64) : existing?["nonce"] as string;
+        // IncomingWebhookRequestPartial/IncomingWebhookUpdateRequestPartial both declare poll.
+        string? poll = body.TryGetProperty("poll", out var pollValue) && pollValue.ValueKind != JsonValueKind.Null ? BuildPoll(pollValue) : null;
         await using var existingFiles = EfApplicationReads.Bound(r.Connection, r.Transaction);
         var attached = (await existingFiles.Attachments.AsNoTracking().Where(a => a.MessageId == id).Select(a => new { a.Id, a.Filename }).ToListAsync(r.Ct))
             .Select(a => EfGuildReads.Row(("id", (object?)a.Id), ("filename", (object?)a.Filename))).ToList();
         var files = await HookAttachments(r, id, channelId, attached, body, uploads);
-        if (string.IsNullOrWhiteSpace(content) && JsonSerializer.Deserialize<JsonElement>(embeds).GetArrayLength() == 0 && JsonSerializer.Deserialize<JsonElement>(components).GetArrayLength() == 0 && files.Count == 0)
+        if (string.IsNullOrWhiteSpace(content) && JsonSerializer.Deserialize<JsonElement>(embeds).GetArrayLength() == 0 && JsonSerializer.Deserialize<JsonElement>(components).GetArrayLength() == 0 && poll == null && files.Count == 0)
             throw new GuildError(400, 50006, "Cannot send an empty message");
 
-        var args = new (string, object?)[] { ("id", id), ("h", hook.Id()), ("a", hook["application_id"]), ("c", channelId), ("g", guildId), ("text", content), ("username", username), ("avatar", avatar), ("tts", tts), ("embeds", embeds), ("components", components), ("flags", flags), ("nonce", nonce) };
+        var args = new (string, object?)[] { ("id", id), ("h", hook.Id()), ("a", hook["application_id"]), ("c", channelId), ("g", guildId), ("text", content), ("username", username), ("avatar", avatar), ("tts", tts), ("embeds", embeds), ("components", components), ("flags", flags), ("nonce", nonce), ("poll", poll) };
         if (create)
         {
             // Webhook pseudo-user is a public message author only; it owns no session, rights, or login secret.
@@ -213,14 +238,14 @@ public static partial class ApplicationEndpoints
                 IF NOT EXISTS(SELECT 1 FROM dbo.users WITH (UPDLOCK) WHERE id=@h)
                     INSERT INTO dbo.users (id,username,discriminator,avatar,data,fingerprints,created_at,rights,premium,premium_type,verified,desktop,mobile,bot,bio,system,nsfw_allowed,mfa_enabled,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags)
                     VALUES (@h,@username,N'0000',@avatar,(SELECT CONVERT(varchar(33),SYSUTCDATETIME(),126)+'Z' AS valid_tokens_since FOR JSON PATH,WITHOUT_ARRAY_WRAPPER),N'[]',SYSUTCDATETIME(),0,0,0,1,0,0,1,N'',0,0,0,0,0,0,0,0,0);
-                INSERT INTO dbo.messages (id,channel_id,guild_id,webhook_id,application_id,author_id,username,avatar,type,content,[timestamp],tts,mention_everyone,flags,embeds,components,nonce,reactions)
-                VALUES (@id,@c,@g,@h,@a,@h,@username,@avatar,0,@text,SYSUTCDATETIME(),@tts,0,@flags,@embeds,@components,@nonce,N'[]');
+                INSERT INTO dbo.messages (id,channel_id,guild_id,webhook_id,application_id,author_id,username,avatar,type,content,[timestamp],tts,mention_everyone,flags,embeds,components,nonce,poll,reactions)
+                VALUES (@id,@c,@g,@h,@a,@h,@username,@avatar,0,@text,SYSUTCDATETIME(),@tts,0,@flags,@embeds,@components,@nonce,@poll,N'[]');
                 UPDATE dbo.channels SET last_message_id=CASE WHEN last_message_id>@id THEN last_message_id ELSE @id END,
                     message_count=CASE WHEN type IN (10,11) THEN COALESCE(message_count,0)+1 ELSE message_count END WHERE id=@c;
                 """, args);
         }
         else await r.Db.Write("""
-            UPDATE dbo.messages SET content=@text,username=@username,avatar=@avatar,tts=@tts,flags=@flags,embeds=@embeds,components=@components,nonce=@nonce,edited_timestamp=SYSUTCDATETIME()
+            UPDATE dbo.messages SET content=@text,username=@username,avatar=@avatar,tts=@tts,flags=@flags,embeds=@embeds,components=@components,nonce=@nonce,poll=COALESCE(@poll,poll),edited_timestamp=SYSUTCDATETIME()
             WHERE id=@id AND channel_id=@c AND webhook_id=@h
             """, args);
         foreach (var file in files.Where(f => f.Bytes != null))

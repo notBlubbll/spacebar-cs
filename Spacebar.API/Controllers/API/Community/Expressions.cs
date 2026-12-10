@@ -62,10 +62,14 @@ public static partial class CommunityEndpoints
             int maxBytes = (await CdnPolicy.Load(r.Http)).Max;
             if (create) MediaStore.Limit(r.Http.Request,(maxBytes*4L/3)+65536);
             var body = await r.Body();
-            string? name = Text(body,"name",64,1,create)?.Replace("-","") ?? old?["name"] as string;
-            if (name is null || name.Length is <1 or >32 || name.Any(c=>!char.IsAsciiLetterOrDigit(c) && c!='_')) throw Invalid("Invalid emoji name");
-            string[]? roles = body.TryGetProperty("roles",out _) ? IdArray(body,"roles",250) : null;
-            if (roles!=null) await ValidateGuildRefs(r,roles,"roles");
+            // discord-oss emojis.ts normalizeName: strip every non [A-Za-z0-9_] character, then require
+            // 2..32 characters. A create with no name defaults to "emoji"; an update keeps the old one.
+            string? name = old?["name"] as string;
+            if (body.TryGetProperty("name", out var nameValue) && nameValue.ValueKind != JsonValueKind.Null)
+                name = NormalizeEmojiName(Text(body, "name", 32)!);
+            else if (create) name = NormalizeEmojiName("emoji");
+            // discord-oss emojis.ts stores body.roles unchecked (maxItems 1000 in the schema).
+            string[]? roles = body.TryGetProperty("roles",out _) ? IdArray(body,"roles",1000) : null;
             if (create)
             {
                 int maximum = await r.Setting("limits_guild_maxEmojis",2000);
@@ -77,7 +81,7 @@ public static partial class CommunityEndpoints
                 // (groups/application_id) reach the DB as NULL exactly like the omitted SQL columns.
                 await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
                 {
-                    ins.Emojis.Add(new Data.Entities.Emoji { Id=id,GuildId=r.Guild,UserId=r.User,Name=name,Managed=false,Available=true,RequireColons=colons,Animated=animated,Roles="[]" });
+                    ins.Emojis.Add(new Data.Entities.Emoji { Id=id,GuildId=r.Guild,UserId=r.User,Name=name,Managed=false,Available=true,RequireColons=colons,Animated=animated,Roles=roles==null ? "[]" : JsonSerializer.Serialize(roles) });
                     await ins.SaveChangesAsync(r.Ct);
                 }
             }
@@ -99,6 +103,13 @@ public static partial class CommunityEndpoints
         var emojis = await r.Rows(EmojiFields + scope + " ORDER BY e.id",("g",r.Guild));
         await r.Publish(r.Guild,"GUILD_EMOJIS_UPDATE",new { guild_id=Id(r.Guild),emojis });
         return operation=="delete" ? Results.NoContent() : Results.Json(saved,statusCode:create ? 201 : 200);
+    }
+
+    private static string NormalizeEmojiName(string name)
+    {
+        string cleaned = new(name.Where(c => char.IsAsciiLetterOrDigit(c) || c == '_').ToArray());
+        if (cleaned.Length is < 2 or > 32) throw Invalid("Emoji name must be 2-32 characters and contain only letters, numbers and underscores");
+        return cleaned;
     }
 
     private static MediaStore ExpressionStore(Request r) => new(r.Http.RequestServices.GetRequiredService<IConfiguration>(),r.Http.RequestServices.GetRequiredService<IHostEnvironment>().ContentRootPath);
@@ -146,9 +157,22 @@ public static partial class CommunityEndpoints
             if (name.Length is <2 or >30 || tags.Length is <1 or >200 || description?.Length>100) throw Invalid("Invalid sticker name, description or tags");
             await using var stream = file.OpenReadStream();
             var bytes = await MediaStore.ReadBounded(stream,max,r.Ct);
-            var media = MediaContent.Detect(bytes);
-            int format = media.Mime switch { "image/png"=>1,"image/apng"=>2,"image/gif"=>4,_=>0 };
-            if (format==0) throw Invalid("Invalid sticker image format");
+            // discord-oss getStickerFormat: the upload's content type decides. application/json is a
+            // Lottie sticker and is stored verbatim; everything else must be a decodable image.
+            int format;
+            byte[] stored;
+            if (string.Equals(file.ContentType, "application/json", StringComparison.OrdinalIgnoreCase))
+            {
+                format = 3;
+                stored = bytes;
+            }
+            else
+            {
+                var media = MediaContent.Detect(bytes);
+                format = media.Mime switch { "image/png"=>1,"image/apng"=>2,"image/gif"=>4,_=>0 };
+                if (format==0) throw Invalid("Invalid sticker image format");
+                stored = media.StripMetadata(bytes);
+            }
             await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
             {
                 // Single-statement INSERT; available is left NULL exactly like the omitted
@@ -157,7 +181,7 @@ public static partial class CommunityEndpoints
                 await ins.SaveChangesAsync(r.Ct);
             }
             await r.Audit(r.Guild,id,90);
-            await store.Write(key,media.StripMetadata(bytes),r.Ct);
+            await store.Write(key,stored,r.Ct);
         }
         else if (operation=="delete")
         {

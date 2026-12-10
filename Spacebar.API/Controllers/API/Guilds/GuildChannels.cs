@@ -21,6 +21,9 @@ public static partial class GuildEndpoints
         Map(app, "DELETE", ChannelPath, DeleteChannel);
         Map(app, "PUT", ChannelPath + "/permissions/{overwriteId:long}", ChangeOverwrite);
         Map(app, "DELETE", ChannelPath + "/permissions/{overwriteId:long}", ChangeOverwrite);
+        // Official discord-api-spec permission computation reads.
+        Map(app, "GET", ChannelPath + "/permissions/member/{userId:long}", ChannelMemberPermissions);
+        Map(app, "GET", ChannelPath + "/permissions/role/{roleId:long}", ChannelRolePermissions);
     }
 
     private const string ChannelColumns = """
@@ -35,7 +38,7 @@ public static partial class GuildEndpoints
         OUTER APPLY (SELECT TOP (1) CONVERT(int,j.[key]) AS position FROM OPENJSON(g.channel_ordering) j WHERE TRY_CONVERT(bigint,j.value)=c.id) o
         """;
 
-    private const string ChannelSelect = ChannelColumns + "\n" + ChannelFrom;
+    internal const string ChannelSelect = ChannelColumns + "\n" + ChannelFrom;
 
     // ChannelSelect plus the discord-oss forum fields (default_reaction_emoji JSON column, 0026):
     // the extra column joins the select list, before FROM.

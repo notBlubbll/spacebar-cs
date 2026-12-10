@@ -61,7 +61,8 @@ internal static class TeamEndpoints
     {
         await using var db = await database.OpenAsync(ct);
         await using var command = db.CreateCommand();
-        // List teams where user is a member (not just owner) with membership_state = ACCEPTED
+        // teams.ts: TeamEntity.find({ where: { owner_user_id: req.user_id }, relations: { members: true } }).
+        // A developer's team access is the native GET /teams/{id} route, not this owner list.
         command.CommandText = """
             SELECT CONVERT(varchar(20), t.id) AS id, t.icon, t.name, CONVERT(varchar(20), t.owner_user_id) AS owner_user_id,
                 JSON_QUERY((SELECT CONVERT(varchar(20), m.id) AS id, m.membership_state, JSON_QUERY(m.permissions) AS permissions,
@@ -69,7 +70,7 @@ internal static class TeamEndpoints
                             FROM dbo.team_members AS m WHERE m.team_id = t.id ORDER BY m.id
                             FOR JSON PATH, INCLUDE_NULL_VALUES)) AS members
             FROM dbo.teams AS t
-            WHERE EXISTS (SELECT 1 FROM dbo.team_members AS tm WHERE tm.team_id = t.id AND tm.user_id = @user AND tm.membership_state = 2)
+            WHERE t.owner_user_id = @user
             ORDER BY t.id
             FOR JSON PATH, INCLUDE_NULL_VALUES;
             """;
@@ -81,7 +82,9 @@ internal static class TeamEndpoints
 
     private static async Task<IResult> Create(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflake, CancellationToken ct)
     {
-        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
+        // TeamCreateSchema: name is a string of 1..100 characters.
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
+            || name.GetString() is not { Length: >= 1 and <= 100 } teamName)
             return Results.BadRequest(new { code = 50035, message = "Invalid Form Body", request = SpacebarHttp.RequestLine(http.Request) });
         var owner = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
@@ -100,10 +103,10 @@ internal static class TeamEndpoints
             """;
         cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = id;
         cmd.Parameters.Add("@member", SqlDbType.BigInt).Value = snowflake.Next();
-        cmd.Parameters.Add("@name", SqlDbType.NVarChar, -1).Value = name.GetString()!;
+        cmd.Parameters.Add("@name", SqlDbType.NVarChar, -1).Value = teamName;
         await cmd.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
-        return Results.Ok(new { id = Snow(id), name = name.GetString(), owner_user_id = Snow(owner) });
+        return Results.Ok(new { id = Snow(id), name = teamName, owner_user_id = Snow(owner) });
     }
 
     private static async Task<IResult> Get(long teamId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
@@ -125,6 +128,7 @@ internal static class TeamEndpoints
             FROM dbo.teams AS t WHERE t.id = @teamId
             FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES;
             """;
+        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var json = await ReadJsonResult(reader, ct);
         return json.Length == 0 ? Results.Json(new { code = 10004, message = "Unknown Team" }, statusCode: 404)
@@ -248,6 +252,7 @@ internal static class TeamEndpoints
             FROM dbo.team_members AS m WHERE m.team_id = @teamId ORDER BY m.id
             FOR JSON PATH, INCLUDE_NULL_VALUES;
             """;
+        cmd.Parameters.Add("@teamId", SqlDbType.BigInt).Value = teamId;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var json = await ReadJsonResult(reader, ct);
         return Results.Content(json.Length == 0 ? "[]" : json, "application/json");
@@ -367,7 +372,10 @@ internal static class TeamEndpoints
         string? callerRole;
         await using (var callers = EfProtocolReads.Bound(db, tx))
             callerRole = await callers.TeamMembers.AsNoTracking().Where(m => m.TeamId == teamId && m.UserId == user && m.MembershipState == 2).Select(m => m.Role).FirstOrDefaultAsync(ct);
-        if (callerRole == null)
+        // An invited user has no accepted membership yet, but may still accept their own invite.
+        var acceptingOwnInvite = callerRole == null && userId == user &&
+            body.TryGetProperty("membership_state", out var wantedState) && wantedState.TryGetInt32(out var wantedValue) && wantedValue == MemberStateAccepted;
+        if (callerRole == null && !acceptingOwnInvite)
             return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
 
         // Get target member

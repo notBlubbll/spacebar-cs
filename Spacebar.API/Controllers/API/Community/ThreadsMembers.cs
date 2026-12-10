@@ -34,7 +34,9 @@ public static partial class ChatEndpoints
     private static async Task<IResult> ChangeThreadMember(Request r, bool join)
     {
         var thread = await ExistingThread(r);
-        bool self = r.Route("userId") == "@me";
+        // The literal @me routes carry no userId route value; both they and the {userId}
+        // template's explicit "@me" mean the caller.
+        bool self = r.Route("userId") is null or "@me";
         long target = self ? r.User : r.RouteId("userId");
         if (join && target == r.User) self = true;
         if (join && !self) await r.Require(thread, ThreadSend);

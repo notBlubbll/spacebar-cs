@@ -338,8 +338,15 @@ def run_contract(origin, datasource):
     call("POST", "/admin/users/bulk", operator_token, {"user_ids": [], "action": "disable"}, expected=400)
     call("POST", "/admin/users/bulk", operator_token, {"user_ids": ["abc"], "action": "disable"}, expected=400)
     call("POST", "/admin/users/bulk", operator_token, {"user_ids": [str(member_id)], "action": "explode"}, expected=400)
-    # delete needs the native per-account route; reported as 400 rather than silently skipped
-    call("POST", "/admin/users/bulk", operator_token, {"user_ids": [str(member_id)], "action": "delete"}, expected=400)
+    # delete reuses the per-account removal: the summary is upstream's and unknown ids are skipped
+    victim_token, _ = register("Victim")
+    victim_id = whoami(victim_token)
+    removed = call("POST", "/admin/users/bulk", operator_token, {"user_ids": [str(victim_id), "999999999999999999"], "action": "delete"})
+    assert set(removed) == {"processed", "skipped", "messages_deleted", "sessions_ended"}, removed
+    assert removed["processed"] == [str(victim_id)], removed
+    assert removed["skipped"] == [{"id": "999999999999999999", "reason": "unknown"}], removed
+    assert removed["sessions_ended"] >= 1, removed
+    call("GET", f"/admin/users/{victim_id}", operator_token, expected=404)
     sql(datasource, f"UPDATE dbo.users SET disabled = 0 WHERE id IN ({member_id}, {other_id});")
 
     # a single account
@@ -352,6 +359,54 @@ def run_contract(origin, datasource):
     call("PATCH", f"/admin/users/{member_id}", operator_token, {"tag": "royal"}, expected=400)
     call("PATCH", f"/admin/users/{member_id}", operator_token, {}, expected=400)
     call("PATCH", f"/admin/users/{member_id}", operator_token, {"nope": 1}, expected=400)
+
+    # the rest of AdminUserUpdateSchema: profile and moderation fields, and the detail projection
+    edited = call("PATCH", f"/admin/users/{member_id}", operator_token,
+                  {"bio": "contract bio", "pronouns": "they/them", "accent_color": 1193046,
+                   "global_name": "Contract Name", "hide_premium_badge": True, "premium_type": 2})
+    assert edited["bio"] == "contract bio" and edited["pronouns"] == "they/them", edited
+    assert edited["accent_color"] == 1193046 and edited["global_name"] == "Contract Name", edited
+    assert edited["hide_premium_badge"] is True and edited["premium_type"] == 2 and edited["premium_since"], edited
+    themed = call("PATCH", f"/admin/users/{member_id}", operator_token, {"theme_colors": [1193046, 42]})
+    assert themed["theme_colors"] == [1193046, 42], themed
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"theme_colors": [1]}, expected=400)
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"pronouns": "x" * 41}, expected=400)
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"accent_color": 16777216}, expected=400)
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"badge_ids": ["not-a-badge"]}, expected=400)
+    # upstream's detail projection: the account's servers, session count, addresses and bans
+    detail = call("GET", f"/admin/users/{member_id}", operator_token)
+    assert any(g["id"] == str(guild_id) for g in detail["guilds"]), detail["guilds"]
+    assert isinstance(detail["session_count"], int) and detail["ips"] and detail["ips"][0]["registration"] is True, detail
+    assert detail["registration_ip_fingerprint"] and detail["instance_bans"] == [], detail
+    # listIps(): every account that registered or signed in from the address is counted
+    assert detail["ips"][0]["accounts"] >= 2, detail["ips"]
+    # disabled, then suspension and join status (kept in automod_user_state)
+    assert call("PATCH", f"/admin/users/{member_id}", operator_token, {"disabled": True})["disabled"] is True
+    assert sql(datasource, f"SELECT disabled FROM dbo.users WHERE id = {member_id};") == "1"
+    assert call("PATCH", f"/admin/users/{member_id}", operator_token, {"disabled": False})["disabled"] is False
+    held = call("PATCH", f"/admin/users/{member_id}", operator_token, {"suspended_until": "2099-01-01T00:00:00Z", "join_status": "pending"})
+    assert held["suspended_until"].startswith("2099-01-01") and held["join_status"] == "pending", held
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"suspended_until": None, "join_status": None})
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"join_status": "sideways"}, expected=400)
+
+    # avatar/banner uploads and collectible SKUs reuse the account profile helpers
+    sql(datasource, f"""
+        INSERT dbo.store_packs (id, name) VALUES (990000000000000201, N'contract');
+        INSERT dbo.store_items (id, pack_id, type, name, label) VALUES
+            (990000000000000202, 990000000000000201, 2, N'Plate', N'Contract plate'),
+            (990000000000000203, 990000000000000201, 1, N'Effect', N'Contract effect');
+        INSERT dbo.avatar_decorations (id, asset, approved, uploader_id, allowed_user_ids, allowed_guild_ids, allowed_role_ids)
+            VALUES (990000000000000204, N'decorations/contract', 1, {member_id}, N'[]', N'[]', N'[]');""")
+    uploaded = call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar": PNG, "banner": PNG})
+    assert uploaded["avatar"] and uploaded["banner"], uploaded
+    decorated = call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar_decoration_sku_id": "990000000000000204"})
+    assert decorated["avatar_decoration_sku_id"] == "990000000000000204", decorated
+    plated = call("PATCH", f"/admin/users/{member_id}", operator_token, {"nameplate_sku_id": "990000000000000202"})
+    assert plated["nameplate_sku_id"] == "990000000000000202", plated
+    effects = call("PATCH", f"/admin/users/{member_id}", operator_token, {"collectibles_sku_ids": ["990000000000000203"]})
+    assert "990000000000000203" in effects["collectibles_sku_ids"], effects
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"collectibles_sku_ids": ["999999999999999999"]}, expected=400)
+    call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar": "not-an-image"}, expected=400)
 
     mfa = call("GET", f"/admin/users/{member_id}/mfa", operator_token)
     assert mfa == {"mfa_enabled": False, "totp": False, "security_keys": 0, "backup_codes": 0}, mfa
@@ -581,8 +636,19 @@ def run_contract(origin, datasource):
     assert call("GET", f"/admin/users/{other_id}", staff_token)["id"] == str(other_id)
     assert call("GET", f"/admin/users/{other_id}/mfa", staff_token)["mfa_enabled"] is False
     assert call("GET", f"/admin/users/{other_id}/staff-roles", staff_token) == {"roles": []}
-    assert call("PATCH", f"/admin/users/{other_id}", staff_token, {"tag": "ai"}, expected=403)["code"] == 50013   # no MANAGE_USERS
+    # the route only needs VIEW_USERS; each PATCH field then needs its own right
+    for body in ({"tag": "ai"}, {"bio": "x"}, {"verified": True}, {"disabled": True}, {"rights": "0"}):
+        assert call("PATCH", f"/admin/users/{other_id}", staff_token, body, expected=403)["code"] == 50013, body
     assert call("GET", "/admin/guilds", staff_token, expected=403)["code"] == 50013
+    assert call("PATCH", f"/admin/users/{other_id}/settings", staff_token, {"theme": "dark"}, expected=403)["code"] == 50013
+
+    # MODERATE_USERS opens the moderation fields but not the profile or tag fields
+    sql(datasource, f"IF NOT EXISTS (SELECT 1 FROM dbo.staff_roles WHERE id = 990000000000001006) INSERT dbo.staff_roles (id, name, rights, position, show_badge) VALUES (990000000000001006, N'contract-moderate', {MODERATE_USERS | VIEW_USERS}, 6, 0);")
+    assign(990000000000001006)
+    assert call("PATCH", f"/admin/users/{other_id}", staff_token, {"disabled": True})["disabled"] is True
+    assert call("PATCH", f"/admin/users/{other_id}", staff_token, {"tag": "ai"}, expected=403)["code"] == 50013
+    call("PATCH", f"/admin/users/{other_id}", staff_token, {"disabled": False})
+    assign(990000000000001003)
 
     # hierarchy: staff at position 3 may not view the operator (raw OPERATOR outranks every role)
     assert call("GET", f"/admin/users/{operator_id}", staff_token, expected=403)["code"] == 50013

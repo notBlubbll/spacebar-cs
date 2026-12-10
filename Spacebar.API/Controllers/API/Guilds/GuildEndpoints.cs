@@ -41,6 +41,7 @@ public static partial class GuildEndpoints
         MapGuildExtras(app);
         MapTheme(app);
         MapInsights(app);
+        MapSpecRoutes(app);
     }
 
     private static void Map(WebApplication app, string method, string path, Func<GuildRequest, Task<IResult>> handle, bool anonymous = false, bool transactionalGet = false)
@@ -71,12 +72,12 @@ public static partial class GuildEndpoints
         });
     }
 
-    private const string GuildFields = """
+    internal const string GuildFields = """
         g.id,g.name,g.owner_id,g.icon,g.banner,g.splash,g.discovery_splash,g.description,g.features,g.region,
         g.afk_channel_id,g.afk_timeout,g.verification_level,g.default_message_notifications,g.explicit_content_filter,
         g.system_channel_id,g.system_channel_flags,g.safety_alerts_channel_id,g.rules_channel_id,g.public_updates_channel_id,g.preferred_locale,
         g.max_members,g.max_presences,g.max_video_channel_users,g.member_count,g.large,g.mfa_level,g.premium_tier,
-        g.premium_subscription_count,g.premium_progress_bar_enabled,g.nsfw_level,g.widget_channel_id,g.widget_enabled,g.welcome_screen,g.home_header
+        g.premium_subscription_count,g.premium_progress_bar_enabled,g.nsfw_level,g.widget_channel_id,g.widget_enabled,g.welcome_screen,g.home_header,g.vanity_url_code
         """;
 
     // discord-oss Guild.applyBoostPerks (@AfterLoad): a loaded guild carries the boost feature set and a

@@ -131,7 +131,9 @@ internal static class StubCosmetics
         var recent = await db.StatusIncidents.AsNoTracking().Where(i => (i.Status == "resolved" || i.Status == "completed") && i.CreatedAt > cutoff)
             .OrderByDescending(i => i.CreatedAt).Take(100).Select(i => i.UpdatedAt).ToListAsync(ct);
         var updated = recent.Concat(open.Select(i => i.UpdatedAt)).Concat(components.Select(c => c.UpdatedAt)).DefaultIfEmpty(DateTime.UnixEpoch).Max();
-        var page = new { id = cfg.Id, name = cfg.Name, url = cfg.Get("FrontPage") ?? cfg.PublicOrigin, updated_at = Iso(updated) };
+        // statusPage.ts page.url is general.frontPage; JSON.stringify drops the key when it is null.
+        var page = new Dictionary<string, object?> { ["id"] = cfg.Id, ["name"] = cfg.Name, ["updated_at"] = Iso(updated) };
+        if (cfg.Get("FrontPage") is string front) page["url"] = front;
         var entries = open.Where(i => feed switch
         {
             StatusFeed.Incidents => i.Impact != "maintenance",

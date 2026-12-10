@@ -326,7 +326,10 @@ public static partial class AccountEndpoints
                     effectId = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,64,true);
                     if (effectId is { Length: 0 }) effectId=null;
                     break;
-                case "avatar_decoration_sku_id" when !profile:
+                // @me/index.ts: avatar_decoration_sku_id wins when present, otherwise the
+                // legacy avatar_decoration_id is the same SKU field.
+                case "avatar_decoration_sku_id" or "avatar_decoration_id" when !profile:
+                    if (p.Name == "avatar_decoration_id" && body.TryGetProperty("avatar_decoration_sku_id", out _)) break;
                     decorationChanged=true;
                     if(p.Value.ValueKind!=JsonValueKind.Null)
                     {
@@ -376,6 +379,14 @@ public static partial class AccountEndpoints
                 // Upstream profile PATCH may carry the single-use token mailed to the current address
                 // when changing a verified email; consumed inside this transaction below.
                 case "email_token" when !profile: break;
+                // UserModifySchema declares these, but @me/index.ts never reads them (and the profile
+                // schema's popout/emoji fields are ignored by users/#user_id/profile.ts PATCH too), so
+                // upstream accepts and discards them. Rejecting them here was stricter than upstream.
+                case "code" or "legacy_username" or "date_of_birth" or "primary_guild_id" or "vad_colors"
+                    or "push_provider" or "push_token" or "push_voip_provider" or "push_voip_token" when !profile:
+                    break;
+                case "popout_animation_particle_type" or "emoji_id" when profile:
+                    break;
                 case "new_password" when !profile: newPassword=Text(body,p.Name,72,true); ValidatePassword(newPassword!,policy.Get("register_password_minLength",8),p.Name); break;
                 default: throw Field(p.Name,"BASE_TYPE_INVALID","Unsupported account field.");
             }
@@ -703,8 +714,16 @@ public static partial class AccountEndpoints
         var supplied=Text(body,"password",72); var me=Me(http);
         await using var db=await database.OpenAsync(ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
-        await using var lookup=AccountSql.Command(db,"SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;",tx,("id",me.UserId));
-        if (await lookup.ExecuteScalarAsync(ct) is string hash && !Matches(supplied,hash)) return Error(400,50018,"Password does not match.");
+        await using var lookup=AccountSql.Command(db,"SELECT JSON_VALUE(data,'$.hash'),mfa_enabled FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;",tx,("id",me.UserId));
+        string? hash; bool mfa;
+        await using (var reader=await lookup.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return Error(404,10013,"Unknown User");
+            hash=reader.IsDBNull(0)?null:reader.GetString(0); mfa=reader.GetBoolean(1);
+        }
+        if (hash is not null && !Matches(supplied,hash)) return Error(400,50018,"Password does not match.");
+        // requireAccountPassword: an MFA-enabled account also needs a recent mfa_verified ticket.
+        if (mfa && !await HasRecentMfa(db,tx,http,me.UserId,ct)) return Error(401,60003,"Two factor is required for this operation");
         await using var update=AccountSql.Command(db,"UPDATE dbo.users SET disabled=1,totp_last_ticket=NULL,data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.legacy_disabled',CAST(1 AS bit)),'$.reset_mail',NULL),'$.backup_challenge',NULL) WHERE id=@id; DELETE FROM dbo.sessions WHERE user_id=@id;",tx,("id",me.UserId));
         await update.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);

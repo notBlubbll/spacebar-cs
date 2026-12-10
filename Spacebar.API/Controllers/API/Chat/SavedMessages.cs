@@ -139,7 +139,8 @@ public static partial class ChatEndpoints
     {
         var channel = await r.GetChannel();
         long id = r.MessageId;
-        var body = await r.Body();
+        // saved-messages/#channel_id/#message_id.ts reads req.body?.due_at: an absent body is fine.
+        var body = r.Http.Request.ContentLength is null or 0 ? new JsonObject() : await r.Body();
         DateTime? remindAt = body["due_at"] switch
         {
             null => null,
@@ -154,7 +155,9 @@ public static partial class ChatEndpoints
         await using (var ef = EfChatReads.Bound(r.Db))
         {
             if (!await EfChatReads.MessageInChannel(ef, r.Ct, id, channel.Id)) throw MissingMessage();
-            await r.Require(channel, History);
+            // SavedMessages.canReadMessage: the author may read their own message without
+            // READ_MESSAGE_HISTORY; everyone else needs it.
+            if (await EfChatReads.MessageAuthor(ef, r.Ct, channel.Id, id) != r.User) await r.Require(channel, History);
             existing = await SavedRows(r, "message_id=@m", ("@m", id));
             if (existing.Count == 0 && await EfChatReads.SavedCount(ef, r.Ct, r.User, false) >= SavedMessageLimit)
                 throw new ChatError(400, 0, $"Maximum number of saved messages reached ({SavedMessageLimit})");

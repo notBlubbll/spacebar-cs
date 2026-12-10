@@ -69,16 +69,27 @@ public static partial class ChatEndpoints
         foreach (var message in messages) result.Add(await ForViewer(r,message,r.User));
         return result;
     }
+    // Message.publicReactions: count is normal+burst, count_details splits them, me/me_burst
+    // mark the viewer in each list, and the raw user-id lists never leave the server.
+    private static void ProjectReaction(JsonObject reaction, long viewer)
+    {
+        var normal = reaction["user_ids"] as JsonArray ?? new JsonArray();
+        var burst = reaction["burst_user_ids"] as JsonArray ?? new JsonArray();
+        reaction["count"] = normal.Count + burst.Count;
+        reaction["count_details"] = new JsonObject { ["burst"] = burst.Count, ["normal"] = normal.Count };
+        reaction["burst_colors"] = reaction["burst_colors"]?.DeepClone() ?? new JsonArray();
+        reaction["me"] = normal.Any(u => u?.ToString() == Id(viewer));
+        reaction["me_burst"] = burst.Any(u => u?.ToString() == Id(viewer));
+        reaction.Remove("user_ids");
+        reaction.Remove("burst_user_ids");
+    }
     private static async Task<JsonObject> ForViewer(Request r,JsonObject stored,long viewer,bool sign = true)
     {
         var message = stored.DeepClone().AsObject();
         message.Remove("_thread_parent");
         long channel = Snowflake(message["channel_id"]?.ToString(),"channel"), id = Snowflake(message["id"]?.ToString(),"message");
         foreach (var reaction in (message["reactions"] as JsonArray ?? []).OfType<JsonObject>())
-        {
-            reaction["me"] = (reaction["user_ids"] as JsonArray)?.Any(u => u?.ToString() == Id(viewer)) ?? false;
-            reaction.Remove("user_ids");
-        }
+            ProjectReaction(reaction, viewer);
         foreach (var answer in (message["poll"]?["results"]?["answer_counts"] as JsonArray ?? []).OfType<JsonObject>())
         {
             answer["me_voted"] = (answer["voters"] as JsonArray)?.Any(u => u?.ToString() == Id(viewer)) ?? false;
@@ -185,5 +196,19 @@ public static partial class ChatEndpoints
             if (type == 12 && obj["items"] is JsonArray {Count:0}) return false;
         }
         return true;
+    }
+
+    // Gateway/ThreadSync.ts:46-56 reuses the REST message projection for most_recent_messages:
+    // one public message per thread's last_message_id, in id order. The gateway opens its own
+    // autocommit connection so this read never joins the gateway's transaction.
+    internal static async Task<List<JsonObject>> GatewayMostRecentMessages(
+        HttpContext http, Microsoft.Data.SqlClient.SqlConnection db, long viewer,
+        IReadOnlyCollection<long> ids, IReadOnlyCollection<long> channels)
+    {
+        if (ids.Count == 0) return [];
+        var request = new Request(http, db, viewer);
+        request.Policy = await ChatPolicy.Load(request);
+        // No reply hydration: upstream loads only author, attachments and sticker_items.
+        return await ForViewer(request, await LoadMessages(request, ids, channels, replies: false));
     }
 }

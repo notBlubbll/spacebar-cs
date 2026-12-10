@@ -49,7 +49,9 @@ public static partial class AccountEndpoints
         });
         auth.MapGet("/auth/whoami", (HttpContext http) => {
             var me = Me(http);
-            return Results.Json(new { id = AccountSql.Id(me.UserId), device_id = me.DeviceId, flags = me.Flags, rights = me.Rights, logged_in_since = me.IssuedAt });
+            // whoami.ts: new Date(token.iat * 1000).toISOString() - millisecond precision, UTC Z.
+            return Results.Json(new { id = AccountSql.Id(me.UserId), device_id = me.DeviceId, flags = me.Flags, rights = me.Rights,
+                logged_in_since = me.IssuedAt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture) });
         });
         auth.MapGet("/auth/sessions", ListSessions);
         auth.MapPost("/auth/logout", Logout);

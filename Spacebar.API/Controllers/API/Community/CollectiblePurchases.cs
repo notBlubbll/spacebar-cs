@@ -63,7 +63,7 @@ public static partial class AccountEndpoints
     private static async Task<IResult> ClaimCollectible(JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("sku_id", out var sku)
-            || sku.ValueKind != JsonValueKind.String || sku.GetString() is not { Length: > 0 and <= 255 } skuId)
+            || sku.ValueKind != JsonValueKind.String || sku.GetString() is not string skuId)
             return UnknownSku();
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);

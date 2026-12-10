@@ -11,8 +11,10 @@
 //   GET /api/store/published-listings/skus       [] , or the guild-powerup fixture when application_id matches
 //   GET /api/sticker-packs/{pack_id}             one pack, or 404 Unknown sticker pack
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Spacebar.Server.Data;
 
@@ -305,7 +307,8 @@ public static partial class CommunityEndpoints
     // storefront/collections/index.ts: only categories whose sku_id was asked for, and only those with products.
     private static async Task<IResult> StorefrontCollections(Request r)
     {
-        var wanted = QueryList(r, "collection_ids");
+        // storefront/collections/index.ts list() does not split on commas (unlike shop/search).
+        var wanted = QueryValues(r, "collection_ids");
         var catalog = await PublicCatalog(r);
         var collections = catalog.Categories
             .Where(category => wanted.Contains(category["sku_id"]?.ToString()) && category["products"] is object[] { Length: > 0 })
@@ -330,7 +333,8 @@ public static partial class CommunityEndpoints
         }
         var limit = QueryDigits(r, "limit");
         var page = listed.Skip(start);
-        if (limit is int take) page = page.Take(take);
+        // storefront/collections/applications.ts caps the page at 100 even when limit is larger.
+        if (limit is int take) page = page.Take(Math.Min(take, 100));
         return Results.Json(new { collections = page.Select(category => StorefrontOf(category, include)).ToArray(), total = listed.Count });
     }
 
@@ -422,10 +426,36 @@ public static partial class CommunityEndpoints
         {
             var orbs = OrbsCategory();
             var over = hidden.FirstOrDefault(row => Equals(row["sku_id"], OrbsCategorySku));
-            if (over?["customization"] is string json && JsonNode.Parse(json) is JsonObject meta)
+            JsonObject? meta = null;
+            if (over?["customization"] is string json && json.Length > 0)
+                try { meta = JsonNode.Parse(json) as JsonObject; }
+                catch (JsonException) { meta = null; }
+            if (meta is not null)
             {
-                if (meta["name"]?.GetValue<string>() is string name) orbs["name"] = name;
+                // Collectibles.withCustom: name also becomes the hero title, and the banner/logo
+                // overrides fan out over every art field the shop reads.
+                if (meta["name"]?.GetValue<string>() is string name)
+                {
+                    orbs["name"] = name;
+                    orbs["hero_block_title"] = name;
+                }
                 if (meta["summary"]?.GetValue<string>() is string summary) orbs["summary"] = summary;
+                if (meta["position"] is JsonNode position && position.GetValueKind() == JsonValueKind.Number)
+                    orbs["position"] = position.GetValue<int>();
+                if (meta["banner_hash"]?.GetValue<string>() is string bannerHash)
+                {
+                    var banner = BuiltinArt(r, OrbsCategorySku, "banner", bannerHash);
+                    foreach (var field in new[] { "hero_banner_url", "catalog_banner_url", "featured_block_url", "mobile_banner_url", "mobile_hero_url" })
+                        orbs[field] = banner;
+                    orbs["hero_banner_animated_url"] = null;
+                }
+                if (meta["logo_hash"]?.GetValue<string>() is string logoHash)
+                {
+                    var logo = BuiltinArt(r, OrbsCategorySku, "logo", logoHash);
+                    orbs["logo_url"] = logo;
+                    orbs["hero_logo_url"] = logo;
+                }
+                orbs["customized"] = meta.Count > 0;
             }
             categories.Add(orbs);
             products.Add((Dictionary<string, object?>)((object[])orbs["products"]!)[0]);
@@ -546,63 +576,151 @@ public static partial class CommunityEndpoints
         };
     }
 
+    private static readonly HashSet<string> StorefrontCategoryFields = new(StringComparer.Ordinal)
+    {
+        "sku_id", "name", "summary", "store_listing_id", "products", "unpublished_at",
+        "hero_banner_display_config", "position", "customized",
+    };
+
+    // storefront.ts storefrontCollection: the category plus everything not in CATEGORY_FIELDS as
+    // tenant metadata, and each product in its SKU form. hero_banner_display_config is renamed.
     private static Dictionary<string, object?> StorefrontOf(Dictionary<string, object?> category, bool includeProducts)
     {
-        var id = category["sku_id"]?.ToString();
-        if (id == OrbsCategorySku && category["name"] as string == "Orbs Exclusives") return StorefrontCollection(includeProducts);
-        var created = SnowflakeIso(id!);
-        var products = category["products"] as object[] ?? [];
-        var ids = products.OfType<Dictionary<string, object?>>().Select(product => product["sku_id"]?.ToString()!).ToArray();
-        var mapped = products.OfType<Dictionary<string, object?>>().Select(product =>
+        var id = category["sku_id"]?.ToString() ?? "";
+        var created = StoreTimestamp(id);
+        var products = (category["products"] as object[] ?? []).OfType<Dictionary<string, object?>>().ToArray();
+        var ids = products.Select(entry => entry["sku_id"]?.ToString()).OfType<string>().ToArray();
+        var metadata = new Dictionary<string, object?>();
+        foreach (var (key, value) in category)
+            if (!StorefrontCategoryFields.Contains(key)) metadata[key] = value;
+        if (category.TryGetValue("hero_banner_display_config", out var heroConfig)) metadata["hero_display_config"] = heroConfig;
+        var result = new Dictionary<string, object?>
         {
-            var sku = product["sku_id"]?.ToString();
-            var at = SnowflakeIso(sku!);
-            var item = (product["items"] as object[])?.OfType<Dictionary<string, object?>>().FirstOrDefault();
-            return (object)new Dictionary<string, object?>
-            {
-                ["id"] = sku, ["application_id"] = CollectiblesApplication, ["sku_ids"] = new[] { sku },
-                ["name"] = product["name"], ["summary"] = product["summary"],
-                ["options"] = new object[] { new Dictionary<string, object?> { ["name"] = "default", ["option_values"] = new[] { "default" } } },
-                ["created_at"] = at, ["updated_at"] = at,
-                ["tenant_metadata"] = new Dictionary<string, object?>
-                {
-                    ["collectibles"] = new Dictionary<string, object?>
-                    {
-                        ["primary_collection_id"] = id, ["primary_collection_styles"] = product["styles"],
-                        ["primary_collection_pdp_bg_url"] = null, ["primary_collection_will_unpublish_at"] = null, ["hide_badge"] = true,
-                    },
-                },
-                ["skus"] = new object[]
-                {
-                    new Dictionary<string, object?>
-                    {
-                        ["id"] = sku, ["type"] = 2, ["product_line"] = 7, ["application_id"] = CollectiblesApplication,
-                        ["name"] = product["name"], ["description"] = product["summary"], ["flags"] = 4,
-                        ["slug"] = string.Join('-', (product["name"] as string ?? "").ToLowerInvariant().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries)),
-                        ["premium"] = false, ["exclusive"] = false,
-                        ["selected_options"] = new object[] { new Dictionary<string, object?> { ["option_name"] = "default", ["option_value"] = "default" } },
-                        ["product_id"] = sku, ["position"] = 0, ["hierarchy_order"] = 0, ["thumbnail_asset_id"] = null,
-                        ["tenant_metadata"] = new Dictionary<string, object?>
-                        {
-                            ["collectibles"] = new Dictionary<string, object?>
-                            {
-                                ["type"] = product["type"], ["premium_type"] = 2, ["option_selector_display_value"] = item?["asset"],
-                                ["source_type"] = 1, ["is_first_party"] = true,
-                            },
-                        },
-                        ["prices"] = product["prices"],
-                    },
-                },
-            };
-        }).ToArray();
+            ["id"] = id,
+            ["application_id"] = CollectiblesApplication,
+            ["name"] = category["name"],
+            ["description"] = category["summary"] ?? " ",
+            ["product_ids"] = ids,
+            ["created_at"] = created,
+            ["updated_at"] = created,
+            ["is_orbs_exclusive"] = OrbsExclusiveCategory(category),
+            ["tenant_metadata"] = new Dictionary<string, object?> { ["collectibles"] = metadata },
+            ["products"] = includeProducts ? products.Select(entry => StorefrontProduct(category, entry)).ToArray() : Array.Empty<object>(),
+        };
+        if (category["unpublished_at"] is not null)
+            result["unpublish_settings"] = new Dictionary<string, object?> { ["will_unpublish_at"] = category["unpublished_at"] };
+        return result;
+    }
+
+    private static Dictionary<string, object?> StorefrontProduct(Dictionary<string, object?> category, Dictionary<string, object?> entry)
+    {
+        var variants = StorefrontType(entry) == 2000 && entry["variants"] is object[] rows
+            ? rows.OfType<Dictionary<string, object?>>().ToArray() : [];
+        var options = variants.Length > 0
+            ? new object[] { new Dictionary<string, object?> { ["name"] = entry["name"], ["option_values"] = variants.Select(VariantLabel).ToArray() } }
+            : new object[] { new Dictionary<string, object?> { ["name"] = "default", ["option_values"] = new[] { "default" } } };
+        var skus = variants.Length > 0
+            ? variants.Select((variant, index) => StorefrontSku(variant, entry["sku_id"] as string ?? "", entry["name"] as string ?? "", VariantLabel(variant), index)).ToArray()
+            : new[] { StorefrontSku(entry, entry["sku_id"] as string ?? "", "default", "default", 0) };
+        var at = StoreTimestamp(entry["sku_id"]?.ToString() ?? "");
+        var collectibles = new Dictionary<string, object?>
+        {
+            ["primary_collection_id"] = category["sku_id"],
+            ["primary_collection_styles"] = entry.GetValueOrDefault("styles") ?? category.GetValueOrDefault("styles"),
+            ["primary_collection_pdp_bg_url"] = category.GetValueOrDefault("pdp_bg_url"),
+            ["primary_collection_will_unpublish_at"] = entry.GetValueOrDefault("unpublished_at"),
+        };
+        if (entry.ContainsKey("hide_badge")) collectibles["hide_badge"] = entry["hide_badge"];
+        if (entry.ContainsKey("badge_override")) collectibles["badge_override"] = entry["badge_override"];
         return new Dictionary<string, object?>
         {
-            ["id"] = id, ["application_id"] = CollectiblesApplication, ["name"] = category["name"], ["description"] = category["summary"],
-            ["product_ids"] = ids, ["created_at"] = created, ["updated_at"] = created, ["is_orbs_exclusive"] = false,
-            ["tenant_metadata"] = new Dictionary<string, object?> { ["collectibles"] = new Dictionary<string, object?> { ["hero_ranking"] = ids } },
-            ["products"] = includeProducts ? mapped : Array.Empty<object>(),
+            ["id"] = entry["sku_id"],
+            ["application_id"] = CollectiblesApplication,
+            ["sku_ids"] = skus.Select(sku => sku["id"]).ToArray(),
+            ["name"] = entry["name"],
+            ["summary"] = entry["summary"] ?? "",
+            ["options"] = options,
+            ["created_at"] = at,
+            ["updated_at"] = at,
+            ["tenant_metadata"] = new Dictionary<string, object?> { ["collectibles"] = collectibles },
+            ["skus"] = skus,
         };
     }
+
+    private static Dictionary<string, object?> StorefrontSku(Dictionary<string, object?> product, string productId,
+        string optionName, string optionValue, int position)
+    {
+        var type = StorefrontType(product);
+        var bundle = type == 1000;
+        var first = (product["items"] as object[] ?? []).OfType<Dictionary<string, object?>>().FirstOrDefault();
+        var collectibles = new Dictionary<string, object?>
+        {
+            ["type"] = type,
+            ["premium_type"] = product.GetValueOrDefault("premium_type") ?? 0,
+        };
+        if (type < 1000 && first is not null) collectibles["item"] = first;
+        collectibles["option_selector_display_value"] = product.GetValueOrDefault("variant_value");
+        collectibles["source_type"] = 1;
+        collectibles["is_first_party"] = product.GetValueOrDefault("is_first_party") ?? false;
+        var result = new Dictionary<string, object?>
+        {
+            ["id"] = product["sku_id"],
+            ["type"] = bundle ? 4 : 2,
+            ["product_line"] = 7,
+            ["application_id"] = CollectiblesApplication,
+            ["name"] = product["name"],
+            ["description"] = product.GetValueOrDefault("summary") ?? "",
+            ["flags"] = 4,
+            ["slug"] = CollectibleSlug(product["name"] as string ?? ""),
+            ["premium"] = false,
+            ["exclusive"] = false,
+            ["selected_options"] = new object[]
+            {
+                new Dictionary<string, object?> { ["option_name"] = optionName, ["option_value"] = optionValue },
+            },
+            ["product_id"] = productId,
+            ["position"] = position,
+            ["hierarchy_order"] = position,
+            ["thumbnail_asset_id"] = null,
+            ["tenant_metadata"] = new Dictionary<string, object?> { ["collectibles"] = collectibles },
+            ["prices"] = product.GetValueOrDefault("prices") ?? new Dictionary<string, object?>(),
+        };
+        if (product.GetValueOrDefault("preview_assets") is object preview) result["preview_asset_paths"] = preview;
+        if (bundle)
+            result["bundled_skus"] = (product["bundled_products"] as object[] ?? []).OfType<Dictionary<string, object?>>()
+                .Select(part =>
+                {
+                    var copy = new Dictionary<string, object?>(part);
+                    copy.Remove("preview_assets");
+                    return (object)StorefrontSku(copy, part["sku_id"] as string ?? "", "default", "default", 0);
+                }).ToArray();
+        return result;
+    }
+
+    private static int StorefrontType(Dictionary<string, object?> product) =>
+        product.GetValueOrDefault("type") is int type ? type : -1;
+
+    private static string VariantLabel(Dictionary<string, object?> variant) =>
+        (variant.GetValueOrDefault("variant_label") ?? variant.GetValueOrDefault("name"))?.ToString() ?? "";
+
+    // storefront.ts slug(): lowercase, NFKD, drop anything that is not a word, space or dash,
+    // trim, then collapse whitespace and underscores into dashes.
+    private static string CollectibleSlug(string name)
+    {
+        var normalized = Regex.Replace(name.ToLowerInvariant().Normalize(NormalizationForm.FormKD), "[^a-zA-Z0-9_\\s-]", "");
+        return Regex.Replace(normalized.Trim(), "[\\s_]+", "-");
+    }
+
+    // storefront.ts timestamp(): a snowflake timestamp, or the epoch when the id is not one.
+    private static string StoreTimestamp(string id) =>
+        ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            ? DateTimeOffset.FromUnixTimeMilliseconds((long)(value >> 22) + DiscordEpoch).UtcDateTime
+                .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)
+            : DateTimeOffset.UnixEpoch.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+
+    private static string BuiltinArt(Request r, string sku, string slot, string hash) =>
+        r.Http.RequestServices.GetRequiredService<InstanceSettings>().Cdn.TrimEnd('/') +
+        "/media/v1/collectibles-shop/builtin/" + sku + "/" + slot + "?v=" + hash;
 
     // Collectibles.ts orbsApprenticeCategory after parse(): prices stay free, premium_type 2, hide_badge false.
     private static Dictionary<string, object?> OrbsProduct() => new()
@@ -641,6 +759,9 @@ public static partial class CommunityEndpoints
             ["hero_ranking"] = new[] { OrbsBadgeSku },
             ["unpublished_at"] = null,
             ["products"] = new object[] { product },
+            // Collectibles.withCustom stamps every builtin pack with these before sorting.
+            ["position"] = 0,
+            ["customized"] = false,
         };
     }
 
@@ -655,67 +776,6 @@ public static partial class CommunityEndpoints
             },
         };
         return new Dictionary<string, object?> { ["0"] = price, ["4"] = price };
-    }
-
-    // storefront.ts storefrontCollection for the single Orbs category.
-    private static Dictionary<string, object?> StorefrontCollection(bool includeProducts)
-    {
-        var created = SnowflakeIso(OrbsCategorySku);
-        var productAt = SnowflakeIso(OrbsBadgeSku);
-        var sku = new Dictionary<string, object?>
-        {
-            ["id"] = OrbsBadgeSku, ["type"] = 2, ["product_line"] = 7, ["application_id"] = CollectiblesApplication,
-            ["name"] = "Orbs Apprentice Badge", ["description"] = "Show the Orbs Apprentice badge on your profile.",
-            ["flags"] = 4, ["slug"] = "orbs-apprentice-badge", ["premium"] = false, ["exclusive"] = false,
-            ["selected_options"] = new object[] { new Dictionary<string, object?> { ["option_name"] = "default", ["option_value"] = "default" } },
-            ["product_id"] = OrbsBadgeSku, ["position"] = 0, ["hierarchy_order"] = 0, ["thumbnail_asset_id"] = null,
-            ["tenant_metadata"] = new Dictionary<string, object?>
-            {
-                ["collectibles"] = new Dictionary<string, object?>
-                {
-                    ["type"] = 3000, ["premium_type"] = 2, ["option_selector_display_value"] = null,
-                    ["source_type"] = 1, ["is_first_party"] = true,
-                },
-            },
-            ["prices"] = OrbPrices(),
-        };
-        var product = new Dictionary<string, object?>
-        {
-            ["id"] = OrbsBadgeSku, ["application_id"] = CollectiblesApplication, ["sku_ids"] = new[] { OrbsBadgeSku },
-            ["name"] = "Orbs Apprentice Badge", ["summary"] = "Show the Orbs Apprentice badge on your profile.",
-            ["options"] = new object[] { new Dictionary<string, object?> { ["name"] = "default", ["option_values"] = new[] { "default" } } },
-            ["created_at"] = productAt, ["updated_at"] = productAt,
-            ["tenant_metadata"] = new Dictionary<string, object?>
-            {
-                ["collectibles"] = new Dictionary<string, object?>
-                {
-                    ["primary_collection_id"] = OrbsCategorySku,
-                    ["primary_collection_styles"] = OrbsProduct()["styles"],
-                    ["primary_collection_pdp_bg_url"] = null,
-                    ["primary_collection_will_unpublish_at"] = null,
-                    ["hide_badge"] = false,
-                },
-            },
-            ["skus"] = new object[] { sku },
-        };
-        return new Dictionary<string, object?>
-        {
-            ["id"] = OrbsCategorySku, ["application_id"] = CollectiblesApplication, ["name"] = "Orbs Exclusives",
-            ["description"] = "Free to claim, like everything else in the Shop.",
-            ["product_ids"] = new[] { OrbsBadgeSku }, ["created_at"] = created, ["updated_at"] = created,
-            ["is_orbs_exclusive"] = true,
-            ["tenant_metadata"] = new Dictionary<string, object?>
-            {
-                ["collectibles"] = new Dictionary<string, object?> { ["hero_ranking"] = new[] { OrbsBadgeSku } },
-            },
-            ["products"] = includeProducts ? new object[] { product } : Array.Empty<object>(),
-        };
-    }
-
-    private static string SnowflakeIso(string id)
-    {
-        var ms = (long)(ulong.Parse(id, CultureInfo.InvariantCulture) >> 22) + DiscordEpoch;
-        return DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
     }
 
     // admin/store/index.ts builtin row for a listed category. The Orbs product has no counted item types.
@@ -736,7 +796,17 @@ public static partial class CommunityEndpoints
         if (!r.Http.Request.Query.TryGetValue(name, out var raw)) return values;
         foreach (var value in raw)
             if (value != null)
-                values.AddRange(value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                values.AddRange(value.Split(',', StringSplitOptions.RemoveEmptyEntries));
+        return values;
+    }
+
+    // One entry per query value, kept whole (storefront/collections/index.ts list()).
+    private static List<string> QueryValues(Request r, string name)
+    {
+        var values = new List<string>();
+        if (!r.Http.Request.Query.TryGetValue(name, out var raw)) return values;
+        foreach (var value in raw)
+            if (value != null) values.Add(value);
         return values;
     }
 

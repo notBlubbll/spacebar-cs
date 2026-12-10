@@ -79,7 +79,13 @@ internal sealed class GuildStore(SqlConnection db, SqlTransaction? transaction, 
                 if (value != null && (key == "id" || key.EndsWith("_id", StringComparison.Ordinal) || key == "permissions"))
                     value = Convert.ToString(value, CultureInfo.InvariantCulture);
                 else if (value is string json && JsonFields.Contains(key))
-                    value = JsonSerializer.Deserialize<JsonElement>(json);
+                {
+                    // The JsonFields set is keyed by column name, but some columns share a name with a
+                    // JSON column elsewhere and hold plain text (stickers.tags is a string, roles.tags
+                    // is JSON). Keep the raw string when it is not JSON instead of failing the request.
+                    try { value = JsonSerializer.Deserialize<JsonElement>(json); }
+                    catch (JsonException) { }
+                }
                 else if (value is DateTime timestamp)
                     value = DateTime.SpecifyKind(timestamp, DateTimeKind.Utc);
                 row.Add(key, value);

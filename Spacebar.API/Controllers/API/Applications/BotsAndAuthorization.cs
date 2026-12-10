@@ -94,20 +94,66 @@ public static partial class ApplicationEndpoints
     private static readonly string[] OAuth2EventAppFields =
         ["id", "name", "icon", "description", "summary", "type", "hook", "guild_id", "bot_public", "bot_require_code_grant", "verify_key", "flags"];
 
+    // authorize.ts integrationTypeOf: body wins over query, a config with only "1" defaults to
+    // user install, and a requested context the application did not configure is refused.
+    private static int IntegrationTypeOf(GuildRow app, IQueryCollection query, JsonElement? body)
+    {
+        JsonElement config = app.TryGetValue("integration_types_config", out var configValue) && configValue is JsonElement element ? element : default;
+        bool hasConfig = config.ValueKind == JsonValueKind.Object;
+        int requested;
+        if (body is JsonElement b && b.TryGetProperty("integration_type", out var fromBody) && fromBody.ValueKind != JsonValueKind.Null)
+            requested = GuildInput.Number(fromBody, "integration_type", 0, 1);
+        else if (query["integration_type"].ToString() is { Length: > 0 } raw)
+        {
+            if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out requested) || requested is not (0 or 1))
+                throw GuildError.Invalid("integration_type");
+        }
+        else if (hasConfig && !config.TryGetProperty("0", out _) && config.TryGetProperty("1", out _))
+            requested = 1;
+        else requested = 0;
+        if (hasConfig && !config.TryGetProperty(requested.ToString(CultureInfo.InvariantCulture), out _))
+            throw new GuildError(400, 50035, "This application does not support this installation type.");
+        return requested;
+    }
+
+    // authorize.ts consent-preview user: exactly id/username/avatar/avatar_decoration/discriminator/public_flags.
+    private static Dictionary<string, object?> ConsentUser(GuildRow user) => new()
+    {
+        ["id"] = user["id"], ["username"] = user["username"], ["avatar"] = user["avatar"],
+        ["avatar_decoration"] = null, ["discriminator"] = user["discriminator"], ["public_flags"] = user["public_flags"],
+    };
+
+    // authorize.ts guild picker: every guild the user belongs to plus the caller's computed
+    // permission bitfield, shared by the bot-install and consent previews.
+    private static async Task<List<GuildRow>> AuthorizerGuilds(Request r)
+    {
+        var guilds = await EfApplicationReads.AuthorizerGuilds(r.Http, r.User, r.Ct);
+        foreach (var g in guilds) g["permissions"] = ((await ChannelAccess.GuildAsync(r.Db, r.User, g.Id()))?.Bits ?? 0).ToString(CultureInfo.InvariantCulture);
+        return guilds;
+    }
+
     private static async Task<IResult> Authorize(Request r)
     {
         var q = r.Http.Request.Query;
-        foreach (var (key, limit) in new[] { ("client_id",20), ("scope",1024), ("redirect_uri",2048), ("state",1024), ("response_type",32), ("code_challenge",128), ("code_challenge_method",16) })
+        foreach (var (key, limit) in new[] { ("client_id",20), ("scope",1024), ("redirect_uri",2048), ("state",1024), ("response_type",32), ("code_challenge",128), ("code_challenge_method",16), ("integration_type",8) })
             if (q[key].ToString().Length > limit) throw GuildError.Invalid(key);
         long id = GuildInput.Id(q["client_id"].ToString(), "client_id");
+        var app = await FindApp(r, id);
+        // Read the body once: integration_type may come from it, and both branches below reuse it.
+        JsonElement? requestBody = r.Method == "POST" ? await r.Body() : null;
+        int integrationType = IntegrationTypeOf(app, q, requestBody);
         string[] scopes = q["scope"].ToString().Split([' ', '+'], StringSplitOptions.RemoveEmptyEntries);
-        if (scopes.Length == 0) scopes = ["bot"];
+        if (scopes.Length == 0) scopes = integrationType == 1 ? ["applications.commands"] : ["bot"];
         if (scopes.Any(s => !OAuth2Routes.AllScopes.Contains(s, StringComparer.Ordinal)) || (scopes.Length > 0 && scopes.Contains("bot") && scopes.Any(s => s != "bot" && s != "applications.commands")))
             throw new GuildError(400, 50035, "Invalid OAuth2 scope");
-        var app = await FindApp(r, id);
+        // authorize.ts: a bot-scope install needs the application to actually have a bot, unless
+        // this is the user-install (integration_type=1) context.
+        if (app["bot_user_id"] == null && scopes.Contains("bot") && integrationType != 1) throw BotAbsent();
         string responseTypeForBot = q["response_type"].ToString();
-        if (responseTypeForBot.Length > 0 && responseTypeForBot != "code") throw new GuildError(400, 50035, "Invalid response_type");
-        string? botRedirect = responseTypeForBot == "code" ? OAuth2Routes.ValidateRedirect(app, q["redirect_uri"].ToString()) : null;
+        // Only the bot-install flow is code-only; the non-bot consent flow also accepts the
+        // implicit grant (response_type=token), which it validates in its own branch.
+        if (scopes.Contains("bot") && responseTypeForBot.Length > 0 && responseTypeForBot != "code") throw new GuildError(400, 50035, "Invalid response_type");
+        string? botRedirect = responseTypeForBot == "code" ? OAuth2Routes.ResolveRedirect(app, q["redirect_uri"].ToString()) : null;
         string? botChallenge = responseTypeForBot == "code"
             ? OAuth2Routes.ValidateChallenge(q["code_challenge"].ToString(), q["code_challenge_method"].ToString()) : null;
         if (responseTypeForBot == "code" && (app.Int("flags") & OAuth2Routes.PublicClientFlag) != 0 && botChallenge is null)
@@ -115,26 +161,46 @@ public static partial class ApplicationEndpoints
         if (app["bot_public"] is false && app.Id("owner_id") != r.User) throw AppDenied();
         var user = await PublicUser(r, r.User) ?? throw GuildError.NotMember();
         if (user["bot"] is true) throw GuildError.Denied();
+        // authorize.ts: user-install (integration_type=1) only records the authorization and answers
+        // the authorized page; it never installs a bot or issues a code.
+        if (integrationType == 1 && r.Method == "POST")
+        {
+            var installBody = requestBody!.Value;
+            GuildInput.Only(installBody, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
+            if (!installBody.TryGetProperty("authorize", out var installConsent) || !GuildInput.Bool(installConsent, "authorize"))
+                throw new GuildError(403, 50001, "OAuth2 authorization was not granted");
+            await SaveAuthorization(r, app, scopes, integrationType: 1);
+            return Results.Json(new { location = "/oauth2/authorized" });
+        }
         if (!scopes.Contains("bot"))
         {
             string responseType = q["response_type"].ToString();
             if (responseType.Length == 0) responseType = "code";
-            if (responseType != "code") throw new GuildError(400, 50035, "Invalid response_type");
-            string redirect = OAuth2Routes.ValidateRedirect(app, q["redirect_uri"].ToString());
+            if (responseType is not ("code" or "token")) throw new GuildError(400, 50035, "Invalid response_type");
+            // authorize.ts redirectFor: omitted redirect falls back to the sole registered one, else null.
+            string? redirect = OAuth2Routes.ResolveRedirect(app, q["redirect_uri"].ToString());
             string? challenge = OAuth2Routes.ValidateChallenge(q["code_challenge"].ToString(), q["code_challenge_method"].ToString());
-            if ((app.Int("flags") & OAuth2Routes.PublicClientFlag) != 0 && challenge is null)
+            // PKCE only matters when a code will be exchanged; the implicit grant and the
+            // user-install context issue no code (upstream does not require it there either).
+            if (responseType == "code" && integrationType != 1 && (app.Int("flags") & OAuth2Routes.PublicClientFlag) != 0 && challenge is null)
                 throw new GuildError(400, 50035, "Public clients must use PKCE S256");
-            if (string.IsNullOrEmpty(q["scope"])) throw new GuildError(400, 50035, "The scope parameter is required");
+            var existing = await r.Db.Rows("SELECT id,scopes,integration_type FROM dbo.application_authorizations WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND application_id=@a", ("u",r.User),("a",id));
+            var priorScopes = existing.Count == 0 ? [] : JsonSerializer.Deserialize<string[]>((string)existing[0]["scopes"]!) ?? [];
             if (r.Method == "GET")
             {
                 var fields = new[] { "id", "name", "icon", "description", "summary", "type", "hook", "guild_id", "bot_public", "bot_require_code_grant", "verify_key", "flags" };
-                return Results.Json(new { guilds = Array.Empty<object>(), user, application = fields.ToDictionary(k => k, k => app[k]), redirect_uri = redirect, authorized = false });
+                // authorize.ts: the consent preview lists every guild the user belongs to with its
+                // computed permissions, and flags an existing grant that already covers every scope.
+                var guilds = await AuthorizerGuilds(r);
+                bool authorized = integrationType == 1
+                    ? existing.Count > 0 && existing[0].Int("integration_type") == 1
+                    : existing.Count > 0 && scopes.All(s => priorScopes.Contains(s, StringComparer.Ordinal));
+                return Results.Json(new { guilds, user = ConsentUser(user), application = fields.ToDictionary(k => k, k => app[k]), redirect_uri = redirect, authorized });
             }
-            var grantBody = await r.Body();
-            GuildInput.Only(grantBody, "authorize", "guild_id", "permissions", "code", "captcha_key");
+            var grantBody = requestBody!.Value;
+            GuildInput.Only(grantBody, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
             if (!grantBody.TryGetProperty("authorize", out var grantConsent) || !GuildInput.Bool(grantConsent, "authorize"))
                 throw new GuildError(403, 50001, "OAuth2 authorization was not granted");
-            var existing = await r.Db.Rows("SELECT id,scopes,integration_type FROM dbo.application_authorizations WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND application_id=@a", ("u",r.User),("a",id));
             long authorizationId;
             var grantScopes = scopes.Distinct(StringComparer.Ordinal).ToArray();
             if (existing.Count == 0)
@@ -146,17 +212,29 @@ public static partial class ApplicationEndpoints
             else
             {
                 authorizationId = existing[0].Id("id");
-                var oldScopes = JsonSerializer.Deserialize<string[]>((string)existing[0]["scopes"]!) ?? [];
-                grantScopes = grantScopes.Concat(oldScopes).Distinct(StringComparer.Ordinal).ToArray();
+                grantScopes = grantScopes.Concat(priorScopes).Distinct(StringComparer.Ordinal).ToArray();
                 await using var grants = EfApplicationReads.Bound(r.Connection, r.Transaction);
                 await grants.OAuth2Authorizations.Where(a => a.Id == authorizationId).ExecuteUpdateAsync(s => s.SetProperty(a => a.Scopes, JsonSerializer.Serialize(grantScopes)), r.Ct);
             }
             r.Guild.Emit([r.User], "OAUTH2_TOKEN_CREATE", new { id = Snow(authorizationId), scopes = grantScopes, application = OAuth2EventAppFields.ToDictionary(k => k, k => app[k]) });
             if (existing.Count > 0 && existing[0].Int("integration_type") == 1)
                 r.Guild.Emit([r.User], "USER_APPLICATION_UPDATE", new { application_id = Snow(id) });
+            // authorize.ts implicit grant (response_type=token): issue a non-refreshable token and
+            // return it in the fragment instead of an authorization code.
+            if (responseType == "token")
+            {
+                var issued = await OAuth2Routes.IssueTokenFor(r.Connection, r.Transaction, r.Next(), r.User, id, authorizationId, scopes, refresh: false, codeHash: null, r.Ct);
+                var fragment = issued is Dictionary<string, object?> token
+                    ? token.Where(p => p.Value is not null).ToDictionary(p => p.Key, p => Convert.ToString(p.Value, CultureInfo.InvariantCulture) ?? "")
+                    : new Dictionary<string, string>();
+                if (q["state"].ToString() is { Length: > 0 } tokenState) fragment["state"] = tokenState;
+                string encoded = string.Join("&", fragment.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
+                return Results.Json(new { location = (redirect ?? "/oauth2/authorized") + "#" + encoded });
+            }
             string code = OAuth2Routes.RandomToken(32);
             await r.Db.Write("DELETE dbo.oauth2_authorization_codes WHERE expires_at<SYSUTCDATETIME(); INSERT dbo.oauth2_authorization_codes(code_hash,user_id,application_id,authorization_id,scopes,redirect_uri,code_challenge,expires_at) VALUES(@hash,@u,@a,@auth,@scopes,@redirect,@challenge,DATEADD(second,600,SYSUTCDATETIME()))",
-                ("hash",OAuth2Routes.Hash(code)),("u",r.User),("a",id),("auth",authorizationId),("scopes",JsonSerializer.Serialize(scopes)),("redirect",redirect),("challenge",challenge));
+                ("hash",OAuth2Routes.Hash(code)),("u",r.User),("a",id),("auth",authorizationId),("scopes",JsonSerializer.Serialize(scopes)),("redirect",redirect ?? ""),("challenge",challenge));
+            if (redirect is null) return Results.Json(new { location = "/oauth2/authorized" });
             var location = new UriBuilder(redirect);
             var callback = System.Web.HttpUtility.ParseQueryString(location.Query);
             callback["code"] = code;
@@ -172,14 +250,13 @@ public static partial class ApplicationEndpoints
             throw new GuildError(400, 50035, "This application requires the OAuth2 code grant");
         if (r.Method == "GET")
         {
-            var guilds = await EfApplicationReads.AuthorizerGuilds(r.Http, r.User, r.Ct);
-            foreach (var g in guilds) g["permissions"] = ((await ChannelAccess.GuildAsync(r.Db, r.User, g.Id()))?.Bits ?? 0).ToString(CultureInfo.InvariantCulture);
+            var guilds = await AuthorizerGuilds(r);
             var visible = new[] {"id","name","icon","description","summary","type","hook","guild_id","bot_public","bot_require_code_grant","verify_key","flags"};
             bot["approximated_guild_count"] = await EfApplicationReads.ApproximateGuildCount(r.Http, botId, r.Ct);
-            return Results.Json(new { guilds, user, application = visible.ToDictionary(k => k, k => app[k]), bot, authorized = false });
+            return Results.Json(new { guilds, user = ConsentUser(user), application = visible.ToDictionary(k => k, k => app[k]), bot, authorized = false });
         }
-        var body = await r.Body();
-        GuildInput.Only(body, "authorize", "guild_id", "permissions", "code", "captcha_key");
+        var body = requestBody!.Value;
+        GuildInput.Only(body, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
         if (!body.TryGetProperty("authorize", out var consent) || !GuildInput.Bool(consent, "authorize")) throw new GuildError(403, 50001, "Bot installation was not authorized");
         long guildId = GuildInput.Id(RequiredText(body, "guild_id", 1, 20), "guild_id");
         var authority = await r.Guild.Authority(guildId, GuildPerm.Guild);
@@ -240,7 +317,7 @@ public static partial class ApplicationEndpoints
         return Results.Json(new { location = "/oauth2/authorized" });
     }
 
-    private static async Task<(long Id, string[] Scopes)> SaveAuthorization(Request r, GuildRow app, string[] requested)
+    private static async Task<(long Id, string[] Scopes)> SaveAuthorization(Request r, GuildRow app, string[] requested, int integrationType = 0)
     {
         long appId = app.Id();
         var existing = await r.Db.Rows("SELECT id,scopes,integration_type FROM dbo.application_authorizations WITH (UPDLOCK,HOLDLOCK) WHERE user_id=@u AND application_id=@a", ("u",r.User),("a",appId));
@@ -249,19 +326,21 @@ public static partial class ApplicationEndpoints
         {
             authorizationId = r.Next();
             scopes = requested.Where(s => s != "bot").Distinct(StringComparer.Ordinal).ToArray();
-            await r.Db.Write("INSERT dbo.application_authorizations(id,user_id,application_id,scopes,integration_type) VALUES(@id,@u,@a,@scopes,0)",
-                ("id",authorizationId),("u",r.User),("a",appId),("scopes",JsonSerializer.Serialize(scopes)));
+            await r.Db.Write("INSERT dbo.application_authorizations(id,user_id,application_id,scopes,integration_type) VALUES(@id,@u,@a,@scopes,@type)",
+                ("id",authorizationId),("u",r.User),("a",appId),("scopes",JsonSerializer.Serialize(scopes)),("type",integrationType));
         }
         else
         {
             authorizationId = existing[0].Id("id");
             scopes = (JsonSerializer.Deserialize<string[]>((string)existing[0]["scopes"]!) ?? []).Concat(requested.Where(s => s != "bot"))
                 .Distinct(StringComparer.Ordinal).ToArray();
+            int storedType = integrationType == 1 ? 1 : existing[0].Int("integration_type");
             await using var grants = EfApplicationReads.Bound(r.Connection, r.Transaction);
-            await grants.OAuth2Authorizations.Where(a => a.Id == authorizationId).ExecuteUpdateAsync(s => s.SetProperty(a => a.Scopes, JsonSerializer.Serialize(scopes)), r.Ct);
+            await grants.OAuth2Authorizations.Where(a => a.Id == authorizationId)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.Scopes, JsonSerializer.Serialize(scopes)).SetProperty(a => a.IntegrationType, storedType), r.Ct);
         }
         r.Guild.Emit([r.User], "OAUTH2_TOKEN_CREATE", new { id = Snow(authorizationId), scopes, application = OAuth2EventAppFields.ToDictionary(k => k, k => app[k]) });
-        if (existing.Count > 0 && existing[0].Int("integration_type") == 1)
+        if (integrationType == 1 || (existing.Count > 0 && existing[0].Int("integration_type") == 1))
             r.Guild.Emit([r.User], "USER_APPLICATION_UPDATE", new { application_id = Snow(appId) });
         return (authorizationId, scopes);
     }

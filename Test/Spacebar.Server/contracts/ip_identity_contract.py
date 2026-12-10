@@ -332,6 +332,25 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock):
     assert field_code(fixture_rejected, "nameplate_sku_id")["code"] == "50057", fixture_rejected
     assert call("PATCH", "/users/@me", token, {"nameplate_sku_id": str(nameplate)})["collectibles"]["nameplate"]["sku_id"] == str(nameplate)
 
+    # @me/index.ts accepts the legacy avatar_decoration_id as the same SKU field; the
+    # avatar_decoration_sku_id wins when both are present.
+    decoration = 941000000000000009
+    sql(datasource, f"INSERT dbo.avatar_decorations (id,asset,approved,uploader_id,allowed_user_ids,allowed_guild_ids,allowed_role_ids) "
+                    f"VALUES ({decoration}, N'decorations/alias.png', 1, {user_id}, N'[]', N'[]', N'[]');")
+    by_alias = call("PATCH", "/users/@me", token, {"avatar_decoration_id": str(decoration)})
+    assert by_alias["avatar_decoration_data"]["sku_id"] == str(decoration), by_alias
+    both = call("PATCH", "/users/@me", token, {"avatar_decoration_id": None, "avatar_decoration_sku_id": str(decoration)})
+    assert both["avatar_decoration_data"]["sku_id"] == str(decoration), both
+    assert call("PATCH", "/users/@me", token, {"avatar_decoration_sku_id": None})["avatar_decoration_data"] is None
+
+    # UserModifySchema fields @me/index.ts never reads are accepted and discarded, not 400s.
+    ignored = call("PATCH", "/users/@me", token, {"legacy_username": "old", "date_of_birth": "1990-01-01",
+                                                  "push_provider": "apns", "push_token": "tok", "code": "123456"})
+    assert not {"legacy_username", "date_of_birth", "push_provider", "push_token", "code"} & set(ignored), ignored
+    # A 200 is the assertion: profileMetadata always carries popout_animation_particle_type.
+    skipped_profile = call("PATCH", "/users/@me/profile", token, {"emoji_id": None, "popout_animation_particle_type": None})
+    assert "emoji_id" not in skipped_profile, skipped_profile
+
     # Public user projection carries the system flag (PublicUserProjection), and a bot
     # profile carries its application summary (#user_id/profile.ts profileApplication).
     assert call("GET", f"/users/{user_id}", token)["system"] is False
@@ -410,6 +429,9 @@ def main(dll):
     secret = secrets.token_urlsafe(32)
     screen_port, screen_received, screen_lock, screen_stop, _screen_state = make_stub()
     with tempfile.TemporaryDirectory(prefix="spacebar-ip-") as directory:
+        # The SQL Server service account needs write access to the data/log files.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

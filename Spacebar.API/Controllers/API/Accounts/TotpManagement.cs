@@ -166,7 +166,7 @@ public static partial class AccountEndpoints
         // totp/disable.ts keeps MFA on when security keys remain, clears the SMS flag, expires the
         // backup codes only when no key remains, and returns the caller's current token.
         await using var clear = AccountSql.Command(db, """
-            UPDATE dbo.users SET mfa_enabled=CASE WHEN @keys>0 THEN 1 ELSE 0 END,totp_secret=NULL,totp_last_ticket=NULL,
+            UPDATE dbo.users SET mfa_enabled=CASE WHEN @keys>0 THEN 1 ELSE 0 END,flags=flags&~CONVERT(bigint,16),totp_secret=NULL,totp_last_ticket=NULL,
               data=JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(JSON_MODIFY(data,'$.backup_code_salt',NULL),'$.backup_code_archive',NULL),'$.backup_challenge',NULL),'$.last_totp_step',NULL),'$.legacy_disabled',CAST(1 AS bit)),'$.sms_mfa_enabled',NULL)
             WHERE id=@id;
             UPDATE dbo.backup_codes SET expired=1 WHERE user_id=@id AND @keys=0;

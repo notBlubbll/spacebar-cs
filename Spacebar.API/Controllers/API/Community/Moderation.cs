@@ -31,7 +31,16 @@ public static partial class CommunityEndpoints
         await r.GuildPermission(r.Guild,ViewAudit);
         long? Filter(string name) => r.Query(name) is string v ? ParseId(v,name) : null;
         long? before = Filter("before"), after = before.HasValue ? null : Filter("after");
-        int limit = Math.Min(100,r.QueryInt("limit",50,1,int.MaxValue));
+        // discord-oss audit-logs.ts: Number(limit ?? 50), kept only when it is an integer, clamped
+        // 1..100; anything else (NaN, a fraction, Infinity) falls back to 50 instead of a 400.
+        int limit = 50;
+        if (r.Query("limit") is string rawLimit)
+        {
+            // JS Number("") / Number(" ") are 0 (then clamped to 1); .NET TryParse rejects them.
+            string trimmed = rawLimit.Trim();
+            double requested = trimmed.Length == 0 ? 0 : double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : double.NaN;
+            if (double.IsFinite(requested) && requested == Math.Floor(requested)) limit = (int)Math.Min(Math.Max(requested, 1), 100);
+        }
         var entries = await r.Rows("""
             SELECT TOP (@limit) id,user_id,action_type,reason,changes,COALESCE(target_id,TRY_CONVERT(bigint,JSON_VALUE(options,'$._target'))) target_id,
               CASE WHEN JSON_VALUE(options,'$._target') IS NULL THEN options ELSE NULLIF(JSON_MODIFY(options,'$._target',NULL),'{}') END options
@@ -48,8 +57,46 @@ public static partial class CommunityEndpoints
             .Where(n => n > 0).Distinct().ToArray();
         await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
         var users = await EfCommunityReads.PublicUsers(ctx, targets, r.Ct);
+        // audit-logs.ts resolves each family of target ids to its entity.
+        var integrationIds = TargetIds(entries, 80, 81, 82);
+        var integrations = new List<object>();
+        if (integrationIds.Count > 0)
+            foreach (var app in await ctx.Applications.AsNoTracking().Where(a => integrationIds.Contains(a.Id))
+                .Select(a => new { a.Id, a.Name }).ToListAsync(r.Ct))
+            {
+                string id = app.Id.ToString(CultureInfo.InvariantCulture);
+                integrations.Add(new { id, type = "discord", name = app.Name, account = new { id, name = app.Name }, application_id = id });
+            }
+        var webhookIds = TargetIds(entries, 50, 51, 52);
+        var webhooks = webhookIds.Count == 0 ? new List<Dictionary<string, object?>>() : await r.Rows("""
+            SELECT CONVERT(varchar(20),id) id,type,CONVERT(varchar(20),guild_id) guild_id,CONVERT(varchar(20),channel_id) channel_id,
+              name,avatar,CONVERT(varchar(20),application_id) application_id
+            FROM dbo.webhooks WHERE guild_id=@g AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY id
+            """, ("g", r.Guild), ("ids", JsonSerializer.Serialize(webhookIds.Select(x => x.ToString(CultureInfo.InvariantCulture)))));
+        var threadIds = TargetIds(entries, 110, 111, 112);
+        var threads = await ThreadRows(r, r.Guild, threadIds);
+        var eventIds = TargetIds(entries, 100, 101, 102);
+        var guildScheduledEvents = new List<Dictionary<string, object?>>();
+        if (eventIds.Count > 0)
+            foreach (var item in await ctx.GuildScheduledEvents.AsNoTracking().Where(e => e.GuildId == r.Guild && eventIds.Contains(e.Id)).ToListAsync(r.Ct))
+                guildScheduledEvents.Add(await ScheduledEventsEndpoints.Serialize(ctx, item, r.Ct));
+        var ruleIds = TargetIds(entries, 140, 141, 142);
+        var autoModerationRules = ruleIds.Count == 0 ? new List<Dictionary<string, object?>>() : await r.Rows(RuleFields + " AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY position,id",
+            ("g", r.Guild), ("ids", JsonSerializer.Serialize(ruleIds.Select(x => x.ToString(CultureInfo.InvariantCulture)))));
         var empty = Array.Empty<object>();
-        return Results.Json(new { audit_log_entries=entries,users,integrations=empty,webhooks=empty,guild_scheduled_events=empty,threads=empty,application_commands=empty,auto_moderation_rules=empty });
+        return Results.Json(new { audit_log_entries=entries,users,integrations,webhooks,guild_scheduled_events=guildScheduledEvents,threads,application_commands=empty,auto_moderation_rules=autoModerationRules });
+    }
+
+    private static List<long> TargetIds(List<Dictionary<string, object?>> entries, params int[] actions)
+    {
+        var result = new List<long>();
+        foreach (var entry in entries)
+        {
+            if (!int.TryParse(Convert.ToString(entry["action_type"], CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var action) || !actions.Contains(action)) continue;
+            if (long.TryParse(Convert.ToString(entry["target_id"], CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var target) && target > 0 && !result.Contains(target))
+                result.Add(target);
+        }
+        return result;
     }
 
     private static async Task<IResult> ReadBans(Request r,bool single,bool search)
@@ -68,7 +115,7 @@ public static partial class CommunityEndpoints
             before = after == null && Snowflake(r.Query("before")) ? r.Query("before") : null;
         }
         var rows = await r.Rows("""
-            SELECT TOP (@limit) b.reason,(SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user]
+            SELECT TOP (@limit) b.reason,(SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,JSON_VALUE(u.data,'$.global_name') global_name,u.avatar,u.public_flags FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user]
             FROM dbo.bans b JOIN dbo.users u ON u.id=b.user_id WHERE b.guild_id=@g AND (b.executor_id IS NULL OR b.executor_id<>b.user_id)
             AND (@id IS NULL OR b.user_id=@id) AND (@q IS NULL OR CHARINDEX(@q,u.username)>0)
             AND (@after IS NULL OR b.user_id>@after) AND (@before IS NULL OR b.user_id<@before)

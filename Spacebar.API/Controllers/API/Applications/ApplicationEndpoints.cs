@@ -41,8 +41,10 @@ public static partial class ApplicationEndpoints
         app.MapGet(Apps + "/detectable", (Func<HttpContext, Task<IResult>>)Detectable).AddEndpointFilter(InstanceEndpoints.RequireSession);
         // OAuth authorizations are mapped above. SKU/entitlement rows are native entities
         // (dbo.store_skus / dbo.entitlements); both routes are [] until something is granted.
-        Map("GET", App + "/entitlements", ApplicationEntitlements);
-        Map("GET", App + "/skus", ApplicationSkus);
+        // The pinned handlers ignore the application id (always []), so leave it unconstrained:
+        // a non-numeric id answers [] instead of an ASP.NET route-miss 404.
+        Map("GET", Apps + "/{appId}/entitlements", ApplicationEntitlements);
+        Map("GET", Apps + "/{appId}/skus", ApplicationSkus);
         const string allowlist = OAuth + "/applications/{appId:long}/allowlist";
         foreach (var (method, path) in new[] { ("GET", allowlist), ("POST", allowlist), ("DELETE", allowlist + "/{target:long}") })
             Map(method, path, TesterPreview);
@@ -78,6 +80,7 @@ public static partial class ApplicationEndpoints
         // messageId is unconstrained so "@original" (the callback's response message) can reach the handler.
         foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId}", HookMessage);
         Map("POST", App + "/reset", ResetClientSecret);
+        MapApplicationsStoreAndRoleConnections(app);
     }
 
     private sealed class Request(HttpContext http, SqlConnection connection, SqlTransaction transaction, long user, SpacebarSnowflake ids)
@@ -88,6 +91,7 @@ public static partial class ApplicationEndpoints
         internal GuildRequest Guild { get; } = new(http, new GuildStore(connection, transaction, http.RequestAborted), user, ids);
         internal GuildStore Db => Guild.Db;
         internal long User => user;
+        internal OAuthGrant? OAuth { get; init; }
         internal long Next() => ids.Next();
         internal string Method => http.Request.Method;
         internal long Id(string key) => Guild.Id(key);
@@ -115,24 +119,37 @@ public static partial class ApplicationEndpoints
         }
     }
 
-    private static async Task<IResult> Run(HttpContext http, Func<Request, Task<IResult>> handler)
+    private static Task<IResult> Run(HttpContext http, Func<Request, Task<IResult>> handler) => Run(http, handler, null);
+
+    // oauthScopes is null for Bot/session-only routes. When set, an opaque OAuth2 bearer token
+    // carrying one of those scopes is accepted in place of (never in addition to) a session.
+    private static async Task<IResult> Run(HttpContext http, Func<Request, Task<IResult>> handler, IReadOnlyCollection<string>? oauthScopes)
     {
         var ct = http.RequestAborted;
         var services = http.RequestServices;
         var user = 0L;
-        if (!http.Request.RouteValues.ContainsKey("hookToken") && !http.Request.RouteValues.ContainsKey("interactionToken"))
+        bool credential = !http.Request.RouteValues.ContainsKey("hookToken") && !http.Request.RouteValues.ContainsKey("interactionToken");
+        if (credential && !(oauthScopes != null && IsOpaqueBearer(http.Request)))
         {
             var sessions = services.GetRequiredService<SpacebarSessions>();
             var fingerprint = http.Request.Cookies["__sb_sessid"] ?? http.Request.Headers["X-Fingerprint"].FirstOrDefault();
             var identity = await sessions.AuthenticateAsync(http.Request.Headers.Authorization, http.Connection.RemoteIpAddress?.ToString(), fingerprint is {Length: <= 256} ? fingerprint : null, ct);
-            if (identity == null) return SpacebarHttp.Unauthenticated(http.Request);
-            user = identity.UserId;
+            if (identity != null) user = identity.UserId;
+            else if (oauthScopes == null) return SpacebarHttp.Unauthenticated(http.Request);
         }
         try
         {
             await using var db = await services.GetRequiredService<SpacebarDatabase>().OpenAsync(ct);
+            OAuthGrant? oauth = null;
+            if (credential && user == 0)
+            {
+                var (grant, error) = await AuthenticateOAuth(http, db, oauthScopes!, ct);
+                if (error != null) return error;
+                oauth = grant;
+                user = grant!.UserId;
+            }
             await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-            var r = new Request(http, db, tx, user, services.GetRequiredService<SpacebarSnowflake>());
+            var r = new Request(http, db, tx, user, services.GetRequiredService<SpacebarSnowflake>()) { OAuth = oauth };
             IResult result;
             MediaStore? media;
             try
@@ -195,7 +212,7 @@ public static partial class ApplicationEndpoints
     private static async Task<GuildRow?> PublicUser(Request r, object? id) => id == null ? null :
         (await r.Db.Rows("SELECT " + PublicUserFields + " FROM dbo.users WHERE id=@id", ("id", id))).SingleOrDefault();
 
-    private const string AppFields = "id,name,icon,description,summary,type,hook,bot_public,bot_require_code_grant,verify_key,flags,redirect_uris,rpc_application_state,store_application_state,verification_state,interactions_endpoint_url,integration_public,integration_require_code_grant,discoverability_state,discovery_eligibility_flags,tags,cover_image,install_params,terms_of_service_url,privacy_policy_url,owner_id,bot_user_id,team_id,guild_id,custom_install_url";
+    private const string AppFields = "id,name,icon,description,summary,type,hook,bot_public,bot_require_code_grant,verify_key,flags,redirect_uris,rpc_application_state,store_application_state,verification_state,interactions_endpoint_url,integration_public,integration_require_code_grant,discoverability_state,discovery_eligibility_flags,tags,cover_image,install_params,terms_of_service_url,privacy_policy_url,owner_id,bot_user_id,team_id,guild_id,custom_install_url,integration_types_config,max_participants,role_connections_verification_url";
     private static async Task<GuildRow> FindApp(Request r, long id)
     {
         GuildRow row;
@@ -207,7 +224,13 @@ public static partial class ApplicationEndpoints
             row = EfApplicationReads.AppRow(app);
         }
         else row = (await r.Db.Rows($"SELECT {AppFields} FROM dbo.applications WITH (UPDLOCK) WHERE id=@id", ("id", id))).SingleOrDefault() ?? throw UnknownApp();
-        ParseColumns(row, "type", "redirect_uris", "install_params");
+        ParseColumns(row, "type", "redirect_uris", "install_params", "tags", "integration_types_config");
+        // discord-oss toPublicApplication: when integration_types_config is stored, install_params
+        // is its "0" entry's oauth2_install_params (undefined when "0" is absent), otherwise the
+        // legacy install_params column.
+        if (row.TryGetValue("integration_types_config", out var configValue) && configValue is JsonElement config)
+            row["install_params"] = config.ValueKind == JsonValueKind.Object && config.TryGetProperty("0", out var first) && first.ValueKind == JsonValueKind.Object && first.TryGetProperty("oauth2_install_params", out var params0)
+                ? params0 : null;
         return row;
     }
     private static async Task<GuildRow> AuthorizedApp(Request r, bool ownerOnly = false)
@@ -221,6 +244,11 @@ public static partial class ApplicationEndpoints
             actual = await ef.Applications.AsNoTracking().Where(a => a.BotUserId == r.User).Select(a => (long?)a.Id).FirstOrDefaultAsync(r.Ct);
         }
         var app = await FindApp(r, actual ?? throw BotAbsent());
+        if (r.OAuth is { } oauth)
+        {
+            if (oauth.ApplicationId != app.Id()) throw new GuildError(403, 50001, "Missing Access");
+            return app;
+        }
         if (app.Id("owner_id") != r.User && (ownerOnly || app["bot_user_id"] == null || app.Id("bot_user_id") != r.User)) throw AppDenied();
         return app;
     }
@@ -238,7 +266,7 @@ public static partial class ApplicationEndpoints
     private static async Task<IResult> ListApps(Request r)
     {
         var rows = await r.Db.Rows("SELECT " + AppFields + " FROM dbo.applications WHERE owner_id=@u ORDER BY id", ("u", r.User));
-        foreach (var app in rows) { ParseColumns(app, "type", "redirect_uris", "install_params"); await EfApplicationReads.AttachOwnerBot(r.Http, app, r.Ct); }
+        foreach (var app in rows) { ParseColumns(app, "type", "redirect_uris", "install_params", "tags"); await EfApplicationReads.AttachOwnerBot(r.Http, app, r.Ct); }
         return Results.Json(rows);
     }
 
@@ -310,8 +338,9 @@ public static partial class ApplicationEndpoints
             if (body.ValueKind == JsonValueKind.Object && body.EnumerateObject().FirstOrDefault(prop => !selfEditable.Contains(prop.Name, StringComparer.Ordinal)) is { Name: string forbidden })
                 throw new GuildError(403, 0, $"{forbidden} can only be changed by the application's owner");
         }
-        GuildInput.Only(body, "name", "description", "icon", "cover_image", "tags", "flags", "bot_public", "bot_require_code_grant", "guild_id", "terms_of_service_url", "privacy_policy_url", "custom_install_url", "interactions_endpoint_url", "code");
+        GuildInput.Only(body, "name", "description", "icon", "cover_image", "tags", "flags", "bot_public", "bot_require_code_grant", "guild_id", "terms_of_service_url", "privacy_policy_url", "custom_install_url", "interactions_endpoint_url", "redirect_uris", "discoverability_state", "integration_types_config", "max_participants", "role_connections_verification_url", "code");
         var fields = new Dictionary<string, object?>();
+        bool enablingActivity = false;
         foreach (var prop in body.EnumerateObject())
         {
             var key = prop.Name;
@@ -323,13 +352,36 @@ public static partial class ApplicationEndpoints
                 case "description": fields[key] = GuildInput.String(value, key, 0, 4000); break;
                 case "bot_public": case "bot_require_code_grant": fields[key] = GuildInput.Bool(value, key); break;
                 case "flags":
+                    // discord-oss index.ts: only the client-editable bits survive; everything else is
+                    // masked back to the stored value (not rejected). RELEASED is cleared unless
+                    // EMBEDDED is also set, and enabling EMBEDDED provisions the activity.
                     int proposed = GuildInput.Number(value, key, 0, int.MaxValue);
-                    const int editable = (1 << 13) | (1 << 15) | (1 << 19); // unverified bot's limited gateway intents only
-                    if (((app.Int(key) ^ proposed) & ~editable) != 0) throw GuildError.Denied();
-                    fields[key] = proposed; break;
+                    const int embeddedFlag = 1 << 17, releasedFlag = 1 << 1;
+                    const int editable = (1 << 8) | (1 << 13) | (1 << 15) | (1 << 19) | embeddedFlag | releasedFlag;
+                    if ((proposed & embeddedFlag) != 0 && (app.Int(key) & embeddedFlag) == 0) enablingActivity = true;
+                    int incoming = (proposed & embeddedFlag) != 0 ? proposed : proposed & ~releasedFlag;
+                    fields[key] = (app.Int(key) & ~editable) | (incoming & editable); break;
+                case "integration_types_config":
+                    fields[key] = IntegrationTypesConfig(value); break;
+                case "max_participants":
+                    fields[key] = value.ValueKind == JsonValueKind.Null ? null : GuildInput.Number(value, key, 0, int.MaxValue); break;
                 case "tags":
-                    if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 5 || value.EnumerateArray().Any(t => t.ValueKind != JsonValueKind.String || t.GetString()!.Length is < 1 or > 32)) throw GuildError.Invalid(key);
-                    fields[key] = value.GetRawText(); break;
+                    // ApplicationModifySchema: at most 5 tags, each 1-20 characters (index.ts trims and dedupes).
+                    if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 5 || value.EnumerateArray().Any(t => t.ValueKind != JsonValueKind.String || t.GetString()!.Trim().Length is < 1 or > 20)) throw GuildError.Invalid(key);
+                    fields[key] = JsonSerializer.Serialize(value.EnumerateArray().Select(t => t.GetString()!.Trim()).Where(t => t.Length > 0).Distinct(StringComparer.Ordinal).ToArray()); break;
+                case "redirect_uris":
+                    if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 10) throw GuildError.Invalid(key);
+                    var redirects = new List<string>();
+                    foreach (var item in value.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String || !OAuth2Routes.IsAllowedRedirectUri(item.GetString()!)) throw GuildError.Invalid(key);
+                        if (!redirects.Contains(item.GetString()!, StringComparer.Ordinal)) redirects.Add(item.GetString()!);
+                    }
+                    fields[key] = JsonSerializer.Serialize(redirects); break;
+                case "discoverability_state":
+                    int discoverability = GuildInput.Number(value, key, 0, int.MaxValue);
+                    if (discoverability is not (2 or 3)) throw GuildError.Invalid(key);
+                    fields[key] = discoverability; break;
                 case "guild_id":
                     if (value.ValueKind == JsonValueKind.Null) { fields[key] = null; break; }
                     long guild = GuildInput.Id(value, key);
@@ -340,12 +392,71 @@ public static partial class ApplicationEndpoints
             }
         }
         await r.Db.Update("applications", fields, "id=@id", ("id", app.Id()));
+        if (enablingActivity) await EnableApplicationActivity(r, app.Id());
         if (fields.TryGetValue("description", out var description) && app["bot_user_id"] != null)
         {
             await using var bots = EfApplicationReads.Bound(r.Connection, r.Transaction);
             await bots.Users.Where(u => u.Id == app.Id("bot_user_id") && u.Bot).ExecuteUpdateAsync(s => s.SetProperty(u => u.Bio, (string)description!), r.Ct);
         }
         return Results.Json(await ProjectApp(r, await FindApp(r, app.Id())));
+    }
+
+    // discord-oss index.ts:133-155: at least one installation context, per-context allowed scopes,
+    // numeric permissions, and permissions forced to 0 when the bot scope is absent.
+    private static string IntegrationTypesConfig(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("integration_types_config");
+        var entries = new Dictionary<string, object?>();
+        foreach (var context in value.EnumerateObject())
+        {
+            if (context.Name is not ("0" or "1")) throw GuildError.Invalid("integration_types_config");
+            if (context.Value.ValueKind == JsonValueKind.Null) { entries[context.Name] = null; continue; }
+            if (context.Value.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("integration_types_config");
+            if (!context.Value.TryGetProperty("oauth2_install_params", out var parameters) || parameters.ValueKind == JsonValueKind.Null)
+            { entries[context.Name] = new Dictionary<string, object?> { ["oauth2_install_params"] = null }; continue; }
+            if (parameters.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("integration_types_config");
+            GuildInput.Only(parameters, "scopes", "permissions");
+            if (!parameters.TryGetProperty("scopes", out var scopesElement) || scopesElement.ValueKind != JsonValueKind.Array || scopesElement.GetArrayLength() is 0 or > 10)
+                throw GuildError.Invalid("integration_types_config");
+            var scopes = new List<string>();
+            foreach (var scope in scopesElement.EnumerateArray())
+            {
+                if (scope.ValueKind != JsonValueKind.String || scope.GetString()!.Length is < 1 or > 64) throw GuildError.Invalid("integration_types_config");
+                scopes.Add(scope.GetString()!);
+            }
+            string[] allowed = context.Name == "1" ? ["applications.commands"] : ["bot", "applications.commands", "webhook.incoming"];
+            if (scopes.Any(s => !allowed.Contains(s, StringComparer.Ordinal))) throw GuildError.Invalid("integration_types_config");
+            string permissions = "0";
+            if (parameters.TryGetProperty("permissions", out var permissionElement))
+            {
+                if (permissionElement.ValueKind != JsonValueKind.String || permissionElement.GetString() is not string text || text.Length > 20 || text.Any(c => !char.IsAsciiDigit(c)))
+                    throw GuildError.Invalid("integration_types_config");
+                permissions = text.Length == 0 ? "0" : text;
+            }
+            if (!scopes.Contains("bot")) permissions = "0";
+            entries[context.Name] = new Dictionary<string, object?> { ["oauth2_install_params"] = new { scopes, permissions } };
+        }
+        if (!entries.Values.Any(entry => entry is not null)) throw GuildError.Invalid("integration_types_config");
+        return JsonSerializer.Serialize(entries);
+    }
+
+    // discord-oss activities/index.ts enableApplicationActivity: create the embedded-activity row
+    // and the PRIMARY_ENTRY_POINT (type 4) launch command, updating it when its text or handler drift.
+    private static async Task EnableApplicationActivity(Request r, long appId)
+    {
+        await r.Db.Write("IF NOT EXISTS (SELECT 1 FROM dbo.embedded_activities WHERE application_id=@id) INSERT dbo.embedded_activities (application_id) VALUES (@id);", ("id", appId));
+        string name = (string)(await r.Db.Rows("SELECT name FROM dbo.applications WHERE id=@id", ("id", appId))).Single()["name"]!;
+        string description = ("Launch " + name);
+        if (description.Length > 100) description = description[..100];
+        var entry = (await r.Db.Rows("SELECT id,description,handler FROM dbo.application_commands WHERE application_id=@a AND type=4", ("a", appId))).FirstOrDefault();
+        if (entry == null)
+            await r.Db.Write("""
+                INSERT dbo.application_commands (id,type,application_id,name,description,options,dm_permission,nsfw,global_popularity_rank,version,handler,integration_types,contexts)
+                VALUES (@id,4,@a,N'launch',@description,N'[]',1,0,1,0,2,N'[0,1]',N'[0,1,2]');
+                """, ("id", r.Next()), ("a", appId), ("description", description));
+        else if ((entry["description"] as string) != description || entry.Int("handler") != 2)
+            await r.Db.Write("UPDATE dbo.application_commands SET name=N'launch',description=@description,handler=2,integration_types=N'[0,1]',contexts=N'[0,1,2]' WHERE id=@id",
+                ("description", description), ("id", entry.Id("id")));
     }
 
     // These URLs are display-only metadata. The server never dereferences them or uses them as OAuth redirects.

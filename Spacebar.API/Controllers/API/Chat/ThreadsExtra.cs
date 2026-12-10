@@ -36,6 +36,10 @@ public static partial class ChatEndpoints
         Map("GET", ThreadRoute + "/users/@me/threads/archived/private", r => ArchivedThreads(r, PrivateThreadTypes, "joined"));
         Map("GET", ThreadRoute + "/threads/active", ChannelActiveThreads);
         Map("GET", ThreadRoute + "/thread-members/{userId}", GetThreadMember);
+        // Official spec literals: join/leave as the caller. The {userId} templates already
+        // accept "@me", but the spec path is registered explicitly.
+        Map("PUT", ThreadRoute + "/thread-members/@me", r => ChangeThreadMember(r, join: true));
+        Map("DELETE", ThreadRoute + "/thread-members/@me", r => ChangeThreadMember(r, join: false));
         Map("PUT", ThreadRoute + "/thread-members/{userId}", r => ChangeThreadMember(r, join: true));
         Map("GET", "/api/guilds/{guildId:long}/threads/active", GuildActiveThreads);
         Map("DELETE", ThreadRoute + "/threads/ack", AckThreads);

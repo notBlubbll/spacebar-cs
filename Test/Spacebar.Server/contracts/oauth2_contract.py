@@ -102,10 +102,12 @@ def run_oauth2_workflows(http, origin, datasource):
             params.update(code_challenge=challenge, code_challenge_method="S256")
         return "?" + urlencode(params)
 
-    def grant_code(user_token, client_id, scope, verifier=None):
+    def grant_code(user_token, client_id, scope, verifier=None, authorized=None):
         challenge = _pkce_challenge(verifier) if verifier else None
         preview = call("GET", "/api/oauth2/authorize" + authorize_query(client_id, scope, challenge), user_token)
-        assert preview["authorized"] is False and preview["application"]["id"] == client_id, preview
+        assert preview["application"]["id"] == client_id, preview
+        if authorized is not None:
+            assert preview["authorized"] is authorized, preview
         granted = call("POST", "/api/oauth2/authorize" + authorize_query(client_id, scope, challenge), user_token, {"authorize": True})
         return parse_qs(urlparse(granted["location"]).query)["code"][0]
 
@@ -127,10 +129,22 @@ def run_oauth2_workflows(http, origin, datasource):
     confidential_id = call("POST", "/api/applications", developer, {"name": "ConfidentialCheck" + uuid4().hex[:6]})["id"]
     confidential_secret = "cs_" + uuid4().hex
     redirect_uri = "https://example.org/callback"
-    sql(f"UPDATE dbo.applications SET redirect_uris=N'[\"{redirect_uri}\"]', flags={PUBLIC_CLIENT_FLAG} WHERE id={public_id};")
-    sql(f"UPDATE dbo.applications SET redirect_uris=N'[\"{redirect_uri}\"]', client_secret_hash=N'{_hash(confidential_secret)}' WHERE id={confidential_id};")
+    # redirect_uris is a real PATCH field (ApplicationModifySchema); duplicates collapse and a
+    # script/data/file URL is refused instead of being stored.
+    configured = call("PATCH", f"/api/applications/{public_id}", developer, {"redirect_uris": [redirect_uri, redirect_uri]})
+    assert configured["redirect_uris"] == [redirect_uri], configured
+    call("PATCH", f"/api/applications/{confidential_id}", developer, {"redirect_uris": [redirect_uri]})
+    status, bad_redirect = http(origin, f"/api/applications/{public_id}", "PATCH",
+                                {"redirect_uris": ["javascript:alert(1)"]}, {"Authorization": developer})
+    assert status == 400 and bad_redirect["code"] == 50035, (status, bad_redirect)
+    status, too_many = http(origin, f"/api/applications/{public_id}", "PATCH",
+                            {"redirect_uris": [f"https://example.org/{i}" for i in range(11)]}, {"Authorization": developer})
+    assert status == 400 and too_many["code"] == 50035, (status, too_many)
+    sql(f"UPDATE dbo.applications SET flags={PUBLIC_CLIENT_FLAG} WHERE id={public_id};")
+    sql(f"UPDATE dbo.applications SET client_secret_hash=N'{_hash(confidential_secret)}' WHERE id={confidential_id};")
 
     alice, alice_id, _ = register("OAuthAliceCheck" + uuid4().hex[:6])
+    alice_guild = call("POST", "/api/v9/guilds", alice, {"name": "OAuthGuildCheck"}, expected=201)
 
     # --- authorization_code + PKCE (public client), @me and the new scoped userinfo endpoint ---
     verifier1 = secrets.token_urlsafe(32)
@@ -155,6 +169,11 @@ def run_oauth2_workflows(http, origin, datasource):
     # The oauth2 limiter is shared by every loopback client; let the 10s window expire before the
     # revocation check so a real 429 cannot be mistaken for a live token.
     time.sleep(11)
+    # The consent preview reflects the live grant: authorized once every requested scope is held,
+    # and the guild picker lists the caller's guilds with a permission bitfield.
+    preview = call("GET", "/api/oauth2/authorize" + authorize_query(public_id, "identify email", _pkce_challenge(verifier1)), alice)
+    assert preview["authorized"] is True, preview
+    assert any(g["id"] == alice_guild["id"] and g["permissions"].isdigit() for g in preview["guilds"]), preview["guilds"]
     assert me_status(access1) == 400, "a replayed authorization code must revoke the token it originally produced"
     print("PASS: authorization code replay is rejected and revokes the access token it had produced")
 
@@ -208,6 +227,21 @@ def run_oauth2_workflows(http, origin, datasource):
         "grant_type": "refresh_token", "refresh_token": recovered["refresh_token"], "client_id": public_id})
     assert status == 200 and age_recovered["access_token"], _safe(age_recovered)
     print("PASS: an active age_restricted_until refuses /oauth2/userinfo and refresh; clearing it restores both")
+
+    # --- implicit grant (response_type=token): the token comes back in the fragment, no code ------
+    time.sleep(11)
+    implicit_challenge = _pkce_challenge(secrets.token_urlsafe(32))
+    implicit_state = "st" + uuid4().hex[:6]
+    implicit_query = urlencode({"client_id": public_id, "scope": "identify", "response_type": "token",
+                                "redirect_uri": redirect_uri, "code_challenge": implicit_challenge,
+                                "code_challenge_method": "S256", "state": implicit_state})
+    granted = call("POST", "/api/oauth2/authorize?" + implicit_query, alice, {"authorize": True})
+    fragment = parse_qs(urlparse(granted["location"]).fragment)
+    assert granted["location"].startswith(redirect_uri + "#"), granted
+    assert fragment["token_type"] == ["Bearer"] and fragment["scope"] == ["identify"], fragment
+    assert fragment["state"] == [implicit_state] and "refresh_token" not in fragment, fragment
+    assert me_status(fragment["access_token"][0]) == 200
+    print("PASS: response_type=token returns a Bearer access token in the redirect fragment (no code, no refresh token)")
 
     # --- client_credentials: confidential-client grant scoped to the app owner, no refresh token -
     time.sleep(11)
@@ -268,6 +302,61 @@ def run_oauth2_workflows(http, origin, datasource):
         "deleting a user must cascade-delete their oauth2_tokens rows"
     print("PASS: deleting a resource owner's account cascades through application_authorizations/oauth2_tokens with no orphans")
 
+    # --- /oauth2/keys (public JWKS) and the user role-connection OAuth2 surface ---
+    keys = call("GET", "/api/oauth2/keys")
+    assert isinstance(keys, dict) and isinstance(keys.get("keys"), list) and keys["keys"], keys
+    jwk = keys["keys"][0]
+    assert jwk["kty"] == "EC" and jwk["crv"] == "P-521" and jwk["alg"] == "ES512" and jwk["use"] == "sig", jwk
+    assert jwk["kid"] and jwk["x"] and jwk["y"] and "d" not in jwk, jwk
+    print("PASS: /oauth2/keys publishes the public ES512 JWK without private material")
+
+    role_token = "rc_" + secrets.token_urlsafe(24)
+    sql(f"INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at) "
+        f"VALUES (940000000000000001,{alice_id},{public_id},NULL,N'[\"role_connections.write\"]',N'{_hash(role_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));")
+    role_path = f"/api/v9/users/@me/applications/{public_id}/role-connection"
+    empty = call("GET", role_path, "Bearer " + role_token)
+    assert empty.get("metadata") == {} and "platform_name" not in empty, empty
+    updated = call("PUT", role_path, "Bearer " + role_token,
+                   {"platform_name": "CheckPlatform", "platform_username": "alice", "metadata": {"rank": "gold", "level": "7"}})
+    assert updated["platform_name"] == "CheckPlatform" and updated["platform_username"] == "alice", updated
+    assert updated["metadata"] == {"rank": "gold", "level": "7"}, updated
+    assert call("GET", role_path, "Bearer " + role_token) == updated
+    call("PUT", role_path, "Bearer " + role_token, {"metadata": {str(i): "x" for i in range(6)}}, expected=400)
+    call("DELETE", role_path, "Bearer " + role_token, expected=204)
+    assert call("GET", role_path, "Bearer " + role_token).get("metadata") == {}
+    read_token = "rd_" + secrets.token_urlsafe(24)
+    sql(f"INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at) "
+        f"VALUES (940000000000000002,{alice_id},{public_id},NULL,N'[\"identify\"]',N'{_hash(read_token)}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));")
+    status, denied = http(origin, role_path, "GET", None, {"Authorization": "Bearer " + read_token})
+    assert status == 403 and denied["code"] == 50001, (status, denied)
+    status, missing = http(origin, role_path, "GET", None, {})
+    assert status == 400 and missing["code"] == 40001, (status, missing)
+    print("PASS: the role-connection routes require an OAuth2 token with role_connections.write and round-trip metadata")
+
+    # --- user-install (integration_type=1) context ----------------------------------------------
+    time.sleep(11)
+    call("PATCH", f"/api/applications/{public_id}", developer, {"integration_types_config": {
+        "0": {"oauth2_install_params": {"scopes": ["bot", "applications.commands"], "permissions": "0"}},
+        "1": {"oauth2_install_params": {"scopes": ["applications.commands"], "permissions": "0"}}}})
+    preview = call("GET", f"/api/oauth2/authorize?client_id={public_id}&integration_type=1", alice)
+    assert preview["authorized"] is False and preview["application"]["id"] == public_id, preview
+    assert "avatar_decoration" in preview["user"] and "avatar_decoration_data" not in preview["user"], preview["user"]
+    installed = call("POST", f"/api/oauth2/authorize?client_id={public_id}&integration_type=1", alice, {"authorize": True})
+    assert installed["location"] == "/oauth2/authorized", installed
+    assert sql_count(f"SELECT COUNT(*) FROM dbo.application_authorizations WHERE user_id={alice_id} AND application_id={public_id} AND integration_type=1") == 1
+    again = call("GET", f"/api/oauth2/authorize?client_id={public_id}&integration_type=1", alice)
+    assert again["authorized"] is True, again
+    print("PASS: integration_type=1 records a user-install authorization without a bot or code")
+
+    # --- bot install with no registered redirect answers the authorized page ---------------------
+    time.sleep(11)
+    bot_app = call("POST", "/api/applications", developer, {"name": "BotRedirectCheck" + uuid4().hex[:6]})
+    call("POST", f"/api/applications/{bot_app['id']}/bot", developer, {})
+    installed_bot = call("POST", f"/api/oauth2/authorize?client_id={bot_app['id']}&scope=bot&response_type=code", alice,
+                         {"authorize": True, "guild_id": alice_guild["id"]})
+    assert installed_bot["location"] == "/oauth2/authorized", installed_bot
+    print("PASS: a bot install without a redirect_uri answers /oauth2/authorized instead of failing")
+
     # A numeric sku_id on the premium claim is the same 10027 the shop uses for an unknown SKU.
     # The real grant is covered by store_directory_contract; this only proves the route is mounted here.
     numeric = call("PUT", "/api/v9/users/@me/claim-premium-collectibles-product", alice, {"sku_id": 1}, expected=404)
@@ -301,6 +390,8 @@ def main(dll):
     root = Path(r"D:\Users\Administrator\AppData\Local\ZircordCheck")
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="spacebar-oauth2-", dir=root) as directory:
+        # Python's private DACL hides TemporaryDirectory from LocalDB's service token.
+        subprocess.run(["icacls", directory, "/inheritance:e"], check=True, capture_output=True)
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
         try:
             # A bare CREATE DATABASE puts SpacebarTest.mdf in the shared LocalDB default data

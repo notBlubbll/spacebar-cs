@@ -82,11 +82,21 @@ internal sealed partial class GatewayState
                     id = row["id"], user_id = row["user_id"], join_timestamp = row["join_timestamp"],
                     flags = row["flags"], muted = row["muted"], mute_config = row["mute_config"] });
         }
-        // The reference hydrates most_recent_messages from the threads' last_message_id rows; the
-        // thread rows already carry last_message_id, so an empty list is the least surprising
-        // projection when no message relation is loaded here.
+        // ThreadSync.ts:46-56: most_recent_messages is the public REST message object for each
+        // thread's last_message_id (one per thread, deduplicated by id, in id order).
+        long[] lastMessageIds = visible
+            .Select(thread => thread["last_message_id"]?.ToString())
+            .Where(value => long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            .Select(value => long.Parse(value!, CultureInfo.InvariantCulture))
+            .Distinct().Order().ToArray();
+        List<JsonObject> mostRecent = [];
+        if (lastMessageIds.Length > 0)
+        {
+            await using var messageDb = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(ct);
+            mostRecent = await ChatEndpoints.GatewayMostRecentMessages(http, messageDb, User, lastMessageIds, visibleIds);
+        }
         await send("THREAD_LIST_SYNC", new {
-            guild_id = AccountSql.Id(guild), threads = visible, members, most_recent_messages = Array.Empty<object>() });
+            guild_id = AccountSql.Id(guild), threads = visible, members, most_recent_messages = mostRecent });
     }
 
     // ThreadSync.ts sendThreadMemberLists: at most 10 threads, parent VIEW, private-thread

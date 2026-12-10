@@ -25,6 +25,7 @@ HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}
 HERE = Path(__file__).resolve().parent
 DEFAULT_MOUNTED = HERE / "fixtures" / "upstream-routes.json"
 DEFAULT_DISCORD_OSS = HERE / "fixtures" / "discord-oss-routes.json"
+DEFAULT_DISCORD_API = HERE / "fixtures" / "discord-api-spec-routes.json"
 SPACEBAR_MOUNTED_REVISION = "fb69198aa297df1a01f4a6a50ff2d10e62523b85"
 
 # Native registrations that intentionally stand in for a parameterized upstream route.
@@ -33,6 +34,11 @@ SPACEBAR_MOUNTED_REVISION = "fb69198aa297df1a01f4a6a50ff2d10e62523b85"
 # exists natively.
 KNOWN_COVERED = {
     ("POST", "/api/auth/mfa/{}"): "native registers the concrete MFA types; a catch-all route is being added by another worker",
+    # The webhook token map registers /messages/{message_id}; the handler resolves the
+    # @original magic id on the real-webhook path (WebhookMessages.cs).
+    ("GET", "/api/webhooks/{}/{}/messages/@original"): "served by the {messageId} webhook message route",
+    ("PATCH", "/api/webhooks/{}/{}/messages/@original"): "served by the {messageId} webhook message route",
+    ("DELETE", "/api/webhooks/{}/{}/messages/@original"): "served by the {messageId} webhook message route",
 }
 
 
@@ -66,9 +72,17 @@ def main():
                            help="Compare to mounted TS routes; default to the checked-in live capture, or pass a new --routes-only inventory")
     reference.add_argument("--discord-oss", nargs="?", const=DEFAULT_DISCORD_OSS, type=Path,
                            help="Compare to the discord-oss route inventory; defaults to the checked-in fixture")
+    reference.add_argument("--discord-api", nargs="?", const=DEFAULT_DISCORD_API, type=Path,
+                           help="Compare to the official discord/discord-api-spec route inventory; defaults to the checked-in fixture")
     args = parser.parse_args()
 
-    if args.discord_oss is not None:
+    if args.discord_api is not None:
+        fixture, raw_expected = load_inventory(args.discord_api)
+        expected = {(method, canonical("/api" + path)): "/api" + path
+                    for (method, path) in raw_expected}
+        source = "discord-api-spec"
+        revision = fixture.get("revision")
+    elif args.discord_oss is not None:
         fixture, expected = load_inventory(args.discord_oss)
         source = "discord-oss"
         revision = fixture.get("revision")

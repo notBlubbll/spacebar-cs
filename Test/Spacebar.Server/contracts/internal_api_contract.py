@@ -80,7 +80,9 @@ def run_contract(origin, datasource):
 
     unresolved, _ = call("GET", "/incidents/unresolved.json")
     assert set(unresolved) == {"page", "incidents"}, unresolved
-    assert set(unresolved["page"]) == {"id", "name", "url", "updated_at"}, unresolved["page"]
+    # statusPage.ts page.url is general.frontPage; it is absent when the instance has no front page.
+    assert {"id", "name", "updated_at"} <= set(unresolved["page"]) <= {"id", "name", "url", "updated_at"}, unresolved["page"]
+    assert "url" not in unresolved["page"], unresolved["page"]
     open_ids = {item["id"] for item in unresolved["incidents"]}
     assert open_ids == {"contract-open"}, open_ids
     assert set(unresolved["incidents"][0]) == incident_keys, unresolved["incidents"][0]
@@ -104,11 +106,14 @@ def run_contract(origin, datasource):
 
     metrics_bad, _ = call("GET", "/status/metrics.json?period=year", expected=400)
     assert metrics_bad["message"] == "period must be day, week or month", metrics_bad
+    # A plain HTTPError keeps the HTTP status as the body code and appends the request line.
+    assert metrics_bad["code"] == 400 and metrics_bad["request"].startswith("GET /api/v9/status/metrics.json"), metrics_bad
     metrics, metrics_headers = call("GET", "/status/metrics.json?period=day")
     assert set(metrics) == {"period", "interval_ms", "average_ms", "points"}, metrics
     assert metrics["period"] == "day" and metrics_headers.get("Cache-Control") == "public, max-age=60", metrics
 
-    call("GET", "/status/incidents.json?page=-1", expected=400)
+    bad_page, _ = call("GET", "/status/incidents.json?page=-1", expected=400)
+    assert bad_page["code"] == 400 and bad_page["request"].startswith("GET /api/v9/status/incidents.json"), bad_page
     call("GET", "/status/incidents.json?page=401", expected=400)
     history, _ = call("GET", "/status/incidents.json?page=0")
     assert {"page", "from", "to", "has_newer", "has_older", "incidents"} == set(history), history
@@ -182,6 +187,13 @@ def run_contract(origin, datasource):
     assert public_config["register_dateOfBirth_required"] is False, public_config
     operator_config, _ = call("GET", "/policies/instance/config", owner)
     assert operator_config is None, operator_config
+    # config.ts: an OPERATOR session gets the whole general configuration instead of the public subset.
+    operator = register("Operator")
+    operator_id = call("GET", "/auth/whoami", operator)[0]["id"]
+    sql(datasource, f"UPDATE dbo.users SET rights = 1 WHERE id = {operator_id};")
+    operator_config, _ = call("GET", "/policies/instance/config", operator)
+    assert operator_config["instanceName"] and operator_config["instanceId"], operator_config
+    assert "limits_user_maxGuilds" not in operator_config, operator_config
     stats, _ = call("GET", "/policies/stats", owner)
     assert set(stats["counts"]) == {"user", "guild", "message", "members"}, stats
 
@@ -212,6 +224,16 @@ def run_contract(origin, datasource):
     assert family == {"teen_audit_log": None, "linked_users": [], "users": []}, family
     waitlist, _ = call("POST", "/hub-waitlist/signup", owner, {"email": "student@example.edu", "school": "Example"})
     assert waitlist == {"email": "student@example.edu", "school": "Example", "user_id": owner_id, "email_domain": "example.edu"}, waitlist
+    # HubWaitlistSignupSchema: email maxLength 254, school maxLength 100, both required strings.
+    for field, value, code in (("email", "a" * 245 + "@example.org", "BASE_TYPE_MAX_LENGTH"),
+                               ("school", "x" * 101, "BASE_TYPE_MAX_LENGTH")):
+        body = {"email": "student@example.edu", "school": "Example", field: value}
+        refused, _ = call("POST", "/hub-waitlist/signup", owner, body, expected=400)
+        assert refused["code"] == 50035 and refused["errors"][field]["_errors"][0]["code"] == code, refused
+        assert refused["request"].startswith("POST /api/v9/hub-waitlist/signup"), refused
+    missing, _ = call("POST", "/hub-waitlist/signup", owner, {"school": "Example"}, expected=400)
+    # Ajv reports a missing root property at the object's instance path, so the field key is "".
+    assert missing["errors"][""]["_errors"][0]["code"] == "required", missing
     shelf, _ = call("GET", "/activities/shelf", owner)
     assert {"activities", "applications", "assets"} == set(shelf), shelf
 

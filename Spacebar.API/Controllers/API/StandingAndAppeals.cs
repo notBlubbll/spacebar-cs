@@ -151,14 +151,18 @@ internal static class StandingAndAppeals
     private static async Task<IResult> RequestReview(long classificationId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         long user = ClientCompatibility.UserId(http);
+        // Upstream throws a plain HTTPError: ErrorHandler keeps the HTTP status as code and adds the
+        // request line, so the body is {code: status, message, request} - not a code 0.
+        IResult ReviewError(int status, string message) =>
+            Results.Json(new { code = status, message, request = SpacebarHttp.RequestLine(http.Request) }, statusCode: status);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         // No row -> null; a row whose appeal_status column is NULL -> DBNull. Only the former is "unknown".
         await using (var lookup = AccountSql.Command(db, "SELECT appeal_status FROM dbo.user_violations WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND user_id=@u;", tx, ("id", classificationId), ("u", user)))
         {
             var current = await lookup.ExecuteScalarAsync(ct);
-            if (current is null) return Error(404, 0, "Unknown violation");
-            if (current is not DBNull) return Error(400, 0, "This violation has already been appealed");
+            if (current is null) return ReviewError(404, "Unknown violation");
+            if (current is not DBNull) return ReviewError(400, "This violation has already been appealed");
         }
 
         int? signal = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("signal", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt32(out var picked) && picked is >= 0 and <= 3 ? picked : null;
@@ -171,7 +175,7 @@ internal static class StandingAndAppeals
             // Compare-and-set: the serializable lookup above already holds the row lock, and
             // upstream's safetyNotices appeal write predicates on appeal_status IS NULL too.
             // Zero affected rows means a concurrent appeal won between the read and the write.
-            if (await appeal.ExecuteNonQueryAsync(ct) == 0) return Error(400, 0, "This violation has already been appealed");
+            if (await appeal.ExecuteNonQueryAsync(ct) == 0) return ReviewError(400, "This violation has already been appealed");
         }
         await tx.CommitAsync(ct);
         return Results.NoContent();

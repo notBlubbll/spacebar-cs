@@ -49,12 +49,13 @@ public static partial class AccountEndpoints
             }
         }
 
+        bool mfaRequired = false;
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         // The filter verified the signature. Lock the live session and rights until the deletion commits:
         // permission changes, password rotation, logout and instance bans must serialize with this action.
         await using (var cmd = AccountSql.Command(db, """
-            SELECT u.rights, CASE WHEN @managed=0 THEN u.data END
+            SELECT u.rights, CASE WHEN @managed=0 THEN u.data END, CASE WHEN @managed=0 THEN u.mfa_enabled ELSE 0 END
             FROM dbo.users u WITH (UPDLOCK) JOIN dbo.sessions s ON s.user_id=u.id
             WHERE u.id=@actor AND u.disabled=0 AND u.deleted=0 AND s.session_id=@session AND s.is_admin_session=0
               AND DATEDIFF_BIG(second,'19700101',TRY_CONVERT(datetimeoffset,JSON_VALUE(u.data,'$.valid_tokens_since'))) <= @iat
@@ -72,8 +73,13 @@ public static partial class AccountEndpoints
                 if (data.ValueKind != JsonValueKind.Object || data.TryGetProperty("hash", out var hash) && hash.ValueKind != JsonValueKind.Null &&
                     (hash.ValueKind != JsonValueKind.String || !Matches(password, hash.GetString())))
                     return Error(400, 50018, "Password does not match.");
+                mfaRequired = !reader.IsDBNull(2) && Convert.ToInt32(reader.GetValue(2), System.Globalization.CultureInfo.InvariantCulture) != 0;
             }
         }
+        // requireAccountPassword: an MFA-enabled account also needs a recent mfa_verified ticket.
+        // Checked after the reader closes: the ticket lookup runs SQL on the same connection.
+        if (mfaRequired && !await HasRecentMfa(db, tx, http, actor.UserId, ct))
+            return Error(401, 60003, "Two factor is required for this operation");
 
         var user = await ReadUser(db, target, false, tx, ct);
         var notices = new List<(long Recipient, string Event, object Data)>();
@@ -96,7 +102,7 @@ public static partial class AccountEndpoints
                 notices.Add((rows.GetInt64(0), name, data));
             }
         }
-        catch (SqlException ex) when (ex.Number == 51001) { return Error(403, 0, "User owns guilds and cannot be deleted."); }
+        catch (SqlException ex) when (ex.Number == 51001) { return Error(400, 40011, "You must transfer ownership of any owned servers before deleting your account."); }
         catch (SqlException ex) when (ex.Number == 51002) { return Error(409, 0, "Transfer ownership of the team or application before deleting this account."); }
         catch (SqlException ex) when (ex.Number == 51003) { return Error(409, 0, "The guild has members but no eligible successor."); }
         catch (SqlException ex) when (ex.Number == 547) { return Error(409, 0, "Other resources still reference this account. No changes were committed."); }

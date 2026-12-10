@@ -23,6 +23,7 @@ public static partial class CommunityEndpoints
         Route(api,"GET",guild + "/invites",r => ListInvites(r,false));
         Route(api,"GET",guild + "/vanity-url",r => Vanity(r,false));
         Route(api,"PATCH",guild + "/vanity-url",r => Vanity(r,true));
+        MapInviteTargetUsers(api);
     }
 
     // discord-oss Permissions.assertMfa through the central guild helper.
@@ -42,7 +43,7 @@ public static partial class CommunityEndpoints
           (SELECT CONVERT(varchar(20),c.id) id,CONVERT(varchar(20),c.guild_id) guild_id,c.type,c.name,c.topic,c.nsfw,CONVERT(varchar(20),c.parent_id) parent_id
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) channel,
           (SELECT CONVERT(varchar(20),g.id) id,g.name,g.icon,g.description,g.banner,g.splash,COALESCE(g.verification_level,0) verification_level,
-           JSON_QUERY(g.features) features,NULL vanity_url_code,g.premium_subscription_count,COALESCE(g.premium_tier,0) premium_tier,g.nsfw,COALESCE(g.nsfw_level,0) nsfw_level
+           JSON_QUERY(g.features) features,g.vanity_url_code,g.premium_subscription_count,COALESCE(g.premium_tier,0) premium_tier,g.nsfw,COALESCE(g.nsfw_level,0) nsfw_level
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) guild,
           (SELECT CONVERT(varchar(20),g.id) id,g.name,g.icon icon_hash,g.member_count,g.presence_count online_count,COALESCE(g.description,'') description,
            JSON_QUERY('[]') game_application_ids,JSON_QUERY('{}') game_activity,NULL tag,NULL badge,'' badge_color_primary,'' badge_color_secondary,'' badge_hash,
@@ -543,26 +544,61 @@ public static partial class CommunityEndpoints
         }
         if (!features.Contains("VANITY_URL")) throw Invalid("Your guild doesn't support vanity urls");
         var body = await r.Body();
-        string code = Regex.Replace(Text(body,"code",850,1,true)!,"[^A-Za-z0-9_]","");
-        if (code.Length==0) throw Invalid("Code cannot be null or empty");
-        if (await r.Scalar("SELECT 1 FROM dbo.invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code",("code",code)) != null) throw Invalid("Invite already exists");
-        long channel = await ctx.Channels.Where(c => c.GuildId == r.Guild && c.Type == 0).OrderBy(c => c.Id)
-            .Select(c => (long?)c.Id).FirstOrDefaultAsync(r.Ct) ?? throw Missing(10003,"Channel");
+        // discord-oss vanity-url.ts: body.code?.replace(/\W/g, "").toLowerCase() || null. A missing or
+        // empty code clears the vanity URL; the raw schema caps it at 20, the stripped code is 2..32.
+        string? raw = Text(body, "code", 20);
+        string? code = raw == null ? null : Regex.Replace(raw, @"\W", "").ToLowerInvariant();
+        if (code is { Length: 0 }) code = null; // "" || null in upstream clears the vanity URL
+        if (code != null && (code.Length < 2 || code.Length > 32)) throw Invalid("Vanity URL must be between 2 and 32 characters");
+        var holder = code == null ? null : await ctx.Invites.AsNoTracking().Where(i => i.Code == code)
+            .Select(i => new { i.GuildId, i.VanityUrl }).FirstOrDefaultAsync(r.Ct);
+        if (holder != null && !(holder.VanityUrl == true && holder.GuildId == r.Guild)) throw Invalid("Vanity URL is already taken");
+        long? channel = null;
+        if (code != null)
+        {
+            // vanity-url.ts: rules channel, then system channel, then any guild text channel.
+            var pointers = await ctx.Guilds.Where(g => g.Id == r.Guild)
+                .Select(g => new { g.RulesChannelId, g.SystemChannelId }).SingleAsync(r.Ct);
+            channel = pointers.RulesChannelId ?? pointers.SystemChannelId
+                ?? await ctx.Channels.Where(c => c.GuildId == r.Guild && c.Type == 0).OrderBy(c => c.Id)
+                    .Select(c => (long?)c.Id).FirstOrDefaultAsync(r.Ct) ?? throw Missing(10003, "Channel");
+        }
         // Two single statements over the shared connection inside the serializable transaction;
         // the INSERT keeps SYSUTCDATETIME() so created_at matches the raw path exactly.
         if (!aliases) await ctx.Invites.Where(i => i.GuildId == r.Guild && i.VanityUrl == true).ExecuteDeleteAsync(r.Ct);
-        ctx.Invites.Add(new Data.Entities.Invite
-        {
-            // RoleIds has no SQL-default fallback configured in EF (and its CLR default is
-            // string.Empty, not "[]"); set it explicitly so downstream JSON parsing of this
-            // row never sees an empty string where every reader expects a JSON array.
-            Code = code, VanityUrl = true, Temporary = false, Uses = 0, MaxUses = 0, MaxAge = 0,
-            CreatedAt = DateTime.UtcNow, GuildId = r.Guild, ChannelId = channel, Flags = 0, RoleIds = "[]"
-        });
+        if (code != null && !await ctx.Invites.AnyAsync(i => i.Code == code, r.Ct))
+            ctx.Invites.Add(new Data.Entities.Invite
+            {
+                // RoleIds has no SQL-default fallback configured in EF (and its CLR default is
+                // string.Empty, not "[]"); set it explicitly so downstream JSON parsing of this
+                // row never sees an empty string where every reader expects a JSON array.
+                Code = code, VanityUrl = true, Temporary = false, Uses = 0, MaxUses = 0, MaxAge = 0,
+                CreatedAt = DateTime.UtcNow, GuildId = r.Guild, ChannelId = channel!.Value, Flags = 0, RoleIds = "[]"
+            });
+        // vanity-url.ts also writes Guild.vanity_url_code and emits GUILD_UPDATE.
+        await ctx.Guilds.Where(g => g.Id == r.Guild).ExecuteUpdateAsync(s => s.SetProperty(g => g.VanityUrlCode, code), r.Ct);
         await ctx.SaveChangesAsync(r.Ct);
         await r.Audit(r.Guild,null,1,changes:new[]{new { key="vanity_url_code",new_value=code }});
         await r.Commit();
+        // vanity-url.ts: Guild.emitUpdate() after the transaction commits.
+        await EmitGuildUpdate(r, r.Guild);
         return Results.Json(new {code});
+    }
+
+    // discord-oss Guild.emitUpdate: GUILD_UPDATE with the guild projection. Roles/emojis/stickers
+    // relations are omitted; the gateway client merges the scalar fields it receives.
+    private static async Task EmitGuildUpdate(Request r, long guild)
+    {
+        var row = (await r.Rows("SELECT " + GuildEndpoints.GuildFields + " FROM dbo.guilds g WHERE g.id=@g", ("g", guild))).Single();
+        await r.Publish(guild, "GUILD_UPDATE", row);
+    }
+
+    // audit-logs.ts THREAD_* target ids -> the same channel projection the channel routes use.
+    private static async Task<List<Dictionary<string, object?>>> ThreadRows(Request r, long guild, IReadOnlyCollection<long> ids)
+    {
+        if (ids.Count == 0) return [];
+        return await r.Rows(GuildEndpoints.ChannelSelect + " WHERE c.guild_id=@g AND c.type IN (10,11,12) AND c.id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY c.id",
+            ("g", guild), ("ids", JsonSerializer.Serialize(ids.Select(x => x.ToString(System.Globalization.CultureInfo.InvariantCulture)))));
     }
 }
 

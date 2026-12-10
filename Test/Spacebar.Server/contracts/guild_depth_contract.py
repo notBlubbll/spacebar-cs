@@ -26,6 +26,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
+from websockets.sync.client import connect as ws_connect
 import zlib
 
 
@@ -58,6 +59,57 @@ def http(origin, method, path, token=None, body=None, raw=False, headers=None):
         if raw:
             return response.status, payload, response.headers
         return response.status, (json.loads(payload) if payload and "application/json" in response.headers.get("Content-Type", "") else None)
+
+
+def multipart(origin, path, token, fields, filename, content, content_type):
+    """POST one multipart/form-data file field, like a browser sticker upload."""
+    boundary = "----Zircord" + uuid4().hex
+    body = b""
+    for key, value in fields.items():
+        body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode()
+    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n".encode()
+    body += content + f"\r\n--{boundary}--\r\n".encode()
+    request = Request(origin + "/api/v9" + path, data=body, method="POST",
+                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": token})
+    try:
+        response = urlopen(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        payload = response.read()
+        return response.status, (json.loads(payload) if payload and "application/json" in response.headers.get("Content-Type", "") else payload)
+
+
+class Gateway:
+    """Minimal IDENTIFY client: drains to READY, then collects events until a predicate holds."""
+
+    def __init__(self, origin, token):
+        self.ws = ws_connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json", max_size=2 ** 22)
+        hello = json.loads(self.ws.recv(timeout=20))
+        assert hello["op"] == 10, hello
+        self.ws.send(json.dumps({"op": 2, "d": {"token": token, "capabilities": 0, "intents": 1,
+                                                "presence": {"status": "online", "activities": []}}}))
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if json.loads(self.ws.recv(timeout=30)).get("t") == "READY":
+                return
+        raise AssertionError("gateway READY not received")
+
+    def collect(self, stop, timeout=20):
+        seen = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                message = json.loads(self.ws.recv(timeout=max(0.1, deadline - time.monotonic())))
+            except TimeoutError:
+                break
+            seen.append(message)
+            if stop(message.get("t"), message.get("d") or {}):
+                return seen
+        raise AssertionError("gateway event not received; saw " + repr([m.get("t") for m in seen][-25:]))
+
+    def close(self):
+        self.ws.close()
 
 
 @contextmanager
@@ -101,10 +153,11 @@ def server(dll, env, directory, origin):
 def sql(datasource, query):
     # Feed the batch through stdin: Windows command-line quoting mangles JSON double quotes in -Q.
     result = subprocess.run(
-        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b"],
+        ["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1"],
         input="SET NOCOUNT ON;\n" + query + "\nGO\n", capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr + "\n" + query)
+    return result.stdout
 
 
 def valid_png(payload):
@@ -207,6 +260,18 @@ def run_contract(origin, datasource):
         assert call("GET", f"/guilds/{gid}", owner)["owner_id"] == owner_id
         checks += 1
 
+        # ---- spec: PATCH /guilds/{id}/members/@me (update_my_guild_member) ---------------------------
+        # The documented body is nick/avatar/bio/banner. The literal @me route targets the caller.
+        self_patch = call("PATCH", f"/guilds/{gid}/members/@me", member, {"nick": "SelfNick", "bio": "self bio"})
+        assert self_patch["nick"] == "SelfNick" and self_patch["bio"] == "self bio", (self_patch.get("nick"), self_patch.get("bio"))
+        media = call("PATCH", f"/guilds/{gid}/members/@me", member,
+                     {"avatar": "data:image/png;base64," + PNG_1X1_B64, "banner": "data:image/png;base64," + PNG_1X1_B64})
+        assert media["avatar"] and media["banner"], (media.get("avatar"), media.get("banner"))
+        cleared = call("PATCH", f"/guilds/{gid}/members/@me", member, {"nick": None, "bio": "", "avatar": None, "banner": None})
+        assert cleared["nick"] is None and cleared["avatar"] is None and cleared["banner"] is None, cleared
+        # The self route documents only those four fields (roles is the moderator route's field).
+        call("PATCH", f"/guilds/{gid}/members/@me", member, {"roles": []}, expected=400)
+
         # ---- part 5: member PATCH mute/deaf/channel move ---------------------------------------------
         call("PATCH", f"/guilds/{gid}/members/{member_id}", owner, {"mute": True}, expected=400)  # not connected to voice
         sql(datasource, "INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress) "
@@ -304,13 +369,23 @@ def run_contract(origin, datasource):
         assert len(integrations) == 1 and integrations[0]["id"] == "7001" and integrations[0]["type"] == "discord", integrations
         assert integrations[0]["application"]["bot"]["id"] == "7001" and integrations[0]["user"]["id"] == owner_id, integrations[0]
         assert call("GET", f"/users/@me/guilds/integration-application-ids", owner) == {gid: ["7001"]}
-        call("DELETE", f"/guilds/{gid}/integrations/7001", owner, expected=204)
+        gate = Gateway(origin, owner)
+        try:
+            call("DELETE", f"/guilds/{gid}/integrations/7001", owner, expected=204)
+            seen = gate.collect(lambda t, d: t == "GUILD_APPLICATION_COMMAND_INDEX_UPDATE" and str(d.get("guild_id")) == gid)
+            event_names = [m.get("t") for m in seen]
+            assert "GUILD_INTEGRATIONS_UPDATE" in event_names, event_names
+            index_event = next(m for m in seen if m.get("t") == "GUILD_APPLICATION_COMMAND_INDEX_UPDATE")
+            assert set(index_event["d"]["application_command_counts"]) == {"1", "2", "3"}, index_event["d"]
+        finally:
+            gate.close()
         assert call("GET", f"/guilds/{gid}/integrations", owner) == []
         call("DELETE", f"/guilds/{gid}/integrations/7001", owner, expected=404)
-        # GUILD_INTEGRATIONS_UPDATE rides the native event bus (SpacebarEvents.PublishToUser); the
-        # accompanying audit trail is what an HTTP client can observe, so assert it here.
-        audit = call("GET", f"/guilds/{gid}/audit-logs?action_type=1", owner)
-        assert audit["audit_log_entries"], audit
+        # integrations.ts logs INTEGRATION_DELETE (82) targeting the integration, and audit-logs.ts
+        # resolves that target to an application stub.
+        audit = call("GET", f"/guilds/{gid}/audit-logs?action_type=82", owner)
+        assert any(e["target_id"] == "7001" for e in audit["audit_log_entries"]), audit["audit_log_entries"]
+        assert any(i["id"] == "7001" and i["application_id"] == "7001" for i in audit["integrations"]), audit["integrations"]
 
         # ---- part 1: widget settings / PNG / JSON / shield ------------------------------------------
         call("GET", f"/guilds/{gid}/widget.json", expected=400)  # disabled: EMBED_DISABLED
@@ -359,7 +434,20 @@ def run_contract(origin, datasource):
         call("GET", f"/guilds/{gid}/analytics/overview", member, expected=403)
 
         # ---- part 4: discovery search / emoji guild / top-* -----------------------------------------
+        # GuildPreviewResponse: a non-member needs DISCOVERABLE, a member always may read it.
+        preview_guild = call("POST", "/guilds", owner, {"name": "PreviewGate-" + uuid4().hex[:6]}, expected=201)
+        call("GET", f"/guilds/{preview_guild['id']}/preview", stranger, expected=404)
+        assert call("GET", f"/guilds/{preview_guild['id']}/preview", owner)["id"] == preview_guild["id"]
+        call("DELETE", f"/guilds/{preview_guild['id']}", owner, expected=204)
         call("PATCH", f"/guilds/{gid}", owner, {"features": ["DISCOVERABLE"]})
+        preview = call("GET", f"/guilds/{gid}/preview", stranger)
+        assert preview["id"] == gid and preview["name"] == call("GET", f"/guilds/{gid}", owner)["name"], preview
+        assert isinstance(preview["features"], list) and "DISCOVERABLE" in preview["features"], preview["features"]
+        assert preview["approximate_member_count"] >= 2, preview["approximate_member_count"]
+        assert isinstance(preview["approximate_presence_count"], int), preview
+        assert isinstance(preview["emojis"], list) and isinstance(preview["stickers"], list), preview
+        for key in ("icon", "description", "home_header", "splash", "discovery_splash"):
+            assert key in preview, (key, preview.keys())
         found = call("GET", "/discoverable-guilds/search?query=depthguild", stranger)
         assert found["total_count"] >= 1 and any(g["id"] == gid for g in found["guilds"]) and found["limit"] == 24, found
         listing = call("GET", "/discoverable-guilds?limit=1", stranger)
@@ -496,6 +584,107 @@ def run_contract(origin, datasource):
         call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=204)
         call("GET", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
         call("DELETE", f"/guilds/{gid}/bans/{stranger_id}", owner, expected=404)
+
+        # ---- deep audit: vanity URL normalization, widget settings access, member search, emoji names ----
+        # vanity-url.ts: code is \W-stripped and lowercased; empty clears it; a guild's own code is not taken.
+        sql(datasource, f"UPDATE dbo.guilds SET features=JSON_MODIFY(ISNULL(features,N'[]'),'append $',N'VANITY_URL') WHERE id={gid};")
+        vanity = call("PATCH", f"/guilds/{gid}/vanity-url", owner, {"code": "My-Vanity!"})
+        assert vanity == {"code": "myvanity"}, vanity
+        read_vanity = call("GET", f"/guilds/{gid}/vanity-url", owner)
+        assert read_vanity["code"] == "myvanity" and read_vanity["uses"] == 0, read_vanity
+        assert sql(datasource, f"SELECT vanity_url_code FROM dbo.guilds WHERE id={gid};").strip() == "myvanity"
+        assert call("PATCH", f"/guilds/{gid}/vanity-url", owner, {"code": "myvanity"}) == {"code": "myvanity"}
+        call("PATCH", f"/guilds/{gid}/vanity-url", owner, {"code": "x"}, expected=400)
+        # VanityUrlSchema has minLength 1, so clearing means omitting the code (upstream: undefined || null).
+        cleared_vanity = call("PATCH", f"/guilds/{gid}/vanity-url", owner, {})
+        assert cleared_vanity == {"code": None}, cleared_vanity
+        assert call("GET", f"/guilds/{gid}/vanity-url", owner) == {"code": None}
+        assert sql(datasource, f"SELECT ISNULL(vanity_url_code,N'NULL') FROM dbo.guilds WHERE id={gid};").strip() == "NULL"
+        # vanity-url.ts:107 Guild.emitUpdate() -> GUILD_UPDATE carries the new vanity_url_code.
+        gate = Gateway(origin, owner)
+        try:
+            call("PATCH", f"/guilds/{gid}/vanity-url", owner, {"code": "GwCode"})
+            gate.collect(lambda t, d: t == "GUILD_UPDATE" and str(d.get("id")) == gid and d.get("vanity_url_code") == "gwcode")
+        finally:
+            gate.close()
+        assert call("PATCH", f"/guilds/{gid}/vanity-url", owner, {}) == {"code": None}
+
+        # widget.ts GET is route({}): a non-member may read the settings, an unknown guild is still 404.
+        widget_settings = call("GET", f"/guilds/{gid}/widget", stranger)
+        assert widget_settings == {"enabled": False, "channel_id": None}, widget_settings
+        call("GET", "/guilds/999999999999999999/widget", stranger, expected=404)
+
+        # members/{index,search}.ts: Number(limit) || 1, malformed after ignored, global_name prefix match.
+        sql(datasource, f"UPDATE dbo.users SET data=JSON_MODIFY(ISNULL(data,'{{}}'),'$.global_name',N'GdDisplay') WHERE id={member_id};")
+        assert len(call("GET", f"/guilds/{gid}/members?limit=abc", owner)) == 1
+        assert len(call("GET", f"/guilds/{gid}/members?limit=0", owner)) == 1
+        call("GET", f"/guilds/{gid}/members?limit=1001", owner, expected=400)
+        assert len(call("GET", f"/guilds/{gid}/members?after=not-a-snowflake", owner)) == 1
+        searched = call("GET", f"/guilds/{gid}/members/search?query=GdDis", owner)
+        assert [m["id"] for m in searched] == [member_id], searched
+        assert call("GET", f"/guilds/{gid}/members/search?limit=abc", owner)  # missing query matches all
+
+        # emojis.ts normalizeName: strip every non-word char, default "emoji", 2..32 after stripping.
+        named = call("POST", f"/guilds/{gid}/emojis", owner, {"name": "e-m!oji", "image": "data:image/png;base64," + PNG_1X1_B64}, expected=201)
+        assert named["name"] == "emoji", named["name"]
+        default_named = call("POST", f"/guilds/{gid}/emojis", owner, {"image": "data:image/png;base64," + PNG_1X1_B64}, expected=201)
+        assert default_named["name"] == "emoji", default_named["name"]
+        call("POST", f"/guilds/{gid}/emojis", owner, {"name": "x", "image": "data:image/png;base64," + PNG_1X1_B64}, expected=400)
+
+        # audit-logs.ts: a non-integer limit is the 50 default (not a 400), INTEGRATION_* targets resolve.
+        assert call("GET", f"/guilds/{gid}/audit-logs?limit=abc", owner)["audit_log_entries"]
+        audit_integration = call("GET", f"/guilds/{gid}/audit-logs?action_type=82", owner)
+        assert any(e["action_type"] == 82 and e["target_id"] == "7001" for e in audit_integration["audit_log_entries"]), audit_integration["audit_log_entries"]
+        assert any(i["id"] == "7001" and i["application_id"] == "7001" for i in audit_integration["integrations"]), audit_integration["integrations"]
+
+        # audit-logs.ts resolves WEBHOOK_*, THREAD_*, GUILD_SCHEDULED_EVENT_* and AUTO_MODERATION_* targets.
+        hook = call("POST", f"/channels/{cid}/webhooks", owner, {"name": "audit hook"})
+        thread = call("POST", f"/channels/{cid}/threads", owner, {"name": "AuditThread", "type": 11})
+        start = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 3600))
+        end = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 7200))
+        event = call("POST", f"/guilds/{gid}/scheduled-events", owner, {"name": "Audit Event", "entity_type": 3, "privacy_level": 2,
+            "scheduled_start_time": start, "scheduled_end_time": end, "entity_metadata": {"location": "here"}})
+        # The spec validator requires a position/creator_id on the body, so seed the rule row directly.
+        rule_id = 880000000000000010
+        sql(datasource, f"""INSERT dbo.automod_rules(id,guild_id,creator_id,position,name,enabled,event_type,trigger_type,trigger_metadata,exempt_roles,exempt_channels,actions)
+            VALUES ({rule_id},{gid},{owner_id},0,N'Audit Rule',1,1,1,N'{{"keyword_filter":["badword"]}}',N'[]',N'[]',N'[{{"type":1,"metadata":{{}}}}]');
+            INSERT dbo.audit_logs(id,guild_id,target_id,user_id,action_type,changes,options) VALUES
+            (880000000000000001,{gid},{hook['id']},{owner_id},50,N'[]',N'{{}}'),
+            (880000000000000002,{gid},{thread['id']},{owner_id},110,N'[]',N'{{}}'),
+            (880000000000000003,{gid},{event['id']},{owner_id},100,N'[]',N'{{}}'),
+            (880000000000000004,{gid},{rule_id},{owner_id},140,N'[]',N'{{}}');""")
+        hook_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=50", owner)
+        assert any(w["id"] == hook["id"] for w in hook_log["webhooks"]), hook_log["webhooks"]
+        thread_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=110", owner)
+        assert any(t["id"] == thread["id"] for t in thread_log["threads"]), [t.get("id") for t in thread_log["threads"]]
+        event_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=100", owner)
+        assert any(e["id"] == event["id"] for e in event_log["guild_scheduled_events"]), event_log["guild_scheduled_events"]
+        rule_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=140", owner)
+        assert any(str(x["id"]) == str(rule_id) for x in rule_log["auto_moderation_rules"]), rule_log["auto_moderation_rules"]
+
+        # emojis.ts: roles are stored unchecked, and the sticker layer accepts a Lottie upload.
+        role_emoji = call("POST", f"/guilds/{gid}/emojis", owner, {"name": "roleemoji", "roles": ["999999999999999999"], "image": "data:image/png;base64," + PNG_1X1_B64}, expected=201)
+        assert sql(datasource, f"SELECT roles FROM dbo.emojis WHERE id={role_emoji['id']};").strip() == '["999999999999999999"]'
+        status, lottie = multipart(origin, f"/guilds/{gid}/stickers", owner, {"name": "lottie", "tags": "lottie", "description": "x"},
+                                   "lottie.json", b'{"v":"5.5.7","layers":[]}', "application/json")
+        assert status == 200 and lottie["format_type"] == 3, (status, lottie)
+        checks += 1
+
+        # members/search.ts fetches every match ordered by joined_at, then slices limit.
+        sql(datasource, f"UPDATE dbo.members SET nick=N'SortNick', joined_at=DATEADD(minute,-10,SYSUTCDATETIME()) WHERE guild_id={gid} AND id={member_id}; "
+                        f"UPDATE dbo.members SET nick=N'SortNick', joined_at=DATEADD(minute,-5,SYSUTCDATETIME()) WHERE guild_id={gid} AND id={owner_id};")
+        ordered = call("GET", f"/guilds/{gid}/members/search?query=SortNick&limit=1", owner)
+        assert [m["id"] for m in ordered] == [member_id], ordered
+        sql(datasource, f"UPDATE dbo.members SET nick=NULL WHERE guild_id={gid} AND id IN ({member_id},{owner_id});")
+
+        # templates/index.ts enforceNameAutomod on the chosen name.
+        sql(datasource, """IF EXISTS(SELECT 1 FROM dbo.instance_automod_config WHERE id=1)
+            UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":true,"includeSoftA":true},"allowList":[]}' WHERE id=1;
+        ELSE INSERT dbo.instance_automod_config(id,settings) VALUES(1,N'{"slurs":{"enabled":true,"includeSoftA":true},"allowList":[]}');""")
+        blocked = call("POST", f"/guilds/templates/{template['code']}", member, {"name": "nigger"}, expected=400)
+        assert blocked["errors"]["name"]["_errors"][0]["code"] == "NAME_NOT_ALLOWED", blocked
+        sql(datasource, """UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":false},"allowList":[]}' WHERE id=1;""")
+
         # ---- subagent batch: rtc_region, lurker preview, invite JSON, role positions, projection ----
         # channels.rtc_region is a voice/stage-only string column (migration 0071).
         voice_region = call("POST", f"/guilds/{gid}/channels", owner, {"name": "region", "type": 2, "rtc_region": "us-east"}, expected=201)
@@ -506,6 +695,27 @@ def run_contract(origin, datasource):
         assert cleared["rtc_region"] is None, cleared.get("rtc_region")
         text_region = call("PATCH", f"/channels/{cid}", owner, {"rtc_region": "eu-west"})
         assert "rtc_region" not in text_region or text_region["rtc_region"] is None, text_region.get("rtc_region")
+
+        # ---- spec: self voice-state GET/PATCH (VoiceStateResponse / UpdateSelfVoiceStateRequestPartial)
+        sql(datasource, f"INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress) "
+                        f"VALUES (9003,{owner_id},{voice_region['id']},{gid},N'self-voice',0,0,0,0,0,0,0);")
+        state = call("GET", f"/guilds/{gid}/voice-states/@me", owner)
+        assert state["user_id"] == owner_id and state["channel_id"] == voice_region["id"], state
+        assert state["member"]["user"]["id"] == owner_id and gid not in state["member"]["roles"], state["member"]
+        for key in ("guild_id", "session_id", "deaf", "mute", "self_deaf", "self_mute", "self_video", "self_stream",
+                    "suppress", "request_to_speak_timestamp", "member"):
+            assert key in state, (key, state.keys())
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", owner,
+             {"channel_id": voice_region["id"], "request_to_speak_timestamp": None}, expected=204)
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", owner, {"suppress": True}, expected=204)
+        assert call("GET", f"/guilds/{gid}/voice-states/@me", owner)["suppress"] is True
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", owner, {"suppress": False}, expected=204)
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", owner, {"bogus": True}, expected=400)
+        call("GET", f"/guilds/{gid}/voice-states/@me", stranger, expected=404)
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", stranger, {"suppress": True}, expected=404)
+        call("PATCH", f"/guilds/{gid}/voice-states/@me", owner, {"channel_id": None}, expected=204)
+        call("GET", f"/guilds/{gid}/voice-states/@me", owner, expected=404)
+        sql(datasource, "DELETE dbo.voice_states WHERE id=9003;")
 
         # Member projection carries upstream's PublicMemberProjection fields.
         projected = call("GET", f"/guilds/{gid}/members/{member_id}", owner)
@@ -528,6 +738,24 @@ def run_contract(origin, datasource):
                 assert role_id not in kept
             else:
                 assert kept[role_id] == position, ("delete renumbered", role_id, position, kept[role_id])
+
+        # ---- spec: computed member/role permissions (PermissionsResponse) ---------------------------
+        perm_role = call("POST", f"/guilds/{gid}/roles", owner, {"name": "Permissions", "permissions": "3072"}, expected=200)
+        call("PUT", f"/guilds/{gid}/members/{member_id}/roles/{perm_role['id']}", owner, expected=204)
+        everyone_bits = int(call("GET", f"/guilds/{gid}/roles/{gid}", owner)["permissions"])
+        role_bits = int(call("GET", f"/guilds/{gid}/roles/{perm_role['id']}", owner)["permissions"])
+        expected_bits = everyone_bits | role_bits
+        member_bits = int(call("GET", f"/guilds/{gid}/permissions/member/{member_id}", owner)["permissions"])
+        assert member_bits & expected_bits == expected_bits, (member_bits, expected_bits)
+        assert int(call("GET", f"/guilds/{gid}/permissions/role/{perm_role['id']}", owner)["permissions"]) == expected_bits
+        assert int(call("GET", f"/guilds/{gid}/permissions/role/{gid}", owner)["permissions"]) == everyone_bits
+        # The owner is elevated to ALL, the @everyone-only member is not.
+        assert int(call("GET", f"/guilds/{gid}/permissions/member/{owner_id}", owner)["permissions"]) == (1 << 53) - 1
+        call("GET", f"/guilds/{gid}/permissions/member/999999999999999999", owner, expected=404)
+        call("GET", f"/guilds/{gid}/permissions/role/999999999999999999", owner, expected=404)
+        call("GET", f"/guilds/{gid}/permissions/member/{member_id}", stranger, expected=404)
+        call("DELETE", f"/guilds/{gid}/members/{member_id}/roles/{perm_role['id']}", owner, expected=204)
+        call("DELETE", f"/guilds/{gid}/roles/{perm_role['id']}", owner, expected=204)
 
         # Timeout disconnects voice (VoiceChannels.move(..., null)).
         sql(datasource, f"INSERT dbo.voice_states(id,user_id,channel_id,guild_id,session_id,deaf,mute,self_deaf,self_mute,self_video,self_stream,suppress) "
@@ -562,7 +790,8 @@ def run_contract(origin, datasource):
         # Lurker preview: no membership row, joined_at null in the HTTP preview payload.
         sql(datasource, f"UPDATE dbo.guilds SET features=N'[' + CHAR(34) + N'DISCOVERABLE' + CHAR(34) + N']' WHERE id={gid};")
         lurker, lurker_id, _, _ = register("Lurker")
-        preview = call("PUT", f"/guilds/{gid}/members/@me?lurker=true", lurker)
+        # The spec-validation layer requires a JSON object body even though the handler ignores it.
+        preview = call("PUT", f"/guilds/{gid}/members/@me?lurker=true", lurker, {})
         assert preview["joined_at"] is None and preview["members"] == [], (preview.get("joined_at"), preview.get("members"))
         call("GET", f"/guilds/{gid}/members/{lurker_id}", owner, expected=404)
 

@@ -1,0 +1,2617 @@
+{
+  "revision": "654230017d4f5ee3e6a59a769ffc40cf61001e3f",
+  "source": "discord/discord-api-spec",
+  "spec": "specs/openapi.json",
+  "note": "security is the operation-level security array from the pinned OpenAPI document; an empty object {} means authentication is optional.",
+  "routes": [
+    {
+      "method": "DELETE",
+      "path": "/applications/{application_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/applications/{application_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/applications/{application_id}/entitlements/{entitlement_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.entitlements"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/pins/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/permissions/{overwrite_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/pins/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/recipients/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/thread-members/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/channels/{channel_id}/thread-members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/auto-moderation/rules/{rule_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/bans/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/integrations/{integration_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/members/{user_id}/roles/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/roles/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions/{exception_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/soundboard-sounds/{sound_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/stickers/{sticker_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/guilds/{guild_id}/templates/{code}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/invites/{code}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/invites/{code}/target-users/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/lobbies/{lobby_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/lobbies/{lobby_id}/members/@me",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/lobbies/{lobby_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/stage-instances/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/users/@me/applications/{application_id}/role-connection",
+      "security": [
+        {
+          "OAuth2": [
+            "role_connections.write"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/users/@me/guilds/{guild_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/webhooks/{webhook_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/webhooks/{webhook_id}/{webhook_token}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/@original",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/{message_id}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/activity-instances/{instance_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/emojis",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/entitlements",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.entitlements"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/entitlements/{entitlement_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.entitlements"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/permissions",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.permissions.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/{command_id}/permissions",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.permissions.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/applications/{application_id}/role-connections/metadata",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/invites",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/messages",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/messages/pins",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/messages/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/permissions/member/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/permissions/role/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/pins",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/polls/{message_id}/answers/{answer_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/thread-members",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/thread-members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/threads/archived/private",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/threads/archived/public",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/threads/search",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/users/@me/threads/archived/private",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/channels/{channel_id}/webhooks",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/gateway",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/gateway/bot",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/templates/{code}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/audit-logs",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/auto-moderation/rules",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/auto-moderation/rules/{rule_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/bans",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/bans/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/channels",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/emojis",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/integrations",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/invites",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/members",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/members/search",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/messages/search",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/new-member-welcome",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/onboarding",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/permissions/member/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/permissions/role/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/preview",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/prune",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/regions",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/requests",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/roles",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/roles/member-counts",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/roles/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/scheduled-events",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/users",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/users/counts",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/{guild_scheduled_event_exception_id}/users",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/soundboard-sounds",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/soundboard-sounds/{sound_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/stickers",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/stickers/{sticker_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/templates",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/threads/active",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/vanity-url",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/voice-states/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/voice-states/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/webhooks",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/welcome-screen",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/widget",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/widget.json",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/guilds/{guild_id}/widget.png",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/invites/{code}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/invites/{code}/target-users",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/invites/{code}/target-users/job-status",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/lobbies/{lobby_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/lobbies/{lobby_id}/messages",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/oauth2/@me",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "activities.invites.write",
+            "activities.read",
+            "activities.write",
+            "applications.builds.read",
+            "applications.builds.upload",
+            "applications.commands",
+            "applications.commands.permissions.update",
+            "applications.commands.update",
+            "applications.entitlements",
+            "applications.store.update",
+            "bot",
+            "connections",
+            "dm_channels.read",
+            "email",
+            "gdm.join",
+            "guilds",
+            "guilds.join",
+            "guilds.members.read",
+            "identify",
+            "messages.read",
+            "openid",
+            "relationships.read",
+            "role_connections.write",
+            "rpc",
+            "rpc.activities.write",
+            "rpc.notifications.read",
+            "rpc.screenshare.read",
+            "rpc.screenshare.write",
+            "rpc.video.read",
+            "rpc.video.write",
+            "rpc.voice.read",
+            "rpc.voice.write",
+            "voice",
+            "webhook.incoming"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/oauth2/applications/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/oauth2/keys",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/oauth2/userinfo",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "openid"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/skus/{sku_id}/subscriptions",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "activities.invites.write",
+            "activities.read",
+            "activities.write",
+            "applications.builds.read",
+            "applications.builds.upload",
+            "applications.commands",
+            "applications.commands.permissions.update",
+            "applications.commands.update",
+            "applications.entitlements",
+            "applications.store.update",
+            "bot",
+            "connections",
+            "dm_channels.read",
+            "email",
+            "gdm.join",
+            "guilds",
+            "guilds.join",
+            "guilds.members.read",
+            "identify",
+            "messages.read",
+            "openid",
+            "relationships.read",
+            "role_connections.write",
+            "rpc",
+            "rpc.activities.write",
+            "rpc.notifications.read",
+            "rpc.screenshare.read",
+            "rpc.screenshare.write",
+            "rpc.video.read",
+            "rpc.video.write",
+            "rpc.voice.read",
+            "rpc.voice.write",
+            "voice",
+            "webhook.incoming"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/skus/{sku_id}/subscriptions/{subscription_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "activities.invites.write",
+            "activities.read",
+            "activities.write",
+            "applications.builds.read",
+            "applications.builds.upload",
+            "applications.commands",
+            "applications.commands.permissions.update",
+            "applications.commands.update",
+            "applications.entitlements",
+            "applications.store.update",
+            "bot",
+            "connections",
+            "dm_channels.read",
+            "email",
+            "gdm.join",
+            "guilds",
+            "guilds.join",
+            "guilds.members.read",
+            "identify",
+            "messages.read",
+            "openid",
+            "relationships.read",
+            "role_connections.write",
+            "rpc",
+            "rpc.activities.write",
+            "rpc.notifications.read",
+            "rpc.screenshare.read",
+            "rpc.screenshare.write",
+            "rpc.video.read",
+            "rpc.video.write",
+            "rpc.voice.read",
+            "rpc.voice.write",
+            "voice",
+            "webhook.incoming"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/soundboard-default-sounds",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/stage-instances/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/sticker-packs",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/sticker-packs/{pack_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/stickers/{sticker_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "identify"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me/applications/{application_id}/entitlements",
+      "security": [
+        {
+          "OAuth2": [
+            "activities.invites.write",
+            "activities.read",
+            "activities.write",
+            "applications.builds.read",
+            "applications.builds.upload",
+            "applications.commands",
+            "applications.commands.permissions.update",
+            "applications.commands.update",
+            "applications.entitlements",
+            "applications.store.update",
+            "bot",
+            "connections",
+            "dm_channels.read",
+            "email",
+            "gdm.join",
+            "guilds",
+            "guilds.join",
+            "guilds.members.read",
+            "identify",
+            "messages.read",
+            "openid",
+            "relationships.read",
+            "role_connections.write",
+            "rpc",
+            "rpc.activities.write",
+            "rpc.notifications.read",
+            "rpc.screenshare.read",
+            "rpc.screenshare.write",
+            "rpc.video.read",
+            "rpc.video.write",
+            "rpc.voice.read",
+            "rpc.voice.write",
+            "voice",
+            "webhook.incoming"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me/applications/{application_id}/role-connection",
+      "security": [
+        {
+          "OAuth2": [
+            "role_connections.write"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me/connections",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "connections"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me/guilds",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "guilds"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/@me/guilds/{guild_id}/member",
+      "security": [
+        {
+          "OAuth2": [
+            "guilds.members.read"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/users/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/voice/regions",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/webhooks/{webhook_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/webhooks/{webhook_id}/{webhook_token}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/@original",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/{message_id}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/applications/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/applications/{application_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/applications/{application_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/applications/{application_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/{command_id}",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/channels/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/channels/{channel_id}/messages/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/auto-moderation/rules/{rule_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/channels",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/emojis/{emoji_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/members/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/requests/{request_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/roles",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/roles/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions/{exception_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/soundboard-sounds/{sound_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/stickers/{sticker_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/templates/{code}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/voice-states/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/voice-states/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/welcome-screen",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/guilds/{guild_id}/widget",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/lobbies/{lobby_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/lobbies/{lobby_id}/channel-linking",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/stage-instances/{channel_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/users/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/webhooks/{webhook_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/webhooks/{webhook_id}/{webhook_token}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/@original",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/messages/{message_id}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/attachment",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "activities.invites.write",
+            "activities.read",
+            "activities.write",
+            "applications.builds.read",
+            "applications.builds.upload",
+            "applications.commands",
+            "applications.commands.permissions.update",
+            "applications.commands.update",
+            "applications.entitlements",
+            "applications.store.update",
+            "bot",
+            "connections",
+            "dm_channels.read",
+            "email",
+            "gdm.join",
+            "guilds",
+            "guilds.join",
+            "guilds.members.read",
+            "identify",
+            "messages.read",
+            "openid",
+            "relationships.read",
+            "role_connections.write",
+            "rpc",
+            "rpc.activities.write",
+            "rpc.notifications.read",
+            "rpc.screenshare.read",
+            "rpc.screenshare.write",
+            "rpc.video.read",
+            "rpc.video.write",
+            "rpc.voice.read",
+            "rpc.voice.write",
+            "voice",
+            "webhook.incoming"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/emojis",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/entitlements",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/entitlements/{entitlement_id}/consume",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.entitlements"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/followers",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/invites",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/messages",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/messages/bulk-delete",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/messages/{message_id}/crosspost",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/messages/{message_id}/threads",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/polls/{message_id}/expire",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/send-soundboard-sound",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/threads",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/typing",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/channels/{channel_id}/webhooks",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/auto-moderation/rules",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/bulk-ban",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/channels",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/emojis",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/prune",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/roles",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/scheduled-events",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/soundboard-sounds",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/stickers",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/guilds/{guild_id}/templates",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/interactions/{interaction_id}/{interaction_token}/callback",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/invites/{code}/target-users/bulk-add",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/invites/{code}/target-users/bulk-delete",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/lobbies",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/lobbies/{lobby_id}/members/@me/invites",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/lobbies/{lobby_id}/members/bulk",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/lobbies/{lobby_id}/members/{user_id}/invites",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/lobbies/{lobby_id}/messages",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/partner-sdk/provisional-accounts/unmerge",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/partner-sdk/provisional-accounts/unmerge/bot",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/partner-sdk/token",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/partner-sdk/token/bot",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/stage-instances",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/users/@me/channels",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhooks/{webhook_id}/{webhook_token}",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/github",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhooks/{webhook_id}/{webhook_token}/slack",
+      "security": [
+        {},
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/applications/{application_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/applications/{application_id}/guilds/{guild_id}/commands/{command_id}/permissions",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": [
+            "applications.commands.permissions.update"
+          ]
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/applications/{application_id}/role-connections/metadata",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/messages/pins/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/permissions/{overwrite_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/pins/{message_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/recipients/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/thread-members/@me",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/thread-members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/channels/{channel_id}/voice-status",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/bans/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/incident-actions",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/members/{user_id}/roles/{role_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/onboarding",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/guilds/{guild_id}/templates/{code}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/invites/{code}/target-users",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/invites/{code}/target-users/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/lobbies",
+      "security": [
+        {
+          "BotToken": []
+        },
+        {
+          "OAuth2": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/lobbies/{lobby_id}/members/{user_id}",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/lobbies/{lobby_id}/messages/{message_id}/moderation-metadata",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/partner-sdk/dms/{user_id_1}/{user_id_2}/messages/{message_id}/moderation-metadata",
+      "security": [
+        {
+          "BotToken": []
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/users/@me/applications/{application_id}/role-connection",
+      "security": [
+        {
+          "OAuth2": [
+            "role_connections.write"
+          ]
+        }
+      ]
+    }
+  ]
+}

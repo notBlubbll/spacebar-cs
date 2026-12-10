@@ -842,6 +842,10 @@ def main(dll):
     abuse_port, abuse_received, abuse_lock, abuse_stop, abuse_state = make_stub()
     try:
         with tempfile.TemporaryDirectory(prefix="spacebar-accounts-apps-extra-", dir=r"D:\Users\Administrator\AppData\Local\Temp\opencode") as directory:
+            # Python's temp directory only carries OWNER RIGHTS, which LocalDB's service token
+            # does not match. Grant the interactive user, as store_directory_contract.py does.
+            account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            run("icacls", directory, "/grant", account + ":(OI)(CI)F")
             run("sqllocaldb", "create", instance, "-s")
             try:
                 path = str(Path(directory)).replace("'", "''")

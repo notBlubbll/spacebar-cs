@@ -35,7 +35,7 @@ public static partial class ChatEndpoints
     {
         var ch = await r.GetChannel();
         if (!await r.Has(ch, History)) throw Denied();
-        return await RunSearchTabs(r, [ch.Id], await r.Body());
+        return await RunSearchTabs(r, [ch.Id], await r.Body(), true);
     }
 
     private static async Task<IResult> SearchGuildTabs(Request r)
@@ -60,7 +60,7 @@ public static partial class ChatEndpoints
             if (candidate.Guild != guild) throw Denied();
             if (await r.Has(candidate, History, memo, null)) channels.Add(candidate.Id);
         }
-        return await RunSearchTabs(r, channels, body);
+        return await RunSearchTabs(r, channels, body, false);
     }
 
     private static async Task<IResult> SearchDmTabs(Request r)
@@ -71,17 +71,17 @@ public static partial class ChatEndpoints
         var query = ef.Recipients.Where(rc => rc.UserId == r.User);
         if (requested.Length > 0) query = query.Where(rc => requested.Contains(rc.ChannelId));
         var channels = await query.Select(rc => rc.ChannelId).Distinct().ToListAsync(r.Ct);
-        return await RunSearchTabs(r, channels, body);
+        return await RunSearchTabs(r, channels, body, true);
     }
 
-    private static async Task<IResult> RunSearchTabs(Request r, List<long> channels, JsonObject body)
+    private static async Task<IResult> RunSearchTabs(Request r, List<long> channels, JsonObject body, bool includeNsfwDefault)
     {
         if (body["tabs"] is not JsonObject tabsBody) throw Invalid("tabs must be an object");
         if (tabsBody.Count > MaxSearchTabs) throw new ChatError(422, 50035, "search must contain at most 10 tabs");
         var tabs = new JsonObject();
         foreach (var (name, value) in tabsBody)
         {
-            var (messages, total) = await TabSearch(r, channels, value as JsonObject ?? []);
+            var (messages, total) = await TabSearch(r, channels, value as JsonObject ?? [], includeNsfwDefault);
             tabs[name] = new JsonObject
             {
                 ["analytics_id"] = null,
@@ -96,7 +96,7 @@ public static partial class ChatEndpoints
         return Results.Json(new JsonObject { ["tabs"] = tabs, ["analytics_id"] = null, ["doing_deep_historical_index"] = false });
     }
 
-    private static async Task<(List<JsonObject> Messages, long Total)> TabSearch(Request r, List<long> channels, JsonObject q)
+    private static async Task<(List<JsonObject> Messages, long Total)> TabSearch(Request r, List<long> channels, JsonObject q, bool includeNsfwDefault)
     {
         // searchMessages validates instead of clamping (422 on an out-of-range page).
         var limit = Integer(q, "limit", 25);
@@ -113,12 +113,13 @@ public static partial class ChatEndpoints
         long? max = q["max_id"] is JsonNode mx ? Snowflake(mx.ToString(), "max_id", true) : null;
         var content = Text(q, "content");
         if (content is { Length: > 8000 }) throw Invalid("Search text exceeds the SQL Server search limit");
+        // MessageSearch.searchMessages: structured filters shared with the GET route.
+        var (conditions, conditionArgs) = SearchConditions(JsonSearchOptions(q, includeNsfwDefault));
 
         if (channels.Count == 0) return ([], 0);
         string filter = $"""
             FROM dbo.messages m WHERE {VisibleMessage}
             AND m.channel_id IN (SELECT id FROM OPENJSON(@channels) WITH (id bigint '$'))
-            AND (@content IS NULL OR CHARINDEX(@content,m.content)>0)
             AND (@authors=N'[]' OR m.author_id IN (SELECT id FROM OPENJSON(@authors) WITH (id bigint '$')))
             AND (@min IS NULL OR m.id>@min)
             AND (@max IS NULL OR m.id<@max)
@@ -127,11 +128,12 @@ public static partial class ChatEndpoints
                 OR EXISTS (SELECT 1 FROM dbo.message_role_mentions mr JOIN dbo.member_roles rr ON rr.role_id=mr.role_id
                     JOIN dbo.members mb ON mb.[index]=rr.[index] JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=mb.id
                     WHERE mr.message_id=m.id AND mb.guild_id=m.guild_id))
+            {conditions}
             """;
         (string, object?)[] args = [("@channels", Ids(channels)), ("@authors", Ids(authors)), ("@mentions", Ids(mentions)),
-            ("@content", content), ("@min", min), ("@max", max)];
+            ("@min", min), ("@max", max), .. conditionArgs];
         var count = Math.Min(Convert.ToInt64(await r.Scalar("SELECT COUNT_BIG(*) " + filter, args) ?? 0L), 10000);
-        var page = await r.Rows($"SELECT m.id {filter} ORDER BY m.[timestamp] {order},m.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY",
+        var page = await r.Rows($"SELECT m.id {filter} ORDER BY m.id {order} OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY",
             row => row.GetInt64(0), [.. args, ("@offset", offset), ("@limit", limit)]);
         var messages = await ForViewer(r, await LoadMessages(r, page, channels, false));
         return (messages, count);

@@ -82,7 +82,10 @@ internal static class EfApplicationReads
         ("terms_of_service_url", (object?)app.TermsOfServiceUrl),
         ("privacy_policy_url", (object?)app.PrivacyPolicyUrl), ("owner_id", (object?)app.OwnerId),
         ("bot_user_id", (object?)app.BotUserId), ("team_id", (object?)app.TeamId),
-        ("guild_id", (object?)app.GuildId), ("custom_install_url", (object?)app.CustomInstallUrl));
+        ("guild_id", (object?)app.GuildId), ("custom_install_url", (object?)app.CustomInstallUrl),
+        ("integration_types_config", (object?)app.IntegrationTypesConfig),
+        ("max_participants", (object?)app.MaxParticipants),
+        ("role_connections_verification_url", (object?)app.RoleConnectionsVerificationUrl));
 
     internal static GuildRow PermissionRow(ApplicationCommandPermission p) => EfGuildReads.Row(
         ("id", (object?)p.Id), ("application_id", (object?)p.ApplicationId),

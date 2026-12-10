@@ -72,10 +72,10 @@ public static partial class GuildEndpoints
             : new JsonObject { ["version"] = null, ["form_fields"] = new JsonArray(), ["description"] = null };
         if (string.Equals(query["with_guild"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
         {
-            // discord-oss member-verification.ts spreads guild.toInviteGuild() (vanity_url_code has no native column).
-            var summary = (await r.Db.Rows("SELECT id,name,icon,splash,banner,description,verification_level,features,premium_subscription_count,premium_tier,nsfw,nsfw_level,member_count,presence_count FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
+            // discord-oss member-verification.ts spreads guild.toInviteGuild().
+            var summary = (await r.Db.Rows("SELECT id,name,icon,splash,banner,description,verification_level,features,vanity_url_code,premium_subscription_count,premium_tier,nsfw,nsfw_level,member_count,presence_count FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
             var guild = new JsonObject();
-            foreach (var (key, column) in new[] { ("id", "id"), ("name", "name"), ("icon", "icon"), ("splash", "splash"), ("banner", "banner"), ("description", "description"), ("verification_level", "verification_level"), ("premium_subscription_count", "premium_subscription_count"), ("premium_tier", "premium_tier"), ("nsfw", "nsfw"), ("nsfw_level", "nsfw_level") })
+            foreach (var (key, column) in new[] { ("id", "id"), ("name", "name"), ("icon", "icon"), ("splash", "splash"), ("banner", "banner"), ("description", "description"), ("verification_level", "verification_level"), ("vanity_url_code", "vanity_url_code"), ("premium_subscription_count", "premium_subscription_count"), ("premium_tier", "premium_tier"), ("nsfw", "nsfw"), ("nsfw_level", "nsfw_level") })
                 guild[key] = summary[column] == null ? null : JsonSerializer.SerializeToNode(summary[column]);
             guild["features"] = summary["features"] is JsonElement features ? JsonNode.Parse(features.GetRawText()) : null;
             guild["approximate_member_count"] = summary["member_count"] == null ? null : JsonValue.Create(summary["member_count"]);
@@ -274,26 +274,29 @@ public static partial class GuildEndpoints
     private static async Task<IResult> WidgetSettings(GuildRequest r)
     {
         long gid = r.Guild;
-        if (HttpMethods.IsPatch(r.Http.Request.Method))
+        if (!HttpMethods.IsPatch(r.Http.Request.Method))
         {
-            await r.Authority(gid, GuildPerm.Guild);
-            var body = await r.Body();
-            Only(body, "enabled", "channel_id");
-            var updates = new Dictionary<string, object?>();
-            if (body.TryGetProperty("enabled", out var enabled)) updates["widget_enabled"] = Bool(enabled, "enabled");
-            if (body.TryGetProperty("channel_id", out var channel))
-            {
-                long? id = channel.ValueKind == JsonValueKind.Null ? null : Id(channel, "channel_id");
-                if (id != null && await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g AND type NOT IN (10,11,12)", ("c", id), ("g", gid)) == null) throw GuildError.Channel();
-                updates["widget_channel_id"] = id;
-            }
-            await r.Db.Update("guilds", updates, "id=@g", ("g", gid));
-            // Upstream returns the final stored state, not the request body (channel_id coerced to null).
-            // Read back on the request's own connection: the SERIALIZABLE transaction still holds the row.
-            var stored = (await r.Db.Rows("SELECT widget_enabled AS enabled,widget_channel_id AS channel_id FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
-            return Results.Json(stored);
+            // discord-oss widget.ts GET is route({}): any authenticated caller may read the
+            // settings, only the guild has to exist (no membership probe).
+            if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@g", ("g", gid)) == null) throw GuildError.Guild();
+            return Results.Json(await EfGuildReads.WidgetSettings(r, gid));
         }
-        return Results.Json(await EfGuildReads.WidgetSettings(r, gid));
+        await r.Authority(gid, GuildPerm.Guild);
+        var body = await r.Body();
+        Only(body, "enabled", "channel_id");
+        var updates = new Dictionary<string, object?>();
+        if (body.TryGetProperty("enabled", out var enabled)) updates["widget_enabled"] = Bool(enabled, "enabled");
+        if (body.TryGetProperty("channel_id", out var channel))
+        {
+            long? id = channel.ValueKind == JsonValueKind.Null ? null : Id(channel, "channel_id");
+            if (id != null && await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g AND type NOT IN (10,11,12)", ("c", id), ("g", gid)) == null) throw GuildError.Channel();
+            updates["widget_channel_id"] = id;
+        }
+        await r.Db.Update("guilds", updates, "id=@g", ("g", gid));
+        // Upstream returns the final stored state, not the request body (channel_id coerced to null).
+        // Read back on the request's own connection: the SERIALIZABLE transaction still holds the row.
+        var stored = (await r.Db.Rows("SELECT widget_enabled AS enabled,widget_channel_id AS channel_id FROM dbo.guilds WHERE id=@g", ("g", gid))).Single();
+        return Results.Json(stored);
     }
 
     private static async Task<GuildRow> PublicWidget(GuildRequest r, bool lockGuild = false)
@@ -355,8 +358,8 @@ public static partial class GuildEndpoints
             long cid = g.Id("widget_channel_id");
             if (await r.Db.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c AND guild_id=@g", ("c", cid), ("g", gid)) == null) throw GuildError.Channel();
             var existing = await r.Db.Scalar("""
-                SELECT TOP(1) code FROM dbo.invites WHERE guild_id=@g AND channel_id=@c AND target_user_id IS NULL AND
-                (max_age=0 OR expires_at>SYSUTCDATETIME()) AND (max_uses=0 OR uses<max_uses) ORDER BY created_at DESC
+                SELECT TOP(1) code FROM dbo.invites WHERE guild_id=@g AND channel_id=@c AND inviter_id IS NULL AND
+                flags=0 AND temporary=0 AND max_uses=0 AND expires_at>SYSUTCDATETIME() ORDER BY created_at DESC
                 """, ("g", gid), ("c", cid)) as string;
             if (existing == null)
             {

@@ -205,17 +205,13 @@ public static class StatusEndpoints
             .DefaultIfEmpty(DateTime.UnixEpoch)
             .Max();
 
+        // statusPage.ts page.url is general.frontPage; JSON.stringify drops the key when it is null.
+        var page = new Dictionary<string, object?> { ["id"] = settings.Id, ["name"] = settings.Name, ["updated_at"] = updatedAt };
+        if (settings.Get("FrontPage") is string front) page["url"] = front;
         http.Response.Headers.CacheControl = "public, max-age=30";
         return Results.Json(new
         {
-            page = new
-            {
-                id = settings.Id,
-                name = settings.Name,
-                // statusPage.ts page.url is general.frontPage.
-                url = settings.Get("FrontPage") ?? settings.PublicOrigin,
-                updated_at = updatedAt
-            },
+            page,
             status = new
             {
                 indicator,
@@ -225,7 +221,7 @@ public static class StatusEndpoints
             incidents = incidents.Select(i => SerializeIncident(i, components)),
             scheduled_maintenances = maintenances.Select(i => SerializeIncident(i, components)),
             history = recentIncidents.Select(i => SerializeIncident(i, components))
-        });
+        }, StatusJson);
     }
 
     /// <summary>
@@ -238,7 +234,8 @@ public static class StatusEndpoints
         StatusMetrics.Bind(http);
         var name = string.IsNullOrEmpty(period) ? "day" : period;
         if (name is not ("day" or "week" or "month"))
-            return Results.Json(new { code = 0, message = "period must be day, week or month" }, statusCode: 400);
+            // HTTPError(message, 400): ErrorHandler keeps the HTTP status as code and appends the request line.
+            return Results.Json(new { code = 400, message = "period must be day, week or month", request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 400);
         http.Response.Headers.CacheControl = "public, max-age=60";
         var chart = await StatusMetrics.LoadAsync(database, name, ct);
         return Results.Json(new Dictionary<string, object?>
@@ -264,10 +261,19 @@ public static class StatusEndpoints
     private static string Iso(DateTime value) =>
         DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture);
 
+    // statuspage.io shapes carry JS Dates: switch toISOString (UTC, three fractional digits) for every
+    // DateTime in the summary and history bodies without changing the admin handlers.
+    private sealed class IsoDateTimeConverter : System.Text.Json.Serialization.JsonConverter<DateTime>
+    {
+        public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDateTime();
+        public override void Write(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options) => writer.WriteStringValue(Iso(value));
+    }
+    private static readonly JsonSerializerOptions StatusJson = new() { Converters = { new IsoDateTimeConverter() } };
+
     private static async Task<IResult> GetIncidentHistory(HttpContext http, SpacebarDatabase database, int? page, CancellationToken ct)
     {
         if (page is < 0 or > 400)
-            return Results.Json(new { code = 0, message = "page must be an integer from 0 to 400" }, statusCode: 400);
+            return Results.Json(new { code = 400, message = "page must be an integer from 0 to 400", request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 400);
         var pageNum = page ?? 0;
         var (from, to) = HistoryWindow(pageNum, DateTime.UtcNow);
 
@@ -293,7 +299,7 @@ public static class StatusEndpoints
             ["has_newer"] = pageNum > 0,
             ["has_older"] = older > 0,
             ["incidents"] = incidents,
-        });
+        }, StatusJson);
     }
 
     /// <summary>GET /status/history.atom — statusPage.ts statusAtomFeed, the 50 newest incidents.</summary>

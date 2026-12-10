@@ -158,7 +158,16 @@ public static partial class GuildEndpoints
         if (template.ValueKind == JsonValueKind.String) template = JsonSerializer.Deserialize<JsonElement>(template.GetString()!);
         if (template.ValueKind != JsonValueKind.Object || !template.TryGetProperty("serialized_source_guild", out var source) || source.ValueKind != JsonValueKind.Object) throw GuildError.Invalid("serialized_source_guild");
         string? sourceId = template.TryGetProperty("source_guild_id", out var gid) ? gid.ToString() : source.TryGetProperty("id", out var old) ? old.ToString() : null;
-        var definition = new JsonObject { ["name"] = String(name, "name", 1, 100) };
+        // GuildTemplateCreateSchema: name has minLength 2 (TemplateCreateSchema is the 1..100 one).
+        var definition = new JsonObject { ["name"] = String(name, "name", 2, 100) };
+        // templates/index.ts enforceNameAutomod({source:"guild_name"}). The native match covers the
+        // instance slur policy; the action/log side of applyAutomodMatch is not modelled here.
+        if (await NameBlocked(r, definition["name"]!.GetValue<string>()))
+            return Results.Json(new
+            {
+                code = 50035, message = "Invalid Form Body",
+                errors = new { name = new { _errors = new[] { new { code = "NAME_NOT_ALLOWED", message = "Choose a different name. This name is not allowed on this instance." } } } }
+            }, statusCode: 400);
         if (body.TryGetProperty("icon", out var icon)) definition["icon"] = JsonNode.Parse(icon.GetRawText());
         if (source.TryGetProperty("region", out var region) && region.ValueKind == JsonValueKind.String) definition["region"] = region.GetString();
         var roles = new JsonArray();
@@ -213,6 +222,24 @@ public static partial class GuildEndpoints
         created["members"] = new[] { await MemberRow(r, created.Id(), r.User) };
         if (!code.Contains(':')) await r.Db.Write("UPDATE dbo.templates SET usage_count=COALESCE(usage_count,0)+1 WHERE code=@code", ("code", code));
         return Results.Json(created, statusCode: 201);
+    }
+
+    private static async Task<bool> NameBlocked(GuildRequest r, string name)
+    {
+        if (await r.Db.Scalar("SELECT settings FROM dbo.instance_automod_config WHERE id=1") is not string json || json.Length == 0) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            var slurs = root.TryGetProperty("slurs", out var value) && value.ValueKind == JsonValueKind.Object ? value : default;
+            // instanceAutomodMatch only runs the slur matcher when the policy is enabled.
+            if (slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.False) return false;
+            string[] allow = root.TryGetProperty("allowList", out var list) && list.ValueKind == JsonValueKind.Array
+                ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
+            bool softA = slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("includeSoftA", out var flag) && flag.ValueKind == JsonValueKind.True;
+            return InstanceAutomod.MatchesSlur(name, allow, softA);
+        }
+        catch (JsonException) { return false; }
     }
 
     private static JsonObject Pick(JsonElement row, params string[] keys)

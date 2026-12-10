@@ -86,8 +86,12 @@ public static partial class AccountEndpoints
             {
                 row.Remove("session_nickname");
                 row.Remove("last_seen_ip"); // getExtendedDeviceInfo never exposes the hashed IP
+                // getExtendedDeviceInfo returns the nullable columns as undefined, which
+                // JSON.stringify drops; only a present value is a key.
+                foreach (var name in new[] { "last_seen", "last_seen_location", "last_seen_location_info" })
+                    if (row.TryGetValue(name, out var value) && value is null) row.Remove(name);
                 var info = client.ToDictionary(k => k.Key, k => (object?)k.Value);
-                info["location"] = location;
+                if (location is not null) info["location"] = location;
                 row["client_info"] = info;
                 row["id_hash"] = hash;
                 row["approx_last_used_time"] = approx;
@@ -103,17 +107,20 @@ public static partial class AccountEndpoints
                 if (!string.IsNullOrEmpty(label)) parts.Add(label);
                 if (client.TryGetValue("version", out var version))
                 {
-                    var text = version.ValueKind switch
-                    {
-                        JsonValueKind.Number => version.GetRawText(),
-                        JsonValueKind.String => version.GetString(),
-                        _ => null,
-                    };
-                    if (!string.IsNullOrEmpty(text) && text != "0") parts.Add(text);
+                    // [..., version, ...].filter(Boolean): numeric 0 is dropped, the string "0" is kept.
+                    if (version.ValueKind == JsonValueKind.Number && version.TryGetDouble(out var number) && number != 0)
+                        parts.Add(version.GetRawText());
+                    else if (version.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(version.GetString()))
+                        parts.Add(version.GetString()!);
                 }
-                if (row["session_nickname"] is string nickname) parts.Add("(" + nickname + ")");
-                sessions.Add(new { id_hash=hash, approx_last_used_time=approx,
-                    client_info=new { os=ClientText(client,"os"), platform=parts.Count>0 ? string.Join(" ",parts) : null, location } });
+                if (row["session_nickname"] is string nickname && nickname.Length > 0) parts.Add("(" + nickname + ")");
+                // getDiscordDeviceInfo builds {os, platform, location}; undefined members are
+                // dropped by JSON.stringify, so an absent value must not become an explicit null.
+                var info = new Dictionary<string, object?>();
+                if (ClientText(client, "os") is string os) info["os"] = os;
+                if (parts.Count > 0) info["platform"] = string.Join(" ", parts);
+                if (location is not null) info["location"] = location;
+                sessions.Add(new { id_hash=hash, approx_last_used_time=approx, client_info=info });
             }
         }
         return Results.Json(new { user_sessions=sessions });

@@ -460,7 +460,8 @@ public static partial class CommunityEndpoints
         if(field?["value"] is JsonValue raw && raw.TryGetValue<string>(out var text)) try {state=JsonNode.Parse(text) as JsonObject??new();} catch(JsonException) { }
         if(state["actions"] is not JsonObject) state["actions"]=new JsonObject();
         var actions=state["actions"]!.AsObject();
-        if(type==2) actions.Remove("1"); else actions[type.ToString()]=new JsonObject{["actor"]=Id(r.User),["ts"]=DateTime.UtcNow.ToString("O")};
+        // new Date().toISOString(): UTC with exactly three fractional digits.
+        if(type==2) actions.Remove("1"); else actions[type.ToString()]=new JsonObject{["actor"]=Id(r.User),["ts"]=DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",System.Globalization.CultureInfo.InvariantCulture)};
         if(field==null) fields.Add(field=new JsonObject{["name"]="alert_actions_execution",["inline"]=false});
         field["value"]=state.ToJsonString();
         await r.Execute("UPDATE dbo.messages SET embeds=@json WHERE guild_id=@g AND channel_id=@c AND id=@m",("g",r.Guild),("c",channel),("m",message),("json",embeds.ToJsonString()));
@@ -503,7 +504,8 @@ public static partial class CommunityEndpoints
                 }
             }
         }
-        var dest=await r.Scalar("SELECT c.id FROM dbo.guilds g JOIN dbo.channels c ON c.id=g.public_updates_channel_id AND c.guild_id=g.id WHERE g.id=@g",("g",r.Guild));
+        // safety.ts safetyChannelId: the safety alerts channel wins, then the public updates channel.
+        var dest=await r.Scalar("SELECT c.id FROM dbo.guilds g JOIN dbo.channels c ON c.id=COALESCE(g.safety_alerts_channel_id,g.public_updates_channel_id) AND c.guild_id=g.id WHERE g.id=@g",("g",r.Guild));
         object? created=null;
         if(dest is long channel)
         {

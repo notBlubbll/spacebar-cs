@@ -142,7 +142,11 @@ public static partial class ChatEndpoints
             // Upstream only deduplicates a nonce from the last five minutes; an older row with the
             // same client nonce is not the same send and must not suppress the new message.
             if (found != null && await r.Scalar("SELECT 1 FROM dbo.messages WHERE id=@m AND [timestamp]>DATEADD(minute,-5,SYSUTCDATETIME())", ("@m", found.Value)) != null)
-                return Results.Json(await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User));
+            {
+                var duplicate = await ForViewer(r,await OneMessage(r,ch.Id,found.Value,await r.Has(ch,History)),r.User);
+                duplicate["nonce"] = nonce;
+                return Results.Json(duplicate);
+            }
         }
         CheckMessageFeatures(body,false);
         // discord-oss applyE2eeToMessage: an encrypted channel stores the envelope and the
@@ -275,7 +279,10 @@ public static partial class ChatEndpoints
         if (await Member(r,ch,r.User) is {} member) saved["member"] = member;
         r.Notify(ch,"MESSAGE_CREATE",saved,true);
         if (content.Length != 0) await r.PreparePreview(ch,id,r.User,content);
-        return Results.Json(await ForViewer(r,saved,r.User));
+        var created = await ForViewer(r,saved,r.User);
+        // messages/index.ts appends the nonce to the create response explicitly (toJSON drops it).
+        if (nonce != null) created["nonce"] = nonce;
+        return Results.Json(created);
     }
     // discord-oss messages/index.ts:435 recordGuildMemberDm(dmViaGuilds, sender, recipient):
     // one DM send feeds every mutual guild's raid window (never once per recipient).
@@ -497,8 +504,11 @@ public static partial class ChatEndpoints
             await r.Right(RightDelete);
             bool instance = await r.HasRight(RightManage);
             if (!instance) await r.Require(ch,Manage);
-            var items = ArrayField(await r.Body(),"messages");
-            if (items.Count == 0 || !instance && items.Count > r.Policy.Number("limits_message_maxBulkDelete",1000)) throw Invalid("Invalid bulk delete size");
+            var body = await r.Body();
+            if (body["messages"] is not JsonArray items) throw Invalid("messages must be an array");
+            // bulk-delete.ts enforces maxBulkDelete for every caller, superuser included (the
+            // request schema already caps the array at 2..1000).
+            if (items.Count > r.Policy.Number("limits_message_maxBulkDelete",1000)) throw Invalid("Invalid bulk delete size");
             ids = items.Select(x => Snowflake(x?.ToString(),"messages")).Distinct().ToList();
         }
         else
