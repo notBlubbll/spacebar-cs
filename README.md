@@ -59,7 +59,7 @@ with per-area evidence under [`docs/parity/findings/`](docs/parity/findings/). T
 | Validation | Complete (2,911 Ajv schema comparisons) |
 | Operations | Complete (rate limits, metrics, job leases) |
 | Replication | Complete (in-process, Unix socket, native C# broker; RabbitMQ removed) |
-| Native SFU (SIPSorcery) | Complete (IPC-compatible with the Pion adapter; 3-peer audio/video, PLI, moderation, reconnect; port range; no simulcast/RTX) |
+| Native SFU (SIPSorcery) | Complete (IPC-compatible with the Pion adapter; 3-peer audio/video, simulcast/RID, RTX, PLI, moderation, reconnect; port range) |
 | Pion SFU | Signaling adapter complete and wired; Tier 1 (IPC/signaling, join, offer/answer, publish, subscribe, moderate, Go Live rooms, reconnect) verified against the real Go SFU. End-to-end media remains unverified. |
 
 A native **SIPSorcery-based SFU** (`Spacebar.Sfu`) is implemented and speaks the same IPC as

@@ -85,6 +85,7 @@ public static class SfuIpcSelfTest
             try { await serverTask; } catch (OperationCanceledException) { }
 
             await SfuMediaSelfTest.RunAsync();
+            await SfuSimulcastRtxSelfTest.RunAsync();
             Console.WriteLine("SELF-TEST PASSED");
             return 0;
         }

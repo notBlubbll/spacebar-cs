@@ -57,7 +57,8 @@ Three SIPSorcery limits drive the plan:
    needs a `SfuUdpMux` (a SIPSorcery extension) or a port range.
 3. **No simulcast/RID model.** SIPSorcery's SDP parser recognises a fixed attribute set and
    keeps everything else as opaque extra attributes (`SDP.cs:502-530`, `1114-1124`).
-   Initial delivery must be single-layer H264/Opus.
+   `Spacebar.Sfu` now parses RID/simulcast itself and post-processes the answer text
+   (implemented 2026-12-10); the SIPSorcery object still has no layer model.
 
 The first shippable milestone is audio-only, 3 participants, one H264 layer, subscribe /
 unsubscribe, PLI and moderation, using a port range. Keep `Spacebar:Voice:Sfu:Provider=pion`
@@ -306,7 +307,7 @@ manually on subscribe.
 | DTLS role | `IceRole` (`RTCPeerConnection.cs:299`), `NegotiateDtlsRole` (`1172-1199`), `OfferDtlsRole` (`1207`) | Force passive by rewriting the remote offer or setting the role after `setRemoteDescription`. |
 | DTLS certificate | `RTCConfiguration.certificates2` (`IRTCPeerConnection.cs:318`), `RTCCertificate2` (`275-303`) | Can load an operator certificate. |
 | Opus/H264/VP8 receive | `AudioEncoder.cs:99-108`; `RtpVideoFramer.cs:42-44` | Supported as media types. |
-| RTX retransmission | SDP parses `rtx/90000` (`SDP.cs:1106`); NACK only resends original packets (`RTPSession.cs:3114-3122`) | RTX must be implemented by the SFU. |
+| RTX retransmission | SDP parses `rtx/90000` (`SDP.cs:1106`); NACK only resends original packets (`RTPSession.cs:3114-3122`) | RTX must be implemented by the SFU (now done: answer lines are injected as text and `SfuRtcpHandler` wraps retransmissions). |
 
 Recommended construction for the SFU answerer:
 
@@ -413,26 +414,39 @@ the only way to keep Go's SSRC-preserving behavior without changing SIPSorcery.
   are `internal` (`RtpPacketResendBuffer.cs:22`, `MediaStream.cs:1136`). Implement
   `SfuResendBuffer` (ring of recent packets per publisher) and answer generic NACK
   (`RTCPFeedback.LostSequenceNumbers`, `RTCPFeedback.cs:132-136`).
-- RTX: if the subscriber negotiated RTX, wrap the retransmission in the RTX PT and the
-  subscription's RTX SSRC; otherwise resend the original packet unchanged. Go does neither
-  (no NACK interceptor), so this is a Tier 2 improvement, not a parity requirement.
+- RTX (implemented): if the subscriber negotiated RTX, `SfuSubscription.SendRtxAsync` wraps the
+  cached original in the RTX PT and the peer's RTX SSRC with a 2-byte OSN; otherwise it resends
+  the original packet unchanged. A miss in every buffer sends a NACK upstream and a PLI.
+  Publisher RTX ingress is depacketised by OSN when the original is still buffered. Go does
+  neither (no NACK interceptor), so this is a Tier 2 improvement, not a parity requirement.
 - Keyframe request op: the adapter's `keyframe` op (`PionSignalingAdapter.cs:201-208`)
   should send a PLI to the publisher, not a new SDP.
 
 ### 4.5 Simulcast and layers
 
-Initial: single encoding. The Go SFU has one SSRC per published track and no RID/layer
-selection; `spacebar-webrtc-types` has a `VideoStream` shape
+Baseline (before the 2026-12-10 implementation): single encoding. The Go SFU has one SSRC per
+published track and no RID/layer selection; `spacebar-webrtc-types` has a `VideoStream` shape
 (`type, rid, ssrc, active, quality, rtx_ssrc, max_bitrate, max_framerate, max_resolution`,
 `index.d.ts:35-45`) but the Pion adapter only relays it.
 
 Later: parse `a=rid`/`a=simulcast` from the offer. SIPSorcery stores them as extra attributes
 (`SDP.cs:530`, `1114-1124`), so the SFU can read them from `SDPMediaAnnouncement` extras and
-build one `SfuTrack` per RID/SSRC. Layer selection needs an IPC extension (`setPreferredLayers`
+build one layer per RID/SSRC. Layer selection needs an IPC extension (`setPreferredLayers`
 is not in the current protocol); until then, select by bitrate or keep the highest layer.
 Mediasoup's model is the reference: encodings with `rid` in `RtpParameters`, scalability
 modes parsed by `scalabilityModes.ts:1-27`, and `Consumer.setPreferredLayers`
 (`Consumer.ts:643-695`).
+
+**Implemented (2026-12-10).** `SdpOfferInfo` carries the RID/repaired-RID extmap ids,
+`a=simulcast:send` RIDs and `a=ssrc-group:SIM` SSRCs. `SfuTrack` holds a list of
+`SfuLayer`s (RID, SSRC, quality rank, own resend buffer, last-keyframe cache) and
+`SfuSubscription` selects one (default highest). `subscribe` accepts optional `rid` or
+`quality`; subscribing again with one switches layers, flushes the cached keyframe and sends
+a PLI. `SfuRtpForwarder` drops packets from non-selected layers while preserving the
+selected layer's SSRC/sequence/timestamp. Sequence translation across a switch is optional
+(`SfuOptions.TranslateSequenceNumbers`). The answer is post-processed as text because
+SIPSorcery cannot represent these attributes. Limitations: SSRC-only simulcast relies on SIM
+order, and a per-peer RTX SSRC is shared by all publishers on the m-line (OSN disambiguates).
 
 ### 4.6 Jitter and pacing
 

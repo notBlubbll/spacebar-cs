@@ -40,6 +40,8 @@ public sealed class SfuIpcPayload
     [JsonPropertyName("audioPayloadType")] public int? AudioPayloadType { get; set; }
     [JsonPropertyName("videoPayloadType")] public int? VideoPayloadType { get; set; }
     [JsonPropertyName("rtxPayloadType")] public int? RtxPayloadType { get; set; }
+    [JsonPropertyName("rid")] public string? Rid { get; set; }
+    [JsonPropertyName("quality")] public int? Quality { get; set; }
 
     // Optional room extension (not sent by the current Pion adapter).
     [JsonPropertyName("roomId")] public string? RoomId { get; set; }

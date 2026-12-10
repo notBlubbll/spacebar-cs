@@ -4,10 +4,10 @@ using SIPSorcery.Net;
 namespace Spacebar.Server;
 
 /// <summary>
-/// RTCP side of the SFU: relays PLI/FIR to the publisher (rate limited to 500 ms per track),
-/// answers generic NACK from the per-publisher <see cref="SfuResendBuffer"/>, and records
-/// receiver reports. RTX is not negotiated by SIPSorcery 10.0.21, so retransmissions reuse
-/// the original media payload type and SSRC.
+/// RTCP side of the SFU: relays PLI/FIR to the publisher (rate limited per track+SSRC),
+/// answers generic NACK from the per-layer <see cref="SfuResendBuffer"/> using RFC 4588 RTX
+/// when the subscriber negotiated it, falls back to a NACK-to-publisher when the packet is
+/// gone, and records receiver reports.
 /// </summary>
 public sealed class SfuRtcpHandler
 {
@@ -15,7 +15,7 @@ public sealed class SfuRtcpHandler
     private readonly object gate = new();
     private readonly Dictionary<string, DateTime> lastKeyframe = [];
     private readonly Dictionary<uint, DateTime> lastReceiverReport = [];
-    private long nacks, resends, resendMisses, keyframesRelayed;
+    private long nacks, resends, resendMisses, keyframesRelayed, publisherNacks;
 
     public SfuRtcpHandler(SfuOptions options) => this.options = options;
 
@@ -29,6 +29,7 @@ public sealed class SfuRtcpHandler
     public long Resends => Interlocked.Read(ref resends);
     public long ResendMisses => Interlocked.Read(ref resendMisses);
     public long KeyframesRelayed => Interlocked.Read(ref keyframesRelayed);
+    public long PublisherNacks => Interlocked.Read(ref publisherNacks);
 
     public void ReportError(string message) => options.WriteLog("RTCP: " + message);
 
@@ -82,19 +83,23 @@ public sealed class SfuRtcpHandler
         }
     }
 
-    /// <summary>Rate-limited to one request per 500 ms per track, matching the Go recovery path.</summary>
-    public void RequestKeyframe(SfuTrack track)
+    public void RequestKeyframe(SfuTrack track) => RequestKeyframe(track, null);
+
+    /// <summary>Rate-limited to one request per 500 ms per (track, layer SSRC).</summary>
+    public void RequestKeyframe(SfuTrack track, uint? mediaSsrc)
     {
-        if (track.SourceSsrc == 0) return;
+        var ssrc = mediaSsrc is > 0 ? mediaSsrc.Value : track.SourceSsrc;
+        if (ssrc == 0) return;
+        var key = track.Id + ":" + ssrc.ToString("X8");
         lock (gate)
         {
-            if (lastKeyframe.TryGetValue(track.Id, out var last) && DateTime.UtcNow - last < TimeSpan.FromMilliseconds(500)) return;
-            lastKeyframe[track.Id] = DateTime.UtcNow;
+            if (lastKeyframe.TryGetValue(key, out var last) && DateTime.UtcNow - last < TimeSpan.FromMilliseconds(500)) return;
+            lastKeyframe[key] = DateTime.UtcNow;
         }
 
         var stream = track.Publisher.IngressStream(track.Kind);
         var senderSsrc = stream?.LocalTrack?.Ssrc ?? 0;
-        var feedback = new RTCPFeedback(senderSsrc, track.SourceSsrc, PSFBFeedbackTypesEnum.PLI);
+        var feedback = new RTCPFeedback(senderSsrc, ssrc, PSFBFeedbackTypesEnum.PLI);
         SendKeyframe(track, feedback);
     }
 
@@ -102,7 +107,7 @@ public sealed class SfuRtcpHandler
     {
         var track = TrackResolver?.Invoke(targetSsrc);
         if (track is null) return;
-        RequestKeyframe(track);
+        RequestKeyframe(track, targetSsrc);
     }
 
     private void SendKeyframe(SfuTrack track, RTCPFeedback feedback)
@@ -122,7 +127,7 @@ public sealed class SfuRtcpHandler
         try
         {
             stream.SendRtcpFeedback(feedback);
-            options.WriteLog($"PLI relayed to {track.Publisher.UniqueId} for {track.Id} ssrc={track.SourceSsrc}.");
+            options.WriteLog($"PLI relayed to {track.Publisher.UniqueId} for {track.Id} ssrc={feedback.MediaSSRC:X8}.");
         }
         catch (Exception e)
         {
@@ -134,22 +139,27 @@ public sealed class SfuRtcpHandler
     {
         Interlocked.Increment(ref nacks);
         var track = subscription.Track;
-        var missing = false;
+        var layer = subscription.SelectedLayer;
+        var buffer = layer?.ResendBuffer ?? track.ResendBuffer;
+        var mediaSsrc = layer?.Ssrc ?? track.SourceSsrc;
+        var missing = new List<ushort>();
         var lost = feedback.LostSequenceNumbers;
         if (lost is null || lost.Count == 0) lost = ExpandNack(feedback.PID, feedback.BLP);
         foreach (var sequenceNumber in lost)
         {
-            if (!track.ResendBuffer.TryGet(sequenceNumber, out var packet))
+            if (!buffer.TryGet(sequenceNumber, out var packet) &&
+                !track.ResendBuffer.TryGet(sequenceNumber, out packet))
             {
-                missing = true;
+                missing.Add(sequenceNumber);
                 continue;
             }
             _ = ResendAsync(subscription, packet);
         }
-        if (missing)
+        if (missing.Count > 0)
         {
             Interlocked.Increment(ref resendMisses);
-            RequestKeyframe(track);
+            SendNackToPublisher(track, mediaSsrc, missing);
+            RequestKeyframe(track, mediaSsrc);
         }
     }
 
@@ -165,12 +175,32 @@ public sealed class SfuRtcpHandler
     {
         try
         {
-            await subscription.SendRtpAsync(packet, CancellationToken.None);
+            await subscription.SendRtxAsync(packet, CancellationToken.None);
             Interlocked.Increment(ref resends);
         }
         catch (Exception e)
         {
             ReportError($"NACK resend failed for {subscription.Track.Id}: {e.Message}");
+        }
+    }
+
+    /// <summary>RFC 4585 generic NACK upstream: ask the publisher for the packets we no longer have.</summary>
+    private void SendNackToPublisher(SfuTrack track, uint mediaSsrc, IReadOnlyList<ushort> missing)
+    {
+        var stream = track.Publisher.IngressStream(track.Kind);
+        if (stream is null || mediaSsrc == 0) return;
+        var senderSsrc = stream.LocalTrack?.Ssrc ?? 0;
+        foreach (var sequence in missing)
+        {
+            try
+            {
+                stream.SendRtcpFeedback(new RTCPFeedback(senderSsrc, mediaSsrc, RTCPFeedbackTypesEnum.NACK, sequence, 0));
+                Interlocked.Increment(ref publisherNacks);
+            }
+            catch (Exception e)
+            {
+                ReportError($"NACK to publisher failed for {track.Id}: {e.Message}");
+            }
         }
     }
 

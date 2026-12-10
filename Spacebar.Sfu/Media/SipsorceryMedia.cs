@@ -17,10 +17,21 @@ public sealed record SdpOfferInfo(
     int OpusPayloadType,
     int VideoPayloadType,
     int RtxPayloadType,
+    int AudioRtxPayloadType,
     string? VideoCodec,
     string? VideoFmtp,
     string Setup,
-    int MidExtensionId = 1);
+    int MidExtensionId = 1,
+    int RidExtensionId = 0,
+    int RepairedRidExtensionId = 0,
+    IReadOnlyList<string>? SimulcastSendRids = null,
+    IReadOnlyList<uint>? SimSsrcs = null,
+    IReadOnlyList<string>? RidSendIds = null)
+{
+    /// <summary>RIDs from <c>a=simulcast:send</c>, falling back to <c>a=rid:... send</c>.</summary>
+    public IReadOnlyList<string> SimulcastRids =>
+        SimulcastSendRids is { Count: > 0 } ? SimulcastSendRids : RidSendIds ?? [];
+}
 
 /// <summary>
 /// Owns the SIPSorcery WebRTC endpoint factory: one <see cref="RTCPeerConnection"/> per peer,
@@ -82,7 +93,7 @@ public sealed class SipsorceryMedia : IDisposable
 
         var sdp = pc.localDescription?.sdp?.ToString() ?? throw new InvalidOperationException("SIPSorcery produced no local answer SDP");
         AssignStreamMids(peer, sdp);
-        return PostProcessAnswer(sdp, options.PublicIp, info.MidExtensionId);
+        return PostProcessAnswer(sdp, options.PublicIp, info, peer);
     }
 
     /// <summary>
@@ -126,7 +137,12 @@ public sealed class SipsorceryMedia : IDisposable
         peer.AudioPayloadType = offer.OpusPayloadType != 0 ? offer.OpusPayloadType : 111;
         peer.VideoPayloadType = offer.VideoPayloadType != 0 ? offer.VideoPayloadType : 103;
         peer.RtxPayloadType = offer.RtxPayloadType;
+        peer.AudioRtxPayloadType = offer.AudioRtxPayloadType;
         peer.SelectedVideoCodec = offer.VideoCodec;
+        peer.RidExtensionId = offer.RidExtensionId;
+        peer.RepairedRidExtensionId = offer.RepairedRidExtensionId;
+        SeedSimulcast(peer.VideoSimulcast, offer.SimulcastRids, offer.SimSsrcs ?? []);
+        SeedSimulcast(peer.AudioSimulcast, [], []);
 
         var ssrc = (uint)Random.Shared.Next(0x01000000, 0x7F000000);
         for (var i = 0; i < pc.AudioStreamList.Count; i++)
@@ -136,10 +152,40 @@ public sealed class SipsorceryMedia : IDisposable
 
         peer.AudioMasterTrack = (peer.AudioIngressStreams.FirstOrDefault() ?? peer.AudioEgressStreams.FirstOrDefault())?.LocalTrack;
         peer.VideoMasterTrack = (peer.VideoIngressStreams.FirstOrDefault() ?? peer.VideoEgressStreams.FirstOrDefault())?.LocalTrack;
+        if (offer.RtxPayloadType > 0)
+        {
+            var primary = peer.VideoMasterTrack?.Ssrc ?? 0;
+            peer.RtxSsrc = (uint)Random.Shared.Next(0x10000000, 0x7F000000);
+            if (peer.RtxSsrc == primary) peer.RtxSsrc++;
+        }
         if (offer.HasAudio && peer.AudioMasterTrack is null)
             options.WriteLog("Offer has an audio m-line but no usable audio stream was configured.");
         if (offer.HasVideo && peer.VideoMasterTrack is null)
             options.WriteLog("Offer has a video m-line but no usable video stream was configured.");
+    }
+
+    private static void SeedSimulcast(List<SimulcastLayer> target, IReadOnlyList<string> rids, IReadOnlyList<uint> ssrcs)
+    {
+        target.Clear();
+        var count = Math.Max(rids.Count, ssrcs.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var rid = i < rids.Count ? rids[i] : "";
+            var ssrc = i < ssrcs.Count ? ssrcs[i] : 0;
+            target.Add(new SimulcastLayer(rid, ssrc, QualityFor(rid, i)));
+        }
+    }
+
+    /// <summary>Best-effort quality rank: known RID names win, otherwise the announcement order is low to high.</summary>
+    public static int QualityFor(string rid, int index)
+    {
+        return rid.ToLowerInvariant() switch
+        {
+            "high" or "hi" or "h" or "full" or "f" => 300,
+            "mid" or "medium" or "m" => 200,
+            "low" or "lo" or "l" or "q" => 100,
+            _ => index,
+        };
     }
 
     private void ConfigureStream(SfuPeer peer, MediaStream stream, SDPMediaTypesEnum mediaType, ref uint ssrc)
@@ -222,6 +268,11 @@ public sealed class SipsorceryMedia : IDisposable
         var hasAudio = false;
         var hasVideo = false;
         var midExtensionId = 1;
+        var ridExtensionId = 0;
+        var repairedRidExtensionId = 0;
+        var simulcastSendRids = new List<string>();
+        var ridSendIds = new List<string>();
+        var simSsrcs = new List<uint>();
 
         foreach (var raw in lines)
         {
@@ -230,12 +281,46 @@ public sealed class SipsorceryMedia : IDisposable
             if (line.StartsWith("m=video", StringComparison.Ordinal)) { media = "video"; hasVideo = true; continue; }
             if (line.StartsWith("m=", StringComparison.Ordinal)) { media = "other"; continue; }
             if (line.StartsWith("a=setup:", StringComparison.Ordinal)) { setup = line["a=setup:".Length..]; continue; }
-            if (line.StartsWith("a=extmap:", StringComparison.Ordinal) &&
-                line.Contains("urn:ietf:params:rtp-hdrext:sdes:mid", StringComparison.Ordinal))
+            if (line.StartsWith("a=extmap:", StringComparison.Ordinal))
             {
                 var value = line["a=extmap:".Length..];
                 var space = value.IndexOf(' ');
-                if (space > 0 && int.TryParse(value[..space], out var midId)) midExtensionId = midId;
+                if (space > 0 && int.TryParse(value[..space], out var extensionId))
+                {
+                    var uri = value[(space + 1)..];
+                    // "repaired-rtp-stream-id" contains "rtp-stream-id", so test it first.
+                    if (uri.Contains("repaired-rtp-stream-id", StringComparison.Ordinal)) repairedRidExtensionId = extensionId;
+                    else if (uri.Contains("rtp-stream-id", StringComparison.Ordinal)) ridExtensionId = extensionId;
+                    else if (uri.Contains("sdes:mid", StringComparison.Ordinal)) midExtensionId = extensionId;
+                }
+                continue;
+            }
+            if (media == "video" && line.StartsWith("a=simulcast:", StringComparison.Ordinal))
+            {
+                var parts = line["a=simulcast:".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                for (var i = 0; i + 1 < parts.Length; i++)
+                {
+                    if (!parts[i].Equals("send", StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (var token in parts[i + 1].Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var rid = token.Trim().TrimStart('~');
+                        if (rid.Length > 0) simulcastSendRids.Add(rid);
+                    }
+                    break;
+                }
+                continue;
+            }
+            if (media == "video" && line.StartsWith("a=rid:", StringComparison.Ordinal))
+            {
+                var parts = line["a=rid:".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && parts[1].Equals("send", StringComparison.OrdinalIgnoreCase))
+                    ridSendIds.Add(parts[0]);
+                continue;
+            }
+            if (media == "video" && line.StartsWith("a=ssrc-group:SIM", StringComparison.Ordinal))
+            {
+                foreach (var token in line["a=ssrc-group:SIM".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                    if (uint.TryParse(token, out var ssrc)) simSsrcs.Add(ssrc);
                 continue;
             }
             if (line.StartsWith("a=rtpmap:", StringComparison.Ordinal))
@@ -273,12 +358,22 @@ public sealed class SipsorceryMedia : IDisposable
                          fmtps.TryGetValue(kv.Key, out var fmtp) && fmtp.Contains("apt=" + videoPt, StringComparison.Ordinal))
             .Select(kv => kv.Key)
             .FirstOrDefault();
+        var audioRtxPt = opusPt == 0 ? 0 : audioRtpmaps
+            .Where(kv => kv.Value.StartsWith("rtx", StringComparison.OrdinalIgnoreCase) &&
+                         fmtps.TryGetValue(kv.Key, out var fmtp) && fmtp.Contains("apt=" + opusPt, StringComparison.Ordinal))
+            .Select(kv => kv.Key)
+            .FirstOrDefault();
 
-        return new SdpOfferInfo(hasAudio, hasVideo, opusPt, videoPt, rtxPt,
+        return new SdpOfferInfo(hasAudio, hasVideo, opusPt, videoPt, rtxPt, audioRtxPt,
             videoPt != 0 ? videoChoice.Name : null,
             videoPt != 0 ? videoFmtps.GetValueOrDefault(videoPt) : null,
             setup,
-            midExtensionId);
+            midExtensionId,
+            ridExtensionId,
+            repairedRidExtensionId,
+            simulcastSendRids,
+            simSsrcs,
+            ridSendIds);
     }
 
     private static string NormalizeOffer(string offerSdp)
@@ -324,8 +419,9 @@ public sealed class SipsorceryMedia : IDisposable
     }
 
     /// <summary>Replaces private host addresses with the advertised public IP and keeps real ports.</summary>
-    public static string PostProcessAnswer(string sdp, string publicIp, int midExtensionId = 1)
+    public static string PostProcessAnswer(string sdp, string publicIp, SdpOfferInfo info, SfuPeer peer)
     {
+        var midExtensionId = info.MidExtensionId;
         var lines = sdp.Replace("\r\n", "\n").Split('\n').ToList();
         for (var i = 0; i < lines.Count; i++)
         {
@@ -378,7 +474,68 @@ public sealed class SipsorceryMedia : IDisposable
             var idx = lines.FindIndex(l => l.StartsWith("a=ice-pwd:", StringComparison.Ordinal));
             if (idx >= 0) lines.Insert(idx + 1, "a=ice-lite");
         }
+        InjectSimulcastAndRtx(lines, info, peer);
         return string.Join("\r\n", lines).TrimEnd() + "\r\n";
+    }
+
+    /// <summary>
+    /// SIPSorcery's SDP writer has no model for simulcast/RID or RTX, so the receive-side
+    /// attributes are appended to the answer text after the fact. Sections are processed
+    /// from the last to the first so earlier insertion offsets stay valid.
+    /// </summary>
+    private static void InjectSimulcastAndRtx(List<string> lines, SdpOfferInfo info, SfuPeer peer)
+    {
+        var insertions = new List<(int Index, List<string> Attributes)>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (!lines[i].StartsWith("m=", StringComparison.Ordinal)) continue;
+            var end = i + 1;
+            while (end < lines.Count && !lines[end].StartsWith("m=", StringComparison.Ordinal)) end++;
+            var section = lines.GetRange(i, end - i);
+            bool Has(string attribute) => section.Any(l => l.Equals(attribute, StringComparison.Ordinal));
+            bool HasPrefix(string prefix) => section.Any(l => l.StartsWith(prefix, StringComparison.Ordinal));
+            var attributes = new List<string>();
+
+            if (lines[i].StartsWith("m=video", StringComparison.Ordinal))
+            {
+                if (info.RidExtensionId > 0 && !HasPrefix($"a=extmap:{info.RidExtensionId} "))
+                    attributes.Add($"a=extmap:{info.RidExtensionId} urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id");
+                if (info.RepairedRidExtensionId > 0 && !HasPrefix($"a=extmap:{info.RepairedRidExtensionId} "))
+                    attributes.Add($"a=extmap:{info.RepairedRidExtensionId} urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id");
+                var rids = info.SimulcastRids.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct().ToList();
+                foreach (var rid in rids)
+                    if (!Has($"a=rid:{rid} recv")) attributes.Add($"a=rid:{rid} recv");
+                if (rids.Count > 0 && !HasPrefix("a=simulcast:recv"))
+                    attributes.Add("a=simulcast:recv " + string.Join(";", rids));
+                if (info.SimSsrcs is { Count: > 0 } && !HasPrefix("a=ssrc-group:SIM"))
+                    attributes.Add("a=ssrc-group:SIM " + string.Join(" ", info.SimSsrcs));
+                if (info.RtxPayloadType > 0)
+                {
+                    if (!HasPrefix($"a=rtpmap:{info.RtxPayloadType} "))
+                        attributes.Add($"a=rtpmap:{info.RtxPayloadType} rtx/90000");
+                    if (!HasPrefix($"a=fmtp:{info.RtxPayloadType} "))
+                        attributes.Add($"a=fmtp:{info.RtxPayloadType} apt={info.VideoPayloadType}");
+                    var primary = peer.VideoMasterTrack?.Ssrc ?? 0;
+                    if (primary != 0 && peer.RtxSsrc != 0 && !HasPrefix("a=ssrc-group:FID"))
+                        attributes.Add($"a=ssrc-group:FID {primary} {peer.RtxSsrc}");
+                }
+            }
+            else if (lines[i].StartsWith("m=audio", StringComparison.Ordinal) && info.AudioRtxPayloadType > 0)
+            {
+                if (!HasPrefix($"a=rtpmap:{info.AudioRtxPayloadType} "))
+                    attributes.Add($"a=rtpmap:{info.AudioRtxPayloadType} rtx/90000");
+                if (!HasPrefix($"a=fmtp:{info.AudioRtxPayloadType} "))
+                    attributes.Add($"a=fmtp:{info.AudioRtxPayloadType} apt={info.OpusPayloadType}");
+                var primary = peer.AudioMasterTrack?.Ssrc ?? 0;
+                if (primary != 0 && peer.RtxSsrc != 0 && !HasPrefix("a=ssrc-group:FID"))
+                    attributes.Add($"a=ssrc-group:FID {primary} {peer.RtxSsrc}");
+            }
+
+            if (attributes.Count > 0) insertions.Add((end, attributes));
+            i = end - 1;
+        }
+        for (var k = insertions.Count - 1; k >= 0; k--)
+            lines.InsertRange(insertions[k].Index, insertions[k].Attributes);
     }
 
     /// <summary>

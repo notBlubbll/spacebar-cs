@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Text;
 using SIPSorcery.Net;
 
 namespace Spacebar.Server;
@@ -154,6 +155,7 @@ public sealed class SfuEngine : IAsyncDisposable
                 if (!existing.Paused && ssrc == 0) return SfuIpcResult.Fail($"{p.TrackType} track already published");
                 existing.Paused = false;
                 if (ssrc != 0) existing.UpdateSsrc(ssrc, rtx);
+                SeedLayers(peer, existing, kind.Value);
                 peer.IncomingSsrcs = kind == SfuTrackKind.Audio
                     ? peer.IncomingSsrcs with { Audio = existing.SourceSsrc }
                     : peer.IncomingSsrcs with { Video = existing.SourceSsrc, Rtx = existing.RtxSsrc };
@@ -172,6 +174,7 @@ public sealed class SfuEngine : IAsyncDisposable
                 ? peer.IncomingSsrcs with { Audio = ssrc }
                 : peer.IncomingSsrcs with { Video = ssrc, Rtx = rtx };
             if (ssrc != 0) track.UpdateSsrc(ssrc, rtx);
+            SeedLayers(peer, track, kind.Value);
         }
         return SfuIpcResult.Silence();
     }
@@ -224,37 +227,62 @@ public sealed class SfuEngine : IAsyncDisposable
             return SfuIpcResult.Fail("timed out waiting for publisher track");
 
         SfuSubscription? subscription;
+        var switched = false;
+        SfuLayer? selected;
         lock (gate)
         {
             var key = publisher.UniqueId + "_" + p.TrackType;
-            if (subscriber.Subscriptions.ContainsKey(key))
-                return SfuIpcResult.Fail("already subscribed");
-            var payloadType = kind == SfuTrackKind.Audio ? subscriber.AudioPayloadType : subscriber.VideoPayloadType;
-            var rtxPayloadType = kind == SfuTrackKind.Video ? subscriber.RtxPayloadType : 0;
-            subscription = new SfuSubscription(subscriber, track, payloadType, rtxPayloadType)
+            selected = track.HasLayers ? track.FindLayer(p.Rid, p.Quality) : null;
+            if (subscriber.Subscriptions.TryGetValue(key, out var existing))
             {
-                Stream = subscriber.NextEgressStream(kind.Value),
-            };
-            if (subscription.Stream is not null)
-                subscription.StreamMid = subscriber.MidFor(kind.Value == SfuTrackKind.Audio, subscription.Stream.Index);
-            subscriber.Subscriptions[key] = subscription;
-            var current = subscriber.OutgoingSsrcs.GetValueOrDefault(publisher.UserId);
-            subscriber.OutgoingSsrcs[publisher.UserId] = kind == SfuTrackKind.Audio
-                ? current with { Audio = track.SourceSsrc }
-                : current with { Video = track.SourceSsrc, Rtx = track.RtxSsrc };
+                // A subscribe with a RID/quality on an existing subscription is a layer switch.
+                if ((string.IsNullOrEmpty(p.Rid) && !p.Quality.HasValue) || selected is null || existing.SelectedLayer == selected)
+                    return SfuIpcResult.Fail("already subscribed");
+                existing.SelectLayer(selected, options.TranslateSequenceNumbers);
+                switched = true;
+                subscription = existing;
+            }
+            else
+            {
+                var payloadType = kind == SfuTrackKind.Audio ? subscriber.AudioPayloadType : subscriber.VideoPayloadType;
+                var rtxPayloadType = kind == SfuTrackKind.Video ? subscriber.RtxPayloadType : subscriber.AudioRtxPayloadType;
+                subscription = new SfuSubscription(subscriber, track, payloadType, rtxPayloadType)
+                {
+                    Stream = subscriber.NextEgressStream(kind.Value),
+                    RtxSsrc = subscriber.RtxSsrc,
+                };
+                subscription.SelectLayer(selected, options.TranslateSequenceNumbers);
+                if (subscription.Stream is not null)
+                    subscription.StreamMid = subscriber.MidFor(kind.Value == SfuTrackKind.Audio, subscription.Stream.Index);
+                subscriber.Subscriptions[key] = subscription;
+                var current = subscriber.OutgoingSsrcs.GetValueOrDefault(publisher.UserId);
+                var forwarded = selected?.Ssrc ?? track.SourceSsrc;
+                subscriber.OutgoingSsrcs[publisher.UserId] = kind == SfuTrackKind.Audio
+                    ? current with { Audio = forwarded }
+                    : current with { Video = forwarded, Rtx = subscriber.RtxSsrc };
+            }
         }
 
         if (subscription is null) return SfuIpcResult.Fail("subscription was not created");
-        subscription.Start(SfuPacer.For(kind.Value));
-        lock (track.Subscribers) track.Subscribers.Add(subscription);
-        rtcp.RequestKeyframe(track);
+        var ssrcOut = selected?.Ssrc ?? track.SourceSsrc;
+        if (!switched)
+        {
+            subscription.Start(SfuPacer.For(kind.Value));
+            lock (track.Subscribers) track.Subscribers.Add(subscription);
+        }
+        // A cached keyframe lets a late subscriber decode immediately; the PLI is still sent
+        // as a safety net (and is the only recovery path when no keyframe was cached).
+        if (selected is not null && selected.TryGetKeyframe(out var keyframe)) subscription.EnqueueRange(keyframe);
+        rtcp.RequestKeyframe(track, ssrcOut);
         return SfuIpcResult.Ok(new SfuIpcPayload
         {
             Type = "subscribed",
             ClientId = p.ClientId,
             PublisherId = p.PublisherId,
             TrackType = p.TrackType,
-            Ssrc = track.SourceSsrc,
+            Ssrc = ssrcOut,
+            Rid = selected?.Rid,
+            Quality = selected?.Quality,
         });
     }
 
@@ -350,7 +378,9 @@ public sealed class SfuEngine : IAsyncDisposable
     private void OnRtpReceived(SfuPeer peer, SfuTrackKind kind, int index, RTPPacket packet)
     {
         var ssrc = packet.Header.SyncSource;
+        var rid = ReadRid(peer, packet);
         SfuTrack? track;
+        SfuLayer? layer = null;
         lock (gate)
         {
             if (!peer.PublishedTracks.TryGetValue(kind, out track))
@@ -362,23 +392,68 @@ public sealed class SfuEngine : IAsyncDisposable
                     Forward = forwarder.FanOut,
                 };
                 peer.PublishedTracks[kind] = track;
+                SeedLayers(peer, track, kind);
             }
 
             if (track.RtxSsrc != 0 && ssrc == track.RtxSsrc)
             {
-                // RTX ingress: SIPSorcery 10.0.21 has no RTX API, and the payload is a
-                // retransmission of media we already forwarded. Readiness is still useful.
                 track.MarkMediaReady();
-                return;
+                var recovered = RecoverRtxPacket(track, packet);
+                if (recovered is null) return; // no matching original; nothing to forward
+                packet = recovered;
+                ssrc = packet.Header.SyncSource;
             }
 
-            if (!track.AdoptSsrc(ssrc))
+            if (track.HasLayers)
+            {
+                layer = track.GetOrAddLayer(ssrc, rid, QualityFor(peer, kind, rid, ssrc));
+            }
+            else if (!track.AdoptSsrc(ssrc))
             {
                 options.WriteLog($"Dropping RTP from {peer.UniqueId} {kind} ssrc={ssrc:X8}; track already bound to {track.SourceSsrc:X8}.");
                 return;
             }
         }
-        track.WriteRtp(packet);
+        track.WriteRtp(packet, layer);
+    }
+
+    private static void SeedLayers(SfuPeer peer, SfuTrack track, SfuTrackKind kind)
+    {
+        if (kind == SfuTrackKind.Rtx) return;
+        var specs = kind == SfuTrackKind.Audio ? peer.AudioSimulcast : peer.VideoSimulcast;
+        foreach (var spec in specs) track.GetOrAddLayer(spec.Ssrc, spec.Rid, spec.Quality);
+    }
+
+    private static int QualityFor(SfuPeer peer, SfuTrackKind kind, string? rid, uint ssrc)
+    {
+        var specs = kind == SfuTrackKind.Audio ? peer.AudioSimulcast : peer.VideoSimulcast;
+        foreach (var spec in specs)
+        {
+            if (!string.IsNullOrEmpty(rid) && string.Equals(spec.Rid, rid, StringComparison.OrdinalIgnoreCase))
+                return spec.Quality;
+            if (ssrc != 0 && spec.Ssrc == ssrc) return spec.Quality;
+        }
+        return -1; // let the track assign the next rank
+    }
+
+    private static string? ReadRid(SfuPeer peer, RTPPacket packet)
+    {
+        if (peer.RidExtensionId <= 0 || packet.Header.ExtensionPayload is not { Length: > 0 } payload) return null;
+        foreach (var (id, data) in SfuRtpRewriter.ParseExtensions(packet.Header.ExtensionProfile, payload))
+            if (id == peer.RidExtensionId && data.Length > 0) return Encoding.ASCII.GetString(data);
+        return null;
+    }
+
+    /// <summary>RFC 4588 depacketisation: the RTX payload starts with the original sequence number.</summary>
+    private static RTPPacket? RecoverRtxPacket(SfuTrack track, RTPPacket packet)
+    {
+        var payload = packet.GetPayloadBytes();
+        if (payload.Length < 2) return null;
+        var originalSequence = (ushort)((payload[0] << 8) | payload[1]);
+        if (track.ResendBuffer.TryGet(originalSequence, out var original)) return new RTPPacket(original);
+        foreach (var candidate in track.SnapshotLayers())
+            if (candidate.ResendBuffer.TryGet(originalSequence, out original)) return new RTPPacket(original);
+        return null;
     }
 
     private SfuTrack? FindTrackBySsrc(uint ssrc)
@@ -388,7 +463,8 @@ public sealed class SfuEngine : IAsyncDisposable
         {
             foreach (var peer in peers.Values)
                 foreach (var track in peer.PublishedTracks.Values)
-                    if (track.SourceSsrc == ssrc || (track.RtxSsrc != 0 && track.RtxSsrc == ssrc))
+                    if (track.SourceSsrc == ssrc || (track.RtxSsrc != 0 && track.RtxSsrc == ssrc) ||
+                        track.LayerBySsrc(ssrc) is not null)
                         return track;
         }
         return null;

@@ -16,11 +16,14 @@ public readonly record struct SfuSsrcs(uint Audio, uint Video, uint Rtx)
 /// <summary>
 /// One publisher media track (audio, video or RTX). The Go SFU has one PublishedTrack per
 /// (peer, kind) with an SSRC and a stop channel; this carries the same identity plus the
-/// negotiated codec/payload type and the list of downstream subscriptions.
+/// negotiated codec/payload type, an optional set of simulcast <see cref="SfuLayer"/>s and
+/// the list of downstream subscriptions.
 /// </summary>
 public sealed class SfuTrack
 {
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object layerGate = new();
+    private readonly List<SfuLayer> layers = [];
 
     public SfuTrack(SfuPeer publisher, SfuTrackKind kind, uint sourceSsrc, uint rtxSsrc = 0)
     {
@@ -51,6 +54,68 @@ public sealed class SfuTrack
     public long PacketCount;
     public long ByteCount;
 
+    public bool HasLayers { get { lock (layerGate) return layers.Count > 0; } }
+
+    public IReadOnlyList<SfuLayer> SnapshotLayers()
+    {
+        lock (layerGate) return layers.ToArray();
+    }
+
+    public SfuLayer? HighestLayer()
+    {
+        lock (layerGate) return layers.OrderByDescending(l => l.Quality).FirstOrDefault();
+    }
+
+    public SfuLayer? LayerBySsrc(uint ssrc)
+    {
+        if (ssrc == 0) return null;
+        lock (layerGate) return layers.FirstOrDefault(l => l.Ssrc == ssrc);
+    }
+
+    public SfuLayer? FindLayer(string? rid, int? quality)
+    {
+        lock (layerGate)
+        {
+            if (!string.IsNullOrEmpty(rid))
+            {
+                var byRid = layers.FirstOrDefault(l => string.Equals(l.Rid, rid, StringComparison.OrdinalIgnoreCase));
+                if (byRid is not null) return byRid;
+            }
+            if (quality.HasValue && layers.Count > 0)
+                return layers.OrderBy(l => Math.Abs(l.Quality - quality.Value)).First();
+            return layers.OrderByDescending(l => l.Quality).FirstOrDefault();
+        }
+    }
+
+    /// <summary>
+    /// Finds a layer by RID first, then by SSRC, and creates one when neither matches.
+    /// A RID observed on a new SSRC (publisher restart) re-points the existing layer.
+    /// </summary>
+    public SfuLayer GetOrAddLayer(uint ssrc, string? rid, int quality = -1)
+    {
+        lock (layerGate)
+        {
+            SfuLayer? layer = null;
+            if (!string.IsNullOrEmpty(rid))
+                layer = layers.FirstOrDefault(l => string.Equals(l.Rid, rid, StringComparison.OrdinalIgnoreCase));
+            if (layer is null && ssrc != 0) layer = layers.FirstOrDefault(l => l.Ssrc == ssrc);
+            if (layer is null)
+            {
+                if (quality < 0) quality = layers.Count == 0 ? 0 : layers.Max(l => l.Quality) + 1;
+                layer = new SfuLayer(rid ?? "", ssrc, quality);
+                layers.Add(layer);
+            }
+            else
+            {
+                if (ssrc != 0) layer.Ssrc = ssrc;
+            }
+            if (SourceSsrc == 0 && ssrc != 0) SourceSsrc = ssrc;
+            var best = layers.OrderByDescending(l => l.Quality).First();
+            if (best.Ssrc != 0) SourceSsrc = best.Ssrc;
+            return layer;
+        }
+    }
+
     public void UpdateSsrc(uint sourceSsrc, uint rtxSsrc)
     {
         SourceSsrc = sourceSsrc;
@@ -60,12 +125,15 @@ public sealed class SfuTrack
 
     public void MarkMediaReady() => ready.TrySetResult();
 
+    public void WriteRtp(RTPPacket packet) => WriteRtp(packet, null);
+
     /// <summary>
     /// Ingress entry point. The publisher's SSRC/sequence/timestamp/marker stay untouched:
-    /// the track only records readiness, keeps a resend copy and hands the packet to the
-    /// forwarder, which builds each subscriber's copy.
+    /// the track records readiness, keeps a resend copy (and a per-layer copy when the
+    /// packet belongs to a simulcast layer) and hands the packet to the forwarder, which
+    /// builds each subscriber's copy.
     /// </summary>
-    public void WriteRtp(RTPPacket packet)
+    public void WriteRtp(RTPPacket packet, SfuLayer? layer)
     {
         var ssrc = packet.Header.SyncSource;
         if (SourceSsrc == 0) UpdateSsrc(ssrc, RtxSsrc);
@@ -73,13 +141,20 @@ public sealed class SfuTrack
         if (Paused) return;
         Interlocked.Increment(ref PacketCount);
         Interlocked.Add(ref ByteCount, packet.Header.PayloadSize);
-        ResendBuffer.Add(packet.Header.SequenceNumber, packet.GetBytes());
+        var bytes = packet.GetBytes();
+        ResendBuffer.Add(packet.Header.SequenceNumber, bytes);
+        if (layer is not null)
+        {
+            layer.ResendBuffer.Add(packet.Header.SequenceNumber, bytes);
+            layer.OnPacket(packet, Codec);
+        }
         Forward?.Invoke(this, packet);
     }
 
     /// <summary>Adopts the SSRC learned from the first RTP packet when IPC did not supply one.</summary>
     public bool AdoptSsrc(uint ssrc)
     {
+        if (HasLayers) return true;
         if (ssrc == 0 || SourceSsrc == ssrc) return true;
         if (SourceSsrc != 0 && MediaReady) return false;
         SourceSsrc = ssrc;

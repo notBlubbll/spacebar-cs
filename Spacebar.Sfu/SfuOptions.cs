@@ -35,6 +35,12 @@ public sealed record SfuOptions
     public TimeSpan SubscribeTimeout { get; init; } = TimeSpan.FromSeconds(5);
     public TimeSpan IceGatheringTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Continue sequence numbers across a simulcast layer switch. Off by default because each
+    /// layer keeps its own SSRC and receivers demultiplex by SSRC.
+    /// </summary>
+    public bool TranslateSequenceNumbers { get; init; }
+
     public Action<string>? Log { get; init; }
 
     public void WriteLog(string message) => Log?.Invoke(message);

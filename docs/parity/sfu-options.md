@@ -1,5 +1,8 @@
 # C# SFU options (evaluated 2026-12-09)
 
+> **Status (2026-12-10):** implemented as `Spacebar.Sfu` (SIPSorcery) with simulcast/RID and
+> RTX at the RTP/SDP layer. This evaluation is retained for context.
+
 Goal: a C# media server that can replace the external Go `pion-sfu` for 3+ participant
 calls, Go Live and stage channels. The existing `Util/Pion/**` adapter is C# but only speaks the
 Go SFU's IPC; it is not an SFU.

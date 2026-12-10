@@ -32,14 +32,41 @@ payload-type rewrite with publisher SSRC/sequence/timestamp/marker preserved; bo
 RTCP PLI/FIR relay; NACK resend buffer; moderation; keyframe rate limiting; audio-level observer;
 unsubscribe/resubscribe; reconnect.
 
+Simulcast/RID and RTX (2026-12-10):
+- Offers are parsed for a=simulcast:send, a=rid:... send, a=ssrc-group:SIM and the RID /
+  repaired-RID extmap ids. The answer mirrors a=simulcast:recv, a=rid:... recv,
+  a=ssrc-group:SIM and the RID extmaps.
+- Each publisher video track keeps one SfuLayer per RID/SSRC (quality rank, own resend
+  buffer, last-keyframe cache). Incoming packets are mapped by RID header extension first,
+  then SSRC. A subscription selects one layer (default: highest); subscribe accepts an
+  optional rid or quality and a second subscribe with either switches layers and sends a
+  PLI. Only the selected layer is forwarded; its SSRC/sequence/timestamp are preserved.
+- RTX is negotiated in the answer (a=rtpmap rtx/90000, a=fmtp apt=, a=ssrc-group:FID).
+  A NACK is answered with an RFC 4588 packet (RTX PT/SSRC, 2-byte OSN, original payload),
+  falling back to a plain resend when RTX was not negotiated. A packet missing from every
+  buffer triggers a NACK-to-publisher and a PLI. Incoming publisher RTX is depacketised by
+  OSN when the original is still buffered.
+- Optional sequence-number translation across a layer switch (SfuOptions.TranslateSequenceNumbers,
+  off by default).
+
 Verification:
-- `--self-test`: PASS
+- `--self-test`: PASS (includes the synthetic 3-layer simulcast/switch/keyframe-cache/RTX checks)
+- `tests/simulcast_rtx.py`: **71 PASS / 0 FAIL / 0 SKIP** (self-test + live IPC simulcast answer)
 - `tests/interop.py --signalling-only`: **29 PASS / 0 FAIL / 3 SKIP**
 - `tests/interop.py --media-seconds 2`: **37 PASS / 0 FAIL / 1 SKIP** (3 aiortc peers, 440/660/880 Hz,
   320x240 VP8, PLI, unsubscribe, leave, reconnect)
 
 Known limitations:
-- No simulcast/RID, no RTX (`rtx_ssrc`), no `max_framerate`/`max_resolution` (SIPSorcery 10.0.21).
+- Simulcast layer discovery is best-effort. RID from the RTP header extension is authoritative;
+  SSRC-only simulcast maps by `a=ssrc-group:SIM` order; without either, layers are ranked by
+  arrival order. Quality ranks come from RID names (low/mid/high) or the announcement order.
+- The answer mirrors the offer's RID/SIM lines and advertises one RTX SSRC per peer (`a=ssrc-group:FID`
+  with the master-track SSRC). Because the SFU multiplexes publishers on one m-line, all RTX for a
+  subscriber shares that SSRC; the 2-byte OSN still identifies the original packet. RTX is SRTP
+  protected like any other packet, but RTX under DAVE (which authenticates RTP headers) is unverified.
+- Sequence translation across a layer switch is optional and off by default; it only matters for a
+  client that shares one jitter buffer across SSRCs, since layers keep their own SSRC.
+- No `max_framerate`/`max_resolution` (SIPSorcery 10.0.21).
 - The SFU multiplexes all publishers of a media kind onto one downstream m-line and preserves the
   publisher SSRC, matching the Go SFU. aiortc keys its jitter buffer by sequence number rather than
   SSRC, so it cannot decode two publishers on one m-line; browsers demux by SSRC. The harness uses
@@ -64,6 +91,17 @@ The design doc was written against SIPSorcery master; 10.0.21 differs:
 - For an offer, 10.0.21 always answers a=setup:active (DTLS client) regardless of the
   remote setup line. That is compatible with the adapter's compact answer, which omits
   a=setup (RFC 4145 defaults an answer to active).
+- `a=rid` and `a=simulcast` are not modelled: the SDP parser stores them in
+  `SDPMediaAnnouncement.ExtraMediaAttributes`. The RID extmap is not in
+  `HeaderExtensions` either, because `RTPHeaderExtension.GetRTPHeaderExtensionCore` only knows
+  a fixed URI set. Spacebar.Sfu parses both from the raw offer text itself.
+- `a=ssrc-group` collapses into one `SsrcGroupID` + `SsrcAttributes` field, so SIM and FID cannot
+  both be represented by the SDP object. The answer is post-processed as text to add
+  `a=simulcast:recv`, `a=rid:... recv`, `a=extmap` for RID, `a=ssrc-group:SIM` and
+  `a=rtpmap/a=fmtp/a=ssrc-group:FID` for RTX.
+- SIPSorcery does not negotiate RTX: it parses `rtx/90000` in an offer but never emits an RTX
+  format in the answer, and its NACK path only resends original packets. The SFU adds the
+  answer lines and wraps retransmissions (RFC 4588) itself.
 
 
 ## IPC note for the API adapter (video codec)

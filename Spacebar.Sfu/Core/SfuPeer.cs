@@ -31,6 +31,14 @@ public sealed class SfuPeer : IAsyncDisposable
     public int AudioPayloadType { get; internal set; }
     public int VideoPayloadType { get; internal set; }
     public int RtxPayloadType { get; internal set; }
+    public int AudioRtxPayloadType { get; internal set; }
+
+    /// <summary>RTX SSRC advertised in this peer's answer (0 when RTX was not offered).</summary>
+    public uint RtxSsrc { get; internal set; }
+    public int RidExtensionId { get; internal set; }
+    public int RepairedRidExtensionId { get; internal set; }
+    public List<SimulcastLayer> VideoSimulcast { get; } = [];
+    public List<SimulcastLayer> AudioSimulcast { get; } = [];
 
     public SfuSsrcs IncomingSsrcs { get; set; }
     public Dictionary<string, SfuSsrcs> OutgoingSsrcs { get; } = [];
@@ -125,3 +133,6 @@ public sealed class SfuPeer : IAsyncDisposable
         await ValueTask.CompletedTask;
     }
 }
+
+/// <summary>One simulcast encoding announced in an offer: RID, SSRC (may be 0) and quality rank.</summary>
+public readonly record struct SimulcastLayer(string Rid, uint Ssrc, int Quality);

@@ -72,6 +72,19 @@ public static class SfuRtpRewriter
                 AddMid(subscription, subscriberMidId, result);
                 continue;
             }
+            // SIPSorcery only models a fixed set of extension URIs, so RID/repaired-RID are
+            // tracked by the SFU itself rather than through RemoteTrack.HeaderExtensions.
+            var publisher = subscription.Track.Publisher;
+            if (publisher.RidExtensionId > 0 && id == publisher.RidExtensionId)
+            {
+                AddExtension(subscription.Subscriber.RidExtensionId, data, result);
+                continue;
+            }
+            if (publisher.RepairedRidExtensionId > 0 && id == publisher.RepairedRidExtensionId)
+            {
+                AddExtension(subscription.Subscriber.RepairedRidExtensionId, data, result);
+                continue;
+            }
             if (publisherExtensions is null || !publisherExtensions.TryGetValue(id, out var extension)) continue;
             if (extension.Uri == MidUri)
             {
@@ -93,6 +106,13 @@ public static class SfuRtpRewriter
         if (midId <= 0 || subscription.StreamMid is null) return;
         if (result.Any(e => e.Id == midId)) return;
         result.Add((midId, Encoding.ASCII.GetBytes(subscription.StreamMid)));
+    }
+
+    private static void AddExtension(int id, byte[] data, List<(int Id, byte[] Data)> result)
+    {
+        if (id <= 0 || data.Length == 0) return;
+        if (result.Any(e => e.Id == id)) return;
+        result.Add((id, data));
     }
 
     /// <summary>Parses one-byte (RFC 8285) and two-byte RTP header extension blocks.</summary>
