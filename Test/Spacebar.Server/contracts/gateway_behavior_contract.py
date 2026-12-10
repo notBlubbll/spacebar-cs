@@ -345,6 +345,16 @@ def main():
         assert condition, detail
         checks += 1
 
+    # RequiredAction.ts:8-14: requiredAction(user) is nullable ("REQUIRE_VERIFIED_EMAIL" or null),
+    # and the producer publishes the user-addressed event with that exact payload. The HTTP call
+    # sites live in Accounts/Admin (owned by other workers), so this asserts the producer shape.
+    producer = (PROJECT / "Gateway" / "EventProducers.cs").read_text(encoding="utf-8")
+    check("UserRequiredActionUpdate(SpacebarEvents events, long userId, string? requiredAction)" in producer,
+          "USER_REQUIRED_ACTION_UPDATE must accept a nullable required_action")
+    check('"USER_REQUIRED_ACTION_UPDATE", new { required_action = requiredAction }' in producer,
+          "USER_REQUIRED_ACTION_UPDATE payload must be { required_action }")
+    print("PASS: USER_REQUIRED_ACTION_UPDATE producer carries the nullable RequiredAction.ts payload")
+
     with disposable_host(dll) as (origin, datasource):
         owner_token, owner_id = register(origin, "Owner")
         member_token, member_id = register(origin, "Member")

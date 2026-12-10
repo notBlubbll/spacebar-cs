@@ -858,7 +858,7 @@ internal static class OfficialDelivery
 {
     /// <summary>Recipients start "closed" for the OTHER party, as a 1:1 DM opened by `sender` does in OpenDm.</summary>
     internal static async Task<long> SendSystemDm(SqlConnection db, SpacebarEvents events, SpacebarSnowflake snowflakes, OfficialCommunications.OfficialAccount sender,
-        long recipientId, long messageId, string content, IReadOnlyList<AnnouncementSpoolFile>? attachments, MediaStore? store, string cdn, CancellationToken ct)
+        long recipientId, long messageId, string content, IReadOnlyList<AnnouncementSpoolFile>? attachments, MediaStore? store, string cdn, CancellationToken ct, string embedsJson = "[]")
     {
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var ctx = EfAdminReads.Bound(db, tx);
@@ -904,7 +904,7 @@ internal static class OfficialDelivery
         ctx.Messages.Add(new Data.Entities.Message
         {
             Id = messageId, ChannelId = dmChannel, GuildId = null, AuthorId = sender.Id, MemberId = null, Content = content,
-            Timestamp = timestamp, Tts = false, MentionEveryone = false, Embeds = "[]", Reactions = "[]", Nonce = null,
+            Timestamp = timestamp, Tts = false, MentionEveryone = false, Embeds = embedsJson, Reactions = "[]", Nonce = null,
             Type = 0, Flags = 0, MessageReference = null, MessageReferenceId = null, MessageSnapshots = "[]", Poll = null, Components = null,
         });
         await ctx.SaveChangesAsync(ct);
@@ -931,7 +931,7 @@ internal static class OfficialDelivery
                 id = AccountSql.Id(sender.Id), username = sender.Username, discriminator = sender.Discriminator, global_name = sender.GlobalName, avatar = sender.Avatar,
             },
             content, timestamp = AdminPublishing.UtcIso(timestamp), edited_timestamp = (string?)null, tts = false, mention_everyone = false, mentions = Array.Empty<object>(),
-            embeds = Array.Empty<object>(), attachments = descriptors, reactions = Array.Empty<object>(), type = 0, flags = 0,
+            embeds = JsonSerializer.Deserialize<JsonElement>(embedsJson), attachments = descriptors, reactions = Array.Empty<object>(), type = 0, flags = 0,
         });
         return dmChannel;
     }

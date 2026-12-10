@@ -93,6 +93,12 @@ def sql(datasource, query):
     subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-Q", query], check=True)
 
 
+def scalar(datasource, query):
+    result = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-h", "-1", "-W",
+                             "-Q", "SET NOCOUNT ON;\n" + query], capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
 def rollout_bucket(name, user_id):
     data = f"{name}:{user_id}".encode("ascii")
     mask = 0xffffffff
@@ -190,6 +196,13 @@ def run_contract(origin, datasource):
     logged_in = call("POST", "/auth/login", body={"login": target_email, "password": new_password})
     assert logged_in.get("token"), logged_in
     target_token = logged_in["token"]
+
+    # --- admin PATCH SUSPENDED standing ends sessions (users/#user_id/index.ts:277,283) ---
+    standing_token, standing_id, _ = register("Suspended")
+    assert scalar(datasource, f"SELECT COUNT(*) FROM dbo.sessions WHERE user_id={standing_id};") != "0"
+    suspended = call("PATCH", f"/admin/users/{standing_id}", admin_token, {"account_standing": 500})
+    assert suspended["account_standing"] == 500, suspended
+    assert scalar(datasource, f"SELECT COUNT(*) FROM dbo.sessions WHERE user_id={standing_id};") == "0"
 
     # --- violations CRUD + account standing ---
     standing0 = call("GET", f"/admin/users/{target_id}/violations", admin_token)

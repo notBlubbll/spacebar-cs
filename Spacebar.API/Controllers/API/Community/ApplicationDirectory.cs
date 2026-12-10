@@ -99,14 +99,15 @@ public static partial class CommunityEndpoints
     private static async Task<IResult> WidgetPicker(Request r, bool featured)
     {
         // Native dbo.application_widget_configs.is_public is upstream's widget_public.
-        // dbo.application_widget_data stands in for ApplicationIdentity (no identity table). unverified: a user
-        // with identity data but no widget-data row is not listed.
+        // dbo.application_identities is the upstream ApplicationIdentity relation (a view over
+        // dbo.application_widget_data, the native identity storage), so the picker reads the same
+        // source as applications/#application_id/users/#user_id/application-identities.
         var rows = await r.Rows(featured ? """
             SELECT TOP 200 c.application_id, c.config_id, c.surfaces, c.assets, c.is_public, c.updated_at
             FROM dbo.application_widget_configs c
             JOIN dbo.applications a ON a.id=c.application_id
             WHERE a.owner_id=@u OR c.is_public=1
-               OR c.application_id IN (SELECT d.application_id FROM dbo.application_widget_data d WHERE d.user_id=@u)
+               OR c.application_id IN (SELECT d.application_id FROM dbo.application_identities d WHERE d.user_id=@u)
             ORDER BY c.application_id
             """ : """
             SELECT TOP 200 c.application_id, c.config_id, c.surfaces, c.assets, c.is_public, c.updated_at

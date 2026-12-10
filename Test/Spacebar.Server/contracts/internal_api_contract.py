@@ -119,6 +119,18 @@ def run_contract(origin, datasource):
     assert {"page", "from", "to", "has_newer", "has_older", "incidents"} == set(history), history
     assert history["page"] == 0 and history["has_newer"] is False, history
 
+    # status.ts builds the Atom feed from `${req.protocol}://${req.get("host")}`, not the configured
+    # PublicOrigin (the host is started with a deliberately different one in main()).
+    with urlopen(origin + "/status/history.atom") as response:
+        atom = response.read().decode()
+        atom_headers = dict(response.headers)
+    checks += 1
+    assert atom_headers.get("Content-Type", "").startswith("application/atom+xml"), atom_headers
+    assert f"<id>{origin}/status</id>" in atom, atom
+    assert f'<link href="{origin}/status"/>' in atom, atom
+    assert f'<link rel="self" href="{origin}/status/history.atom"/>' in atom, atom
+    assert f"{origin}/status/history#contract-open" in atom, atom
+
     # ---- games: detectable catalog is local unless discordGames is enabled ----------------
     unauth, _ = call("GET", "/games/detectable", expected=400)
     assert unauth["code"] == 40001, unauth
@@ -255,7 +267,8 @@ def main():
         run_contract(args.origin.rstrip("/"), args.datasource)
     else:
         # The detectable catalog must stay local: never contact Discord during the contract.
-        with disposable_host(args.dll, extra_env={"Spacebar__externalRequests__discordGames": "false"}) as (origin, datasource):
+        with disposable_host(args.dll, extra_env={"Spacebar__externalRequests__discordGames": "false",
+                                                  "Spacebar__PublicOrigin": "https://configured.invalid"}) as (origin, datasource):
             run_contract(origin, datasource)
 
 

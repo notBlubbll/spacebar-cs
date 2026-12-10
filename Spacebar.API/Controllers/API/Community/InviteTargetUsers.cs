@@ -18,6 +18,9 @@ namespace Spacebar.Server;
 public static partial class CommunityEndpoints
 {
     private const int TargetJobUnspecified = 0, TargetJobProcessing = 1, TargetJobCompleted = 2, TargetJobFailed = 3;
+    // Neither discord-oss (target-users is still a TODO there) nor the pinned spec sets a row
+    // ceiling, so this is a native defensive bound: the whole CSV is parsed in memory.
+    private const int TargetUsersCsvMaxRows = 10000;
 
     private static void MapInviteTargetUsers(RouteGroupBuilder api)
     {
@@ -102,7 +105,7 @@ public static partial class CommunityEndpoints
         var candidates = new List<(int Line, long Id)>();
         var seen = new HashSet<long>();
         bool firstLine = true;
-        int lineNumber = 0;
+        int lineNumber = 0, dataRows = 0;
         foreach (var raw in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
         {
             lineNumber++;
@@ -113,6 +116,11 @@ public static partial class CommunityEndpoints
                 firstLine = false;
                 // The GET response (and the documented file shape) may carry the header.
                 if (line.Equals("user_id", StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            if (++dataRows > TargetUsersCsvMaxRows)
+            {
+                errors.Add($"The file contains more than {TargetUsersCsvMaxRows} rows");
+                break;
             }
             if (!long.TryParse(line, NumberStyles.None, CultureInfo.InvariantCulture, out long id) || id <= 0)
             {
@@ -142,6 +150,10 @@ public static partial class CommunityEndpoints
             return TargetFileErrors(errors);
         }
 
+        // Processing is synchronous inside this request: the PROCESSING row is written and then
+        // overwritten with COMPLETED/FAILED in the same transaction, which commits before the HTTP
+        // response. An API caller therefore cannot observe status 1 from a PUT it issued; the
+        // job-status endpoint still returns 1 if a PROCESSING row exists (seeded in the contract).
         await r.Begin();
         await SaveTargetJob(r, code, TargetJobProcessing, candidates.Count, 0, null);
         await r.Execute("DELETE FROM dbo.invite_target_users WHERE invite_code=@code", ("code", code));

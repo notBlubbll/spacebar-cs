@@ -206,6 +206,18 @@ def multipart(field, filename, content, content_type="application/octet-stream")
     return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
 
 
+def multipart_message(payload, files):
+    """Multipart message create: one payload_json field plus files[n] uploads."""
+    boundary = "----cdnmessage" + uuid4().hex
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
+            f"Content-Type: application/json\r\n\r\n").encode() + json.dumps(payload).encode()
+    for field, filename, content, content_type in files:
+        body += (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: {content_type}\r\n\r\n").encode() + content
+    body += f"\r\n--{boundary}--\r\n".encode()
+    return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+
 # ---------------------------------------------------------------- checks
 
 def check(name, condition, detail=""):
@@ -810,6 +822,53 @@ def run_checks(origin, datasource, directory, media):
     status, _, _ = request(origin, "GET", "/external/" + "x" * 27 + "/http/127.0.0.1/1/x.png")
     check("GET /external with a forged signature is 403", status == 403, status)
 
+    # ---- signed attachment projection (CHAT-S02) ---------------------------------------
+    # With CDN signing on, the message projection must hand out a *fresh* signature from the
+    # media layer, the signed read keeps the CDN's public cache policy, and an older signed URL
+    # stays valid until its expiry (upstream hasValidSignature only rejects expired/forged ones).
+    sql(datasource, "DELETE FROM dbo.config WHERE [key] IN (N'security_cdnSignUrls', N'security_cdnSignatureKey', N'security_cdnSignatureIncludeIp', N'security_cdnSignatureIncludeUserAgent');"
+                    "INSERT dbo.config([key],[value]) VALUES (N'security_cdnSignUrls', N'true'), (N'security_cdnSignatureKey', NCHAR(34)+N'cdn-contract-key'+NCHAR(34)),"
+                    " (N'security_cdnSignatureIncludeIp', N'false'), (N'security_cdnSignatureIncludeUserAgent', N'false');")
+    try:
+        attachment_bytes = b"signed attachment bytes"
+        body, headers = multipart_message(
+            {"content": "signed attachment", "attachments": [{"id": 0, "filename": "signed.txt"}]},
+            [("files[0]", "signed.txt", attachment_bytes, "text/plain")])
+        status, message, _ = request(origin, "POST", f"/api/v9/channels/{channel_id}/messages", body, {**headers, **auth})
+        check("POST message with a file upload", status == 200 and len(message.get("attachments", [])) == 1, (status, message))
+        attachment = message["attachments"][0]
+        first_url = attachment["url"]
+        parsed = urllib.parse.urlparse(first_url)
+        query = urllib.parse.parse_qs(parsed.query)
+        check("projection signs the attachment URL", set(query) >= {"ex", "is", "hm"} and len(query["hm"][0]) == 64, first_url)
+        check("url and proxy_url are the same signed URL", attachment["proxy_url"] == first_url, (attachment["url"], attachment["proxy_url"]))
+        status, payload, response_headers = request(origin, "GET", parsed.path + "?" + parsed.query, raw=True)
+        check("signed attachment URL serves the bytes", status == 200 and payload == attachment_bytes, (status, payload))
+        expected_hm = __import__("hmac").new(b"cdn-contract-key", (parsed.path + query["is"][0] + query["ex"][0]).encode(), __import__("hashlib").sha256).hexdigest()
+        check("signed URL is the media policy HMAC", query["hm"][0] == expected_hm, (query["hm"][0], expected_hm))
+        check("signed attachment read keeps the CDN cache",
+              response_headers.get("cache-control", "").startswith("public") and "immutable" in response_headers.get("cache-control", ""),
+              response_headers.get("cache-control"))
+
+        status, again, _ = request(origin, "GET", f"/api/v9/channels/{channel_id}/messages/{message['id']}", None, auth)
+        second_url = again["attachments"][0]["url"] if status == 200 else ""
+        second = urllib.parse.parse_qs(urllib.parse.urlparse(second_url).query)
+        check("projection re-signs on every read",
+              status == 200 and second_url != first_url and int(second["is"][0], 16) >= int(query["is"][0], 16),
+              (status, again, first_url, second_url))
+        # The previous URL is not revoked by issuing a new one: only expiry invalidates it.
+        status, payload, _ = request(origin, "GET", parsed.path + "?" + parsed.query, raw=True)
+        check("an older signed URL stays valid until it expires", status == 200 and payload == attachment_bytes, (status, payload))
+
+        forged = parsed.path + "?" + urllib.parse.urlencode({"ex": query["ex"][0], "is": query["is"][0], "hm": "0" * 64})
+        status, _, _ = request(origin, "GET", forged)
+        check("a forged attachment signature is 404", status == 404, status)
+        expired = parsed.path + "?" + urllib.parse.urlencode({"ex": "1", "is": "1", "hm": query["hm"][0]})
+        status, _, _ = request(origin, "GET", expired)
+        check("an expired attachment signature is 404", status == 404, status)
+    finally:
+        sql(datasource, "DELETE FROM dbo.config WHERE [key] IN (N'security_cdnSignUrls', N'security_cdnSignatureKey', N'security_cdnSignatureIncludeIp', N'security_cdnSignatureIncludeUserAgent');")
+
 
 def count_gif_frames(data):
     offset, frames = 13, 0
@@ -877,7 +936,7 @@ def run_s3_checks(origin, datasource, s3):
     digest = hmac.new(b"s3-contract-key", (route + issued + expires).encode(), hashlib.sha256).hexdigest()
     status, payload, response_headers = request(origin, "GET", f"{route}?is={issued}&ex={expires}&hm={digest}", raw=True)
     check("S3: pre-signed read is served", status == 200 and payload == data, (status, payload))
-    check("S3: pre-signed read is private", response_headers.get("cache-control") == "private, no-store", response_headers.get("cache-control"))
+    check("S3: pre-signed read keeps the CDN cache", response_headers.get("cache-control", "").startswith("public") and "immutable" in response_headers.get("cache-control", ""), response_headers.get("cache-control"))
     status, _, _ = request(origin, "GET", f"{route}?is={issued}&ex={expires}&hm={'0' * 64}")
     check("S3: a wrong pre-signature is 404", status == 404, status)
 

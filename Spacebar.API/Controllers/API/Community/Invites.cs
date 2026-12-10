@@ -585,11 +585,14 @@ public static partial class CommunityEndpoints
         return Results.Json(new {code});
     }
 
-    // discord-oss Guild.emitUpdate: GUILD_UPDATE with the guild projection. Roles/emojis/stickers
-    // relations are omitted; the gateway client merges the scalar fields it receives.
+    // discord-oss Guild.emitUpdate: it reloads the guild with emojis/roles/stickers and spreads
+    // every entity property into GUILD_UPDATE (Guild.ts:657-667). Reuse the related LoadGuild
+    // projection instead of duplicating it here; joined_at is a member column, not a guild one.
     private static async Task EmitGuildUpdate(Request r, long guild)
     {
-        var row = (await r.Rows("SELECT " + GuildEndpoints.GuildFields + " FROM dbo.guilds g WHERE g.id=@g", ("g", guild))).Single();
+        var request = new GuildRequest(r.Http, new GuildStore(r.Db, r.Tx, r.Ct), r.User, r.Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+        var row = await EfGuildReads.LoadGuild(request, guild, related: true);
+        row.Remove("joined_at");
         await r.Publish(guild, "GUILD_UPDATE", row);
     }
 

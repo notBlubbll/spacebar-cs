@@ -508,7 +508,7 @@ public static class AdminUserDirectory
     // profile/moderation fields below (bio, pronouns, accent_color, theme_colors, global_name,
     // premium_type, hide_premium_badge, badge_ids, username, account_standing, disabled,
     // verified, suspended_until, join_status).
-    private static async Task<IResult> Patch(long userId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+    private static async Task<IResult> Patch(long userId, JsonElement body, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct) =>
         await AdminAccess.Guard(async () =>
         {
         await using var db = await database.OpenAsync(ct);
@@ -527,6 +527,9 @@ public static class AdminUserDirectory
 
         var fields = new Dictionary<string, object?>();
         long? publicFlags = null, flags = null, rights = null;
+        bool rightsChanged = false, badgeTouched = false;
+        long newRights = 0;
+        bool hadAdminAccess = false;
         if (body.TryGetProperty("tag", out var tag))
         {
             if (tag.ValueKind != JsonValueKind.String || tag.GetString() is not ("none" or "verified_bot" or "ai" or "verified_ai" or "official" or "system"))
@@ -561,6 +564,9 @@ public static class AdminUserDirectory
             if (!actor.IsOperator && (rights.Value & ~actor.Effective) != 0)
                 throw new AdminAccess.Invalid("You can only grant rights you hold yourself", 403);
             fields["rights"] = rights.Value;
+            rightsChanged = true;
+            newRights = rights.Value;
+            hadAdminAccess = (target.Raw & AdminAccess.AdminPanel) != 0;
         }
         if (body.TryGetProperty("flags", out var flagsProp))
         {
@@ -638,6 +644,25 @@ public static class AdminUserDirectory
             var unknown = ids.Where(id => !known.Contains(id)).ToList();
             if (unknown.Count > 0) throw new AdminAccess.Invalid($"Unknown badge: {string.Join(", ", unknown)}");
             fields["badge_ids"] = JsonSerializer.Serialize(ids);
+            badgeTouched = true;
+        }
+        // staffBadge.ts syncStaffBadge: gaining admin-panel access hands out badge "1",
+        // losing all of it takes the badge away. Then moderatorBadge.ts syncModeratorAlumni
+        // recomputes CERTIFIED_MODERATOR for the same user.
+        if (rightsChanged)
+        {
+            var badges = fields.TryGetValue("badge_ids", out var explicitBadges) && explicitBadges is string explicitJson
+                ? JsonSerializer.Deserialize<List<string>>(explicitJson) ?? []
+                : await StoredBadgeIds(db, userId, ct);
+            bool hasAccess = (newRights & AdminAccess.AdminPanel) != 0;
+            if (hasAccess && !hadAdminAccess && !badges.Contains("1"))
+            {
+                await EnsureStaffBadge(db, settings.Name, ct);
+                badges.Insert(0, "1");
+            }
+            else if (!hasAccess && hadAdminAccess) badges.RemoveAll(id => id == "1");
+            fields["badge_ids"] = JsonSerializer.Serialize(badges);
+            badgeTouched = true;
         }
         if (body.TryGetProperty("username", out var usernameProp))
         {
@@ -649,11 +674,17 @@ public static class AdminUserDirectory
                 throw new AdminAccess.Invalid("This username is already in use");
             fields["username"] = username;
         }
-        if (body.TryGetProperty("account_standing", out var standingProp))
+        var standingSet = body.TryGetProperty("account_standing", out var standingProp);
+        int? standingBefore = null;
+        if (standingSet)
         {
+            // AccountStandingState: 100 all good, 200 limited, 300 very limited, 400 at risk, 500 suspended.
             if (standingProp.ValueKind == JsonValueKind.Null) fields["account_standing"] = null;
-            else if (standingProp.ValueKind == JsonValueKind.Number && standingProp.TryGetInt32(out var standing) && standing is >= 0 and <= 400) fields["account_standing"] = standing;
-            else throw new AdminAccess.Invalid("account_standing must be an integer between 0 and 400");
+            else if (standingProp.ValueKind == JsonValueKind.Number && standingProp.TryGetInt32(out var standing) && standing is >= 0 and <= 500) fields["account_standing"] = standing;
+            else throw new AdminAccess.Invalid("account_standing must be an integer between 0 and 500");
+            if (userId == actorId && fields["account_standing"] is 500) throw new AdminAccess.Invalid("You can't disable or suspend your own account");
+            if (userId == actorId) throw new AdminAccess.Invalid("You can't change your own standing or approval", 403);
+            standingBefore = await CurrentStanding(db, userId, ct);
         }
 
         var suspendedSet = false;
@@ -686,14 +717,14 @@ public static class AdminUserDirectory
         if (globalNameSet && globalNameProp.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
             throw new AdminAccess.Invalid("global_name must be a string or null");
 
-        // Avatar/banner uploads and the collectible SKU fields reuse the account profile helpers
-        // (ProfileMedia.cs and the SKU resolution in UserEndpoints.cs).
+        // Avatar/banner uploads use cdn.ts handleFile semantics (raw bytes, CDN content type
+        // and hash); the collectible SKU fields reuse the account profile helpers.
         var images = new List<(string Category, string Hash, byte[] Bytes)>();
         foreach (var field in new[] { "avatar", "banner" })
         {
             if (!body.TryGetProperty(field, out var value)) continue;
             if (value.ValueKind == JsonValueKind.Null) { fields[field] = null; continue; }
-            var decoded = await AccountEndpoints.AdminDecodeProfileImage(http, field, value);
+            var decoded = await AccountEndpoints.AdminHandleFile(http, field, value);
             if (decoded.Error is not null) return decoded.Error;
             images.Add(decoded.Value);
             fields[field] = decoded.Value.Hash;
@@ -785,18 +816,39 @@ public static class AdminUserDirectory
             await raw.ExecuteNonQueryAsync(ct);
         }
         // index.ts: disabled, a suspended standing, a future suspension or a rejected join ends sessions.
-        var endSessions = fields.TryGetValue("disabled", out var nowDisabled) && nowDisabled is true
-            || suspendedSet && suspendedUntil is { } suspensionEnd && suspensionEnd > DateTime.UtcNow
-            || joinSet && joinStatus == "rejected";
+        var state = await EfAdminReads.Read(db, null, ctx =>
+            (from u in ctx.Users.AsNoTracking()
+             join s in ctx.AutomodUserStates.AsNoTracking() on u.Id equals s.UserId into states
+             from s in states.DefaultIfEmpty()
+             where u.Id == userId
+             select new { u.Disabled, u.AccountStanding, u.Bot, u.Verified, SuspendedUntil = s.SuspendedUntil, JoinStatus = s.JoinStatus }).FirstAsync(ct));
+        var now = DateTime.UtcNow;
+        var endSessions = state.Disabled
+            || state.AccountStanding == 500
+            || state.SuspendedUntil is { } suspensionEnd && suspensionEnd > now
+            || state.JoinStatus == "rejected";
+        var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
         if (endSessions)
         {
+            // accountRemoval.ts endUserSessions deletes every session of the account.
             var ended = await EfAdminReads.Read(db, null, ctx => ctx.Sessions.AsNoTracking()
-                .Where(s => s.UserId == userId && !s.IsAdminSession).Select(s => s.SessionId).ToListAsync(ct));
-            await EfAdminReads.Write(db, null, ctx => ctx.Sessions.Where(s => s.UserId == userId && !s.IsAdminSession).ExecuteDeleteAsync(ct));
-            var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+                .Where(s => s.UserId == userId).Select(s => s.SessionId).ToListAsync(ct));
+            await EfAdminReads.Write(db, null, ctx => ctx.Sessions.Where(s => s.UserId == userId).ExecuteDeleteAsync(ct));
             foreach (var session in ended) events.PublishToSession(userId, session, "SB_SESSION_REMOVE", new { });
         }
-        http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(userId, "USER_UPDATE", new { id = AdminAccess.Id(userId) });
+        if (badgeTouched) await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
+        if (standingSet)
+        {
+            var standingAfter = await CurrentStanding(db, userId, ct);
+            await NotifyStandingDrop(http, db, settings, userId, standingBefore!.Value, standingAfter, ct);
+        }
+        events.PublishToUser(userId, "USER_UPDATE", new { id = AdminAccess.Id(userId) });
+        if (body.TryGetProperty("verified", out _))
+        {
+            var requireVerification = await AccountEndpoints.GatewayRequireVerification(db, http.RequestServices.GetRequiredService<IConfiguration>(), ct);
+            var requiredAction = requireVerification && !state.Bot && !state.Verified ? "REQUIRE_VERIFIED_EMAIL" : null;
+            GatewayEventProducers.UserRequiredActionUpdate(events, userId, requiredAction!);
+        }
         return await Get(userId, http, database, ct);
         });
 
@@ -850,6 +902,76 @@ public static class AdminUserDirectory
 
     private static async Task<long> StoredFlags(SqlConnection db, long userId, CancellationToken ct) =>
         await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking().Where(u => u.Id == userId).Select(u => (long?)u.Flags).FirstOrDefaultAsync(ct)) ?? 0;
+
+    private static async Task<List<string>> StoredBadgeIds(SqlConnection db, long userId, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, "SELECT badge_ids FROM dbo.users WHERE id=@id;", null, ("id", userId));
+        if (await cmd.ExecuteScalarAsync(ct) is not string text || string.IsNullOrWhiteSpace(text)) return [];
+        try { return JsonSerializer.Deserialize<List<string>>(text) ?? []; }
+        catch (JsonException) { return []; }
+    }
+
+    // staffBadge.ts ensureStaffBadge: fixed id "1", text and icon editable in the dashboard.
+    private const string StaffBadgeIcon = "5e74e9b61934fc1f67c65515d1f7e60d";
+    private static async Task EnsureStaffBadge(SqlConnection db, string instanceName, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            IF NOT EXISTS (SELECT 1 FROM dbo.badges WITH (UPDLOCK, HOLDLOCK) WHERE id=N'1')
+                INSERT INTO dbo.badges (id, description, icon) VALUES (N'1', @description, @icon);
+            """, null, ("description", $"{instanceName} Staff"), ("icon", StaffBadgeIcon));
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    // accountStanding.ts accountStanding: explicit override, else the automatic state. A current
+    // age restriction is SUSPENDED even when staff set another override.
+    private static async Task<int> CurrentStanding(SqlConnection db, long userId, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, """
+            SELECT u.disabled,u.account_standing,u.age_restricted_until,s.suspended_until,
+                (SELECT COUNT(*) FROM dbo.user_violations v WHERE v.user_id=u.id
+                    AND v.expires_at>SYSUTCDATETIME() AND (v.appeal_status IS NULL OR v.appeal_status<>3))
+            FROM dbo.users u LEFT JOIN dbo.automod_user_state s ON s.user_id=u.id WHERE u.id=@id;
+            """, null, ("id", userId));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) throw new AdminAccess.NotFound(10013, "Unknown User");
+        bool disabled = reader.GetBoolean(0);
+        int? standing = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+        DateTime? ageUntil = reader.IsDBNull(2) ? null : reader.GetDateTime(2);
+        DateTime? suspendedUntil = reader.IsDBNull(3) ? null : reader.GetDateTime(3);
+        int active = reader.GetInt32(4);
+        var now = DateTime.UtcNow;
+        if (ageUntil is { } age && age > now) return 500;
+        if (standing is int value) return value;
+        if (disabled || suspendedUntil is { } suspended && suspended > now) return 500;
+        return active switch { 0 => 100, 1 => 200, 2 => 300, _ => 400 };
+    }
+
+    // safetyNotices.ts notifyStandingDrop + systemNotification: the official account DMs a
+    // safety_system_notification embed when the standing gets worse.
+    private static async Task NotifyStandingDrop(HttpContext http, SqlConnection db, InstanceSettings settings, long userId, int before, int after, CancellationToken ct)
+    {
+        Dictionary<int, string> names = new() { [200] = "limited", [300] = "very limited", [400] = "at risk", [500] = "suspended" };
+        if (after <= before || !names.TryGetValue(after, out var name)) return;
+        try
+        {
+            var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
+            var official = await OfficialCommunications.GetOfficialAccount(db, settings.Name, snowflakes, ct);
+            var fields = new object[]
+            {
+                new { name = "icon_type", value = "danger" },
+                new { name = "theme", value = "danger" },
+                new { name = "header", value = $"Your account is {name}" },
+                new { name = "body", value = $"Because of violations of our community guidelines, your account standing is now {name}. Violations stop affecting your standing once they expire. You can review them, and appeal ones you think are wrong, on your Account Standing page." },
+                new { name = "timestamp", value = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) },
+                new { name = "ctas", value = "learn_more_link" },
+                new { name = "learn_more_link", value = "https://meowcord.invalid/settings/account/account-standing" },
+            };
+            var embeds = JsonSerializer.Serialize(new object[] { new { type = "safety_system_notification", fields } });
+            var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+            await OfficialDelivery.SendSystemDm(db, events, snowflakes, official, userId, snowflakes.Next(), "", null, null, settings.Cdn, ct, embeds);
+        }
+        catch (Exception) { /* quietly(): a notice failure never fails the admin edit */ }
+    }
 
     // =========================================================================
     // GET /api/admin/users/{userId}/mfa

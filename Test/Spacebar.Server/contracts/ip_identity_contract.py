@@ -405,6 +405,37 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock):
     assert "token" in rotated and "newToken" not in rotated, rotated.keys()
     assert call("GET", "/auth/whoami", rotated["token"])["id"]
 
+    # IdentityModeration.ts assertIdentityNameAllowed on PATCH /users/@me: the default blocked
+    # term list and the upstream NAME_NOT_ALLOWED field shape, for username and global_name.
+    before_name = call("GET", "/users/@me", token)["username"]
+    blocked_username = call("PATCH", "/users/@me", token, {"username": "nigger1", "password": password}, expected=400)
+    assert field_code(blocked_username, "username") == {
+        "code": "NAME_NOT_ALLOWED",
+        "message": "Choose a different name. This name is not allowed on this instance."}, blocked_username
+    assert call("GET", "/users/@me", token)["username"] == before_name
+    blocked_global = call("PATCH", "/users/@me", token, {"global_name": "faggot"}, expected=400)
+    assert field_code(blocked_global, "global_name")["code"] == "NAME_NOT_ALLOWED", blocked_global
+    # Leetspeak and separators are folded the same way upstream normalizeIdentityName does.
+    assert field_code(call("PATCH", "/users/@me", token, {"username": "n1gg3r", "password": password}, expected=400), "username")["code"] == "NAME_NOT_ALLOWED"
+
+    # users/@me/index.ts discriminator rules: a pomelo collision is a username error, a malformed
+    # or taken explicit tag is INVALID_DISCRIMINATOR, and a legacy username collision allocates one.
+    other_username = sql(datasource, f"SELECT LOWER(username) FROM dbo.users WHERE id={other_id};")
+    pomelo_collision = call("PATCH", "/users/@me", token, {"username": other_username, "password": password}, expected=400)
+    assert field_code(pomelo_collision, "username")["code"] == "USERNAME_ALREADY_TAKEN", pomelo_collision
+    sql(datasource, f"UPDATE dbo.users SET discriminator=N'1111' WHERE id={user_id};")
+    malformed = call("PATCH", "/users/@me", token, {"discriminator": "abcd", "password": password}, expected=400)
+    assert field_code(malformed, "discriminator") == {"code": "INVALID_DISCRIMINATOR", "message": "Discriminator must be 4 digits."}, malformed
+    legacy_name = call("GET", "/users/@me", token)["username"]
+    sql(datasource, f"UPDATE dbo.users SET username=N'{legacy_name}', discriminator=N'2222' WHERE id={other_id};")
+    taken_tag = call("PATCH", "/users/@me", token, {"discriminator": "2222", "password": password}, expected=400)
+    assert field_code(taken_tag, "discriminator") == {"code": "INVALID_DISCRIMINATOR", "message": "This discriminator is already in use."}, taken_tag
+    sql(datasource, f"UPDATE dbo.users SET username=N'Collide{uuid4().hex[:6].upper()}', discriminator=N'1111' WHERE id={other_id};")
+    collision_name = sql(datasource, f"SELECT username FROM dbo.users WHERE id={other_id};")
+    allocated = call("PATCH", "/users/@me", token, {"username": collision_name, "password": password})
+    assert allocated["username"] == collision_name and allocated["discriminator"] != "1111", allocated
+    assert sql(datasource, f"SELECT discriminator FROM dbo.users WHERE id={user_id};") == allocated["discriminator"]
+
     # Registration screening is skipped while externalRequests.thirdParty is off (the host
     # below never enables it), even with the provider flags and keys configured.
     sql(datasource, """

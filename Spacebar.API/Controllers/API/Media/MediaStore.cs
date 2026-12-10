@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Data.SqlClient;
 using Microsoft.Net.Http.Headers;
 
 namespace Spacebar.Server;
@@ -188,6 +189,20 @@ internal sealed class CdnPolicy
                 policy.entries["security_cdnSignatureKey"] = JsonSerializer.Deserialize<JsonElement>(stored);
             await tx.CommitAsync(ctx.RequestAborted);
         }
+        return policy;
+    }
+
+    // Projection-side load: the caller already has a request connection, possibly inside an
+    // ambient transaction, so never open a second one (that would promote to DTC). Reads the same
+    // whitelist as Load; a missing signing key is left to Sign's 503 instead of being generated here.
+    internal static async Task<CdnPolicy> Load(HttpContext ctx, SqlConnection db, CancellationToken ct)
+    {
+        var policy = new CdnPolicy(ctx.RequestServices.GetRequiredService<IConfiguration>());
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT [key],[value] FROM dbo.config WHERE [key] LIKE N'security[_]cdn%' OR [key] IN (N'cdn_endpointPublic',N'cdn_maxAttachmentSize')";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            if (!reader.IsDBNull(1)) policy.entries[reader.GetString(0)] = JsonSerializer.Deserialize<JsonElement>(reader.GetString(1));
         return policy;
     }
 

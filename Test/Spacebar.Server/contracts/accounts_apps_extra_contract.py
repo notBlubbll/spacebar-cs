@@ -399,11 +399,32 @@ def phase_phone(origin, datasource, sms_received, sms_lock, sms_state):
     # creation path doesn't apply here -- registration always sets one), using an obviously-wrong
     # password is rejected.
     call("DELETE", "/users/@me/phone", token, {"password": "definitely-wrong"}, expected=400)
-    other, _, _ = register(origin, "PhoneOther", password)
+    other, other_id, _ = register(origin, "PhoneOther", password)
     link = {"phone_token": good["token"], "password": password}
     call("POST", "/users/@me/phone", other, link, expected=400)
     call("POST", "/users/@me/phone", token, link, expected=204)
-    call("DELETE", "/users/@me/phone", token, {"password": password}, expected=204)
+
+    # phone.ts: when a number moves to another account the previous owner loses it AND its
+    # MFA_SMS flag (bit 16), and both owners get USER_UPDATE. The event is not observable here
+    # (no gateway in this contract); the flag and the phone column are.
+    probe = subprocess.run(["sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q",
+        f"UPDATE dbo.users SET [flags] = [flags] | CONVERT(bigint,16) WHERE id={user_id};"], capture_output=True, text=True)
+    assert probe.returncode == 0, (probe.stdout, probe.stderr)
+    transfer_code = "135790"
+    transfer_digest = hash_code("phone", phone, transfer_code).hex()
+    run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q",
+        f"""MERGE dbo.phone_verifications AS t USING (SELECT N'{phone}' AS phone) AS s ON t.phone=s.phone
+        WHEN MATCHED THEN UPDATE SET code_hash=0x{transfer_digest}, expires_at=DATEADD(MINUTE,10,SYSUTCDATETIME()), attempts=0, user_id={other_id}
+        WHEN NOT MATCHED THEN INSERT(phone,user_id,code_hash,expires_at) VALUES(N'{phone}',{other_id},0x{transfer_digest},DATEADD(MINUTE,10,SYSUTCDATETIME()));""")
+    transfer = call("POST", "/phone-verifications/verify", None, {"phone": phone, "code": transfer_code})
+    call("POST", "/users/@me/phone", other, {"phone_token": transfer["token"], "password": password}, expected=204)
+    assert run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-h", "-1", "-W",
+               "-Q", f"SET NOCOUNT ON; SELECT CONCAT(ISNULL(phone,'null'),'|',flags & 16) FROM dbo.users WHERE id={user_id};",
+               capture_output=True, text=True).stdout.strip() == "null|0"
+    call("DELETE", "/users/@me/phone", other, {"password": password}, expected=204)
+    assert run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-h", "-1", "-W",
+               "-Q", f"SET NOCOUNT ON; SELECT flags & 16 FROM dbo.users WHERE id={other_id};",
+               capture_output=True, text=True).stdout.strip() == "0"
 
     print(f"PASS: {checks} phone verification HTTP checks (seeded-hash verify path + optional-auth reachability)")
     return token, user_id

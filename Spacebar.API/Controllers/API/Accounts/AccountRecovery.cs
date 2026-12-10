@@ -294,6 +294,16 @@ public static partial class AccountEndpoints
         await tx.CommitAsync(ct);
         // reset.ts -> revokeSessions -> revokeStaleE2eeDevices (email verification does not revoke).
         if (password is not null) await E2eeEndpoints.RevokeStaleE2eeDevices(db, id, http.RequestServices, ct);
+        // verify/index.ts: the first successful verification emits USER_UPDATE and the
+        // required-action notice (emitUserUpdate + emitRequiredAction).
+        if (!reset && firstUse)
+        {
+            var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+            var update = await ReadUser(db, id, true, null, ct);
+            update["authenticator_types"] = await AuthenticatorTypes(db, null, id, ct);
+            events.PublishToUser(id, "USER_UPDATE", update);
+            await EmitRequiredAction(db, null, http, config, id, ct);
+        }
         // verify/index.ts: an already-verified account (or one with MFA) gets {user_id} and no token;
         // only the first successful verification issues a session.
         if (!reset)

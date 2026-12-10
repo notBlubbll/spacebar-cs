@@ -131,6 +131,43 @@ def contract(origin, datasource):
     assert edited["content"] == "depth-edited" and edited["id"] == mid
     checks += 1
 
+    # CHAT-S02: attachment URLs are signed by the media layer on every read; the signed CDN
+    # read keeps its public immutable cache and an older URL stays valid until it expires.
+    sql(datasource, "DELETE FROM dbo.config WHERE [key] IN (N'security_cdnSignUrls', N'security_cdnSignatureKey', N'security_cdnSignatureIncludeIp', N'security_cdnSignatureIncludeUserAgent');"
+                    "INSERT dbo.config([key],[value]) VALUES (N'security_cdnSignUrls', N'true'), (N'security_cdnSignatureKey', NCHAR(34)+N'depth-contract-key'+NCHAR(34)),"
+                    " (N'security_cdnSignatureIncludeIp', N'false'), (N'security_cdnSignatureIncludeUserAgent', N'false');")
+    try:
+        import urllib.parse
+        import urllib.request
+        boundary = "----depth" + __import__("uuid").uuid4().hex
+        payload = {"content": "signed-depth", "attachments": [{"id": 0, "filename": "depth.txt"}]}
+        raw = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n").encode() + json.dumps(payload).encode()
+        raw += (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"depth.txt\"\r\nContent-Type: text/plain\r\n\r\n").encode() + b"depth-bytes"
+        raw += f"\r\n--{boundary}--\r\n".encode()
+        upload = urllib.request.Request(origin + "/api/v9/channels/" + channel + "/messages", data=raw, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": owner})
+        with urllib.request.urlopen(upload, timeout=30) as response:
+            signed = json.loads(response.read())
+        attachment = signed["attachments"][0]
+        first_url = attachment["url"]
+        parsed = urllib.parse.urlparse(first_url)
+        query = urllib.parse.parse_qs(parsed.query)
+        assert set(query) >= {"ex", "is", "hm"} and attachment["proxy_url"] == first_url and len(query["hm"][0]) == 64, attachment
+        with urllib.request.urlopen(origin + parsed.path + "?" + parsed.query, timeout=30) as response:
+            assert response.read() == b"depth-bytes" and "immutable" in response.headers.get("Cache-Control", "")
+        # The URL is exactly the media policy's HMAC-SHA256 over path+issued+expires (IP/UA disabled).
+        import hashlib
+        import hmac
+        assert query["hm"][0] == hmac.new(b"depth-contract-key", (parsed.path + query["is"][0] + query["ex"][0]).encode(), hashlib.sha256).hexdigest()
+        checks += 3
+        reread = call("GET", f"/channels/{channel}/messages/{signed['id']}", owner)
+        assert reread["attachments"][0]["url"] != first_url
+        with urllib.request.urlopen(origin + parsed.path + "?" + parsed.query, timeout=30) as response:
+            assert response.read() == b"depth-bytes"
+        checks += 2
+    finally:
+        sql(datasource, "DELETE FROM dbo.config WHERE [key] IN (N'security_cdnSignUrls', N'security_cdnSignatureKey', N'security_cdnSignatureIncludeIp', N'security_cdnSignatureIncludeUserAgent');")
+
     wsurl = origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json"
     with connect(wsurl, compression=None) as ws:
         identify(ws, owner)

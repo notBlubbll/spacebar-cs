@@ -604,9 +604,14 @@ def run_contract(origin, datasource):
         gate = Gateway(origin, owner)
         try:
             call("PATCH", f"/guilds/{gid}/vanity-url", owner, {"code": "GwCode"})
-            gate.collect(lambda t, d: t == "GUILD_UPDATE" and str(d.get("id")) == gid and d.get("vanity_url_code") == "gwcode")
+            seen = gate.collect(lambda t, d: t == "GUILD_UPDATE" and str(d.get("id")) == gid and d.get("vanity_url_code") == "gwcode")
         finally:
             gate.close()
+        # Guild.emitUpdate() reloads emojis/roles/stickers and toJSON() spreads them into the event.
+        update = next(m["d"] for m in reversed(seen) if m.get("t") == "GUILD_UPDATE" and str((m.get("d") or {}).get("id")) == gid)
+        assert isinstance(update.get("roles"), list) and any(str(role.get("id")) == gid for role in update["roles"]), update.keys()
+        assert isinstance(update.get("emojis"), list) and isinstance(update.get("stickers"), list), update.keys()
+        assert "joined_at" not in update, update.keys()
         assert call("PATCH", f"/guilds/{gid}/vanity-url", owner, {}) == {"code": None}
 
         # widget.ts GET is route({}): a non-member may read the settings, an unknown guild is still 404.
@@ -647,7 +652,7 @@ def run_contract(origin, datasource):
         # The spec validator requires a position/creator_id on the body, so seed the rule row directly.
         rule_id = 880000000000000010
         sql(datasource, f"""INSERT dbo.automod_rules(id,guild_id,creator_id,position,name,enabled,event_type,trigger_type,trigger_metadata,exempt_roles,exempt_channels,actions)
-            VALUES ({rule_id},{gid},{owner_id},0,N'Audit Rule',1,1,1,N'{{"keyword_filter":["badword"]}}',N'[]',N'[]',N'[{{"type":1,"metadata":{{}}}}]');
+            VALUES ({rule_id},{gid},{owner_id},0,N'Audit Rule',1,1,1,NULL,N'[]',N'[]',N'[{{"type":1,"metadata":{{}}}}]');
             INSERT dbo.audit_logs(id,guild_id,target_id,user_id,action_type,changes,options) VALUES
             (880000000000000001,{gid},{hook['id']},{owner_id},50,N'[]',N'{{}}'),
             (880000000000000002,{gid},{thread['id']},{owner_id},110,N'[]',N'{{}}'),
@@ -660,7 +665,11 @@ def run_contract(origin, datasource):
         event_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=100", owner)
         assert any(e["id"] == event["id"] for e in event_log["guild_scheduled_events"]), event_log["guild_scheduled_events"]
         rule_log = call("GET", f"/guilds/{gid}/audit-logs?action_type=140", owner)
-        assert any(str(x["id"]) == str(rule_id) for x in rule_log["auto_moderation_rules"]), rule_log["auto_moderation_rules"]
+        target_rule = next(x for x in rule_log["auto_moderation_rules"] if str(x["id"]) == str(rule_id))
+        # AutomodRule.toJSON(): its own key order and {} default, not the native rules GET projection.
+        assert list(target_rule) == ["id", "guild_id", "name", "creator_id", "event_type", "trigger_type", "trigger_metadata",
+                                     "actions", "enabled", "exempt_roles", "exempt_channels", "position"], list(target_rule)
+        assert target_rule["trigger_metadata"] == {} and target_rule["exempt_roles"] == [] and target_rule["exempt_channels"] == [], target_rule
 
         # emojis.ts: roles are stored unchecked, and the sticker layer accepts a Lottie upload.
         role_emoji = call("POST", f"/guilds/{gid}/emojis", owner, {"name": "roleemoji", "roles": ["999999999999999999"], "image": "data:image/png;base64," + PNG_1X1_B64}, expected=201)
@@ -677,12 +686,35 @@ def run_contract(origin, datasource):
         assert [m["id"] for m in ordered] == [member_id], ordered
         sql(datasource, f"UPDATE dbo.members SET nick=NULL WHERE guild_id={gid} AND id IN ({member_id},{owner_id});")
 
-        # templates/index.ts enforceNameAutomod on the chosen name.
+        # templates/index.ts enforceNameAutomod on the chosen name (slur path + applyAutomodMatch).
         sql(datasource, """IF EXISTS(SELECT 1 FROM dbo.instance_automod_config WHERE id=1)
             UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":true,"includeSoftA":true},"allowList":[]}' WHERE id=1;
         ELSE INSERT dbo.instance_automod_config(id,settings) VALUES(1,N'{"slurs":{"enabled":true,"includeSoftA":true},"allowList":[]}');""")
         blocked = call("POST", f"/guilds/templates/{template['code']}", member, {"name": "nigger"}, expected=400)
-        assert blocked["errors"]["name"]["_errors"][0]["code"] == "NAME_NOT_ALLOWED", blocked
+        assert blocked.get("errors", {}).get("name", {}).get("_errors", [{}])[0].get("code") == "NAME_NOT_ALLOWED", blocked
+        # The default slur action is suspend: the ledger keeps the action and the account state the expiry.
+        slur_log = sql(datasource, f"SELECT TOP 1 CONCAT([rule],'|',action,'|',CASE WHEN suspended_until IS NULL THEN 0 ELSE 1 END) FROM dbo.instance_automod_log WHERE user_id={member_id} ORDER BY id DESC;").strip()
+        assert slur_log.split("|")[0] in ("hard_r", "soft_a") and slur_log.endswith("|suspend|1"), slur_log
+        assert sql(datasource, f"SELECT CASE WHEN suspended_until IS NULL THEN 0 ELSE 1 END FROM dbo.automod_user_state WHERE user_id={member_id};").strip() == "1"
+        sql(datasource, f"UPDATE dbo.automod_user_state SET suspended_until=NULL WHERE user_id={member_id};")
+
+        # matchAutomod also runs the word lists; a "name" list action refuses the name and logs a block.
+        sql(datasource, """UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":false},"allowList":[],
+            "wordLists":[{"id":"wl-1","name":"Reserved Names","terms":["forbidden"],"action":"name","suspendDays":3}],
+            "Policies":{"wordLists":{"enabled":true}}}' WHERE id=1;""")
+        word_blocked = call("POST", f"/guilds/templates/{template['code']}", member, {"name": "forbidden"}, expected=400)
+        assert word_blocked["errors"]["name"]["_errors"][0]["code"] == "NAME_NOT_ALLOWED", word_blocked
+        word_log = sql(datasource, f"SELECT TOP 1 CONCAT([rule],'|',action,'|',ISNULL(list_name,''),'|',ISNULL(term,'')) FROM dbo.instance_automod_log WHERE user_id={member_id} ORDER BY id DESC;").strip()
+        assert word_log == "word|block|Reserved Names|forbidden", word_log
+
+        # A dry run records would_action and lets the template create the guild.
+        sql(datasource, """UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":false},"allowList":[],
+            "wordLists":[{"id":"wl-1","name":"Reserved Names","terms":["forbidden"],"action":"name","suspendDays":3}],
+            "Policies":{"wordLists":{"enabled":true,"dryRun":true}}}' WHERE id=1;""")
+        dry_run = call("POST", f"/guilds/templates/{template['code']}", member, {"name": "forbidden"}, expected=201)
+        dry_log = sql(datasource, f"SELECT TOP 1 CONCAT(action,'|',ISNULL(would_action,'')) FROM dbo.instance_automod_log WHERE user_id={member_id} ORDER BY id DESC;").strip()
+        assert dry_log == "log|delete", dry_log
+        call("DELETE", f"/guilds/{dry_run['id']}", member, expected=204)
         sql(datasource, """UPDATE dbo.instance_automod_config SET settings=N'{"slurs":{"enabled":false},"allowList":[]}' WHERE id=1;""")
 
         # ---- subagent batch: rtc_region, lurker preview, invite JSON, role positions, projection ----

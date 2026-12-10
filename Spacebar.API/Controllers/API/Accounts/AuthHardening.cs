@@ -352,25 +352,32 @@ public static partial class AccountEndpoints
         await using var db = await database.OpenAsync(ct);
         var policy = await Policy.Read(db, configuration, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        long id; string? codeHash; DateTime? expires;
+        long id; string? codeHash; DateTime? expires; bool undelete;
         await using (var consume = AccountSql.Command(db, """
-            DECLARE @out TABLE (id bigint, code_hash nvarchar(max), expires datetime2);
-            UPDATE u SET totp_last_ticket=NULL, data=JSON_MODIFY(data,'$.sms_login_code',NULL)
-            OUTPUT inserted.id, JSON_VALUE(deleted.data,'$.sms_login_code.hash'), TRY_CONVERT(datetime2,JSON_VALUE(deleted.data,'$.sms_login_code.expires')) INTO @out
-            FROM dbo.users u WHERE totp_last_ticket=@hash AND mfa_enabled=1 AND disabled=0 AND deleted=0
+            DECLARE @out TABLE (id bigint, code_hash nvarchar(max), expires datetime2, undelete int);
+            UPDATE u SET totp_last_ticket=NULL, data=JSON_MODIFY(JSON_MODIFY(data,'$.sms_login_code',NULL),'$.undelete_ticket',NULL)
+            OUTPUT inserted.id, JSON_VALUE(deleted.data,'$.sms_login_code.hash'), TRY_CONVERT(datetime2,JSON_VALUE(deleted.data,'$.sms_login_code.expires')),
+              CASE WHEN JSON_VALUE(deleted.data,'$.undelete_ticket')=@hash THEN 1 ELSE 0 END INTO @out
+            FROM dbo.users u WHERE totp_last_ticket=@hash AND mfa_enabled=1
+              AND (disabled=0 AND deleted=0 OR JSON_VALUE(data,'$.undelete_ticket')=@hash)
               AND JSON_VALUE(data,'$.sms_mfa_enabled')=N'true' AND (@verification=0 OR verified=1)
               AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
-            SELECT id, code_hash, expires FROM @out;
+            SELECT id, code_hash, expires, undelete FROM @out;
             """, tx, ("hash", TicketHash(ticket)), ("verification", policy.Get("login_requireVerification", false)), ("ip", Ip(http)), ("ipHash", IpIdentity.Hash(configuration, Ip(http))), ("fp", Fingerprint(http))))
         await using (var reader = await consume.ExecuteReaderAsync(ct))
         {
             if (!await reader.ReadAsync(ct)) return invalid;
-            id = reader.GetInt64(0); codeHash = reader.IsDBNull(1) ? null : reader.GetString(1); expires = reader.IsDBNull(2) ? null : reader.GetDateTime(2);
+            id = reader.GetInt64(0); codeHash = reader.IsDBNull(1) ? null : reader.GetString(1); expires = reader.IsDBNull(2) ? null : reader.GetDateTime(2); undelete = reader.GetInt32(3) == 1;
         }
         var expectedHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(ticket + code)));
         bool ok = codeHash is not null && expires is { } exp && exp > DateTime.UtcNow &&
             CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expectedHash), Encoding.ASCII.GetBytes(codeHash));
         if (!ok) { await tx.CommitAsync(ct); return invalid; } // A failed attempt also spends this challenge.
+        if (undelete)
+        {
+            await using var restore = AccountSql.Command(db,"UPDATE dbo.users SET disabled=0,deleted=0 WHERE id=@id;",tx,("id",id));
+            await restore.ExecuteNonQueryAsync(ct);
+        }
         var token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
         var settings = await ReadSettings(db, id, tx, ct);
         await tx.CommitAsync(ct);

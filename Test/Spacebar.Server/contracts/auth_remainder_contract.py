@@ -323,6 +323,10 @@ def run_phase(origin, datasource):
         assert status == expected, (method, path, status, result)
         return result
 
+    # This contract registers more accounts than the 25/hour absolute default; the cap itself is
+    # covered elsewhere, so raise it for this run.
+    setting(datasource, "limits_absoluteRate_register_limit", "1000")
+
     # ---- password/validate -------------------------------------------------------------------
     weak = call("POST", "/auth/password/validate", body={"password": "short"})
     assert weak == {"valid": False, "password_strength": 0, "breached": False}, weak
@@ -381,6 +385,14 @@ def run_phase(origin, datasource):
     assert already_taken["errors"]["username"]["_errors"][0]["code"] == "USERNAME_ALREADY_TAKEN", already_taken
     checks += 1
     print("PASS: POST /users/@me/pomelo claims a discriminator-less username; pomelo-attempt/claim both see the collision")
+
+    # ---- register identity-name moderation (IdentityModeration.ts) --------------------------
+    for blocked, field in (("nigger1", "username"), ("f4gg0t", "username")):
+        status, blocked_body = http(origin, "POST", "/auth/register", body={
+            "username": blocked, "email": uuid4().hex[:10] + "@example.org",
+            "password": "Check!9" + uuid4().hex, "date_of_birth": "1990-01-01", "consent": True})
+        assert status == 400 and blocked_body["errors"][field]["_errors"][0]["code"] == "NAME_NOT_ALLOWED", blocked_body
+    print("PASS: POST /auth/register rejects blocked identity names with NAME_NOT_ALLOWED")
 
     # ---- pomelo registration: humans get discriminator 0 and usernames are unique -----------
     p_name = "AuthPomelo" + uuid4().hex[:8]
@@ -540,6 +552,31 @@ def run_phase(origin, datasource):
         assert status == 200 and m_reset.get("token"), m_reset
         status, m_login = http(origin, "POST", "/auth/login", body={"login": m_name.lower() + "@example.org", "password": m_new})
         assert status == 200 and m_login.get("token"), m_login
+
+        # PATCH /users/@me email change -> RequiredAction.ts USER_REQUIRED_ACTION_UPDATE, on the
+        # user's own gateway socket (users/@me/index.ts:329).
+        ra_name = "AuthReq" + uuid4().hex[:8]
+        ra_pw = "Check!9" + uuid4().hex
+        status, ra_reg = http(origin, "POST", "/auth/register", body={
+            "username": ra_name, "email": ra_name.lower() + "@example.org", "password": ra_pw,
+            "date_of_birth": "1990-01-01", "consent": True})
+        assert status == 200, ra_reg
+        ra_id = int(call("GET", "/auth/whoami", ra_reg["token"])["id"])
+        sql(datasource, f"UPDATE dbo.users SET verified=0 WHERE id={ra_id};")
+        setting(datasource, "login_requireVerification", "true")
+        ws_ra = gateway_socket(origin, ra_reg["token"])
+        try:
+            status, ra_patch = http(origin, "PATCH", "/users/@me", ra_reg["token"],
+                                    {"email": "changed" + uuid4().hex[:8] + "@example.org", "password": ra_pw})
+            assert status == 200, ra_patch
+            assert ra_patch["verified"] is False, ra_patch
+            required = wait_gateway(ws_ra, "USER_REQUIRED_ACTION_UPDATE")
+            assert required == {"required_action": "REQUIRE_VERIFIED_EMAIL"}, required
+            checks += 1
+            print("PASS: PATCH /users/@me email change emits USER_REQUIRED_ACTION_UPDATE REQUIRE_VERIFIED_EMAIL")
+        finally:
+            ws_ra.close()
+            setting(datasource, "login_requireVerification", "false")
     checks += 1
     print("PASS: SMTP template delivery renders the password-reset mail and its token completes the reset")
 
@@ -720,6 +757,46 @@ def run_phase(origin, datasource):
     assert password_type["code"] == 60008, password_type
     checks += 1
     print("PASS: POST /auth/mfa/{type} catch-all (bad ticket 60006; unknown and password types 60008)")
+
+    # ---- login ordering: suspension before deleted, undelete only restores after MFA ---------
+    u_name = "AuthUnd" + uuid4().hex[:8]
+    u_pw = "Check!9" + uuid4().hex
+    status, u_reg = http(origin, "POST", "/auth/register", body={
+        "username": u_name, "email": u_name.lower() + "@example.org", "password": u_pw,
+        "date_of_birth": "1990-01-01", "consent": True})
+    assert status == 200, u_reg
+    u_id = int(call("GET", "/auth/whoami", u_reg["token"])["id"])
+    u_secret = "JBSWY3DPEHPK3PXP"
+    call("POST", "/users/@me/mfa/totp/enable", u_reg["token"], {"password": u_pw, "secret": u_secret, "code": totp(u_secret)})
+    sql(datasource, f"""
+        UPDATE dbo.users SET deleted=1 WHERE id={u_id};
+        MERGE dbo.automod_user_state AS t USING (SELECT {u_id} AS user_id) AS s ON t.user_id=s.user_id
+          WHEN MATCHED THEN UPDATE SET suspended_until=DATEADD(day,1,SYSUTCDATETIME())
+          WHEN NOT MATCHED THEN INSERT(user_id,suspended_until) VALUES({u_id},DATEADD(day,1,SYSUTCDATETIME()));
+        """)
+    status, suspended = http(origin, "POST", "/auth/login", body={"login": u_name.lower() + "@example.org", "password": u_pw})
+    assert status == 400 and suspended["errors"]["login"]["_errors"][0]["code"] == "ACCOUNT_SUSPENDED", suspended
+    sql(datasource, f"UPDATE dbo.automod_user_state SET suspended_until=NULL WHERE user_id={u_id};")
+    status, scheduled = http(origin, "POST", "/auth/login", body={"login": u_name.lower() + "@example.org", "password": u_pw})
+    assert status == 400 and scheduled["code"] == 20011, scheduled
+    status, undelete = http(origin, "POST", "/auth/login", body={"login": u_name.lower() + "@example.org", "password": u_pw, "undelete": True})
+    assert status == 200 and undelete.get("mfa") is True and undelete.get("ticket"), undelete
+    # The account stays deleted until the factor verifies (mfa/#authenticator_type.ts).
+    assert sql_out(datasource, f"SELECT deleted FROM dbo.users WHERE id={u_id};") == "1"
+    good_code = totp(u_secret)
+    wrong_code = "000000" if good_code != "000000" else "000001"
+    wrong = expect_error("POST", "/auth/mfa/totp", body={"ticket": undelete["ticket"], "code": wrong_code})
+    assert wrong["code"] == 60008, wrong
+    assert sql_out(datasource, f"SELECT deleted FROM dbo.users WHERE id={u_id};") == "1"
+    status, undelete2 = http(origin, "POST", "/auth/login", body={"login": u_name.lower() + "@example.org", "password": u_pw, "undelete": True})
+    assert status == 200 and undelete2.get("ticket"), undelete2
+    # The enable above already spent this 30-second step (last_totp_step replay guard).
+    sql(datasource, f"UPDATE dbo.users SET data=JSON_MODIFY(data,'$.last_totp_step',NULL) WHERE id={u_id};")
+    completed_undelete = call("POST", "/auth/mfa/totp", body={"ticket": undelete2["ticket"], "code": totp(u_secret)})
+    assert completed_undelete["token"], completed_undelete
+    assert sql_out(datasource, f"SELECT deleted FROM dbo.users WHERE id={u_id};") == "0"
+    checks += 1
+    print("PASS: login orders suspension before deletion, and undelete+MFA restores only after the factor verifies")
 
     # ---- password reset requires the account's MFA step, without burning the link ------------
     reset_token = id_b + "." + (uuid4().hex + uuid4().hex)

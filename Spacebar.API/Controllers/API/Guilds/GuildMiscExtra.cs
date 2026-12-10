@@ -439,8 +439,20 @@ public static partial class CommunityEndpoints
     private static async Task<IResult> AlertAction(Request r)
     {
         var body=await r.Body();
-        int type=Number(body,"alert_action_type",0,1,4);
-        if(type==0) throw Invalid("Invalid alert_action_type");
+        int type=0;
+        if(body.TryGetProperty("alert_action_type",out var alertType))
+        {
+            if(alertType.ValueKind==JsonValueKind.Number) alertType.TryGetInt32(out type);
+            else if(alertType.ValueKind==JsonValueKind.String) int.TryParse(alertType.GetString(),out type);
+        }
+        // alert-action.ts throws FieldErrors({alert_action_type:{code:"BASE_TYPE_CHOICES",...}}),
+        // which ErrorHandler renders as 50035 "Invalid Form Body" with the field map and request line.
+        if(type is not (1 or 2 or 3 or 4))
+            return Results.Json(new {
+                code=50035,message="Invalid Form Body",
+                errors=new Dictionary<string,object>{["alert_action_type"]=new{_errors=new[]{new{code="BASE_TYPE_CHOICES",message="Value must be one of (1, 2, 3, 4)."}}}},
+                request=SpacebarHttp.RequestLine(r.Http.Request)
+            },statusCode:400);
         if(!long.TryParse(Text(body,"channel_id",20),out var channel)||!long.TryParse(Text(body,"message_id",20),out var message)) throw Missing(10008,"Message");
         await r.Begin();
         await r.GuildPermission(r.Guild,0);
@@ -466,7 +478,9 @@ public static partial class CommunityEndpoints
         field["value"]=state.ToJsonString();
         await r.Execute("UPDATE dbo.messages SET embeds=@json WHERE guild_id=@g AND channel_id=@c AND id=@m",("g",r.Guild),("c",channel),("m",message),("json",embeds.ToJsonString()));
         await r.Commit();
-        await r.Publish(r.Guild,"MESSAGE_UPDATE",new {id=Id(message),guild_id=Id(r.Guild),channel_id=Id(channel),embeds},(long)GuildPerm.View,channel);
+        // alert-action.ts emits MessageUpdateEvent with the full message.toJSON(), not a stub.
+        var updated = await ChatEndpoints.GatewayMessage(r.Http,r.Db,r.User,channel,message);
+        await r.Publish(r.Guild,"MESSAGE_UPDATE",updated,(long)GuildPerm.View,channel);
         return Results.NoContent();
     }
 

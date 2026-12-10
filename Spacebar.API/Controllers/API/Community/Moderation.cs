@@ -81,8 +81,11 @@ public static partial class CommunityEndpoints
             foreach (var item in await ctx.GuildScheduledEvents.AsNoTracking().Where(e => e.GuildId == r.Guild && eventIds.Contains(e.Id)).ToListAsync(r.Ct))
                 guildScheduledEvents.Add(await ScheduledEventsEndpoints.Serialize(ctx, item, r.Ct));
         var ruleIds = TargetIds(entries, 140, 141, 142);
-        var autoModerationRules = ruleIds.Count == 0 ? new List<Dictionary<string, object?>>() : await r.Rows(RuleFields + " AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY position,id",
-            ("g", r.Guild), ("ids", JsonSerializer.Serialize(ruleIds.Select(x => x.ToString(CultureInfo.InvariantCulture)))));
+        // audit-logs.ts maps AUTO_MODERATION_* targets through AutomodRule.toJSON(), which is a
+        // different shape from the rules GET projection (key order, and null metadata/lists
+        // default to {} / []). Build that document explicitly.
+        var autoModerationRules = ruleIds.Count == 0 ? new List<Dictionary<string, object?>>() : (await r.Rows(RuleFields + " AND id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY position,id",
+            ("g", r.Guild), ("ids", JsonSerializer.Serialize(ruleIds.Select(x => x.ToString(CultureInfo.InvariantCulture)))))).Select(AutomodRuleJson).ToList();
         var empty = Array.Empty<object>();
         return Results.Json(new { audit_log_entries=entries,users,integrations,webhooks,guild_scheduled_events=guildScheduledEvents,threads,application_commands=empty,auto_moderation_rules=autoModerationRules });
     }
@@ -98,6 +101,24 @@ public static partial class CommunityEndpoints
         }
         return result;
     }
+
+    // discord-oss AutomodRule.toJSON(): the audit-log target document, in that exact key order.
+    // Nullable columns are normalized the way the entity defaults them (metadata {}, lists []).
+    private static Dictionary<string, object?> AutomodRuleJson(Dictionary<string, object?> row) => new()
+    {
+        ["id"] = row["id"],
+        ["guild_id"] = row["guild_id"],
+        ["name"] = row["name"],
+        ["creator_id"] = row.GetValueOrDefault("creator_id"),
+        ["event_type"] = row["event_type"],
+        ["trigger_type"] = row["trigger_type"],
+        ["trigger_metadata"] = row.GetValueOrDefault("trigger_metadata") ?? JsonSerializer.SerializeToElement(new { }),
+        ["actions"] = row["actions"],
+        ["enabled"] = row["enabled"],
+        ["exempt_roles"] = row.GetValueOrDefault("exempt_roles") ?? JsonSerializer.SerializeToElement(Array.Empty<string>()),
+        ["exempt_channels"] = row.GetValueOrDefault("exempt_channels") ?? JsonSerializer.SerializeToElement(Array.Empty<string>()),
+        ["position"] = row["position"],
+    };
 
     private static async Task<IResult> ReadBans(Request r,bool single,bool search)
     {

@@ -29,7 +29,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from disposable_host import PROJECT, disposable_host
+from disposable_host import PROJECT, disposable_host, sql
 
 
 def http(origin, method, path, token=None, body=None, data=None, headers=None):
@@ -56,7 +56,7 @@ def multipart(field, filename, content, content_type="text/csv"):
     return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
 
 
-def run_contract(origin):
+def run_contract(origin, datasource):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200, data=None, headers=None):
@@ -110,6 +110,18 @@ def run_contract(origin):
         bad_body, bad_headers = multipart("target_users_file", "targets.csv", b"user_id\n" + target_a_id.encode())
         call("PUT", root, outsider, data=bad_body, headers=bad_headers, expected=403)
 
+        # ---- VIEW_AUDIT_LOG alone opens the two reads, never a write ----
+        auditor, _ = call("POST", f"/guilds/{gid}/roles", owner, {"name": "auditor", "permissions": "128"})
+        call("POST", f"/invites/{code}", outsider)
+        call("GET", root, outsider, expected=403)
+        call("PUT", f"/guilds/{gid}/members/{outsider_id}/roles/{auditor['id']}", owner, expected=204)
+        call("GET", root, outsider)
+        call("GET", root + "/job-status", outsider)
+        call("PUT", f"{root}/{target_a_id}", outsider, expected=403)
+        call("POST", root + "/bulk-add", outsider, {"user_ids": [target_a_id]}, expected=403)
+        auditor_body, auditor_headers = multipart("target_users_file", "targets.csv", b"user_id\n" + target_a_id.encode())
+        call("PUT", root, outsider, data=auditor_body, headers=auditor_headers, expected=403)
+
         # ---- single add/remove, idempotent ----
         call("PUT", f"{root}/{target_a_id}", owner, expected=204)
         assert csv_lines() == ["user_id", target_a_id]
@@ -159,6 +171,28 @@ def run_contract(origin):
         error, _ = call("PUT", root, owner, data=body, headers=headers, expected=400)
         assert error and any("must be a valid Discord snowflake" in item for item in error["target_users_file"]), error
 
+        # ---- CSV row ceiling (native defensive bound; upstream defines none) ----
+        body, headers = multipart("target_users_file", "targets.csv", ("user_id\n" + (target_a_id + "\n") * 10000).encode())
+        call("PUT", root, owner, data=body, headers=headers, expected=204)
+        assert csv_lines() == ["user_id", target_a_id]
+        checks += 1
+        body, headers = multipart("target_users_file", "targets.csv", ("user_id\n" + (target_a_id + "\n") * 10001).encode())
+        error, _ = call("PUT", root, owner, data=body, headers=headers, expected=400)
+        assert error and any("more than 10000 rows" in item for item in error["target_users_file"]), error
+        assert csv_lines() == ["user_id", target_a_id]
+        checks += 1
+
+        # ---- the PROCESSING state is representable and reported, never left behind by a PUT ----
+        # Processing is synchronous inside one request transaction, so a caller cannot catch the
+        # PROCESSING row in flight; seed it directly to prove job-status surfaces status 1.
+        sql(datasource, f"DELETE FROM dbo.invite_target_users_jobs WHERE invite_code=N'{code}';"
+                        f"INSERT dbo.invite_target_users_jobs(invite_code,status,total_users,processed_users,created_at) "
+                        f"VALUES (N'{code}',1,5,2,SYSUTCDATETIME());")
+        job, _ = call("GET", root + "/job-status", owner)
+        assert job["status"] == 1 and job["total_users"] == 5 and job["processed_users"] == 2, job
+        assert job["created_at"] is not None and job["completed_at"] is None and job["error_message"] is None, job
+        sql(datasource, f"DELETE FROM dbo.invite_target_users_jobs WHERE invite_code=N'{code}';")
+
         # Missing file / wrong content type.
         body, headers = multipart("wrong_field", "targets.csv", b"user_id\n")
         error, _ = call("PUT", root, owner, data=body, headers=headers, expected=400)
@@ -175,8 +209,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll")
     args = parser.parse_args()
-    with disposable_host(args.dll, prefix="spacebar-targetusers-") as (origin, _datasource):
-        run_contract(origin)
+    with disposable_host(args.dll, prefix="spacebar-targetusers-") as (origin, datasource):
+        run_contract(origin, datasource)
 
 
 if __name__ == "__main__":

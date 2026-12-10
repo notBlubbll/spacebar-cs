@@ -154,7 +154,7 @@ internal static class ReportIntake
             "guild_scheduled_event" => await EventTarget(db, reporter, eventClaim, guildClaim, ct),
             "stage_channel" => await StageTarget(db, reporter, stageClaim, channelClaim, guildClaim, userClaim, ct),
             "application" => await ApplicationTarget(db, applicationClaim, ct),
-            _ => await UserTarget(db, reporter, type, userClaim, guildClaim, channelClaim, body, ct)
+            _ => await UserTarget(db, reporter, type, userClaim, guildClaim, channelClaim, body, configuration, http.RequestServices, ct)
         };
         if (failure is not null) return failure;
         if (target is null) return Error(404, "Unknown report target");
@@ -396,7 +396,7 @@ internal static class ReportIntake
         return row is null ? (null, UnknownApplication()) : (new Target(null, null, null, aid, null, null, IdOf(row, "owner_id"), null, new JsonObject { ["name"] = row["name"]?.ToString() }), null);
     }
 
-    private static async Task<(Target? Target, IResult? Error)> UserTarget(SqlConnection db, long reporter, string type, long? userId, long? guildClaim, long? channelClaim, JsonElement body, CancellationToken ct)
+    private static async Task<(Target? Target, IResult? Error)> UserTarget(SqlConnection db, long reporter, string type, long? userId, long? guildClaim, long? channelClaim, JsonElement body, IConfiguration configuration, IServiceProvider services, CancellationToken ct)
     {
         if (userId is not long uid) return (null, UnknownUser());
         await using var lookup = AccountSql.Command(db, "SELECT id,username,discriminator,JSON_VALUE(data,'$.global_name') AS global_name,avatar,profile_widgets FROM dbo.users WHERE id=@u;", null, ("u", uid));
@@ -404,19 +404,88 @@ internal static class ReportIntake
         if (row is null) return (null, UnknownUser());
         var snapshot = new JsonObject { ["author"] = JsonSerializer.SerializeToNode(new Dictionary<string, object?>
             { ["id"] = row["id"], ["username"] = row["username"], ["discriminator"] = row["discriminator"], ["global_name"] = row["global_name"], ["avatar"] = row["avatar"] }) };
-        long? guild = null, channel = null; string? widgetId = null;
+        long? guild = null, channel = null, widgetApplication = null; string? widgetId = null;
         if (type == "widget")
         {
-            // The widget must be one of the reported user's own profile widgets.
+            // reports.ts: the widget must be one of the reported user's own profile widgets.
             string claimed = body.TryGetProperty("widget_id", out var w) && w.ValueKind == JsonValueKind.String ? Truncate(w.GetString()!, 64) : "";
             var widgets = row["profile_widgets"] is string widgetsJson ? JsonNode.Parse(widgetsJson) as JsonArray : null;
-            widgetId = widgets?.OfType<JsonObject>().Any(x => x["id"]?.ToString() == claimed) == true ? claimed : null;
+            var widget = widgets?.OfType<JsonObject>().FirstOrDefault(x => x["id"]?.ToString() == claimed);
+            widgetId = widget is null ? null : claimed;
             if (widgetId is null) return (null, Error(404, "Unknown profile widget"));
+            // An application widget also attributes the report to the application and merges
+            // snapshotWidget (what the widget showed the user) into the snapshot.
+            if (widget["data"] is JsonObject data && data["type"]?.ToString() == "application" &&
+                long.TryParse(data["application_id"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long applicationId) && applicationId > 0)
+            {
+                widgetApplication = applicationId;
+                if (await SnapshotWidget(db, applicationId, uid, Cdn(configuration, services, await ConfigValue(db, "cdn_endpointPublic", ct)), ct) is { } widgetSnapshot)
+                    foreach (var property in widgetSnapshot) snapshot[property.Key] = property.Value?.DeepClone();
+            }
         }
         else if (guildClaim is long gid && await IsMember(db, reporter, gid, ct) && await IsMember(db, uid, gid, ct)) guild = gid;
         // A user report may attach the DM conversation with the reported user when the reporter is a participant.
         if (type == "user" && channelClaim is long cid && await PrivateConversation(db, cid, reporter, uid, snapshot, ContextKeys(body), ct)) channel = cid;
-        return (new Target(guild, channel, null, null, null, null, uid, widgetId, snapshot), null);
+        return (new Target(guild, channel, null, widgetApplication, null, null, uid, widgetId, snapshot), null);
+    }
+
+    // ApplicationWidgets.ts snapshotWidget: every text field the reporter's widget showed, with the
+    // application's name and the images it referenced. findWidgetApplications only returns an app
+    // whose widget config has top, bottom and preview surfaces; a missing identity row still renders
+    // the "{{data_key}}" placeholders.
+    private static async Task<JsonObject?> SnapshotWidget(SqlConnection db, long applicationId, long userId, string cdn, CancellationToken ct)
+    {
+        await using var lookup = AccountSql.Command(db, """
+            SELECT a.name,c.surfaces,c.assets FROM dbo.applications a
+            JOIN dbo.application_widget_configs c ON c.application_id=a.id WHERE a.id=@a;
+            """, null, ("a", applicationId));
+        var row = await Read(lookup, ct);
+        if (row is null || row["surfaces"] is not string surfacesJson ||
+            JsonNode.Parse(surfacesJson) is not JsonObject surfaces ||
+            surfaces["widget_top"] is not JsonObject || surfaces["widget_bottom"] is not JsonObject || surfaces["add_widget_preview"] is not JsonObject)
+            return null;
+        await using var identity = AccountSql.Command(db, "SELECT data FROM dbo.application_widget_data WHERE application_id=@a AND user_id=@u;", null,
+            ("a", applicationId), ("u", userId));
+        var data = await identity.ExecuteScalarAsync(ct) is string dataJson && JsonNode.Parse(dataJson) is JsonObject values ? values : new JsonObject();
+
+        var lines = new List<string>();
+        var images = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var surface in new[] { "widget_top", "widget_bottom", "mini_profile", "activity_accessory" })
+        {
+            if (surfaces[surface]?["components"] is not JsonObject components) continue;
+            foreach (var component in components.Select(pair => pair.Value).OfType<JsonObject>())
+            {
+                if (component["fields"] is not JsonObject fields) continue;
+                foreach (var raw in fields.Select(pair => pair.Value).OfType<JsonObject>())
+                {
+                    // A data field with no stored value falls back to its configured fallback field.
+                    var field = raw["value_type"]?.ToString() == "data" && data[raw["value"]?.ToString() ?? ""] is null &&
+                                raw["fallback"] is JsonObject fallback ? fallback : raw;
+                    string value = field["value"]?.ToString() ?? "";
+                    switch (field["value_type"]?.ToString())
+                    {
+                        case "application_asset": images.Add(value); break;
+                        case "custom_string": lines.Add(value); break;
+                        default: lines.Add(data[value]?.ToString() ?? "{{" + value + "}}"); break;
+                    }
+                }
+            }
+        }
+        var assets = new JsonArray();
+        if (row["assets"] is string assetsJson && JsonNode.Parse(assetsJson) is JsonArray configured)
+            foreach (var asset in configured.OfType<JsonObject>())
+            {
+                string key = asset["key"]?.ToString() ?? "", assetId = asset["asset_id"]?.ToString() ?? "";
+                if (!images.Contains(key) || assetId.Length == 0) continue;
+                assets.Add(new JsonObject {
+                    ["filename"] = key + ".png",
+                    ["url"] = cdn.TrimEnd('/') + "/app-assets/" + AccountSql.Id(applicationId) + "/" + assetId + ".png",
+                    ["content_type"] = "image/png" });
+            }
+        return new JsonObject {
+            ["name"] = row["name"]?.ToString(),
+            ["content"] = string.Join("\n", lines.Distinct(StringComparer.Ordinal)),
+            ["attachments"] = assets };
     }
 
     private static async Task<bool> PrivateConversation(SqlConnection db, long channelId, long reporter, long reported, JsonObject snapshot, IReadOnlyDictionary<string, string> keys, CancellationToken ct)

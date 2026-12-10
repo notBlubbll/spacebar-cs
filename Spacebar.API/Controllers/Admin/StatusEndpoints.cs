@@ -306,6 +306,8 @@ public static class StatusEndpoints
     private static async Task<IResult> HistoryAtom(HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
+        // status.ts: `${req.protocol}://${req.get("host")}` - the request origin, not the configured one.
+        var origin = $"{http.Request.Scheme}://{http.Request.Host}";
         // The 50 most recently updated incidents, newest update first.
         var feedRows = await EfAdminReads.Read(db, null, ctx => ctx.StatusIncidents.AsNoTracking()
             .OrderByDescending(i => i.UpdatedAt).Take(50)
@@ -330,14 +332,13 @@ public static class StatusEndpoints
                     }
             }
             catch (JsonException) { }
-            var link = settings.PublicOrigin + "/status/history#" + id;
+            var link = origin + "/status/history#" + id;
             entries.Append("<entry><id>").Append(AdminPublishing.EscapeMarkup(link)).Append("</id><title>")
                 .Append(AdminPublishing.EscapeMarkup(row.Name)).Append("</title><updated>").Append(Iso(row.UpdatedAt))
                 .Append("</updated><published>").Append(Iso(row.CreatedAt)).Append("</published><link href=\"")
                 .Append(AdminPublishing.EscapeMarkup(link)).Append("\"/><content type=\"html\">")
                 .Append(AdminPublishing.EscapeMarkup(body.ToString())).Append("</content></entry>");
         }
-        var origin = settings.PublicOrigin;
         var name = AdminPublishing.EscapeMarkup(settings.Name);
         var feed = $"""<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><id>{AdminPublishing.EscapeMarkup(origin + "/status")}</id><title>{name} Status</title><updated>{Iso(updated)}</updated><link href="{AdminPublishing.EscapeMarkup(origin + "/status")}"/><link rel="self" href="{AdminPublishing.EscapeMarkup(origin + "/status/history.atom")}"/>{entries}</feed>""";
         http.Response.Headers.CacheControl = "public, max-age=60";

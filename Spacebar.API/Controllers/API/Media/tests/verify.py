@@ -130,7 +130,7 @@ def test(root, options):
         issued, expires=format(ms-1000,'x'),format(ms+60000,'x')
         digest=hmac.new(key.encode(),(obj['url'][len(base):]+issued+expires).encode(),hashlib.sha256).hexdigest()
         body,hdr=request(obj['url']+f'?is={issued}&ex={expires}&hm={digest}')
-        assert body==b'<html>media</html>' and hdr['Content-Type']=='application/octet-stream' and hdr['Cache-Control']=='private, no-store'
+        assert body==b'<html>media</html>' and hdr['Content-Type']=='application/octet-stream' and hdr['Cache-Control'].startswith('public') and 'immutable' in hdr['Cache-Control']
         request(obj['url'],200,'DELETE',headers={'signature':key})
         request(obj['url'],404,headers={'signature':key})
         print('Passed: avatar bytes/hash/range, protected writes, signed attachment GET and DELETE',flush=True)

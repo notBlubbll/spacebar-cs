@@ -269,13 +269,18 @@ public static partial class AccountEndpoints
         if (!string.IsNullOrEmpty(passwordHash) && !Matches(password, passwordHash)) throw Field("password", "INVALID_PASSWORD", "Password does not match.");
 
         await using var tx = (SqlTransaction)await db2.BeginTransactionAsync(ct);
-        // Two single-statement writes, both on the caller's connection and transaction.
+        // phone.ts: move the number to the caller, unset it for every previous owner, clear their
+        // MFA_SMS flag, then tell each of them and the caller about the update.
+        List<long> previous;
         await using (var ef = EfAccountReads.Bound(db2, tx))
         {
-            await EfAccountReads.ClearPhoneOthers(ef, me.UserId, phone, ct);
+            previous = await EfAccountReads.ClearPhoneOthers(ef, me.UserId, phone, ct);
             await EfAccountReads.SetPhone(ef, me.UserId, phone, ct);
         }
         await tx.CommitAsync(ct);
+        var pushEvents = http.RequestServices.GetRequiredService<SpacebarEvents>();
+        foreach (var other in previous) await EmitUserUpdate(db2, null, pushEvents, other, ct);
+        await EmitUserUpdate(db2, null, pushEvents, me.UserId, ct);
         return Results.NoContent();
     }
 
@@ -290,10 +295,20 @@ public static partial class AccountEndpoints
         await using var hashLookup = AccountSql.Command(db, "SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WHERE id=@id;", null, ("id", me.UserId));
         var passwordHash = await hashLookup.ExecuteScalarAsync(ct) as string;
         if (!string.IsNullOrEmpty(passwordHash) && !Matches(password, passwordHash)) throw Field("password", "INVALID_PASSWORD", "Password does not match.");
-        // Autocommit single-statement write on the same connection.
-        await using (var ef = EfAccountReads.Bound(db))
-            await EfAccountReads.SetPhone(ef, me.UserId, null, ct);
+        // phone.ts DELETE: clear the number and the account's own MFA_SMS flag, then emit
+        // USER_UPDATE (setSmsFlag + emitUserUpdate).
+        await using (var clear = AccountSql.Command(db, "UPDATE dbo.users SET phone=NULL, flags=flags & ~CONVERT(bigint,16) WHERE id=@id;", null, ("id", me.UserId)))
+            await clear.ExecuteNonQueryAsync(ct);
+        await EmitUserUpdate(db, null, http.RequestServices.GetRequiredService<SpacebarEvents>(), me.UserId, ct);
         return Results.NoContent();
+    }
+
+    // mfa.ts emitUserUpdate: the private user projection plus authenticator types.
+    private static async Task EmitUserUpdate(SqlConnection db, SqlTransaction? tx, SpacebarEvents events, long id, CancellationToken ct)
+    {
+        var row = await ReadUser(db, id, true, tx, ct);
+        row["authenticator_types"] = await AuthenticatorTypes(db, tx, id, ct);
+        events.PublishToUser(id, "USER_UPDATE", row);
     }
 
     private static async Task<IResult> ResendPhoneVerification(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)

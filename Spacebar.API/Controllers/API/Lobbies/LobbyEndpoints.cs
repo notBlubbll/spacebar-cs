@@ -10,8 +10,11 @@
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Spacebar.Server;
 
@@ -448,12 +451,16 @@ internal static class LobbyEndpoints
         await using var db = await database.OpenAsync(ct);
         if (await LobbyBySecret(db, secret, ct) is { } existing)
         {
+            bool joined = false;
             if (!await IsMember(db, existing.Id, self, ct))
             {
                 if (await MemberCount(db, existing.Id, ct) >= MaxMembers)
                     return Error(http.Request, 400, 0, "Lobby is full");
                 await UpsertMember(db, existing.Id, self, memberMetadata, 0, null, ct);
+                joined = true;
             }
+            if (joined && await MemberPayload(db, existing.Id, self, ct) is { } member)
+                EmitLobby(http, existing, await MemberIds(db, existing.Id, ct), "LOBBY_MEMBER_ADD", MemberEvent(member, existing));
             return Results.Json(await Payload(http, db, existing.Id, ct));
         }
 
@@ -468,6 +475,8 @@ internal static class LobbyEndpoints
             await cmd.ExecuteNonQueryAsync(ct);
         }
         await UpsertMember(db, id, self, memberMetadata, 0, null, ct);
+        if (await LobbyRow(db, id, ct) is { } createdLobby)
+            EmitLobby(http, createdLobby, await MemberIds(db, id, ct), "LOBBY_CREATE", await GatewayLobby(http, db, id, ct));
         return Results.Json(await Payload(http, db, id, ct));
     }
 
@@ -519,6 +528,8 @@ internal static class LobbyEndpoints
             await UpsertMember(db, id, member.User, member.Metadata, member.Flags, member.Additional, ct);
         if (requested.All(m => m.User != self))
             await UpsertMember(db, id, self, null, 0, null, ct);
+        if (await LobbyRow(db, id, ct) is { } createdLobby)
+            EmitLobby(http, createdLobby, await MemberIds(db, id, ct), "LOBBY_CREATE", await GatewayLobby(http, db, id, ct));
         return Results.Json(await Payload(http, db, id, ct), statusCode: 201);
     }
 
@@ -540,7 +551,9 @@ internal static class LobbyEndpoints
         if (lobby is null) return Results.NoContent(); // "safe to call even if the lobby is already deleted"
         if (lobby.OwnerId != self && (lobby.ApplicationId == 0 || lobby.ApplicationId != await Application(db, self, ct)))
             return Error(http.Request, 403, 50001, "Missing Access");
+        var members = await MemberIds(db, lobbyId, ct);
         await DeleteLobby(db, lobbyId, ct);
+        EmitLobby(http, lobby, members, "LOBBY_DELETE", new { id = AccountSql.Id(lobbyId), reason = "deleted" });
         return Results.NoContent();
     }
 
@@ -583,7 +596,14 @@ internal static class LobbyEndpoints
             await cmd.ExecuteNonQueryAsync(ct);
         }
         foreach (var member in requested)
+        {
+            bool existed = await IsMember(db, lobbyId, member.User, ct);
             await UpsertMember(db, lobbyId, member.User, member.Metadata, member.Flags, member.Additional, ct);
+            if (await LobbyRow(db, lobbyId, ct) is { } current && await MemberPayload(db, lobbyId, member.User, ct) is { } payload)
+                EmitLobby(http, current, await MemberIds(db, lobbyId, ct),
+                    existed ? "LOBBY_MEMBER_UPDATE" : "LOBBY_MEMBER_ADD", MemberEvent(payload, current));
+        }
+        await EmitLobbyUpdate(http, db, lobbyId, ct);
         return Results.Json(await Payload(http, db, lobbyId, ct));
     }
 
@@ -612,6 +632,7 @@ internal static class LobbyEndpoints
         {
             await cmd.ExecuteNonQueryAsync(ct);
         }
+        await EmitLobbyUpdate(http, db, lobbyId, ct);
         return Results.Json(await Payload(http, db, lobbyId, ct));
     }
 
@@ -620,14 +641,27 @@ internal static class LobbyEndpoints
     private static async Task<IResult> Leave(HttpContext http, long lobbyId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await LobbyRow(db, lobbyId, ct) is null) return Error(http.Request, 404, 10057, "Unknown Lobby");
+        var lobby = await LobbyRow(db, lobbyId, ct);
+        if (lobby is null) return Error(http.Request, 404, 10057, "Unknown Lobby");
         long self = Self(http);
         if (await IsMember(db, lobbyId, self, ct))
         {
+            var before = await MemberIds(db, lobbyId, ct);
+            var left = await MemberPayload(db, lobbyId, self, ct);
             await using (var cmd = AccountSql.Command(db, "DELETE FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user", null,
                 ("lobby", lobbyId), ("user", self)))
                 await cmd.ExecuteNonQueryAsync(ct);
             await AfterMemberRemoved(db, lobbyId, self, ct);
+            if (await LobbyRow(db, lobbyId, ct) is { } remaining)
+            {
+                if (left is not null)
+                    EmitLobby(http, remaining, await MemberIds(db, lobbyId, ct), "LOBBY_MEMBER_REMOVE", MemberEvent(left, remaining));
+                // The leaving user is told the lobby is gone for them; everyone else gets the update.
+                EmitLobby(http, remaining, new[] { self }, "LOBBY_DELETE", new { id = AccountSql.Id(lobbyId), reason = "removed" });
+                await EmitLobbyUpdate(http, db, lobbyId, ct);
+            }
+            else
+                EmitLobby(http, lobby, before, "LOBBY_DELETE", new { id = AccountSql.Id(lobbyId), reason = "deleted" });
         }
         return Results.NoContent();
     }
@@ -655,20 +689,33 @@ internal static class LobbyEndpoints
         {
             if (entry.Remove)
             {
+                var before = await MemberIds(db, lobbyId, ct);
+                var removedMember = await MemberPayload(db, lobbyId, entry.User, ct);
                 await using var cmd = AccountSql.Command(db, "DELETE FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user", null,
                     ("lobby", lobbyId), ("user", entry.User));
                 await cmd.ExecuteNonQueryAsync(ct);
                 await AfterMemberRemoved(db, lobbyId, entry.User, ct);
-                if (await LobbyRow(db, lobbyId, ct) is null) return Results.Json(Array.Empty<object>());
+                if (await LobbyRow(db, lobbyId, ct) is not { } remaining)
+                {
+                    EmitLobby(http, lobby, before, "LOBBY_DELETE", new { id = AccountSql.Id(lobbyId), reason = "deleted" });
+                    return Results.Json(Array.Empty<object>());
+                }
+                if (removedMember is not null)
+                    EmitLobby(http, remaining, await MemberIds(db, lobbyId, ct), "LOBBY_MEMBER_REMOVE", MemberEvent(removedMember, remaining));
             }
             else
             {
                 if (!await UserExists(db, entry.User, ct)) return Error(http.Request, 404, 10013, "Unknown User");
                 if (await MemberCount(db, lobbyId, ct) >= MaxMembers && !await IsMember(db, lobbyId, entry.User, ct))
                     return Error(http.Request, 400, 0, "Lobby is full");
+                bool existed = await IsMember(db, lobbyId, entry.User, ct);
                 await UpsertMember(db, lobbyId, entry.User, entry.Metadata, entry.Flags, entry.Additional, ct);
+                if (await LobbyRow(db, lobbyId, ct) is { } current && await MemberPayload(db, lobbyId, entry.User, ct) is { } payload)
+                    EmitLobby(http, current, await MemberIds(db, lobbyId, ct),
+                        existed ? "LOBBY_MEMBER_UPDATE" : "LOBBY_MEMBER_ADD", MemberEvent(payload, current));
             }
         }
+        if (await LobbyRow(db, lobbyId, ct) is not null) await EmitLobbyUpdate(http, db, lobbyId, ct);
         return Results.Json(await Members(db, lobbyId, ct));
     }
 
@@ -689,13 +736,21 @@ internal static class LobbyEndpoints
         if (!await UserExists(db, userId, ct)) return Error(http.Request, 404, 10013, "Unknown User");
         if (await MemberCount(db, lobbyId, ct) >= MaxMembers && !await IsMember(db, lobbyId, userId, ct))
             return Error(http.Request, 400, 0, "Lobby is full");
+        bool existed = await IsMember(db, lobbyId, userId, ct);
         await UpsertMember(db, lobbyId, userId, metadata, flags, additionalName, ct);
 
-        await using var cmd = AccountSql.Command(db, "SELECT user_id, metadata, flags, additional_name FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user",
-            null, ("lobby", lobbyId), ("user", userId));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        await reader.ReadAsync(ct);
-        return Results.Json(ReadMember(reader));
+        Dictionary<string, object?> added;
+        await using (var cmd = AccountSql.Command(db, "SELECT user_id, metadata, flags, additional_name FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user",
+            null, ("lobby", lobbyId), ("user", userId)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            await reader.ReadAsync(ct);
+            added = ReadMember(reader);
+        }
+        if (await LobbyRow(db, lobbyId, ct) is { } current)
+            EmitLobby(http, current, await MemberIds(db, lobbyId, ct),
+                existed ? "LOBBY_MEMBER_UPDATE" : "LOBBY_MEMBER_ADD", MemberEvent(added, current));
+        return Results.Json(added);
     }
 
     private static async Task<IResult> RemoveMember(HttpContext http, long lobbyId, long userId, SpacebarDatabase database, CancellationToken ct)
@@ -704,10 +759,20 @@ internal static class LobbyEndpoints
         var (lobby, denied) = await Access(http, db, lobbyId, botOnly: true, ct);
         if (denied is not null) return denied;
         if (lobby!.OwnerId != Self(http)) return Error(http.Request, 403, 50001, "Missing Access");
+        var before = await MemberIds(db, lobbyId, ct);
+        var removedMember = await MemberPayload(db, lobbyId, userId, ct);
         await using (var cmd = AccountSql.Command(db, "DELETE FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user", null,
             ("lobby", lobbyId), ("user", userId)))
             await cmd.ExecuteNonQueryAsync(ct);
         await AfterMemberRemoved(db, lobbyId, userId, ct);
+        if (await LobbyRow(db, lobbyId, ct) is not { } remaining)
+            EmitLobby(http, lobby, before, "LOBBY_DELETE", new { id = AccountSql.Id(lobbyId), reason = "deleted" });
+        else
+        {
+            if (removedMember is not null)
+                EmitLobby(http, remaining, await MemberIds(db, lobbyId, ct), "LOBBY_MEMBER_REMOVE", MemberEvent(removedMember, remaining));
+            await EmitLobbyUpdate(http, db, lobbyId, ct);
+        }
         return Results.NoContent();
     }
 
@@ -877,6 +942,96 @@ internal static class LobbyEndpoints
             """, null, ("message", messageId), ("lobby", lobbyId), ("metadata", metadata!), ("user", Self(http)));
         await cmd.ExecuteNonQueryAsync(ct);
         return Results.NoContent();
+    }
+
+    // ---- gateway / override-webhook events ------------------------------------------------
+    // discord-oss e9d908f3 has no lobby implementation, so the event shapes come from the
+    // Discord Social SDK / gateway documentation and are marked unverified where noted:
+    //   LOBBY_CREATE, LOBBY_UPDATE  -> gateway lobby object (REST lobby + voice_states + region)
+    //   LOBBY_DELETE               -> {id, reason: "deleted" | "removed"}
+    //   LOBBY_MEMBER_ADD/UPDATE/REMOVE -> {member, lobby_id, application_id}
+    // The override_event_webhooks_url receives the same events wrapped in Discord's webhook
+    // event envelope ({version, application_id, type, event:{type,timestamp,data}}).
+
+    private static readonly HttpClient EventWebhookClient = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    }) { Timeout = TimeSpan.FromSeconds(5) };
+
+    private static async Task<List<long>> MemberIds(SqlConnection db, long lobbyId, CancellationToken ct)
+    {
+        var ids = new List<long>();
+        await using var cmd = AccountSql.Command(db, "SELECT user_id FROM dbo.lobby_members WHERE lobby_id=@lobby ORDER BY joined_at, user_id",
+            null, ("lobby", lobbyId));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
+        return ids;
+    }
+
+    private static async Task<Dictionary<string, object?>?> MemberPayload(SqlConnection db, long lobbyId, long userId, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db, "SELECT user_id, metadata, flags, additional_name FROM dbo.lobby_members WHERE lobby_id=@lobby AND user_id=@user",
+            null, ("lobby", lobbyId), ("user", userId));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadMember(reader) : null;
+    }
+
+    private static async Task<Dictionary<string, object?>> GatewayLobby(HttpContext http, SqlConnection db, long lobbyId, CancellationToken ct)
+    {
+        var payload = await Payload(http, db, lobbyId, ct);
+        payload["voice_states"] = Array.Empty<object>();
+        payload["region"] = http.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:regions:default"] ?? "spacebar";
+        return payload;
+    }
+
+    private static void Publish(HttpContext http, IEnumerable<long> users, string name, object data)
+    {
+        var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+        foreach (long user in users.Distinct()) events.PublishToUser(user, name, data);
+    }
+
+    private static void DeliverOverrideWebhook(LobbyData lobby, string name, object data)
+    {
+        if (lobby.OverrideUrl is not { Length: > 0 } url || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https")) return;
+        var envelope = new Dictionary<string, object?>
+        {
+            ["version"] = 1, ["application_id"] = AccountSql.Id(lobby.ApplicationId), ["type"] = 1,
+            ["event"] = new Dictionary<string, object?>
+            {
+                ["type"] = name,
+                ["timestamp"] = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture),
+                ["data"] = data
+            }
+        };
+        string json = JsonSerializer.Serialize(envelope);
+        // Fire-and-forget like Discord's webhook events: a slow endpoint never delays the lobby
+        // response, and this native port does not retry failed deliveries.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                using var _ = await EventWebhookClient.PostAsync(uri, content);
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException) { }
+        });
+    }
+
+    private static void EmitLobby(HttpContext http, LobbyData lobby, IEnumerable<long> users, string name, object data)
+    {
+        Publish(http, users, name, data);
+        DeliverOverrideWebhook(lobby, name, data);
+    }
+
+    private static object MemberEvent(Dictionary<string, object?> member, LobbyData lobby) =>
+        new { member, lobby_id = AccountSql.Id(lobby.Id), application_id = AccountSql.Id(lobby.ApplicationId) };
+
+    private static async Task EmitLobbyUpdate(HttpContext http, SqlConnection db, long lobbyId, CancellationToken ct)
+    {
+        if (await LobbyRow(db, lobbyId, ct) is not { } lobby) return;
+        EmitLobby(http, lobby, await MemberIds(db, lobbyId, ct), "LOBBY_UPDATE", await GatewayLobby(http, db, lobbyId, ct));
     }
 }
 

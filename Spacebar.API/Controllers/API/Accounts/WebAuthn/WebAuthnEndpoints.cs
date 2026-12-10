@@ -26,7 +26,7 @@ public static partial class AccountEndpoints
     private static IResult InvalidWebAuthn() => Error(400, 60008, "Invalid or expired security key challenge.");
 
     // Called after the password, login policy and account state have been checked under the user-row lock.
-    private static async Task<IResult> StartWebAuthn(SqlConnection db, SqlTransaction tx, long id, HttpContext http, bool totp, bool sms, CancellationToken ct)
+    private static async Task<IResult> StartWebAuthn(SqlConnection db, SqlTransaction tx, long id, HttpContext http, bool totp, bool sms, bool undelete, CancellationToken ct)
     {
         var rp = WebAuthnParty.From(http);
         using var store = new WebAuthnStore(db, tx, id, ct);
@@ -34,6 +34,12 @@ public static partial class AccountEndpoints
         var options = await rp.Handler(manager).MakeRequestOptionsAsync(AccountSql.Id(id), http);
         var webauthn = SpacebarOptions(options.RequestOptionsJson, false);
         var ticket = await SaveWebAuthnState(db, tx, id, rp, options.AssertionState, null, ct);
+        // Only restore after the assertion verifies (mfa/#authenticator_type.ts).
+        if (undelete)
+        {
+            await using var mark = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.undelete_ticket',@ticket) WHERE id=@id;", tx, ("ticket", TicketHash(ticket)), ("id", id));
+            await mark.ExecuteNonQueryAsync(ct);
+        }
         // mfa.ts loginMfaResponse: the client picks the challenge form from these flags.
         return Results.Json(new {
             user_id = AccountSql.Id(id), token = (string?)null, mfa = true, sms, totp, backup = true,
@@ -74,7 +80,8 @@ public static partial class AccountEndpoints
             UPDATE u SET data=JSON_MODIFY(data,@path,NULL),
               totp_last_ticket=CASE WHEN @device IS NULL THEN NULL ELSE totp_last_ticket END
             OUTPUT JSON_QUERY(deleted.data,@statePath) INTO @out FROM dbo.users u
-            WHERE id=@id AND disabled=0 AND deleted=0 AND (@verification=0 OR verified=1)
+            WHERE id=@id AND (disabled=0 AND deleted=0 OR (@device IS NULL AND JSON_VALUE(data,'$.undelete_ticket')=@hash))
+              AND (@verification=0 OR verified=1)
               AND JSON_VALUE(data,@hashPath) COLLATE Latin1_General_100_BIN2=@hash
               AND JSON_VALUE(data,@rpPath) COLLATE Latin1_General_100_BIN2=@rp
               AND JSON_VALUE(data,@originPath) COLLATE Latin1_General_100_BIN2=@origin
@@ -113,12 +120,21 @@ public static partial class AccountEndpoints
             if (verified.Succeeded && verified.User == AccountSql.Id(id))
             {
                 await store.SaveAssertion(verified.Passkey);
+                // Undelete restore, only after the assertion proved the factor.
+                await using (var marker = AccountSql.Command(db, "SELECT CASE WHEN JSON_VALUE(data,'$.undelete_ticket')=@h THEN 1 ELSE 0 END FROM dbo.users WHERE id=@id;", tx, ("h", TicketHash(ticket)), ("id", id)))
+                if (Convert.ToInt32(await marker.ExecuteScalarAsync(ct) ?? 0) == 1)
+                {
+                    await using var restore = AccountSql.Command(db, "UPDATE dbo.users SET disabled=0,deleted=0,data=JSON_MODIFY(data,'$.undelete_ticket',NULL) WHERE id=@id;", tx, ("id", id));
+                    await restore.ExecuteNonQueryAsync(ct);
+                }
                 var token = await sessions.IssueAsync(db, tx, id, Ip(http), ct);
                 var settings = await ReadSettings(db, id, tx, ct);
                 await tx.CommitAsync(ct);
                 return Results.Json(new { token, user_settings = settings });
             }
         }
+        await using (var clear = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.undelete_ticket',NULL) WHERE id=@id AND JSON_VALUE(data,'$.undelete_ticket')=@h;", tx, ("id", id), ("h", TicketHash(ticket))))
+            await clear.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct); // Failed proofs also spend the matching ticket.
         return InvalidWebAuthn();
     }

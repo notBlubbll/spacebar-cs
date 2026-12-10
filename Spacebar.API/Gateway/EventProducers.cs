@@ -92,7 +92,9 @@ public static class GatewayEventProducers
 
     // ---- user-addressed (Accounts login flow) -------------------------------------------------
 
-    /// <summary>RequiredAction.ts:11.</summary>
-    public static void UserRequiredActionUpdate(SpacebarEvents events, long userId, string requiredAction) =>
+    /// <summary>RequiredAction.ts:8-14. requiredAction(user) is "REQUIRE_VERIFIED_EMAIL" only while
+    /// login.requireVerification is on and the user is neither a bot nor verified, otherwise null. The
+    /// null is part of the payload: the client uses it to clear a previously shown action.</summary>
+    public static void UserRequiredActionUpdate(SpacebarEvents events, long userId, string? requiredAction) =>
         events.PublishToUser(userId, "USER_REQUIRED_ACTION_UPDATE", new { required_action = requiredAction });
 }

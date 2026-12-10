@@ -11,9 +11,12 @@ Usage (from repo root, after a normal build):
 
 import argparse
 import json
+import queue
 import re
 import subprocess
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -21,6 +24,41 @@ from uuid import uuid4
 
 from accounts_apps_extra_contract import http, register
 from disposable_host import disposable_host
+from gateway_behavior_contract import Socket
+
+
+class EventSink:
+    """Loopback endpoint for override_event_webhooks_url deliveries."""
+
+    def __init__(self):
+        self.events = queue.Queue()
+        sink = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sink.events.put((self.path, dict(self.headers), body))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def next(self, timeout=8):
+        return self.events.get(timeout=timeout)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
 
 
 def query(datasource, statement):
@@ -54,6 +92,8 @@ def contract(origin, datasource):
         assert status == expected, (method, path, expected, status, result)
         checks += 1
         return result
+
+    sink = EventSink()
 
     # ---- auth gating ---------------------------------------------------------------------
     for method, path in (("GET", "/lobbies/123456789012345678"), ("POST", "/lobbies"),
@@ -97,12 +137,18 @@ def contract(origin, datasource):
                     {"id": mate_id, "metadata": {"team": "red"}}],
         "flags": 1,
         "idle_timeout_seconds": 3600,
-        "override_event_webhooks_url": "https://example.org/lobby-events",
+        "override_event_webhooks_url": sink.url + "/lobby-events",
     }, expected=201)
     lobby_id = created["id"]
     assert lobby_id.isdigit() and created["application_id"] == app_id, created
     assert created["metadata"] == {"mode": "duel", "region": "eu"} and created["flags"] == 1, created
-    assert created["override_event_webhooks_url"] == "https://example.org/lobby-events", created
+    assert created["override_event_webhooks_url"] == sink.url + "/lobby-events", created
+    # The override URL receives the same event in Discord's webhook-event envelope.
+    _path, _headers, raw = sink.next()
+    webhook_event = json.loads(raw)
+    assert webhook_event["version"] == 1 and webhook_event["application_id"] == app_id and webhook_event["type"] == 1, webhook_event
+    assert webhook_event["event"]["type"] == "LOBBY_CREATE" and webhook_event["event"]["data"]["id"] == lobby_id, webhook_event
+    assert webhook_event["event"]["timestamp"].endswith("Z"), webhook_event
     assert "secret" not in created and "linked_channel" not in created, created
     members = {member["id"]: member for member in created["members"]}
     assert set(members) == {owner_id, mate_id, bot_id}, members
@@ -271,7 +317,61 @@ def contract(origin, datasource):
     assert call("DELETE", f"/lobbies/{lobby_id}", bot_token, expected=204) == b""  # safe when already deleted
     assert query(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.lobby_messages WHERE lobby_id={lobby_id}") == "0"
 
-    print(f"PASS: {checks} lobby checks (lifecycle, channel linking, members, invites, messages, moderation, idle, gating)")
+    # ---- gateway events + override webhook delivery ---------------------------------------
+    def wait_lobby(sock, name, lobby, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            frame = sock.recv(timeout=max(0.5, deadline - time.monotonic()))
+            if frame.get("t") != name:
+                continue
+            data = frame.get("d") or {}
+            if data.get("id") == lobby or data.get("lobby_id") == lobby:
+                return data
+        raise AssertionError(f"no {name} for lobby {lobby}")
+
+    def next_webhook(name):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            _path, _headers, raw = sink.next(timeout=max(0.5, deadline - time.monotonic()))
+            event = json.loads(raw)
+            if event["event"]["type"] == name:
+                return event
+        raise AssertionError(f"no webhook {name}")
+
+    event_socket = Socket(origin, owner)
+    try:
+        event_lobby = call("POST", "/lobbies", bot_token, {
+            "name": "Event Lobby", "members": [{"id": owner_id}],
+            "override_event_webhooks_url": sink.url + "/events"}, expected=201)
+        event_id = event_lobby["id"]
+        created_event = wait_lobby(event_socket, "LOBBY_CREATE", event_id)
+        assert created_event["id"] == event_id and created_event["voice_states"] == [], created_event
+        assert isinstance(created_event["region"], str) and created_event["members"], created_event
+        assert next_webhook("LOBBY_CREATE")["event"]["data"]["id"] == event_id
+
+        call("PUT", f"/lobbies/{event_id}/members/{outsider_id}", bot_token, {})
+        added_event = wait_lobby(event_socket, "LOBBY_MEMBER_ADD", event_id)
+        assert added_event["member"]["id"] == outsider_id and added_event["application_id"] == app_id, added_event
+        assert next_webhook("LOBBY_MEMBER_ADD")["event"]["data"]["member"]["id"] == outsider_id
+
+        call("PUT", f"/lobbies/{event_id}/members/{outsider_id}", bot_token, {"metadata": {"role": "vip"}})
+        updated_event = wait_lobby(event_socket, "LOBBY_MEMBER_UPDATE", event_id)
+        assert updated_event["member"]["metadata"] == {"role": "vip"}, updated_event
+
+        call("DELETE", f"/lobbies/{event_id}/members/{outsider_id}", bot_token, expected=204)
+        removed_event = wait_lobby(event_socket, "LOBBY_MEMBER_REMOVE", event_id)
+        assert removed_event["member"]["id"] == outsider_id, removed_event
+
+        call("PATCH", f"/lobbies/{event_id}", bot_token, {"name": "Event Lobby Renamed"})
+        assert wait_lobby(event_socket, "LOBBY_UPDATE", event_id)["id"] == event_id
+
+        call("DELETE", f"/lobbies/{event_id}", bot_token, expected=204)
+        assert wait_lobby(event_socket, "LOBBY_DELETE", event_id) == {"id": event_id, "reason": "deleted"}
+    finally:
+        event_socket.close()
+    sink.close()
+
+    print(f"PASS: {checks} lobby checks (lifecycle, channel linking, members, invites, messages, moderation, idle, gating, gateway events, override webhook)")
 
 
 def rate_limit_contract(origin, datasource):

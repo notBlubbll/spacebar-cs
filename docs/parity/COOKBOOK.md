@@ -31,6 +31,7 @@ must not leak into the port just because the code is available.
 | --- | --- | --- | --- |
 | A | `docs` | `discord/discord-api-docs` and the official developer docs | Documented Discord API. Strongest; harvest. |
 | B | `discord-oss:<path>` | discord-oss `e9d908f3` (audited main), tree `5ca66ac3` | Implemented by the Discord-compatible oracle. Harvest unless the oracle itself is clearly wrong. |
+| B | `harmony:<path>` | Harmony `c5f02e7c2001dd8579ace5377bf7bba7cd1f6a0d` (MelodyChat/Harmony, Spacebar-derived) | Discord-compatible reimplementation. Harvest only with A/B/C corroboration; record the pinned SHA. |
 | C | `client` | Official Discord client network capture, shipped client asset/schema, or client-internal endpoint observed in the wild | Valid only for client-internal behaviour that the public docs omit. Record the capture or asset path in the registry. |
 | - | `excluded` | Only Meowcord (or only Spacebar) and no A/B/C evidence | Do **not** harvest. Log it in the excluded table instead. |
 

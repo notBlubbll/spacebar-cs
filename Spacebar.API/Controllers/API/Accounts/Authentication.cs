@@ -58,6 +58,11 @@ public static partial class AccountEndpoints
         // same allow list and soft-a switch /api/admin/automod/test uses.
         if (joinReason.Length > 0 && await JoinReasonBlocked(db, tx, joinReason, ct))
             throw Field(reasonField,"JOIN_REASON_NOT_ALLOWED","Your answer contains words that aren't allowed on this instance.");
+        // register.ts:395-396: identity-name moderation runs on the trimmed username and on
+        // global_name (when sent) before the username blacklist/uniqueness checks.
+        await AssertIdentityNameAllowed(db, tx, username, "username", ct);
+        if (body.TryGetProperty("global_name", out var globalNameNode) && globalNameNode.ValueKind == JsonValueKind.String)
+            await AssertIdentityNameAllowed(db, tx, globalNameNode.GetString()?.Trim(), "global_name", ct);
         var instanceInvite = Text(body,"instance_invite",64)?.Trim();
         bool inviteRequired = !registrationGrant && policy.Get("register_requireInvite",false);
         if (inviteRequired && string.IsNullOrEmpty(instanceInvite))
@@ -379,13 +384,13 @@ public static partial class AccountEndpoints
         }
         if (id != 0) await ClearFailedLogins(db, id, ipHash, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
-        bool disabled, deleted, mfa, webauthn, totp = false, sms = false; long rights = 0;
+        bool disabled, deleted, mfa, webauthn, totp = false, sms = false; long rights = 0, flags = 0;
         int? standing = null;
         DateTime? ageUntil = null, suspendedUntil = null;
         string? join = null;
         await using (var check = AccountSql.Command(db,"""
             SELECT u.verified,u.disabled,u.deleted,u.mfa_enabled,u.webauthn_enabled,u.account_standing,u.age_restricted_until,s.suspended_until,s.join_status,
-              u.totp_secret,JSON_VALUE(u.data,'$.sms_mfa_enabled'),u.rights
+              u.totp_secret,JSON_VALUE(u.data,'$.sms_mfa_enabled'),u.rights,u.flags
             FROM dbo.users u WITH (UPDLOCK,HOLDLOCK)
             LEFT JOIN dbo.automod_user_state s ON s.user_id=u.id
             WHERE u.id=@id AND JSON_VALUE(u.data,'$.hash') COLLATE Latin1_General_100_BIN2=@hash;
@@ -402,7 +407,11 @@ public static partial class AccountEndpoints
             totp = !reader.IsDBNull(9) && !string.IsNullOrEmpty(reader.GetString(9));
             sms = !reader.IsDBNull(10) && reader.GetString(10) == "true";
             rights = reader.GetInt64(11);
+            flags = reader.IsDBNull(12) ? 0 : Convert.ToInt64(reader.GetValue(12), CultureInfo.InvariantCulture);
         }
+        // login.ts: a staff-disabled account cannot be restored by undelete.
+        bool staffDisabled = (flags & UserDisabledFlag) != 0;
+        bool needsRestore = undelete && (deleted || disabled) && !staffDisabled;
         // login.ts checks the address ban after the password (403) and before the pending/suspended
         // refusals, except for staff accounts.
         if ((rights & AdminAccess.StaffRights) == 0 && await IsLoginIpBanned(db, tx, id, http, configuration, ct))
@@ -411,17 +420,14 @@ public static partial class AccountEndpoints
         var hint = AppealHint(http);
         if (SignInRefusal(join, ageUntil, suspendedUntil, hint) is { } refusal) return refusal;
         if (deleted && !undelete) return Error(400,20011,"This account is scheduled for deletion.");
-        if (standing == AgeVerification.StandingSuspended) return Error(400,20013,"This account is disabled." + hint);
-        if (deleted || disabled)
-        {
-            if (!undelete || mfa || webauthn) return deleted ? Error(400,20011,"This account is scheduled for deletion.") : Error(400,20013,"This account is disabled.");
-            // Single-statement restore on the caller's connection and transaction.
-            await using (var ef = EfAccountReads.Bound(db, tx))
-                await EfAccountReads.RestoreUser(ef, id, ct);
-        }
+        // login.ts:113-116: standing suspension or a disabled account (unless undelete and not
+        // staff-disabled) is 20013; the appeal hint only for a suspension/staff disable.
+        if (standing == AgeVerification.StandingSuspended || (disabled && (!undelete || staffDisabled)))
+            return Error(400,20013,"This account is disabled." + (standing == AgeVerification.StandingSuspended || staffDisabled ? hint : ""));
         if (webauthn)
         {
-            var challenge = await StartWebAuthn(db, tx, id, http, totp, sms, ct);
+            // The undelete restore happens after a successful assertion (mfa route), never here.
+            var challenge = await StartWebAuthn(db, tx, id, http, totp, sms, needsRestore, ct);
             await tx.CommitAsync(ct);
             return challenge;
         }
@@ -431,12 +437,25 @@ public static partial class AccountEndpoints
             // Single-statement ticket stamp on the caller's connection and transaction.
             await using (var ef = EfAccountReads.Bound(db, tx))
                 await EfAccountReads.SetTotpTicket(ef, id, TicketHash(ticket), ct);
+            // mfa/#authenticator_type.ts only un-disables/un-deletes after the factor verifies, so
+            // remember that this ticket came from an undelete login.
+            if (needsRestore)
+            {
+                await using var mark = AccountSql.Command(db, "UPDATE dbo.users SET data=JSON_MODIFY(data,'$.undelete_ticket',@ticket) WHERE id=@id;", tx, ("ticket", TicketHash(ticket)), ("id", id));
+                await mark.ExecuteNonQueryAsync(ct);
+            }
             await tx.CommitAsync(ct);
             // mfa.ts loginMfaResponse: the client reads these flags to pick the challenge form.
             return Results.Json(new {
                 user_id = AccountSql.Id(id), token = (string?)null, mfa = true, sms, totp, backup = true,
                 webauthn = (object?)null, ticket, login_instance_id = Guid.NewGuid().ToString()
             });
+        }
+        if (needsRestore)
+        {
+            // Single-statement restore on the caller's connection and transaction.
+            await using (var ef = EfAccountReads.Bound(db, tx))
+                await EfAccountReads.RestoreUser(ef, id, ct);
         }
         string token = await sessions.IssueAsync(db,tx,id,Ip(http),ct);
         var settings = await ReadSettings(db,id,tx,ct);
@@ -452,6 +471,8 @@ public static partial class AccountEndpoints
     // used: one per account+address (limit N) and one account-wide (limit N*10) that only locks an
     // unknown address. A successful password clears the per-address key, never the account-wide one.
     private const int LoginAccountWideFactor = 10;
+    // UserFlags.FLAGS.DISABLED (1 << 41): only staff accounts are disabled with this bit set.
+    private const long UserDisabledFlag = 1L << 41;
 
     private static string LoginKey(long id, string? ipHash) =>
         ipHash is null ? $"automod-login:{id}" : $"automod-login:{id}:{ipHash}";
@@ -575,23 +596,32 @@ public static partial class AccountEndpoints
         var policy = await Policy.Read(db,configuration,ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
         await using var consume = AccountSql.Command(db,$"""
-            DECLARE @out TABLE (id bigint, totp_secret nvarchar(max));
-            UPDATE u SET totp_last_ticket=NULL OUTPUT inserted.id,inserted.totp_secret INTO @out FROM dbo.users u
-            WHERE totp_last_ticket=@ticket AND mfa_enabled=1 AND webauthn_enabled=0 AND disabled=0 AND deleted=0 AND (@verification=0 OR verified=1)
+            DECLARE @out TABLE (id bigint, totp_secret nvarchar(max), undelete int);
+            UPDATE u SET totp_last_ticket=NULL, data=JSON_MODIFY(data,'$.undelete_ticket',NULL)
+            OUTPUT inserted.id,inserted.totp_secret,
+              CASE WHEN JSON_VALUE(deleted.data,'$.undelete_ticket')=@ticket THEN 1 ELSE 0 END INTO @out
+            FROM dbo.users u
+            WHERE totp_last_ticket=@ticket AND mfa_enabled=1 AND webauthn_enabled=0
+              AND (disabled=0 AND deleted=0 OR JSON_VALUE(data,'$.undelete_ticket')=@ticket) AND (@verification=0 OR verified=1)
               AND {AgeVerification.SignInOpen}
               AND NOT EXISTS (SELECT 1 FROM dbo.instance_bans WHERE is_allowlisted=0 AND (user_id=u.id OR ip_address=@ip OR ip_address=@ipHash OR fingerprint=@fp));
-            SELECT id, totp_secret FROM @out;
+            SELECT id, totp_secret, undelete FROM @out;
             """,tx,("ticket",TicketHash(ticket)),("verification",policy.Get("login_requireVerification",false)),("ip",Ip(http)),("ipHash",IpIdentity.Hash(configuration,Ip(http))),("fp",Fingerprint(http)));
-        long id; string? secret;
+        long id; string? secret; bool undelete;
         await using (var reader = await consume.ExecuteReaderAsync(ct))
         {
             if (!await reader.ReadAsync(ct)) return invalid;
-            id = reader.GetInt64(0); secret = reader.IsDBNull(1) ? null : reader.GetString(1);
+            id = reader.GetInt64(0); secret = reader.IsDBNull(1) ? null : reader.GetString(1); undelete = reader.GetInt32(2) == 1;
         }
         if (!await UseFactor(db,tx,id,secret,code,now,ct))
         {
             await tx.CommitAsync(ct); // A failed attempt spends this challenge too.
             return invalid;
+        }
+        if (undelete)
+        {
+            await using var restore = AccountSql.Command(db,"UPDATE dbo.users SET disabled=0,deleted=0 WHERE id=@id;",tx,("id",id));
+            await restore.ExecuteNonQueryAsync(ct);
         }
         var token = await sessions.IssueAsync(db,tx,id,Ip(http),ct);
         var settings = await ReadSettings(db,id,tx,ct);

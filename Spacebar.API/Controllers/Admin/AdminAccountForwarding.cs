@@ -3,6 +3,8 @@
 // collectible resolution live in Controllers/API/Accounts; this partial declaration only
 // exposes them to Controllers/Admin without changing any Accounts file.
 using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
@@ -48,6 +50,55 @@ public static partial class AccountEndpoints
             var image = await DecodeProfileImage(http, field, value);
             return (image.Category, image.Hash, image.Bytes);
         });
+
+    private const long MaxImageUploadBytes = 10L * 1024 * 1024;
+    private static readonly HashSet<string> UploadImageMimeTypes = new(StringComparer.Ordinal) {
+        "image/apng", "image/gif", "image/gifv", "image/png", "image/jpeg", "image/webp", "image/avif", "image/svg+xml", "image/svg" };
+
+    /// <summary>cdn.ts dataUriPayloadBytes: the decoded payload size, or the raw payload for a non-base64 URI.</summary>
+    private static long DataUriPayloadBytes(string value)
+    {
+        if (!value.StartsWith("data:", StringComparison.Ordinal)) return 0;
+        int comma = value.IndexOf(',');
+        if (comma < 0) return 0;
+        long payload = value.Length - comma - 1;
+        if (!value.AsSpan(0, comma).EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) return payload;
+        int padding = value.EndsWith("==", StringComparison.Ordinal) ? 2 : value.EndsWith('=') ? 1 : 0;
+        return Math.Max(0, payload * 3 / 4 - padding);
+    }
+
+    private static bool LooksSvg(ReadOnlySpan<byte> bytes)
+    {
+        var text = Encoding.UTF8.GetString(bytes[..Math.Min(bytes.Length, 512)]).TrimStart();
+        return text.StartsWith("<svg", StringComparison.OrdinalIgnoreCase)
+            || (text.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) && text.Contains("<svg", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// cdn.ts handleFile for the admin avatar/banner fields: the data URI is decoded, the payload
+    /// is capped at MAX_IMAGE_UPLOAD_BYTES, the real content type must be one the CDN accepts, and
+    /// the CDN hash is md5 of the raw bytes (a_ for animated) with no metadata stripping.
+    /// </summary>
+    internal static Task<Forwarded<(string Category, string Hash, byte[] Bytes)>> AdminHandleFile(HttpContext http, string field, JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.String || value.GetString() is not string body || !body.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult(new Forwarded<(string, string, byte[])>(default, AdminAccess.BadRequest("Expected a data URI image")));
+        int comma = body.IndexOf(',');
+        if (comma < 0) return Task.FromResult(new Forwarded<(string, string, byte[])>(default, AdminAccess.BadRequest("Expected a data URI image")));
+        if (DataUriPayloadBytes(body) > MaxImageUploadBytes)
+            return Task.FromResult(new Forwarded<(string, string, byte[])>(default,
+                Results.Json(new { code = 50045, message = "File uploaded exceeds the maximum size" }, statusCode: 400)));
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(body[(comma + 1)..]); }
+        catch (FormatException) { return Task.FromResult(new Forwarded<(string, string, byte[])>(default, AdminAccess.BadRequest("Invalid base64 image data"))); }
+        var info = MediaContent.Detect(bytes);
+        var mime = info.Mime == "application/octet-stream" && LooksSvg(bytes) ? "image/svg+xml" : info.Mime;
+        if (!UploadImageMimeTypes.Contains(mime))
+            return Task.FromResult(new Forwarded<(string, string, byte[])>(default,
+                AdminAccess.BadRequest($"Internal CDN error: Invalid response from POST $CDN/{field}s: Invalid file type")));
+        var hash = (info.Animated ? "a_" : "") + Convert.ToHexStringLower(MD5.HashData(bytes));
+        return Task.FromResult(new Forwarded<(string, string, byte[])>((field == "avatar" ? "avatars" : "banners", hash, bytes), null));
+    }
 
     internal static Task<Forwarded<string>> AdminDecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct) =>
         Capture(() => DecorationData(db, tx, user, sku, ct));

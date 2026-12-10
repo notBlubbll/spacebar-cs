@@ -38,7 +38,9 @@ internal static class MediaAttachments
                 await using var ef = EfMediaReads.Bound(db);
                 if (await EfMediaReads.AttachmentMessage(ef, ctx.RequestAborted, attachment, channel, filename) is long message) file = await store.OpenAsync($"attachments/{channel}/{message}/{filename}",false,ctx.RequestAborted);
             }
-            return await MediaContent.Serve(ctx, file, filename, policy.Signed);
+            // Signed reads keep the CDN's public cache policy (upstream setCacheControl runs before
+            // the attachment auth middleware); the signature only gates the origin fetch.
+            return await MediaContent.Serve(ctx, file, filename);
         });
         routes.MapDelete(Object, async (HttpContext ctx, long channel, long attachment, string filename) => {
             if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);

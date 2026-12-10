@@ -25,12 +25,14 @@ public static partial class ApplicationEndpoints
 
     private static async Task<IResult> ActivityShelf(Request r)
     {
-        // Native tester invitations are previews only: there is no accepted tester grant to consult.
+        // activities/index.ts activityShelf: shelved activities plus the caller's developing
+        // ones (owned, or an accepted tester). Testers see an unshelved app exactly like its owner.
         var rows = await r.Db.Rows("""
             SELECT e.application_id,e.config,e.shelf_rank,a.assets application_assets,e.assets activity_assets
             FROM dbo.embedded_activities e
             JOIN dbo.applications a ON a.id=e.application_id
-            WHERE (a.flags & @embedded)<>0 AND (e.on_shelf=1 OR a.owner_id=@u)
+            WHERE (a.flags & @embedded)<>0 AND (e.on_shelf=1 OR a.owner_id=@u
+                OR EXISTS (SELECT 1 FROM dbo.application_testers t WHERE t.application_id=a.id AND t.user_id=@u AND t.state=2))
             ORDER BY e.on_shelf DESC,e.shelf_rank,e.application_id
             """, ("embedded", EmbeddedFlag), ("u", r.User));
         var activities = new List<GuildRow>();
@@ -217,9 +219,11 @@ public static partial class ApplicationEndpoints
     {
         var appId = r.Id("appId");
         var app = (await r.Db.Rows("""
-            SELECT a.owner_id,a.flags,e.on_shelf FROM dbo.applications a JOIN dbo.embedded_activities e ON e.application_id=a.id
+            SELECT a.owner_id,a.flags,e.on_shelf,
+              CASE WHEN EXISTS (SELECT 1 FROM dbo.application_testers t WHERE t.application_id=a.id AND t.user_id=@u AND t.state=2) THEN 1 ELSE 0 END tester
+            FROM dbo.applications a JOIN dbo.embedded_activities e ON e.application_id=a.id
             WHERE a.id=@app AND (a.flags & @embedded)<>0
-            """, ("app", appId), ("embedded", EmbeddedFlag))).SingleOrDefault() ?? throw UnknownApp();
+            """, ("app", appId), ("embedded", EmbeddedFlag), ("u", r.User))).SingleOrDefault() ?? throw UnknownApp();
         var channel = await ChannelAccess.ProbeAsync(r.Db, channelId, null) ?? throw GuildError.Channel();
         int type = channel.Int("type");
         // GUILD_APP (21) joins the launchable set: discord-oss Channel.ts treats it as a text channel
@@ -246,7 +250,10 @@ public static partial class ApplicationEndpoints
         // Serializable Run transaction + update/range lock: at most one launch per (app, channel).
         var existing = (long?)await r.Db.Scalar("SELECT id FROM dbo.activity_instances WITH (UPDLOCK,HOLDLOCK) WHERE application_id=@app AND channel_id=@c",
             ("app", appId), ("c", channelId));
-        if (existing == null && !(bool)app["on_shelf"]! && (app.Int("flags") & EmbeddedReleased) == 0 && app.Id("owner_id") != r.User)
+        // activities/index.ts: an unreleased activity is launchable only by its owner, an accepted
+        // tester, or when an instance already exists for this (application, channel).
+        if (existing == null && !(bool)app["on_shelf"]! && (app.Int("flags") & EmbeddedReleased) == 0 &&
+            app.Id("owner_id") != r.User && app.Int("tester") == 0)
             throw UnknownApp();
         // Type 20 and GUILD_APP (21) launch voiceless: both are text-like, so there is no voice
         // connection to adopt a session from and the client supplies its own activity session.

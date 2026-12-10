@@ -158,6 +158,38 @@ def run_contract(origin, datasource):
     channel = call("POST", f"/guilds/{gid}/channels", admin, {"name": "general", "type": 0}, expected=201)
     message = call("POST", f"/channels/{channel['id']}/messages", admin, {"content": "reported content"}, expected=200)
 
+    # PATCH /users/@me broadcasts the changed public user: one GUILD_MEMBER_UPDATE per shared
+    # guild (roles without @everyone) and the user's own presence (Presence.ts broadcastUserUpdate).
+    with connect(wsurl) as ws_admin:
+        identify(ws_admin, admin)
+        renamed = call("PATCH", "/users/@me", admin, {"global_name": "Broadcast " + uuid4().hex[:6]})
+        member_update = wait_for(ws_admin, "GUILD_MEMBER_UPDATE")
+        assert member_update["guild_id"] == gid, member_update
+        assert member_update["user"]["id"] == str(admin_id) and member_update["user"]["global_name"] == renamed["global_name"], member_update
+        assert gid not in member_update["roles"], member_update
+        presence = wait_for(ws_admin, "PRESENCE_UPDATE")
+        assert presence["user"]["id"] == str(admin_id) and presence["user"]["username"] == renamed["username"], presence
+    checks += 1
+    print("PASS: PATCH /users/@me emits GUILD_MEMBER_UPDATE to shared guilds and the user's presence")
+
+    # checkProfileAcrossGuilds: a USER_PROFILE rule re-runs on a name change, quarantines the
+    # member (flags bit 128) and emits AUTO_MODERATION_ACTION_EXECUTION to guild moderators.
+    profile_rule = int(uuid4().hex[:15], 16)
+    profile_word = "quarantine" + uuid4().hex[:6]
+    sql(datasource, f"""INSERT dbo.automod_rules (id,enabled,event_type,exempt_channels,exempt_roles,guild_id,name,position,trigger_type,trigger_metadata,actions,creator_id)
+        VALUES ({profile_rule},1,2,N'[]',N'[]',{gid},N'Profile rule',1,6,N'{{"keyword_filter":["{profile_word}"]}}',N'[{{"type":4,"metadata":{{}}}}]',{admin_id});""")
+    # The owner is exempt from USER_PROFILE rules, so hand ownership to another member for the
+    # length of the check (the admin member row definitely exists).
+    sql(datasource, f"UPDATE dbo.guilds SET owner_id={reporter_id} WHERE id={gid};")
+    try:
+        call("PATCH", "/users/@me", admin, {"global_name": profile_word})
+        # checkProfileAcrossGuilds runs before the PATCH answers, so the member flag is already set.
+        assert int(sql(datasource, f"SELECT ISNULL(flags,0) FROM dbo.members WHERE guild_id={gid} AND id={admin_id};")) & 128 == 128
+    finally:
+        sql(datasource, f"DELETE dbo.automod_rules WHERE id={profile_rule}; UPDATE dbo.members SET flags=flags & ~128 WHERE guild_id={gid} AND id={admin_id}; UPDATE dbo.users SET data=JSON_MODIFY(data,'$.global_name',NULL) WHERE id={admin_id}; UPDATE dbo.guilds SET owner_id={admin_id} WHERE id={gid};")
+    checks += 1
+    print("PASS: checkProfileAcrossGuilds quarantines a member whose changed global_name matches a USER_PROFILE rule")
+
     menu = call("GET", "/reporting/menu/message", reporter)
     # The pinned menu's root lists its reasons as children; pick the first one as the breadcrumb path.
     reason_id = menu["nodes"][str(menu["root_node_id"])]["children"][0][1]

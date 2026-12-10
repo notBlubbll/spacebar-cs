@@ -2,7 +2,9 @@
 // Adapted from Spacebar fb69198a src/api/routes/guilds/{templates,#guild_id/templates}.
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using static Spacebar.Server.GuildInput;
 
@@ -224,22 +226,218 @@ public static partial class GuildEndpoints
         return Results.Json(created, statusCode: 201);
     }
 
+    // discord-oss instanceAutomod.ts instanceAutomodMatch + SlurMatcher.ts matchAutomod for a
+    // guild name, then applyAutomodMatch's ledger/account effects. The slur matcher stays the
+    // shared InstanceAutomod port; word lists are matched here with the same folding and
+    // wildcard/leet term patterns.
     private static async Task<bool> NameBlocked(GuildRequest r, string name)
     {
         if (await r.Db.Scalar("SELECT settings FROM dbo.instance_automod_config WHERE id=1") is not string json || json.Length == 0) return false;
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-            var slurs = root.TryGetProperty("slurs", out var value) && value.ValueKind == JsonValueKind.Object ? value : default;
-            // instanceAutomodMatch only runs the slur matcher when the policy is enabled.
-            if (slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.False) return false;
-            string[] allow = root.TryGetProperty("allowList", out var list) && list.ValueKind == JsonValueKind.Array
-                ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
-            bool softA = slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("includeSoftA", out var flag) && flag.ValueKind == JsonValueKind.True;
-            return InstanceAutomod.MatchesSlur(name, allow, softA);
-        }
+        JsonElement root;
+        try { using var document = JsonDocument.Parse(json); root = document.RootElement.Clone(); }
         catch (JsonException) { return false; }
+
+        var slurs = root.TryGetProperty("slurs", out var value) && value.ValueKind == JsonValueKind.Object ? value : default;
+        bool slursEnabled = !(slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.False);
+        bool softA = slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("includeSoftA", out var flag) && flag.ValueKind == JsonValueKind.True;
+        string[] allow = StringArray(root, "allowList");
+        var match = MatchAutomod(name, slursEnabled, softA, allow, root);
+        if (match is null) return false;
+        return await ApplyAutomodMatch(r, match, name, root, slurs);
+    }
+
+    private sealed record AutomodMatch(string Rule, string Matched, string? Term = null,
+        string? ListId = null, string? ListName = null, string? ListAction = null, int? ListSuspendDays = null);
+
+    private sealed record AutomodWordList(string? Id, string? Name, string[] Terms, string? Action, int? SuspendDays);
+
+    private static string[] StringArray(JsonElement node, string name) =>
+        node.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Array
+            ? value.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
+
+    private static bool PolicyFlag(JsonElement root, string key, string name, bool fallback)
+    {
+        if (!root.TryGetProperty("Policies", out var policies) || policies.ValueKind != JsonValueKind.Object) return fallback;
+        if (!policies.TryGetProperty(key, out var node) || node.ValueKind != JsonValueKind.Object) return fallback;
+        return node.TryGetProperty(name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : fallback;
+    }
+
+    private static bool PolicyEnabled(JsonElement root, string key, bool fallback) => PolicyFlag(root, key, "enabled", fallback);
+
+    private static IEnumerable<AutomodWordList> WordLists(JsonElement root)
+    {
+        if (!root.TryGetProperty("wordLists", out var lists) || lists.ValueKind != JsonValueKind.Array) yield break;
+        foreach (var list in lists.EnumerateArray())
+        {
+            if (list.ValueKind != JsonValueKind.Object) continue;
+            string[] terms = StringArray(list, "terms");
+            yield return new AutomodWordList(
+                list.TryGetProperty("id", out var id) ? id.ToString() : null,
+                list.TryGetProperty("name", out var listName) ? listName.ToString() : null,
+                terms,
+                list.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String ? action.GetString() : null,
+                list.TryGetProperty("suspendDays", out var days) && days.TryGetInt32(out var suspendDays) ? suspendDays : null);
+        }
+    }
+
+    // SlurMatcher.ts matchAutomod: slurs first, then every configured word list.
+    private static AutomodMatch? MatchAutomod(string text, bool slursEnabled, bool softA, string[] allowList, JsonElement root)
+    {
+        if (slursEnabled)
+        {
+            bool hard = InstanceAutomod.MatchesSlur(text, allowList, false);
+            if (hard || (softA && InstanceAutomod.MatchesSlur(text, allowList, true)))
+                return new AutomodMatch(hard ? InstanceAutomod.RuleHardR : InstanceAutomod.RuleSoftA, text);
+        }
+        if (!PolicyEnabled(root, "wordLists", true)) return null;
+        foreach (var list in WordLists(root))
+        {
+            var found = FindTerm(text, list.Terms, allowList);
+            if (found is { } hit) return new AutomodMatch("word", hit.Matched, hit.Term, list.Id, list.Name, list.Action, list.SuspendDays);
+        }
+        return null;
+    }
+
+    private const string TermSeparator = @"[^\p{L}\p{N}]{0,4}";
+    private static string RepeatedLetter(string letter) => letter + "(?:" + TermSeparator + letter + ")*";
+    private static readonly Dictionary<char, string> TermLeet = new()
+    {
+        ['a'] = "[a4@]", ['b'] = "[b8]", ['e'] = "[e3]", ['g'] = "[g69]", ['i'] = "[i1!|l]",
+        ['l'] = "[l1|]", ['o'] = "[o0]", ['s'] = "[s5$]", ['t'] = "[t7+]", ['z'] = "[z2]",
+    };
+
+    // SlurMatcher.ts foldForMatching (the pieces a word-list term needs): NFKC, lower case,
+    // marks/format characters dropped, and a run of three or more collapsed to two.
+    private static string FoldTerm(string text)
+    {
+        var decomposed = text.Normalize(System.Text.NormalizationForm.FormKC).ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormD);
+        var builder = new System.Text.StringBuilder(decomposed.Length);
+        foreach (var rune in decomposed.EnumerateRunes())
+        {
+            var category = Rune.GetUnicodeCategory(rune);
+            if (category is System.Globalization.UnicodeCategory.NonSpacingMark or System.Globalization.UnicodeCategory.SpacingCombiningMark
+                or System.Globalization.UnicodeCategory.EnclosingMark or System.Globalization.UnicodeCategory.Format) continue;
+            builder.Append(rune.ToString());
+        }
+        return Regex.Replace(builder.ToString(), @"(.)\1{2,}", "$1$1");
+    }
+
+    // SlurMatcher.ts termPattern: leading/trailing * are wildcards, every letter becomes a
+    // repeated leet class separated by up to four non-alphanumerics, and the whole term is
+    // bounded unless the corresponding side is a wildcard.
+    private static Regex? TermPattern(string term)
+    {
+        bool prefix = term.StartsWith('*');
+        bool suffix = term.EndsWith('*') && term.Length > 1;
+        string folded = FoldTerm(term.Trim('*').Trim());
+        char[] letters = folded.Where(char.IsLetterOrDigit).ToArray();
+        if (letters.Length == 0 || letters.Length > 64) return null;
+        string body = string.Join(TermSeparator, letters.Select(letter =>
+            RepeatedLetter(TermLeet.TryGetValue(letter, out var leet) ? leet : Regex.Escape(letter.ToString()))));
+        string pattern = (prefix ? "" : @"(?<![\p{L}\p{N}])") + body + (suffix ? "" : @"(?![\p{L}\p{N}])");
+        return new Regex(pattern, RegexOptions.CultureInvariant);
+    }
+
+    private static string WithoutAllowed(string folded, string[] allowList)
+    {
+        foreach (string entry in allowList)
+        {
+            string allowed = FoldTerm(entry.Trim());
+            if (allowed.Length >= 2) folded = folded.Replace(allowed, new string(' ', allowed.Length), StringComparison.Ordinal);
+        }
+        return folded;
+    }
+
+    private static string SurroundingToken(string folded, Match match)
+    {
+        string before = Regex.Match(folded[..match.Index], @"[\p{L}\p{N}]*$").Value;
+        string after = Regex.Match(folded[(match.Index + match.Length)..], @"^[\p{L}\p{N}]*").Value;
+        return (before + match.Value + after).Trim();
+    }
+
+    private static (string Term, string Matched)? FindTerm(string text, IReadOnlyList<string> terms, string[] allowList)
+    {
+        if (terms.Count == 0) return null;
+        string folded = WithoutAllowed(FoldTerm(text), allowList);
+        foreach (string term in terms)
+        {
+            var match = TermPattern(term)?.Match(folded);
+            if (match is { Success: true }) return (term, SurroundingToken(folded, match));
+        }
+        return null;
+    }
+
+    // Automod.ts matchPlan + applyAutomodMatch, limited to the effects this port stores. A name
+    // is refused with "block" unless the policy is a dry run or logs only; a slur whose action is
+    // suspend (the default) also suspends the account, exactly like the native verified-report path.
+    private static async Task<bool> ApplyAutomodMatch(GuildRequest r, AutomodMatch match, string text, JsonElement root, JsonElement slurs)
+    {
+        bool isWord = match.Rule == "word";
+        string key = isWord ? "wordLists" : "slurs";
+        int slurDays = slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("suspendDays", out var slurDaysNode) && slurDaysNode.TryGetInt32(out var configuredDays) ? configuredDays : 7;
+        string slurAction = slurs.ValueKind == JsonValueKind.Object && slurs.TryGetProperty("action", out var slurActionNode) && slurActionNode.ValueKind == JsonValueKind.String ? slurActionNode.GetString()! : InstanceAutomod.ActionSuspend;
+        string planned = isWord
+            ? match.ListAction is null or "name" ? InstanceAutomod.ActionDelete : match.ListAction
+            : slurAction;
+        int days = isWord ? match.ListSuspendDays ?? slurDays : slurDays;
+        bool dryRun = PolicyFlag(root, key, "dryRun", false);
+        // Template use has no guild route value (upstream passes guild_id undefined).
+        long? guildId = r.Http.Request.RouteValues.ContainsKey("guildId") ? r.Guild : null;
+
+        string action;
+        string? wouldAction = null;
+        DateTime? suspendedUntil = null;
+        if (planned == InstanceAutomod.ActionLog || dryRun)
+        {
+            action = InstanceAutomod.ActionLog;
+            if (dryRun && planned != InstanceAutomod.ActionLog) wouldAction = planned;
+        }
+        else
+        {
+            action = "block";
+            if (planned == InstanceAutomod.ActionSuspend)
+            {
+                int clamped = Math.Clamp(days, 1, 365);
+                await r.Db.Write("""
+                    MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
+                    WHEN MATCHED THEN UPDATE SET suspended_until = DATEADD(DAY, @days, SYSUTCDATETIME()), updated_at = SYSUTCDATETIME()
+                    WHEN NOT MATCHED THEN INSERT (user_id, suspended_until) VALUES (@id, DATEADD(DAY, @days, SYSUTCDATETIME()));
+                    """, ("id", r.User), ("days", clamped));
+                suspendedUntil = DateTime.UtcNow.AddDays(clamped);
+                action = InstanceAutomod.ActionSuspend;
+            }
+            else if (planned == InstanceAutomod.ActionDisable)
+            {
+                await r.Db.Write("UPDATE dbo.users SET disabled = 1 WHERE id = @id", ("id", r.User));
+                action = InstanceAutomod.ActionDisable;
+            }
+            else if (planned == InstanceAutomod.ActionHold)
+            {
+                await r.Db.Write("""
+                    MERGE dbo.automod_user_state AS target USING (SELECT @id AS user_id) AS source ON target.user_id = source.user_id
+                    WHEN MATCHED THEN UPDATE SET join_status = N'pending', updated_at = SYSUTCDATETIME()
+                    WHEN NOT MATCHED THEN INSERT (user_id, join_status) VALUES (@id, N'pending');
+                    """, ("id", r.User));
+                action = InstanceAutomod.ActionHold;
+            }
+            else if (planned == InstanceAutomod.ActionTimeout && guildId is long timeoutGuild)
+            {
+                await r.Db.Write("UPDATE dbo.members SET communication_disabled_until = DATEADD(MINUTE, 60, SYSUTCDATETIME()) WHERE id = @id AND guild_id = @guild",
+                    ("id", r.User), ("guild", timeoutGuild));
+                action = InstanceAutomod.ActionTimeout;
+            }
+        }
+
+        await r.Db.Write("""
+            INSERT dbo.instance_automod_log
+                (id, user_id, guild_id, [rule], action, would_action, source, matched_content, list_id, list_name, term, excerpt, suspended_until, created_at)
+            VALUES (@id, @user, @guild, @rule, @action, @would, N'guild_name', @content, @listId, @listName, @term, @excerpt, @suspended, SYSUTCDATETIME())
+            """, ("id", r.Next()), ("user", r.User), ("guild", (object?)guildId ?? DBNull.Value), ("rule", match.Rule), ("action", action),
+            ("would", (object?)wouldAction ?? DBNull.Value), ("content", text.Length > 500 ? text[..500] : text),
+            ("listId", (object?)match.ListId ?? DBNull.Value), ("listName", (object?)match.ListName ?? DBNull.Value),
+            ("term", (object?)match.Term ?? DBNull.Value), ("excerpt", text.Length > 500 ? text[..500] : text),
+            ("suspended", (object?)suspendedUntil ?? DBNull.Value));
+        return action != InstanceAutomod.ActionLog;
     }
 
     private static JsonObject Pick(JsonElement row, params string[] keys)

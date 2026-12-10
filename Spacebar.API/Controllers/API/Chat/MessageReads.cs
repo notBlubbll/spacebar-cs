@@ -142,17 +142,18 @@ public static partial class ChatEndpoints
     // another worker) is itself a ChatEndpoints partial and calls this exact 3-arg signature in a
     // plain LINQ Select. Chat's own HTTP paths use the async, permission-aware ForViewer instead;
     // this keeps the original (pre-hardening) viewer projection for that external, read-only caller.
-    private static JsonObject PublicMessage(JsonObject stored, long viewer, Request? rest = null)
+    private static async Task<JsonObject> PublicMessage(JsonObject stored, long viewer, Request? rest = null)
     {
         var message = stored.DeepClone().AsObject();
         message.Remove("_thread_parent");
-        void Project(JsonObject m)
+        async Task Project(JsonObject m)
         {
             if (rest != null)
                 foreach (var a in (m["attachments"] as JsonArray ?? []).OfType<JsonObject>())
                 {
                     if (a["url"]?.ToString() is not string url || !url.StartsWith(rest.Cdn + "/attachments/",StringComparison.Ordinal)) continue;
-                    a["url"] = rest.Policy.Sign(url,rest.Http);
+                    // The media layer owns signing: same key/expiry and IP/UA rules as the CDN read.
+                    a["url"] = await rest.SignMedia(url);
                     a["proxy_url"] = a["url"]!.ToString();
                 }
             foreach (var reaction in (m["reactions"] as JsonArray ?? []).OfType<JsonObject>())
@@ -162,11 +163,11 @@ public static partial class ChatEndpoints
                 answer["me_voted"] = (answer["voters"] as JsonArray)?.Any(id => id?.ToString() == Id(viewer)) ?? false;
                 answer.Remove("voters");
             }
-            if (m["referenced_message"] is JsonObject parent) Project(parent);
+            if (m["referenced_message"] is JsonObject parent) await Project(parent);
             foreach (var snapshot in m["message_snapshots"] as JsonArray ?? [])
-                if (snapshot?["message"] is JsonObject forwarded) Project(forwarded);
+                if (snapshot?["message"] is JsonObject forwarded) await Project(forwarded);
         }
-        Project(message);
+        await Project(message);
         return message;
     }
     private static async Task<IResult> GetMessage(Request r)

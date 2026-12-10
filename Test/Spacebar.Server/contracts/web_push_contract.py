@@ -236,7 +236,7 @@ def phase_disabled(origin):
     return token, user_id
 
 
-def phase_enabled(origin, public_point, public_b64, token, user_id):
+def phase_enabled(origin, public_point, public_b64, token, user_id, datasource):
     checks = 0
 
     def call(method, path, token=None, body=None, expected=200):
@@ -288,6 +288,34 @@ def phase_enabled(origin, public_point, public_b64, token, user_id):
         checks += 1
         print(f"PASS: VAPID-signed web push delivered for a real mention (ES256 JWT verified against the configured public key)")
 
+        # notifications.ts pushRecipients: online/dnd users, mobile_push=false and users who
+        # blocked the author are not pushed. Each mutation is undone before the next case.
+        def sql(query):
+            run("sqlcmd", "-S", datasource, "-d", "SpacebarTest", "-E", "-C", "-b", "-I", "-Q", query)
+
+        def mention_again():
+            call("POST", f"/channels/{dm}/messages", other_token, {"content": f"again <@{user_id}>"}, expected=200)
+
+        def expect_silence(label):
+            received.clear()
+            mention_again()
+            time.sleep(13)
+            assert not received, (label, received)
+
+        sql(f"UPDATE dbo.sessions SET status=N'online', last_seen=SYSUTCDATETIME() WHERE user_id={user_id};")
+        expect_silence("online recipient")
+        sql(f"UPDATE dbo.sessions SET status=N'offline' WHERE user_id={user_id};")
+        sql(f"UPDATE dbo.users SET private_channel_settings=CONCAT(N'{{',CHAR(34),N'mobile_push',CHAR(34),N':false}}') WHERE id={user_id};")
+        expect_silence("mobile_push disabled")
+        sql(f"UPDATE dbo.users SET private_channel_settings=NULL WHERE id={user_id};")
+        # An "ignore" relationship: usersBlocking treats it like a block, but it does not stop
+        # the author from sending the DM the way a real block does.
+        sql(f"INSERT dbo.relationships (id, from_id, to_id, type, user_ignored) VALUES ({int(uuid4().hex[:15], 16)}, {user_id}, {other_id}, 0, 1);")
+        expect_silence("author ignored")
+        sql(f"DELETE dbo.relationships WHERE from_id={user_id} AND to_id={other_id} AND user_ignored=1;")
+        checks += 1
+        print("PASS: web push audience skips online recipients, mobile_push=false and users blocking the author")
+
         # Unregister, then mention again: no further push should arrive (bounded negative wait).
         received.clear()
         call("DELETE", "/users/@me/devices", token, {"provider": "webpush", "token": subscription}, expected=204)
@@ -304,6 +332,9 @@ def main(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-webpush-") as directory:
+        # The SQL Server service account needs write access to the data/log files.
+        grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
+        subprocess.run(["icacls", directory, "/grant", grant], check=False, capture_output=True)
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")
@@ -343,7 +374,7 @@ def main(dll):
 
             # Phase 3: thirdParty on, so the same keys become usable.
             with server(dll, enabled_env, directory, origin):
-                phase_enabled(origin, public_point, public_b64, token, user_id)
+                phase_enabled(origin, public_point, public_b64, token, user_id, datasource)
         finally:
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)

@@ -46,8 +46,10 @@ Usage (from repo root, after a normal build):
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,6 +60,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+from websockets.sync.client import connect
 
 
 PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
@@ -137,6 +141,31 @@ def sql(datasource, query):
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
     return result.stdout.strip()
+
+
+def gateway_frame(ws, op, data):
+    ws.send(json.dumps({"op": op, "d": data}))
+
+
+def gateway_recv(ws, timeout=25):
+    return json.loads(ws.recv(timeout=timeout))
+
+
+def gateway_identify(ws, token):
+    assert gateway_recv(ws)["op"] == 10
+    gateway_frame(ws, 2, {"token": token, "capabilities": 0, "presence": {"status": "online", "activities": []}})
+    ready = gateway_recv(ws)
+    assert ready.get("t") == "READY", ready
+    gateway_recv(ws)  # READY_SUPPLEMENTAL
+
+
+def gateway_wait(ws, event_name, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        message = gateway_recv(ws, timeout=max(0.5, deadline - time.monotonic()))
+        if message.get("op") == 0 and message.get("t") == event_name:
+            return message["d"]
+    raise AssertionError(f"Timed out waiting for gateway dispatch {event_name}")
 
 
 def run_contract(origin, datasource):
@@ -399,6 +428,26 @@ def run_contract(origin, datasource):
             VALUES (990000000000000204, N'decorations/contract', 1, {member_id}, N'[]', N'[]', N'[]');""")
     uploaded = call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar": PNG, "banner": PNG})
     assert uploaded["avatar"] and uploaded["banner"], uploaded
+    # handleFile semantics: md5 of the raw bytes is the CDN id, the declared mime is ignored and
+    # the actual content type is what the CDN validates.
+    image_payload = PNG.split(",", 1)[1]
+    image_hash = hashlib.md5(base64.b64decode(image_payload)).hexdigest()
+    assert uploaded["avatar"] == image_hash and uploaded["banner"] == image_hash, uploaded
+    mislabeled = call("PATCH", f"/admin/users/{member_id}", operator_token, {"banner": "data:image/jpeg;base64," + image_payload})
+    assert mislabeled["banner"] == image_hash, mislabeled
+    call("PATCH", f"/admin/users/{member_id}", operator_token,
+         {"avatar": "data:image/png;base64," + base64.b64encode(b"not an image").decode()}, expected=400)
+    # handleFile caps at MAX_IMAGE_UPLOAD_BYTES (10 MiB), not the instance CDN limit.
+    previous_max = sql(datasource, "SELECT [value] FROM dbo.config WHERE [key]='cdn_maxAttachmentSize';")
+    sql(datasource, "DELETE FROM dbo.config WHERE [key]='cdn_maxAttachmentSize'; INSERT INTO dbo.config ([key],[value]) VALUES ('cdn_maxAttachmentSize','1');")
+    try:
+        fixed_cap = call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar": PNG})
+        assert fixed_cap["avatar"] == image_hash, fixed_cap
+    finally:
+        if previous_max:
+            sql(datasource, "UPDATE dbo.config SET [value]=N'%s' WHERE [key]='cdn_maxAttachmentSize';" % previous_max.replace("'", "''"))
+        else:
+            sql(datasource, "DELETE FROM dbo.config WHERE [key]='cdn_maxAttachmentSize';")
     decorated = call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar_decoration_sku_id": "990000000000000204"})
     assert decorated["avatar_decoration_sku_id"] == "990000000000000204", decorated
     plated = call("PATCH", f"/admin/users/{member_id}", operator_token, {"nameplate_sku_id": "990000000000000202"})
@@ -407,6 +456,37 @@ def run_contract(origin, datasource):
     assert "990000000000000203" in effects["collectibles_sku_ids"], effects
     call("PATCH", f"/admin/users/{member_id}", operator_token, {"collectibles_sku_ids": ["999999999999999999"]}, expected=400)
     call("PATCH", f"/admin/users/{member_id}", operator_token, {"avatar": "not-an-image"}, expected=400)
+
+    # staff badge ledger (staffBadge.ts syncStaffBadge): gaining admin-panel access adds badge
+    # "1", losing all of it removes the badge.
+    granted = call("PATCH", f"/admin/users/{member_id}", operator_token, {"rights": str(VIEW_USERS)})
+    assert "1" in (granted["badge_ids"] or []), granted
+    assert sql(datasource, "SELECT COUNT(*) FROM dbo.badges WHERE id=N'1';") == "1"
+    stripped = call("PATCH", f"/admin/users/{member_id}", operator_token, {"rights": "0"})
+    assert "1" not in (stripped["badge_ids"] or []), stripped
+
+    # SUSPENDED standing (500) is accepted, ends the account's sessions and sends the standing
+    # notice from the official account (safetyNotices.ts notifyStandingDrop).
+    standing_token, _ = register("Standing")
+    standing_id = whoami(standing_token)
+    assert sql(datasource, f"SELECT COUNT(*) FROM dbo.sessions WHERE user_id={standing_id};") != "0"
+    suspended = call("PATCH", f"/admin/users/{standing_id}", operator_token, {"account_standing": 500})
+    assert suspended["account_standing"] == 500, suspended
+    assert sql(datasource, f"SELECT COUNT(*) FROM dbo.sessions WHERE user_id={standing_id};") == "0"
+    notice = sql(datasource, f"""
+        SELECT COUNT(*) FROM dbo.messages m
+        JOIN dbo.channels c ON c.id=m.channel_id
+        JOIN dbo.recipients r ON r.channel_id=c.id AND r.user_id={standing_id}
+        WHERE m.embeds LIKE '%safety_system_notification%' AND m.embeds LIKE '%Your account is suspended%';""")
+    assert notice == "1", notice
+
+    # USER_REQUIRED_ACTION_UPDATE (RequiredAction.ts) is emitted after a verified change.
+    action_token, _ = register("Action")
+    with connect(origin.replace("http:", "ws:") + "/gateway?v=9&encoding=json") as action_ws:
+        gateway_identify(action_ws, action_token)
+        call("PATCH", f"/admin/users/{whoami(action_token)}", operator_token, {"verified": True})
+        required = gateway_wait(action_ws, "USER_REQUIRED_ACTION_UPDATE")
+        assert "required_action" in required and (required["required_action"] is None or isinstance(required["required_action"], str)), required
 
     mfa = call("GET", f"/admin/users/{member_id}/mfa", operator_token)
     assert mfa == {"mfa_enabled": False, "totp": False, "security_keys": 0, "backup_codes": 0}, mfa
@@ -673,7 +753,7 @@ def run_contract(origin, datasource):
     assert set(reordered) == {"roles"} and isinstance(reordered["roles"], list), reordered
     # and a MANAGE_USERS role opens the badge surface
     assign(990000000000001005)
-    assert call("GET", "/admin/badges", staff_token) == []
+    assert [b for b in call("GET", "/admin/badges", staff_token) if b["id"] != "1"] == []
     assert call("GET", "/admin/staff/roles", staff_token, expected=403)["code"] == 50013
     # the staff-roles listing shows the assigned role highest-first
     sql(datasource, f"INSERT dbo.staff_role_members (user_id, role_id, assigned_by) VALUES ({staff_id}, 990000000000001003, {operator_id});")

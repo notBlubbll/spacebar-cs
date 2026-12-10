@@ -200,9 +200,17 @@ internal static class EfAccountReads
     internal static Task<int> SetAccountPreferences(SpacebarDbContext ctx, long id, string prefs, CancellationToken ct) =>
         ctx.Users.Where(u => u.Id == id).ExecuteUpdateAsync(s => s.SetProperty(u => u.AccountPreferences, prefs), ct);
 
-    // UPDATE dbo.users SET phone=NULL WHERE phone=@phone AND id<>@id.
-    internal static Task<int> ClearPhoneOthers(SpacebarDbContext ctx, long id, string phone, CancellationToken ct) =>
-        ctx.Users.Where(u => u.Phone == phone && u.Id != id).ExecuteUpdateAsync(s => s.SetProperty(u => u.Phone, (string?)null), ct);
+    // phone.ts: for every previous owner of the number, UPDATE phone=NULL and setSmsFlag(other,false)
+    // (UserFlags.MFA_SMS, bit 4). Returns the affected ids so the caller can emit USER_UPDATE.
+    internal static async Task<List<long>> ClearPhoneOthers(SpacebarDbContext ctx, long id, string phone, CancellationToken ct)
+    {
+        var previous = await ctx.Users.AsNoTracking().Where(u => u.Phone == phone && u.Id != id).Select(u => u.Id).ToListAsync(ct);
+        if (previous.Count == 0) return previous;
+        await ctx.Users.Where(u => u.Phone == phone && u.Id != id)
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.Phone, (string?)null)
+                .SetProperty(u => u.Flags, u => u.Flags & ~16L), ct);
+        return previous;
+    }
 
     // UPDATE dbo.users SET phone=@phone WHERE id=@id (and the phone=NULL form of the same statement).
     internal static Task<int> SetPhone(SpacebarDbContext ctx, long id, string? phone, CancellationToken ct) =>
@@ -307,11 +315,12 @@ internal static class EfAccountReads
             a.Visibility, a.Integrations, a.Metadata, a.TokenData)).ToList();
     }
 
-    // SELECT id,type,name,verified, CASE WHEN metadata_visibility<>0 THEN metadata END
+    // SELECT external_id,type,name,verified, CASE WHEN metadata_visibility<>0 THEN metadata END
     // FROM dbo.connected_accounts WHERE user_id=@id AND visibility<>0 AND revoked=0.
-    internal static Task<List<(long Id, string Type, string Name, bool Verified, string? Metadata)>> ConnectedAccounts(SpacebarDbContext ctx, long userId, CancellationToken ct) =>
+    // #user_id/profile.ts projects PartialConnectedAccountResponse.id from external_id, not the row PK.
+    internal static Task<List<(string Id, string Type, string Name, bool Verified, string? Metadata)>> ConnectedAccounts(SpacebarDbContext ctx, long userId, CancellationToken ct) =>
         ctx.ConnectedAccounts.Where(a => a.UserId == userId && a.Visibility != 0 && !a.Revoked)
-            .Select(a => new ValueTuple<long, string, string, bool, string?>(a.Id, a.Type, a.Name, a.Verified, a.MetadataVisibility != 0 ? a.Metadata : null))
+            .Select(a => new ValueTuple<string, string, string, bool, string?>(a.ExternalId, a.Type, a.Name, a.Verified, a.MetadataVisibility != 0 ? a.Metadata : null))
             .ToListAsync(ct);
 
     // SELECT a.guild_id AS id, a.nick FROM dbo.members a JOIN dbo.members b ON a.guild_id=b.guild_id

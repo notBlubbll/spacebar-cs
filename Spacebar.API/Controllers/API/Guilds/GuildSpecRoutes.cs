@@ -56,7 +56,13 @@ public static partial class GuildEndpoints
     {
         long gid = r.Guild;
         var guild = (await r.Db.Rows("""
-            SELECT id,name,icon,description,home_header,splash,discovery_splash,features,member_count,presence_count
+            SELECT id,name,icon,description,home_header,splash,discovery_splash,features,
+                (SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g) AS member_count,
+                (SELECT COUNT(*) FROM dbo.members m
+                    OUTER APPLY (SELECT TOP(1) s.status FROM dbo.sessions s WHERE s.user_id=m.id AND s.is_admin_session=0
+                        ORDER BY CASE s.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 WHEN 'testing' THEN 3 WHEN 'invisible' THEN 4 WHEN 'offline' THEN 5 ELSE 6 END,
+                            s.last_seen DESC) p
+                    WHERE m.guild_id=@g AND p.status IN ('online','idle','dnd','testing')) AS presence_count
             FROM dbo.guilds WHERE id=@g
             """, ("g", gid))).SingleOrDefault() ?? throw GuildError.Guild();
         bool member = await r.Db.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User)) != null;

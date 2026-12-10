@@ -97,12 +97,26 @@ internal sealed class PushDispatcher(IServiceProvider services, IConfiguration c
             var first = group.First();
             var recipients = group.Select(r => r.UserId).Where(u => u != first.AuthorId).Distinct().ToArray();
             if (recipients.Length == 0) continue;
-            await DispatchAsync(db, vapid, first.MessageId, first.ChannelId, recipients, ct);
+            await DispatchAsync(db, vapid, first.MessageId, first.ChannelId, first.AuthorId, recipients, ct);
         }
     }
 
-    private async Task DispatchAsync(SqlConnection db, VapidSettings.Config vapid, long messageId, long channelId, long[] recipients, CancellationToken ct)
+    private async Task DispatchAsync(SqlConnection db, VapidSettings.Config vapid, long messageId, long channelId, long? authorId, long[] recipients, CancellationToken ct)
     {
+        // notifications.ts dispatchMessagePush/pushRecipients: only offline recipients, not the
+        // author, not users blocking the author, with push settings that allow this channel.
+        long? guildId; int channelType; long? parentId;
+        await using (var channel = AccountSql.Command(db, "SELECT guild_id,type,parent_id FROM dbo.channels WHERE id=@c;", null, ("c", channelId)))
+        await using (var reader = await channel.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return;
+            guildId = reader.IsDBNull(0) ? null : reader.GetInt64(0);
+            channelType = reader.GetInt32(1);
+            parentId = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+        }
+        bool isThread = channelType is 10 or 11 or 12;
+        recipients = await FilterRecipients(db, guildId, channelId, parentId, isThread, authorId, recipients, ct);
+        if (recipients.Length == 0) return;
         var devices = new List<(long Id, long UserId, string Token, string Keys)>();
         await using (var cmd = AccountSql.Command(db, """
             SELECT id, user_id, token, keys FROM dbo.push_devices
@@ -156,6 +170,110 @@ internal sealed class PushDispatcher(IServiceProvider services, IConfiguration c
         await using var delete = AccountSql.Command(db, "DELETE FROM dbo.push_devices WHERE id IN (SELECT CONVERT(bigint,[value]) FROM OPENJSON(@ids));",
             null, ("ids", JsonSerializer.Serialize(gone)));
         await delete.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<long[]> FilterRecipients(SqlConnection db, long? guildId, long channelId, long? parentId,
+        bool isThread, long? authorId, long[] recipients, CancellationToken ct)
+    {
+        var allowed = new List<long>();
+        foreach (var user in recipients.Distinct())
+        {
+            if (user == authorId) continue;
+            // usersBlocking: a block or an ignore from the recipient to the author.
+            await using (var blocked = AccountSql.Command(db, """
+                SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.relationships WHERE from_id=@u AND to_id=@a AND (type=2 OR user_ignored=1)) THEN 1 ELSE 0 END;
+                """, null, ("u", user), ("a", authorId ?? 0)))
+                if (Convert.ToInt32(await blocked.ExecuteScalarAsync(ct) ?? 0) != 0) continue;
+            // onlineUsers/dndUsers: a fresh non-admin session that is not offline.
+            await using (var online = AccountSql.Command(db, """
+                SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.sessions WHERE user_id=@u AND status<>'offline' AND is_admin_session=0
+                  AND last_seen > DATEADD(minute,-5,SYSUTCDATETIME())) THEN 1 ELSE 0 END;
+                """, null, ("u", user)))
+                if (Convert.ToInt32(await online.ExecuteScalarAsync(ct) ?? 0) != 0) continue;
+            if (await PushAllowed(db, guildId, channelId, parentId, isThread, user, ct)) allowed.Add(user);
+        }
+        return allowed.ToArray();
+    }
+
+    private static async Task<bool> PushAllowed(SqlConnection db, long? guildId, long channelId, long? parentId,
+        bool isThread, long user, CancellationToken ct)
+    {
+        if (guildId is not long guild)
+        {
+            // DM/group DM: must be an open recipient; mobile_push may not be false.
+            string? settingsJson;
+            bool recipient;
+            await using (var cmd = AccountSql.Command(db, """
+                SELECT (SELECT private_channel_settings FROM dbo.users WHERE id=@u),
+                  CASE WHEN EXISTS(SELECT 1 FROM dbo.recipients WHERE channel_id=@c AND user_id=@u AND message_request_timestamp IS NULL) THEN 1 ELSE 0 END;
+                """, null, ("u", user), ("c", channelId)))
+            await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            {
+                if (!await reader.ReadAsync(ct)) return false;
+                settingsJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+                recipient = reader.GetInt32(1) == 1;
+            }
+            return recipient && MobilePush(settingsJson);
+        }
+        // Guild: membership (and thread membership) first.
+        string? memberSettings; int defaultNotifications;
+        await using (var cmd = AccountSql.Command(db, """
+            SELECT m.settings, COALESCE(g.default_message_notifications,1)
+            FROM dbo.members m JOIN dbo.guilds g ON g.id=m.guild_id WHERE m.guild_id=@g AND m.id=@u;
+            """, null, ("g", guild), ("u", user)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return false;
+            memberSettings = reader.IsDBNull(0) ? null : reader.GetString(0);
+            defaultNotifications = reader.GetInt32(1);
+        }
+        if (isThread)
+        {
+            await using var thread = AccountSql.Command(db, """
+                SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.thread_members t JOIN dbo.members m ON m.[index]=t.member_idx
+                  WHERE t.id=@c AND m.id=@u) THEN 1 ELSE 0 END;
+                """, null, ("c", channelId), ("u", user));
+            if (Convert.ToInt32(await thread.ExecuteScalarAsync(ct) ?? 0) == 0) return false;
+        }
+        if (!MobilePush(memberSettings)) return false;
+        // message_notifications: 0 all, 1 only mentions (the recipient IS mentioned), 2 none, 3 inherit.
+        return NotificationLevel(memberSettings, channelId, parentId, defaultNotifications) != 2;
+    }
+
+    private static bool MobilePush(string? settingsJson)
+    {
+        if (settingsJson is null) return true;
+        try
+        {
+            using var document = JsonDocument.Parse(settingsJson);
+            return !(document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("mobile_push", out var value)
+                && value.ValueKind == JsonValueKind.False);
+        }
+        catch (JsonException) { return true; }
+    }
+
+    private static int NotificationLevel(string? settingsJson, long channelId, long? parentId, int guildDefault)
+    {
+        if (settingsJson is null) return guildDefault;
+        try
+        {
+            using var document = JsonDocument.Parse(settingsJson);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return guildDefault;
+            if (root.TryGetProperty("channel_overrides", out var overrides) && overrides.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var id in new[] { parentId, channelId })
+                {
+                    if (id is not long key) continue;
+                    if (!overrides.TryGetProperty(key.ToString(CultureInfo.InvariantCulture), out var entry) || entry.ValueKind != JsonValueKind.Object) continue;
+                    if (entry.TryGetProperty("message_notifications", out var level) && level.TryGetInt32(out var value) && value != 3) return value;
+                }
+            }
+            if (root.TryGetProperty("message_notifications", out var own) && own.TryGetInt32(out var ownLevel) && ownLevel != 3) return ownLevel;
+        }
+        catch (JsonException) { }
+        return guildDefault;
     }
 }
 

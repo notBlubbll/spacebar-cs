@@ -113,21 +113,27 @@ public static partial class AccountEndpoints
         }
         // Plain autocommit projections on the caller's connection. id columns stringify and the
         // metadata JSON column deserializes, matching AccountSql.Row.
-        List<(long Id, string Type, string Name, bool Verified, string? Metadata)> connections;
+        List<(string Id, string Type, string Name, bool Verified, string? Metadata)> connections;
         await using (var ef = EfAccountReads.Bound(db))
             connections = await EfAccountReads.ConnectedAccounts(ef, id, ct);
         data["connected_accounts"] = connections.Select(a => new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["id"] = AccountSql.Id(a.Id), ["type"] = a.Type, ["name"] = a.Name, ["verified"] = a.Verified,
+            ["id"] = a.Id, ["type"] = a.Type, ["name"] = a.Name, ["verified"] = a.Verified,
             ["metadata"] = a.Metadata is string json ? JsonSerializer.Deserialize<JsonElement>(json) : null
         }).ToList();
         data["badges"] = await Rows("SELECT b.id,b.description,b.icon,b.link FROM dbo.badges b WHERE b.id IN (SELECT j.value FROM dbo.users u CROSS APPLY OPENJSON(u.badge_ids) j WHERE u.id=@id);");
         bool Requested(string name) => string.Equals(http.Request.Query[name],"true",StringComparison.OrdinalIgnoreCase);
+        // #user_id/profile.ts: mutuals are only computed for another user; viewing yourself
+        // yields an empty mutual_guilds list and no mutual friends.
+        bool other = id != self;
         if (Requested("with_mutual_guilds"))
         {
-            List<(long Guild, string? Nick)> guilds;
-            await using (var ef = EfAccountReads.Bound(db))
+            List<(long Guild, string? Nick)> guilds = [];
+            if (other)
+            {
+                await using var ef = EfAccountReads.Bound(db);
                 guilds = await EfAccountReads.MutualGuilds(ef, id, self, ct);
+            }
             data["mutual_guilds"] = guilds.Select(g => new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["id"] = AccountSql.Id(g.Guild), ["nick"] = g.Nick
@@ -136,13 +142,13 @@ public static partial class AccountEndpoints
         bool friends=Requested("with_mutual_friends"), count=Requested("with_mutual_friends_count");
         if (friends || count)
         {
-            var mutual=await MutualFriends(db,self,id,ct);
+            List<Dictionary<string,object?>> mutual = other ? await MutualFriends(db,self,id,ct) : [];
             if (friends) data["mutual_friends"]=mutual;
             if (count) data["mutual_friends_count"]=mutual.Count;
         }
         if (http.Request.Query.TryGetValue("guild_id",out var g))
         {
-            if (!long.TryParse(g,out long guild)) throw Field("guild_id","BASE_TYPE_INVALID","Invalid guild ID.");
+            if (!long.TryParse(g,out long guild)) throw Field("guild_id","BASE_TYPE_BAD_FORMAT","Guild ID must be a snowflake");
             (long Guild, string? Nick, string? Avatar, string? Banner, string Bio, DateTime Joined, long? Premium)? memberRow;
             List<long> roleIds;
             await using (var ef = EfAccountReads.Bound(db))
@@ -282,7 +288,7 @@ public static partial class AccountEndpoints
         var images=new List<ProfileImage>();
         var styleFields=new Dictionary<string,JsonElement>();
         long? decorationId=null; bool decorationChanged=false;
-        string? supplied=null, newPassword=null;
+        string? supplied=null, newPassword=null, requestedDiscriminator=null;
         string? avatarId=null, avatarDescription=null, nameplateSku=null, effectId=null;
         bool globalNameSet=false, typingSet=false, nameplateSet=false, collectiblesSet=false, effectSet=false;
         string? globalName=null; long? requestedFlags=null; JsonElement typingValue=default, collectiblesValue=default;
@@ -342,10 +348,10 @@ public static partial class AccountEndpoints
                     styleFields[p.Name[13..]]=p.Value; break;
                 case "username" when !profile: changes[p.Name]=Username(Text(body,p.Name,256,true)!,policy.Get("limits_user_maxUsername",32)); break;
                 case "email" when !profile: changes[p.Name]=Email(Text(body,p.Name,254,true)!); break;
+                // users/@me/index.ts validates the discriminator only after loading the
+                // account, and only when it differs; keep the raw value until then.
                 case "discriminator" when !profile:
-                    var tag=Text(body,p.Name,4,true)!;
-                    if (tag.Length!=4 || !tag.All(char.IsAsciiDigit) || tag=="0000") throw Field(p.Name,"DISCRIMINATOR_INVALID","Expected a discriminator from 0001 to 9999.");
-                    changes[p.Name]=tag; break;
+                    requestedDiscriminator=Text(body,p.Name,32); break;
                 case "bio": changes[p.Name]=Text(body,p.Name,policy.Get("limits_user_maxBio",190)) ?? ""; break;
                 case "pronouns" when profile: changes[p.Name]=Text(body,p.Name,policy.Get("limits_user_maxPronouns",40)); break;
                 case "accent_color":
@@ -405,6 +411,13 @@ public static partial class AccountEndpoints
         bool sensitive=changes.ContainsKey("email") || changes.ContainsKey("username") || changes.ContainsKey("discriminator") || newPassword is not null;
         if ((sensitive || supplied is not null) && (hash is not null ? !Matches(supplied,hash) : supplied is null)) throw Field("password","INVALID_PASSWORD","Invalid password.");
         if (hash is null && supplied is not null) ValidatePassword(supplied,policy.Get("register_password_minLength",8),"password");
+        // users/@me/index.ts:88-90: identity-name moderation on a changed username and on
+        // global_name whenever the field is present.
+        if (changes.TryGetValue("username", out var incomingName) && incomingName is string renamed && renamed != name)
+            await AssertIdentityNameAllowed(db, tx, renamed, "username", ct);
+        if (globalNameSet) await AssertIdentityNameAllowed(db, tx, globalName, "global_name", ct);
+        // @me/index.ts captures toPublicUser() before the change and broadcasts only when it differs.
+        var publicBefore = JsonSerializer.Serialize(await ReadUser(db, me.UserId, false, tx, ct));
         if (decorationChanged)
         {
             changes["avatar_decoration_id"]=decorationId;
@@ -441,10 +454,37 @@ public static partial class AccountEndpoints
             // change, it does not prove the new address. The verification email follows below.
             changes["verified"]=false;
         }
-        if (changes.ContainsKey("username") || changes.ContainsKey("discriminator"))
+        // users/@me/index.ts:154-194, in order: the username branch (pomelo collision, or a
+        // legacy tag collision that allocates a free discriminator), then the explicit
+        // discriminator branch.
+        string effectiveName = changes.TryGetValue("username", out var renamedValue) && renamedValue is string renamedName ? renamedName : name;
+        if (effectiveName != name)
         {
-            await using var collision=AccountSql.Command(db,"SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE username=@name AND discriminator=@tag AND id<>@id;",tx,("name",changes.GetValueOrDefault("username",name)),("tag",changes.GetValueOrDefault("discriminator",tagNow)),("id",me.UserId));
-            if (await collision.ExecuteScalarAsync(ct) is not null) throw Field("discriminator","INVALID_DISCRIMINATOR","This discriminator is already in use.");
+            if (tagNow == "0")
+            {
+                PomeloValidate(effectiveName);
+                if (await UsernameTaken(db, tx, effectiveName, me.UserId, ct))
+                    throw Field("username","USERNAME_ALREADY_TAKEN","Username is unavailable. Try adding numbers, letters, underscores _ , or periods.");
+            }
+            else
+            {
+                string desired = requestedDiscriminator is { Length: > 0 } requested ? requested : tagNow;
+                if (await TagTaken(db, tx, effectiveName, desired, me.UserId, ct))
+                {
+                    string? generated = await GenerateDiscriminator(db, tx, effectiveName, me.UserId, policy, ct);
+                    if (generated is null) throw Field("username","USERNAME_TOO_MANY_USERS","Too many users have this username.");
+                    changes["discriminator"] = generated;
+                }
+            }
+        }
+        if (requestedDiscriminator is { Length: > 0 } discriminator
+            && discriminator != (changes.TryGetValue("discriminator", out var allocated) ? allocated as string : tagNow))
+        {
+            if (!Regex.IsMatch(discriminator, @"^[0-9]{4}$"))
+                throw Field("discriminator","INVALID_DISCRIMINATOR","Discriminator must be 4 digits.");
+            if (await TagTaken(db, tx, effectiveName, discriminator, me.UserId, ct))
+                throw Field("discriminator","INVALID_DISCRIMINATOR","This discriminator is already in use.");
+            changes["discriminator"] = discriminator;
         }
         if (changes.Count!=0)
         {
@@ -483,9 +523,59 @@ public static partial class AccountEndpoints
         // @me/index.ts password change -> revokeSessions -> revokeStaleE2eeDevices (after the commit).
         if (newToken is not null) await E2eeEndpoints.RevokeStaleE2eeDevices(db, me.UserId, http.RequestServices, ct);
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId,"USER_UPDATE",new Dictionary<string,object?>(result));
+        // @me/index.ts:319-324: public-user fan-out, then the cross-guild profile automod pass,
+        // then the required-action notice when the email changed.
+        var publicAfter = JsonSerializer.Serialize(await ReadUser(db, me.UserId, false, null, ct));
+        if (publicAfter != publicBefore) await BroadcastUserUpdate(db, null, http, me.UserId, snowflakes, ct);
+        if (changes.ContainsKey("username") || globalNameSet) await CheckProfileAcrossGuilds(db, null, http, me.UserId, snowflakes, ct);
+        if (changes.ContainsKey("email")) await EmitRequiredAction(db, null, http, config, me.UserId, ct);
         if (newToken is not null) result["token"]=newToken;
         return Results.Json(profile ? await ProfileMetadata(db,null,me.UserId,result,ct) : result);
     }
+    // users/@me/index.ts -> Pomelo.validate.
+    private static void PomeloValidate(string username)
+    {
+        if (username.Length is < 2 or > 32)
+            throw Field("username","BASE_TYPE_BAD_LENGTH","Must be between 2 and 32 in length.");
+        if (!Regex.IsMatch(username, @"^[a-z0-9_.]+$") || username.Contains(".."))
+            throw Field("username","USERNAME_INVALID_CHARACTERS","Username can only contain lowercase letters, numbers, underscores and periods, without consecutive periods.");
+    }
+
+    // User.isUsernameTaken: pomelo names are unique case-insensitively among humans.
+    private static async Task<bool> UsernameTaken(SqlConnection db, SqlTransaction tx, string username, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db,"SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE LOWER(username)=LOWER(@name) AND bot=0 AND id<>@id;",tx,("name",username),("id",id));
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
+    private static async Task<bool> TagTaken(SqlConnection db, SqlTransaction tx, string username, string discriminator, long id, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db,"SELECT 1 FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE username=@name AND discriminator=@tag AND id<>@id;",tx,("name",username),("tag",discriminator),("id",id));
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
+    // User.generateDiscriminator: incremental when configured, otherwise up to 15 random tries.
+    private static async Task<string?> GenerateDiscriminator(SqlConnection db, SqlTransaction tx, string username, long id, Policy policy, CancellationToken ct)
+    {
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        await using (var cmd = AccountSql.Command(db,"SELECT discriminator FROM dbo.users WITH (UPDLOCK) WHERE username=@name AND id<>@id;",tx,("name",username),("id",id)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) used.Add(reader.GetString(0));
+        if (used.Count >= 9999) return null;
+        if (policy.Get("register_incrementingDiscriminators", false))
+        {
+            int highest = used.Select(x => int.TryParse(x, out var n) ? n : 0).DefaultIfEmpty(0).Max();
+            int next = highest + 1;
+            return next >= 10000 ? null : next.ToString("D4", CultureInfo.InvariantCulture);
+        }
+        for (int tries = 0; tries < 15; tries++)
+        {
+            var candidate = RandomNumberGenerator.GetInt32(1, 10000).ToString("D4", CultureInfo.InvariantCulture);
+            if (!used.Contains(candidate)) return candidate;
+        }
+        return null;
+    }
+
     // Same verify-mail challenge as AccountRecovery.SendAction, but the UPDATE has no OUTPUT clause:
     // SQL Server rejects OUTPUT without INTO on dbo.users because of its INSTEAD OF DELETE trigger.
     // The row count replaces the OUTPUT row, and the username is read after the update.

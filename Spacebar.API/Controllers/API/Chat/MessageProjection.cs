@@ -37,7 +37,16 @@ public static partial class ChatEndpoints
         // cannot grant a different recipient access after a permission or attachment change.
         private readonly Dictionary<long,AttachmentOwner?> attachmentOwners = [];
         private readonly Dictionary<(long User,long Channel,ulong Bits),bool> projectionPermissions = [];
+        private CdnPolicy? cdnPolicy;
         public void ResetProjection() { attachmentOwners.Clear(); projectionPermissions.Clear(); }
+        // Attachment URLs are signed by the media layer (CdnPolicy), never by the chat layer: the
+        // signature must use the current key/expiry and the CDN's own IP/UA rules. One policy load
+        // per request; when signing is off the URL is returned untouched.
+        public async Task<string> SignMedia(string url)
+        {
+            cdnPolicy ??= await CdnPolicy.Load(Http,Db,Ct);
+            return cdnPolicy.Signed ? cdnPolicy.Sign(Http,url) : url;
+        }
         public void RememberAttachment(long channel,long message,JsonObject att)
         {
             if (long.TryParse(att["id"]?.ToString(),out var id) && att["filename"]?.ToString() is string name)
@@ -137,7 +146,7 @@ public static partial class ChatEndpoints
                 var owner = await r.LookupAttachment(attachmentId);
                 if (owner == null || owner.Channel != channel || owner.Message != id || owner.Filename != att["filename"]?.ToString()) continue;
                 var descriptor = Only(att,"id","filename","size","width","height","content_type","description","flags","title","duration_secs","waveform","placeholder","placeholder_version","content_scan_version","clip_created_at");
-                var url = MediaUrl(r,owner,sign);
+                var url = await MediaUrl(r,owner,sign);
                 descriptor["url"] = url;
                 descriptor["proxy_url"] = url;
                 valid.Add(descriptor);
@@ -147,10 +156,10 @@ public static partial class ChatEndpoints
             if (message[key] is JsonArray rich) await RepairLinks(r,rich,viewer,channel,id,canReadOwner,sign);
     }
 
-    private static string MediaUrl(Request r,AttachmentOwner owner,bool sign)
+    private static async Task<string> MediaUrl(Request r,AttachmentOwner owner,bool sign)
     {
         string url = $"{r.Cdn}/attachments/{Id(owner.Channel)}/{Id(owner.Id)}/{Uri.EscapeDataString(owner.Filename)}";
-        return sign ? r.Policy.Sign(url,r.Http) : url;
+        return sign ? await r.SignMedia(url) : url;
     }
     private static async Task<bool> RepairLinks(Request r,JsonNode node,long viewer,long channel,long id,bool canReadOwner,bool sign)
     {
@@ -187,7 +196,7 @@ public static partial class ChatEndpoints
             var owner = await r.LookupAttachment(att);
             if (owner == null || owner.Channel != mediaChannel || owner.Filename != parts[2]) return false;
             if ((owner.Channel != channel || owner.Message != id) && !await r.VisibleTo(viewer,owner.Channel,History)) return false;
-            obj[key] = MediaUrl(r,owner,sign);
+            obj[key] = await MediaUrl(r,owner,sign);
         }
         // Keep the remaining valid entries of a gallery/row; avoid sending malformed empty components.
         if (obj["type"] is JsonValue t && t.TryGetValue<int>(out var type))

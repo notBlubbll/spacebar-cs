@@ -184,7 +184,7 @@ internal readonly record struct MediaContent(string Mime, int? Width = null, int
                 return Results.Text("Unable to render a preview frame", statusCode: 415);
             }
             var h = ctx.Response.Headers;
-            h.CacheControl = isPrivate ? "private, no-store" : "public, max-age=21600, immutable";
+            h.CacheControl = isPrivate ? "private, no-store" : CacheControl;
             h.XContentTypeOptions = "nosniff";
             h.ContentSecurityPolicy = "default-src 'none'; sandbox";
             return Results.Stream(file, info.Mime, fileDownloadName: info.Mime is "application/octet-stream" or "application/pdf" ? download ?? "file" : null, enableRangeProcessing: true);

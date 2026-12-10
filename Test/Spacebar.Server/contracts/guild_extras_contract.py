@@ -74,6 +74,12 @@ def run_contract(origin, datasource=None):
     role_id = role["id"]
 
     try:
+        # LoadGuild(related: true) spreads roles/emojis/stickers: the same relation payload
+        # GUILD_UPDATE now carries from the vanity path.
+        hydrated = call("GET", f"/guilds/{gid}", member)
+        assert isinstance(hydrated.get("roles"), list) and any(str(entry["id"]) == gid for entry in hydrated["roles"]), hydrated.keys()
+        assert isinstance(hydrated.get("emojis"), list) and isinstance(hydrated.get("stickers"), list), hydrated.keys()
+
         # ---- new-member-welcome: default document, MANAGE_GUILD gate, channel binding, caps ----
         default_home = call("GET", f"/guilds/{gid}/new-member-welcome", member)
         assert default_home == {"guild_id": gid, "enabled": False, "welcome_message": {"author_ids": [], "message": ""},
