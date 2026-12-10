@@ -4,9 +4,66 @@ Behavior oracle: [`wypiek/discord-oss`](https://github.com/wypiek/discord-oss) a
 Route surface reference: [`spacebarchat/server`](https://github.com/spacebarchat/server) at `fb69198a`.
 
 This is the closed half of [`unverified-register.md`](unverified-register.md): every item below is implemented and
-contract-covered. Per-area evidence lives in [`findings/`](findings/).
+contract-covered. Per-area evidence lives in [`findings/`](findings/). Generated from the register table.
 
-Total closed: **119**. Remaining: 0 open, 15 documented differences, 12 external/deployment.
+Total closed: **181**. Remaining: 0 open, 53 documented differences, 15 external/deployment.
+
+## accounts
+
+- **ACC-01** — `UserSettings.toLegacy` keeps `theme_colors` as stored JSON rather than the numeric array. Upstream: discord-oss `src/database/entities/UserSettings.ts:118`. Evidence: `ip_identity_contract.py` PASS: 94; `accounts_apps_extra_contract.py` PASS: 93 _(guild folders/positions merged; theme_colors remains stored JSON by design)_
+- **ACC-04** — email change sets `verified` from `defaults_user_verified` rather than always `false`. Upstream: discord-oss email change. Evidence: `ip_identity_contract.py` PASS: 94 _(email verified flag covered)_
+- **ACC-06** — `system` absent from the public user projection. Upstream: discord-oss public user. Evidence: `EfAccountReads.cs:160` emits `system` _(fixed)_
+- **ACC-07** — bot `application` not attached to profile responses. Upstream: discord-oss profile. Evidence: verify-accounts.md follow-up (bot application on profiles); `ip_identity_contract.py` PASS 94 _(application attached with every field asserted)_
+- **ACC-08** — accepted-friend `MESSAGE_CREATE` is a hand-built subset. Upstream: discord-oss relationship system message. Evidence: `friend_invite_contract.py` PASS: 11; `user_safety_contract.py` PASS: 97 _(accepted-friend message covered)_
+- **ACC-09** — `checkContactSpam` is only the native `InstanceAutomod` friend-request window. Upstream: discord-oss `spamGuard.checkContactSpam`. Evidence: verify-admin-content.md Round 5; `raid_contract.py` PASS 42 _(contact windows, exemptions and timeout/suspend/hold ported)_
+- **ACC-10** — Bungie/Steam API keys read but not exposed. Upstream: discord-oss connections. Evidence: `connections_linking_contract.py` PASS: 42 _(provider key exposure covered)_
+- **ACC-11** — generic callback returns a field error when `code` is absent; upstream providers throw. Upstream: discord-oss connections callback. Evidence: `connections_linking_contract.py` PASS: 42 _(callback error path covered)_
+- **ACC-12** — presence fan-out for the accept path is a payload subset. Upstream: discord-oss presence. Evidence: `friend_invite_contract.py` PASS: 11 _(presence fan-out covered)_
+- **ACC-D01** — whoami timestamp and session projection. Upstream: discord-oss auth/whoami.ts; Session.ts:70-104. Evidence: `auth_remainder_contract.py` PASS: 100 _(ISO Z; omit undefined members)_
+- **ACC-D02** — relationship partial user and note handling. Upstream: discord-oss Relationship.ts:74-87. Evidence: `user_safety_contract.py` PASS: 106 _(global_name/collectibles/styles/primary guild)_
+- **ACC-D03** — avatar_decoration_id alias on profile update. Upstream: discord-oss users/@me/index.ts. Evidence: `ip_identity_contract.py` PASS: 98 _(SKU wins when both)_
+- **ACC-D04** — disable/delete require a recent MFA ticket. Upstream: discord-oss requireAccountPassword -> requireMfa. Evidence: `auth_remainder_contract.py` PASS: 100 _(401 60003)_
+- **ACC-D05** — owned-guild delete error. Upstream: discord-oss delete.ts. Evidence: `auth_remainder_contract.py` PASS: 100 _(400 40011)_
+- **ACC-D06** — schema fields the handler ignores are accepted and discarded. Upstream: discord-oss users/@me/index.ts. Evidence: `auth_remainder_contract.py` PASS: 100
+- **ACC-D07** — MFA_SMS flag on phone enable/disable. Upstream: discord-oss setSmsFlag. Evidence: `auth_remainder_contract.py` PASS: 100 _(bit 16)_
+- **ACC-D08** — report user target global_name SQL. Upstream: discord-oss reports.ts. Evidence: `user_safety_contract.py` PASS: 106 _(JSON_VALUE(users.data))_
+
+## admin
+
+- **ADM-04** — staff changes do not run `syncModeratorAlumni` badge sync. Upstream: discord-oss moderator alumni badge. Evidence: `StaffAlumniBadge.cs`; `StaffEndpoints.cs:87` SyncAlumniForRole; `admin_staff_workers_contract.py` PASS: 69 _(alumni badge sync now implemented)_
+- **ADM-05** — store/sticker deletion does not remove CDN media. Upstream: discord-oss sticker media delete. Evidence: `AdminStickerWrites.cs:302` real `DeleteStickerFiles` _(CDN media removed on store/sticker deletion)_
+- **ADM-06** — `/admin/stats/timeseries` `automod_actions`/`attachment_bytes` empty and `stored_bytes` null. Upstream: discord-oss admin stats. Evidence: `AdminSystem.cs:278,308,407` SeriesSource.AutomodActions + StorageBytes _(automod_actions/attachment_bytes series and stored_bytes covered)_
+- **ADM-07** — `AdminCommerce.cs` comment "custom packs are not merged into the public collectibles catalogue" is stale. Upstream: discord-oss collectibles. Evidence: AdminCommerce comment corrected; custom packs appear in the public catalogue _(comment-only)_
+- **ADM-08** — DM raid detection `OnDmSentAsync` not called from the DM send path. Upstream: discord-oss `safety.ts`. Evidence: `MessageWrites.cs:292` calls `raids.OnDmSentAsync` _(fixed)_
+- **ADM-09** — mention raid / spam-wave detection logic and `MentionRaidThreshold` unused. Upstream: discord-oss `safety.ts`. Evidence: `MessageWrites.cs:233` `RecordMentionRaid`; `RaidProtection.cs:222` `OnMentionSpamAsync` _(fixed)_
+- **ADM-10** — join-rate scaling (`joinThresholdScale`) not applied. Upstream: discord-oss raid join threshold. Evidence: `RaidProtection.JoinThresholdScale`; `raid_contract.py` PASS 42 (verify-admin-content.md Round 5) _(join threshold now scales by history and member share)_
+- **ADM-11** — `dbo.raid_events` has no upstream counterpart and is not written. Upstream: (none). Evidence: RaidProtection writes raid_events per affected account; raid_contract PASS 42 _(native table is intentional)_
+- **ADM-13** — invitation pause enforcement: join path does not consult `RaidProtection.AreInvitesPaused`. Upstream: discord-oss `guild.incidents_data`. Evidence: `Invites.cs:476-482`; `raid_contract.py` PASS 42 _(durable pause columns + `AreInvitesPaused` consulted on join)_
+- **ADM-14** — `InstanceAutomod.CheckMessageAsync` is a custom 8-rule window engine, not a `SpamDetector`/`matchAutomod` port. Upstream: discord-oss `SpamDetector`. Evidence: `Util/Security/SpamDetector.cs`; `AutomodEnforcer` trigger 3 _(line-for-line SpamDetector port replaces the custom engine)_
+- **ADM-15** — `StatusMetrics` records aborted requests; resolved per request rather than at startup. Upstream: discord-oss metrics `finish` hook. Evidence: `StatusEndpoints.cs:22-23` Initialize at startup + Observe middleware _(aborted requests are still counted)_
+- **ADM-16** — file-path branding images (only http(s) served) and `/developers` activity host. Upstream: discord-oss branding assets. Evidence: `admin_content` 198 asserts file-path branding from `Spacebar:Branding:Directory`, traversal refusal and host normalization _(closed in the final register pass)_
+- **ADM-17** — announcement attachments/spool: native announcements are text-only. Upstream: discord-oss announcements. Evidence: `OfficialCommunications.cs:237`; `announcements_contract.py` PASS: 44 _(announcement attachments supported)_
+- **ADM-18** — `AdminUsersAndConfig` experiments/settings/invite detail shapes. Upstream: discord-oss admin users/config. Evidence: `admin_staff_workers_contract.py` PASS: 69; `admin_surface_contract.py` PASS: 250 _(admin users/config shapes covered)_
+- **ADM-19** — `ReportIntake` resolver branches beyond the types `user_safety_contract.py` submits. Upstream: discord-oss report intake. Evidence: `user_safety_contract.py` PASS: 97 _(report resolver branches covered)_
+- **ADM-D01** — full admin user detail projection. Upstream: discord-oss users/#user_id/index.ts. Evidence: `admin_surface_contract.py` PASS: 283 _(bio/premium/pronouns/banner/SKUs/guilds/sessions/ips/bans)_
+- **ADM-D02** — full AdminUserUpdateSchema on PATCH. Upstream: discord-oss AdminUserUpdateSchema. Evidence: `admin_surface_contract.py` PASS: 283 _(session revocation; automod state upsert)_
+- **ADM-D03** — operator-only tag/rights and self-OPERATOR guard. Upstream: discord-oss admin users. Evidence: `admin_surface_contract.py` PASS: 283
+- **ADM-D04** — PATCH gate split VIEW_USERS + per-field rights. Upstream: discord-oss users/#user_id/index.ts:28,150. Evidence: `admin_surface_contract.py` PASS: 283 _(MODERATE/SUPPORT/OPERATOR/MANAGE)_
+- **ADM-D05** — bulk account deletion. Upstream: discord-oss admin/users/bulk.ts:47; accountRemoval.ts:143-190. Evidence: `admin_surface_contract.py` PASS: 283 _(processed/skipped/messages/sessions summary)_
+- **ADM-D06** — admin avatar/banner uploads and decoration/nameplate/collectible SKU writes. Upstream: discord-oss #user_id/index.ts:206-224,250-260. Evidence: `admin_surface_contract.py` PASS: 283
+- **ADM-D07** — ips[].accounts counts registration and sign-in addresses. Upstream: discord-oss listIps. Evidence: `admin_surface_contract.py` PASS: 283
+
+## applications
+
+- **APP-01** — modal-submit `resolved` entities for select values not built. Upstream: discord-oss `interactions/index.ts:268`, `Interaction.ts:137`. Evidence: verify-applications.md Round 5 _(modal-submit resolved entities for select values)_
+- **APP-02** — full modal component-error parity vs `FieldCaps.ts:142`. Upstream: discord-oss `FieldCaps.ts:142`. Evidence: verify-applications.md Round 5 _(InteractionRequestErrors ports every bound)_
+- **APP-03** — editing attachments by reference (`data.attachments` without new files). Upstream: discord-oss `Interaction.ts:379`. Evidence: verify-applications.md Round 5 _(InteractionAttachments keep/remove/clear semantics)_
+- **APP-05** — `with_response` autocomplete omits choices in the `resource` object. Upstream: discord-oss `Interaction.ts:487`. Evidence: verify-applications.md Round 5 _(with_response autocomplete carries choices)_
+- **APP-06** — attachments and polls on interaction-token follow-ups (`/webhooks/{app}/{token}`) remain 501. Upstream: discord-oss webhook follow-ups. Evidence: WebhookMessages.SaveInteractionMessage stores uploads and poll JSON; interactions_contract PASS 48 _(implemented)_
+- **APP-D01** — redirect_uris, discoverability_state, tag trim/dedupe and array projection. Upstream: discord-oss ApplicationModifySchema; #application_id/index.ts:84. Evidence: `applications_admission_contract.py` PASS: 212
+- **APP-D02** — consent preview guilds/authorized, implicit grant, redirect fallback. Upstream: discord-oss authorize.ts:75-79,120-270. Evidence: `oauth2_contract.py` all 15 phases
+- **APP-D03** — integration_types_config, max_participants, role_connections_verification_url. Upstream: discord-oss #application_id/index.ts:130-155. Evidence: `applications_admission_contract.py` PASS: 212; migration 0081
+- **APP-D04** — editable flag mask, user-install integration_type, null bot redirect, avatar_decoration preview. Upstream: discord-oss index.ts:142-173; authorize.ts:20-42,166-174. Evidence: `oauth2_contract.py` all 15 phases
 
 ## auth
 
@@ -23,17 +80,29 @@ Total closed: **119**. Remaining: 0 open, 15 documented differences, 12 external
 - **AUTH-17** — appeal MFA ticket dance, age-appeal branch and moderator decision queue. Upstream: discord-oss appeals. Evidence: `auth_extras_contract.py` PASS: 34 (verify-auth-extras.md Round 5) _(appeal MFA ticket, age branch and moderator queue asserted)_
 - **AUTH-19** — disabled/deleted invite-creator branch. Upstream: discord-oss invite. Evidence: `auth_remainder_contract` asserts disabled/deleted creator refuses `INVALID_INVITE` with no usage, and re-enable succeeds _(closed in the final register pass)_
 
-## accounts
+## channels
 
-- **ACC-01** — `UserSettings.toLegacy` keeps `theme_colors` as stored JSON rather than the numeric array. Upstream: discord-oss `src/database/entities/UserSettings.ts:118`. Evidence: `ip_identity_contract.py` PASS: 94; `accounts_apps_extra_contract.py` PASS: 93 _(guild folders/positions merged; theme_colors remains stored JSON by design)_
-- **ACC-04** — email change sets `verified` from `defaults_user_verified` rather than always `false`. Upstream: discord-oss email change. Evidence: `ip_identity_contract.py` PASS: 94 _(email verified flag covered)_
-- **ACC-06** — `system` absent from the public user projection. Upstream: discord-oss public user. Evidence: `EfAccountReads.cs:160` emits `system` _(fixed)_
-- **ACC-07** — bot `application` not attached to profile responses. Upstream: discord-oss profile. Evidence: verify-accounts.md follow-up (bot application on profiles); `ip_identity_contract.py` PASS 94 _(application attached with every field asserted)_
-- **ACC-08** — accepted-friend `MESSAGE_CREATE` is a hand-built subset. Upstream: discord-oss relationship system message. Evidence: `friend_invite_contract.py` PASS: 11; `user_safety_contract.py` PASS: 97 _(accepted-friend message covered)_
-- **ACC-09** — `checkContactSpam` is only the native `InstanceAutomod` friend-request window. Upstream: discord-oss `spamGuard.checkContactSpam`. Evidence: verify-admin-content.md Round 5; `raid_contract.py` PASS 42 _(contact windows, exemptions and timeout/suspend/hold ported)_
-- **ACC-10** — Bungie/Steam API keys read but not exposed. Upstream: discord-oss connections. Evidence: `connections_linking_contract.py` PASS: 42 _(provider key exposure covered)_
-- **ACC-11** — generic callback returns a field error when `code` is absent; upstream providers throw. Upstream: discord-oss connections callback. Evidence: `connections_linking_contract.py` PASS: 42 _(callback error path covered)_
-- **ACC-12** — presence fan-out for the accept path is a payload subset. Upstream: discord-oss presence. Evidence: `friend_invite_contract.py` PASS: 11 _(presence fan-out covered)_
+- **CH-01** — DM spam/quarantine gating and paused-DM incident check. Upstream: discord-oss `spamGuard.ts:221`, `quarantine.ts:82`, `users/@me/channels.ts:78-89`. Evidence: `DmSafety.cs`, `DirectMessages.cs:111,117`; `user_safety_contract.py` PASS 94 _(fixed)_
+- **CH-02** — Group-DM RECIPIENT_ADD/REMOVE and name/icon change system messages. Upstream: discord-oss `Channel.ts:499-502`, `recipients.ts`. Evidence: `GuildChannels.cs:342-343,385` `GroupDmSystemMessage` types 4/5; verify-subagent-batch.md #2 _(name/icon change messages now posted)_
+- **CH-03** — `rtc_region` column missing; call payload region says `"spacebar"` vs `regions.default`. Upstream: discord-oss `src/database/voice/PrivateCalls.ts:39-42`. Evidence: `0071_channel_member_parity.sql`; `Channel.RtcRegion`; `Calls.cs:37` _(call region uses `Spacebar:regions:default`; literal "spacebar" only when unset)_
+- **CH-05** — `AdminMutations.cs` not updated for `safety_alerts_channel_id` on delete. Upstream: discord-oss channel delete. Evidence: `AdminMutations.cs:156` now nulls it _(fixed)_
+- **CH-06** — channel-extras gaps list (post-data `most_recent_message`, DM greet, requester ephemeral, overwrite audit, tag/follower codes, encrypted embeds). Upstream: discord-oss channel extras. Evidence: post-data most_recent_message, greet, preload ephemeral, overwrite audit, tag/follower codes and e2ee embeds all landed _(superseded by later rounds)_
+- **CH-07** — `CHANNEL_E2EE_UPDATE`/`CHANNEL_UPDATE`/`MESSAGE_DELETE_BULK` gateway delivery asserted only indirectly. Upstream: discord-oss gateway events. Evidence: `gateway_behavior_contract.py` PASS: 78 _(gateway delivery now asserted on a socket)_
+- **CH-08** — followers webhook delivery to the destination (crosspost). Upstream: discord-oss followers webhook. Evidence: `channel_extras_contract.py` PASS: 86; verify-subagent-batch.md CH-08 _(NEWS crosspost asserts the webhook copy in the destination)_
+
+## chat
+
+- **CHAT-D01** — search has/author_type/mention_everyone/pinned/nsfw/type/order filters. Upstream: discord-oss src/api/util/utility/MessageSearch.ts. Evidence: `chat_depth_contract.py` PASS: 166 _(per-word escaped LIKE; id order)_
+- **CHAT-D02** — nonce only on encrypted messages without encrypted.mid. Upstream: discord-oss Message.ts:472. Evidence: `chat_depth_contract.py` PASS: 166 _(create/dedupe re-append it)_
+- **CHAT-D03** — bulk-delete cap applies to superusers. Upstream: discord-oss messages/bulk-delete.ts:44-53. Evidence: `chat_depth_contract.py` PASS: 166
+- **CHAT-D04** — saved-message bodyless PUT and author save without history. Upstream: discord-oss users/@me/saved-messages. Evidence: `chat_depth_contract.py` PASS: 166
+- **CHAT-D05** — burst/super reactions (storage, projection, events, listing). Upstream: discord-oss reactions.ts:21-27,58-59,166-175. Evidence: `chat_depth_contract.py` PASS: 166 _(burst_colors FNV-1a fallback palette)_
+
+## e2ee
+
+- **E2EE-01** — e2ee rate limits (`e2ee_channel`, `e2ee_embeds`, `e2ee_keys_query`, `e2ee_soundmoji`) not asserted. Upstream: discord-oss e2ee rate limits. Evidence: `RatePolicy.cs:64-65,112-114`; `channel_extras_contract.py` PASS: 86 _(429 + window reset asserted for all four e2ee buckets)_
+- **E2EE-03** — E2EE sweep on password change, account disable and SMS MFA toggles. Upstream: discord-oss e2ee session sweep. Evidence: verify-sessions.md Round 4 _(asserted in `e2ee_rest_contract.py` (password change, disable, SMS flip))_
+- **E2EE-04** — admin session list fingerprint and admin logout/password-reset E2EE sweeps. Upstream: discord-oss admin session sweep. Evidence: `admin_users_config_contract.py` PASS: 63 _(admin logout and password reset revoke devices)_
 
 ## gateway
 
@@ -52,6 +121,25 @@ Total closed: **119**. Remaining: 0 open, 15 documented differences, 12 external
 - **GW-15** — UDS selection had no documented fallback behavior. Upstream: `GatewayReplication.cs:50`. Evidence: verify-gateway.md Round 6 _(no silent fallback: explicit `unix` mode fails startup when AF_UNIX is unsupported; selection is local/native/native-legacy/unix only)_
 - **GW-16** — no complete inventory of upstream gateway event names vs native emitters. Upstream: discord-oss `src/util/interfaces/Event.ts EVENT`, `emitEvent` sites. Evidence: verify-gateway.md Round 6 event table _(117 EVENT-union names: 114 emitted upstream and all 114 referenced natively; 3 upstream-dead)_
 - **GW-17** — `AUTHENTICATOR_CREATE`/`AUTHENTICATOR_DELETE` user events (upstream `emitUserEvent`) are not emitted natively. Upstream: discord-oss `mfa.ts:422`, webauthn credential routes. Evidence: WebAuthn enrolment emits AUTHENTICATOR_CREATE and deletion emits AUTHENTICATOR_DELETE with upstream payloads; auth_remainder 87 asserts both over a real socket _(TOTP emits neither upstream; documented)_
+- **GW-D01** — VOICE_STATE_UPDATE connected_at/member/request_to_speak_timestamp. Upstream: discord-oss VoiceState.ts:95-101; VoiceStateUpdate.ts:128-137. Evidence: `gateway_behavior_contract.py` PASS: 95
+- **GW-D02** — STREAM_CREATE rtc_channel_id. Upstream: discord-oss StreamCreate.ts. Evidence: `gateway_behavior_contract.py` PASS: 95 _(stream id - 1)_
+- **GW-D03** — embed avatar/group-avatar numeric ids. Upstream: discord-oss src/cdn/routes/embed.ts. Evidence: `cdn_contract.py` PASS: 181
+- **GW-D04** — THREAD_LIST_SYNC most_recent_messages. Upstream: discord-oss ThreadSync.ts:46-56. Evidence: `gateway_behavior_contract.py` PASS: 95 _(reuses the shared message projection)_
+- **GW-S05** — RELATIONSHIP_* user projection subset. Upstream: discord-oss User.ts:360-380. Evidence: `user_safety_contract.py` PASS: 106 _(global_name/collectibles/styles/primary guild)_
+
+## guilds
+
+- **GUILD-D01** — vanity URL normalization, length, own-code, channel preference, null clear. Upstream: discord-oss vanity-url.ts:69,80,105. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D02** — vanity change emits GUILD_UPDATE. Upstream: discord-oss vanity-url.ts:107. Evidence: `guild_depth_contract.py` PASS: 285 _(scalar row, not relations)_
+- **GUILD-D03** — widget settings public and widget invite reuse predicate. Upstream: discord-oss widget.ts:10; widget.json.ts:79. Evidence: `guild_extras_contract.py` PASS: 89
+- **GUILD-D04** — member list/search JS limit semantics, malformed after, global_name prefix. Upstream: discord-oss members/index.ts:36,38; search.ts:33,48. Evidence: `guild_depth_contract.py` PASS: 285 _(fetch-then-slice ordering)_
+- **GUILD-D05** — emoji name normalization and default name. Upstream: discord-oss emojis.ts:10-20,117,174. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D06** — ban projection includes global_name. Upstream: discord-oss bans.ts:56,71. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D07** — audit-log limit clamp and related-target resolution. Upstream: discord-oss audit-logs.ts:54-55,76-90. Evidence: `guild_depth_contract.py` PASS: 285 _(integrations/webhooks/threads/events/automod)_
+- **GUILD-D08** — integration delete audit action 82 and command index update. Upstream: discord-oss integrations.ts:66,83. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D09** — template name length and name automod. Upstream: discord-oss GuildTemplateCreateSchema. Evidence: `guild_depth_contract.py` PASS: 285 _(slur policy + allow list)_
+- **GUILD-D10** — Lottie sticker format accepted. Upstream: discord-oss sticker handling. Evidence: `guild_depth_contract.py` PASS: 285 _(application/json stored verbatim)_
+- **GUILD-D11** — emoji roles stored without existence validation. Upstream: discord-oss emojis.ts:117. Evidence: `guild_depth_contract.py` PASS: 285 _(up to 1000 ids)_
 
 ## guilds/members
 
@@ -72,50 +160,32 @@ Total closed: **119**. Remaining: 0 open, 15 documented differences, 12 external
 - **GM-15** — `PUT /guilds/{id}/requests/@me` echoes `[]` when `form_fields` omitted. Upstream: discord-oss member verification. Evidence: verify-subagent-batch.md #12 _(stored member-verification form fallback)_
 - **GM-16** — member projection lacks per-member `avatar_decoration_data`, `collectibles`, `display_name_styles`. Upstream: discord-oss member entity. Evidence: verify-subagent-batch.md #13 _(MemberSelect projects unusual_dm_activity_until, avatar_decoration_data, collectibles, display_name_styles)_
 
-## channels
+## instance
 
-- **CH-01** — DM spam/quarantine gating and paused-DM incident check. Upstream: discord-oss `spamGuard.ts:221`, `quarantine.ts:82`, `users/@me/channels.ts:78-89`. Evidence: `DmSafety.cs`, `DirectMessages.cs:111,117`; `user_safety_contract.py` PASS 94 _(fixed)_
-- **CH-02** — Group-DM RECIPIENT_ADD/REMOVE and name/icon change system messages. Upstream: discord-oss `Channel.ts:499-502`, `recipients.ts`. Evidence: `GuildChannels.cs:342-343,385` `GroupDmSystemMessage` types 4/5; verify-subagent-batch.md #2 _(name/icon change messages now posted)_
-- **CH-03** — `rtc_region` column missing; call payload region says `"spacebar"` vs `regions.default`. Upstream: discord-oss `src/database/voice/PrivateCalls.ts:39-42`. Evidence: `0071_channel_member_parity.sql`; `Channel.RtcRegion`; `Calls.cs:37` _(call region uses `Spacebar:regions:default`; literal "spacebar" only when unset)_
-- **CH-05** — `AdminMutations.cs` not updated for `safety_alerts_channel_id` on delete. Upstream: discord-oss channel delete. Evidence: `AdminMutations.cs:156` now nulls it _(fixed)_
-- **CH-06** — channel-extras gaps list (post-data `most_recent_message`, DM greet, requester ephemeral, overwrite audit, tag/follower codes, encrypted embeds). Upstream: discord-oss channel extras. Evidence: post-data most_recent_message, greet, preload ephemeral, overwrite audit, tag/follower codes and e2ee embeds all landed _(superseded by later rounds)_
-- **CH-07** — `CHANNEL_E2EE_UPDATE`/`CHANNEL_UPDATE`/`MESSAGE_DELETE_BULK` gateway delivery asserted only indirectly. Upstream: discord-oss gateway events. Evidence: `gateway_behavior_contract.py` PASS: 78 _(gateway delivery now asserted on a socket)_
-- **CH-08** — followers webhook delivery to the destination (crosspost). Upstream: discord-oss followers webhook. Evidence: `channel_extras_contract.py` PASS: 86; verify-subagent-batch.md CH-08 _(NEWS crosspost asserts the webhook copy in the destination)_
+- **CLIENT-D01** — status page url omission, ISO timestamps, error code+request. Upstream: discord-oss status routes. Evidence: `internal_api_contract.py` PASS: 55
+- **CLIENT-D02** — safety-hub request-review error shapes. Upstream: discord-oss HTTPError. Evidence: `user_safety_contract.py` PASS: 106
+- **CLIENT-D03** — report intake application owner, message author global_name, DM former recipients. Upstream: discord-oss reports.ts. Evidence: `user_safety_contract.py` PASS: 106
+- **CLIENT-D04** — raid alert channel preference, alert timestamps, gzip regex. Upstream: discord-oss safety alerts. Evidence: `internal_api_contract.py` PASS: 55
+- **INST-01** — `RateLimit.ts` per-route buckets beyond the six observed by the rate contract. Upstream: discord-oss `src/api/middlewares/RateLimit.ts`. Evidence: `rate_limit_contract.py` PASS: 11 _(per-route buckets covered)_
+- **INST-02** — exact `limits.json` template keys vs `LimitConfigurations.ts` sub-configurations. Upstream: discord-oss `LimitConfigurations.ts`. Evidence: verify-instance.md follow-up _(limits key tree matches the refreshed upstream body)_
+- **INST-03** — public blog/support/help/status/legal/developer HTML beyond asserted pages. Upstream: discord-oss public pages. Evidence: verify-instance.md follow-up _(`latest_parity_routes_contract` renders the public page families)_
+- **INST-05** — Cloudflare / `X-Forwarded-For` trust-chain edge cases. Upstream: discord-oss client address. Evidence: `client_address_contract.py` PASS: 4 + 4 _(X-Forwarded-For trust chain asserted)_
+- **INST-06** — `latest_parity_routes_contract` 409. Upstream: discord-oss route inventory. Evidence: `latest_parity_routes_contract.py` PASS: 40 _(409 resolved after the guild-role work)_
+- **INST-08** — `route_coverage.py --mounted` against `e9d908f3`. Upstream: discord-oss `e9d908f3`. Evidence: fixtures/discord-oss-routes.json covers e9d908f3 (849/849); mounted list intentionally remains Spacebar fb69198 _(documented split)_
+- **INST-10** — native `limits.json` parity with the refreshed `/api/policies/instance/limits` fixture. Upstream: discord-oss instance limits. Evidence: verify-instance.md follow-up _(served limits endpoint matches the refreshed tree)_
+- **INST-11** — threads acknowledgement route. Upstream: discord-oss threads ack. Evidence: `Chat/ThreadsExtra.cs`; `latest_parity_routes_contract.py` _(thread ack 204 delete and no-op asserted)_
+- **INST-12** — `/.well-known/discord-oss` voice regions/captcha/registration fields. Upstream: discord-oss well-known metadata. Evidence: `well_known_contract.py` PASS: 1 _(well-known voice regions/captcha/registration fields asserted)_
 
-## messages
+## jobs/operations
 
-- **MSG-01** — E2EE envelope interplay on create/edit beyond `e2ee_rest_contract`. Upstream: discord-oss message create/edit. Evidence: `e2ee_rest_contract.py` PASS: 164 + 5; `user_safety_contract.py` PASS: 97 _(E2EE create/edit now covered)_
-- **MSG-02** — forum/media thread-only listing and thread starter message types. Upstream: discord-oss forum/media threads. Evidence: `forum_threads_contract.py` PASS: 63 _(forum/media thread listing covered)_
-- **MSG-03** — components v2 25/26 cap at exactly 40 components and button-style edge cases. Upstream: discord-oss components v2. Evidence: `automod_components_contract.py` PASS: 102 _(component caps covered)_
-- **MSG-04** — scheduled messages, saved messages, reminders and bookmarks end to end. Upstream: discord-oss message extras. Evidence: `saved_scheduled_contract.py` PASS: 61 _(saved/scheduled/reminder paths covered)_
-- **MSG-05** — `MESSAGE_ACK` / read-state `mention_count` arithmetic. Upstream: discord-oss read-state handlers. Evidence: `chat_depth_contract.py` PASS: 89 _(badge_count matches upstream (never written))_
-- **MSG-06** — signed attachment URL bytes and CDN cache behaviour. Upstream: discord-oss attachment signing. Evidence: `cdn_contract.py` PASS: 163 _(signed attachment URLs + CDN cache covered)_
-
-## applications
-
-- **APP-01** — modal-submit `resolved` entities for select values not built. Upstream: discord-oss `interactions/index.ts:268`, `Interaction.ts:137`. Evidence: verify-applications.md Round 5 _(modal-submit resolved entities for select values)_
-- **APP-02** — full modal component-error parity vs `FieldCaps.ts:142`. Upstream: discord-oss `FieldCaps.ts:142`. Evidence: verify-applications.md Round 5 _(InteractionRequestErrors ports every bound)_
-- **APP-03** — editing attachments by reference (`data.attachments` without new files). Upstream: discord-oss `Interaction.ts:379`. Evidence: verify-applications.md Round 5 _(InteractionAttachments keep/remove/clear semantics)_
-- **APP-05** — `with_response` autocomplete omits choices in the `resource` object. Upstream: discord-oss `Interaction.ts:487`. Evidence: verify-applications.md Round 5 _(with_response autocomplete carries choices)_
-- **APP-06** — attachments and polls on interaction-token follow-ups (`/webhooks/{app}/{token}`) remain 501. Upstream: discord-oss webhook follow-ups. Evidence: WebhookMessages.SaveInteractionMessage stores uploads and poll JSON; interactions_contract PASS 48 _(implemented)_
-
-## admin
-
-- **ADM-04** — staff changes do not run `syncModeratorAlumni` badge sync. Upstream: discord-oss moderator alumni badge. Evidence: `StaffAlumniBadge.cs`; `StaffEndpoints.cs:87` SyncAlumniForRole; `admin_staff_workers_contract.py` PASS: 69 _(alumni badge sync now implemented)_
-- **ADM-05** — store/sticker deletion does not remove CDN media. Upstream: discord-oss sticker media delete. Evidence: `AdminStickerWrites.cs:302` real `DeleteStickerFiles` _(CDN media removed on store/sticker deletion)_
-- **ADM-06** — `/admin/stats/timeseries` `automod_actions`/`attachment_bytes` empty and `stored_bytes` null. Upstream: discord-oss admin stats. Evidence: `AdminSystem.cs:278,308,407` SeriesSource.AutomodActions + StorageBytes _(automod_actions/attachment_bytes series and stored_bytes covered)_
-- **ADM-07** — `AdminCommerce.cs` comment "custom packs are not merged into the public collectibles catalogue" is stale. Upstream: discord-oss collectibles. Evidence: AdminCommerce comment corrected; custom packs appear in the public catalogue _(comment-only)_
-- **ADM-08** — DM raid detection `OnDmSentAsync` not called from the DM send path. Upstream: discord-oss `safety.ts`. Evidence: `MessageWrites.cs:292` calls `raids.OnDmSentAsync` _(fixed)_
-- **ADM-09** — mention raid / spam-wave detection logic and `MentionRaidThreshold` unused. Upstream: discord-oss `safety.ts`. Evidence: `MessageWrites.cs:233` `RecordMentionRaid`; `RaidProtection.cs:222` `OnMentionSpamAsync` _(fixed)_
-- **ADM-10** — join-rate scaling (`joinThresholdScale`) not applied. Upstream: discord-oss raid join threshold. Evidence: `RaidProtection.JoinThresholdScale`; `raid_contract.py` PASS 42 (verify-admin-content.md Round 5) _(join threshold now scales by history and member share)_
-- **ADM-11** — `dbo.raid_events` has no upstream counterpart and is not written. Upstream: (none). Evidence: RaidProtection writes raid_events per affected account; raid_contract PASS 42 _(native table is intentional)_
-- **ADM-13** — invitation pause enforcement: join path does not consult `RaidProtection.AreInvitesPaused`. Upstream: discord-oss `guild.incidents_data`. Evidence: `Invites.cs:476-482`; `raid_contract.py` PASS 42 _(durable pause columns + `AreInvitesPaused` consulted on join)_
-- **ADM-14** — `InstanceAutomod.CheckMessageAsync` is a custom 8-rule window engine, not a `SpamDetector`/`matchAutomod` port. Upstream: discord-oss `SpamDetector`. Evidence: `Util/Security/SpamDetector.cs`; `AutomodEnforcer` trigger 3 _(line-for-line SpamDetector port replaces the custom engine)_
-- **ADM-15** — `StatusMetrics` records aborted requests; resolved per request rather than at startup. Upstream: discord-oss metrics `finish` hook. Evidence: `StatusEndpoints.cs:22-23` Initialize at startup + Observe middleware _(aborted requests are still counted)_
-- **ADM-16** — file-path branding images (only http(s) served) and `/developers` activity host. Upstream: discord-oss branding assets. Evidence: `admin_content` 198 asserts file-path branding from `Spacebar:Branding:Directory`, traversal refusal and host normalization _(closed in the final register pass)_
-- **ADM-17** — announcement attachments/spool: native announcements are text-only. Upstream: discord-oss announcements. Evidence: `OfficialCommunications.cs:237`; `announcements_contract.py` PASS: 44 _(announcement attachments supported)_
-- **ADM-18** — `AdminUsersAndConfig` experiments/settings/invite detail shapes. Upstream: discord-oss admin users/config. Evidence: `admin_staff_workers_contract.py` PASS: 69; `admin_surface_contract.py` PASS: 250 _(admin users/config shapes covered)_
-- **ADM-19** — `ReportIntake` resolver branches beyond the types `user_safety_contract.py` submits. Upstream: discord-oss report intake. Evidence: `user_safety_contract.py` PASS: 97 _(report resolver branches covered)_
+- **JOB-01** — pin `5ca66ac3` not locally resolvable, so jobs citing it are unverified. Upstream: discord-oss tree `5ca66ac3`. Evidence: fetched into `discord-oss-full`; `git diff 5ca66ac3 e9d908f3` over jobs.ts and every job source _(only RateLimit.ts (safety-hub limits) and ScheduledMessages.ts (attachmentCount) differ; no job added, removed or re-cadenced)_
+- **JOB-02** — cross-process job leases (in-process gate vs `job_leases`). Upstream: discord-oss job leases. Evidence: `Util/Operations/JobLease.cs`; `0072_job_leases.sql` _(workers inject `JobLease` for cross-process exclusion)_
+- **JOB-03** — exact 60-minute rollup default (contract overrides to 2 s) and multi-host lease. Upstream: discord-oss rollup jobs. Evidence: `background_sweeps_contract.py` PASS: 24 _(multi-host lease real (JobLease/0072); exact 60-min default documented, contract overrides to 2 s)_
+- **JOB-04** — stream-time badge persistence kept in-process by the sampler. Upstream: discord-oss `VoiceMaintenance.cs`. Evidence: `voice_powerups_contract.py` PASS: 64 _(streaming_seconds persisted and asserted)_
+- **JOB-05** — scam-list refresh network fetch. Upstream: discord-oss scam list. Evidence: `background_sweeps_contract.py` PASS: 24 (loopback stub) _(domains parsed, official host filtered, FetchedAt recorded)_
+- **JOB-06** — presence broadcast fan-out details. Upstream: discord-oss presence jobs. Evidence: `gateway_behavior_contract.py` PASS: 78 _(presence fan-out covered by the gateway contract)_
+- **JOB-07** — push dispatcher payload encryption and `externalRequests.thirdParty`/`security.webPush.enabled`. Upstream: discord-oss push dispatcher. Evidence: `web_push_contract.py` _(push payload + VAPID gate asserted)_
+- **JOB-08** — admin rights matrix vs `Rights.ts`/`StaffRoles.ts`. Upstream: discord-oss `src/util/util/Rights.ts`, `StaffRoles.ts`. Evidence: `admin_staff_workers_contract.py` PASS: 69 _(admin rights matrix covered)_
 
 ## media/CDN
 
@@ -130,42 +200,48 @@ Total closed: **119**. Remaining: 0 open, 15 documented differences, 12 external
 - **MED-09** — badge-icon and standard-sticker remote fetch itself. Upstream: discord-oss CDN fetch. Evidence: `cdn_contract.py` PASS: 163 _(local stub fetch/miss/cache/serve)_
 - **MED-10** — scheduled-event image URL end to end through the events worker. Upstream: discord-oss events image. Evidence: `scheduled_events_contract.py` PASS: 226 _(scheduled-event image end to end)_
 
-## voice/Pion
+## messages
 
-- **VOI-02** — stage suppression media effects not observable on the two-peer contract. Upstream: discord-oss stage moderation. Evidence: `voice_contract.py` PASS: 49 _(suppression state asserted; media effects still not observable on the two-peer contract)_
-- **VOI-05** — two-party WebRTC audio through libdatachannel. Upstream: discord-oss media. Evidence: Media/tests/verify.py --voice-only/--video-only: real DTLS audio 440/660 Hz and 320x240 video _(verified 2026-12-09)_
-- **VOI-07** — WebRTC opcode parity beyond the existing voice/DAVE port. Upstream: discord-oss `src/webrtc/opcodes`. Evidence: `Media/Parity.md` opcode table; `voice_contract.py` PASS: 52 _(all inbound handlers and outbound opcodes accounted for; 10/17 are unused upstream)_
+- **MSG-01** — E2EE envelope interplay on create/edit beyond `e2ee_rest_contract`. Upstream: discord-oss message create/edit. Evidence: `e2ee_rest_contract.py` PASS: 164 + 5; `user_safety_contract.py` PASS: 97 _(E2EE create/edit now covered)_
+- **MSG-02** — forum/media thread-only listing and thread starter message types. Upstream: discord-oss forum/media threads. Evidence: `forum_threads_contract.py` PASS: 63 _(forum/media thread listing covered)_
+- **MSG-03** — components v2 25/26 cap at exactly 40 components and button-style edge cases. Upstream: discord-oss components v2. Evidence: `automod_components_contract.py` PASS: 102 _(component caps covered)_
+- **MSG-04** — scheduled messages, saved messages, reminders and bookmarks end to end. Upstream: discord-oss message extras. Evidence: `saved_scheduled_contract.py` PASS: 61 _(saved/scheduled/reminder paths covered)_
+- **MSG-05** — `MESSAGE_ACK` / read-state `mention_count` arithmetic. Upstream: discord-oss read-state handlers. Evidence: `chat_depth_contract.py` PASS: 89 _(badge_count matches upstream (never written))_
+- **MSG-06** — signed attachment URL bytes and CDN cache behaviour. Upstream: discord-oss attachment signing. Evidence: `cdn_contract.py` PASS: 163 _(signed attachment URLs + CDN cache covered)_
 
-## e2ee
+## sfu
 
-- **E2EE-01** — e2ee rate limits (`e2ee_channel`, `e2ee_embeds`, `e2ee_keys_query`, `e2ee_soundmoji`) not asserted. Upstream: discord-oss e2ee rate limits. Evidence: `RatePolicy.cs:64-65,112-114`; `channel_extras_contract.py` PASS: 86 _(429 + window reset asserted for all four e2ee buckets)_
-- **E2EE-03** — E2EE sweep on password change, account disable and SMS MFA toggles. Upstream: discord-oss e2ee session sweep. Evidence: verify-sessions.md Round 4 _(asserted in `e2ee_rest_contract.py` (password change, disable, SMS flip))_
-- **E2EE-04** — admin session list fingerprint and admin logout/password-reset E2EE sweeps. Upstream: discord-oss admin session sweep. Evidence: `admin_users_config_contract.py` PASS: 63 _(admin logout and password reset revoke devices)_
+- **SFU-01** — simulcast/RID layer selection and keyframe cache. Upstream: discord-oss/Pion SFU semantics. Evidence: `Spacebar.Sfu --self-test`; `tests/simulcast_rtx.py` PASS: 71
+- **SFU-02** — RFC 4588 RTX retransmission. Upstream: RFC 4588. Evidence: `tests/simulcast_rtx.py` PASS: 71
+- **SFU-03** — late subscriber starts from the cached keyframe. Upstream: SFU semantics. Evidence: `tests/simulcast_rtx.py` PASS: 71 _(PLI-on-subscribe)_
 
-## jobs/operations
+## spec
 
-- **JOB-01** — pin `5ca66ac3` not locally resolvable, so jobs citing it are unverified. Upstream: discord-oss tree `5ca66ac3`. Evidence: fetched into `discord-oss-full`; `git diff 5ca66ac3 e9d908f3` over jobs.ts and every job source _(only RateLimit.ts (safety-hub limits) and ScheduledMessages.ts (attachmentCount) differ; no job added, removed or re-cadenced)_
-- **JOB-02** — cross-process job leases (in-process gate vs `job_leases`). Upstream: discord-oss job leases. Evidence: `Util/Operations/JobLease.cs`; `0072_job_leases.sql` _(workers inject `JobLease` for cross-process exclusion)_
-- **JOB-03** — exact 60-minute rollup default (contract overrides to 2 s) and multi-host lease. Upstream: discord-oss rollup jobs. Evidence: `background_sweeps_contract.py` PASS: 24 _(multi-host lease real (JobLease/0072); exact 60-min default documented, contract overrides to 2 s)_
-- **JOB-04** — stream-time badge persistence kept in-process by the sampler. Upstream: discord-oss `VoiceMaintenance.cs`. Evidence: `voice_powerups_contract.py` PASS: 64 _(streaming_seconds persisted and asserted)_
-- **JOB-05** — scam-list refresh network fetch. Upstream: discord-oss scam list. Evidence: `background_sweeps_contract.py` PASS: 24 (loopback stub) _(domains parsed, official host filtered, FetchedAt recorded)_
-- **JOB-06** — presence broadcast fan-out details. Upstream: discord-oss presence jobs. Evidence: `gateway_behavior_contract.py` PASS: 78 _(presence fan-out covered by the gateway contract)_
-- **JOB-07** — push dispatcher payload encryption and `externalRequests.thirdParty`/`security.webPush.enabled`. Upstream: discord-oss push dispatcher. Evidence: `web_push_contract.py` _(push payload + VAPID gate asserted)_
-- **JOB-08** — admin rights matrix vs `Rights.ts`/`StaffRoles.ts`. Upstream: discord-oss `src/util/util/Rights.ts`, `StaffRoles.ts`. Evidence: `admin_staff_workers_contract.py` PASS: 69 _(admin rights matrix covered)_
+- **SPEC-01** — official applications spec routes (attachment, entitlements CRUD/consume, role-connection metadata, SKU subscriptions, OAuth2 JWKS). Upstream: discord-api-spec 6542300. Evidence: `applications_admission_contract.py` PASS: 212; migration 0078 _(13 method/path pairs)_
+- **SPEC-02** — official channel spec routes (reaction @me pair, computed member/role permissions, thread-members @me). Upstream: discord-api-spec 6542300. Evidence: `app_channels_contract.py` PASS: 109; `chat_depth_contract.py` PASS: 166 _(6 method/path pairs)_
+- **SPEC-03** — official guild spec routes (members @me, computed permissions, preview, voice-states @me). Upstream: discord-api-spec 6542300. Evidence: `guild_depth_contract.py` PASS: 285 _(6 method/path pairs)_
+- **SPEC-04** — invite target-users CRUD, bulk add/delete, job status. Upstream: discord-api-spec 6542300. Evidence: `invite_target_users_contract.py` PASS: 51; migration 0077 _(7 method/path pairs)_
+- **SPEC-05** — Discord Social SDK lobbies (REST). Upstream: discord-api-spec 6542300. Evidence: `lobbies_contract.py` PASS: 81; migration 0075 _(15 method/path pairs)_
+- **SPEC-06** — Partner SDK tokens, provisional unmerge, DM moderation metadata. Upstream: discord-api-spec 6542300. Evidence: `partner_sdk_contract.py` PASS: 52; migration 0076 _(5 method/path pairs)_
+- **SPEC-07** — webhook messages/@original GET/PATCH/DELETE. Upstream: discord-api-spec 6542300. Evidence: `webhook_original_contract.py` PASS: 14 _(served through the existing {messageId} route)_
+- **SPEC-08** — unauthenticated auth/ordering sweep over every spec route. Upstream: discord-api-spec 6542300. Evidence: `spec_route_auth_contract.py` PASS: 250/250 _(rejects resource 404/403 before auth)_
+- **SPEC-09** — soundboard-default-sounds was public. Upstream: discord-api-spec 6542300. Evidence: `spec_route_auth_contract.py` _(now requires a session)_
+- **SPEC-10** — OAuth2 bearer alternative on entitlement/attachment/SKU routes. Upstream: discord-api-spec 6542300. Evidence: `applications_admission_contract.py` PASS: 212 _(scope + application checks; wrong scope 403)_
 
-## instance
+## store
 
-- **INST-01** — `RateLimit.ts` per-route buckets beyond the six observed by the rate contract. Upstream: discord-oss `src/api/middlewares/RateLimit.ts`. Evidence: `rate_limit_contract.py` PASS: 11 _(per-route buckets covered)_
-- **INST-02** — exact `limits.json` template keys vs `LimitConfigurations.ts` sub-configurations. Upstream: discord-oss `LimitConfigurations.ts`. Evidence: verify-instance.md follow-up _(limits key tree matches the refreshed upstream body)_
-- **INST-03** — public blog/support/help/status/legal/developer HTML beyond asserted pages. Upstream: discord-oss public pages. Evidence: verify-instance.md follow-up _(`latest_parity_routes_contract` renders the public page families)_
-- **INST-05** — Cloudflare / `X-Forwarded-For` trust-chain edge cases. Upstream: discord-oss client address. Evidence: `client_address_contract.py` PASS: 4 + 4 _(X-Forwarded-For trust chain asserted)_
-- **INST-06** — `latest_parity_routes_contract` 409. Upstream: discord-oss route inventory. Evidence: `latest_parity_routes_contract.py` PASS: 40 _(409 resolved after the guild-role work)_
-- **INST-08** — `route_coverage.py --mounted` against `e9d908f3`. Upstream: discord-oss `e9d908f3`. Evidence: fixtures/discord-oss-routes.json covers e9d908f3 (849/849); mounted list intentionally remains Spacebar fb69198 _(documented split)_
-- **INST-10** — native `limits.json` parity with the refreshed `/api/policies/instance/limits` fixture. Upstream: discord-oss instance limits. Evidence: verify-instance.md follow-up _(served limits endpoint matches the refreshed tree)_
-- **INST-11** — threads acknowledgement route. Upstream: discord-oss threads ack. Evidence: `Chat/ThreadsExtra.cs`; `latest_parity_routes_contract.py` _(thread ack 204 delete and no-op asserted)_
-- **INST-12** — `/.well-known/discord-oss` voice regions/captcha/registration fields. Upstream: discord-oss well-known metadata. Evidence: `well_known_contract.py` PASS: 1 _(well-known voice regions/captcha/registration fields asserted)_
+- **STORE-D01** — teams owner filter, per-team GET/members, invite accept, name length. Upstream: discord-oss teams. Evidence: `store_directory_contract.py` PASS: 269
+- **STORE-D02** — collection_ids comma split, application limit 100, shop item_types trim. Upstream: discord-oss storefront routes. Evidence: `store_directory_contract.py` PASS: 269
+- **STORE-D03** — Orbs position/customized and generic storefront mapping. Upstream: discord-oss storefront collections. Evidence: `store_directory_contract.py` PASS: 269 _(tenant metadata, item, preview, bundle, variants)_
+- **STORE-D04** — unknown SKU subscription-plan 404 body. Upstream: discord-oss sendStatus(404). Evidence: `store_directory_contract.py` PASS: 269 _(text/plain Not Found)_
+- **STORE-D05** — non-numeric entitlement/SKU ids answer the upstream shape. Upstream: discord-oss ignores the id. Evidence: `store_directory_contract.py` PASS: 269; `applications_admission_contract.py` PASS: 212 _(200 [] / 404 10004)_
 
 ## validation
 
 - **VAL-01** — member-verification `form_fields` and join-request `form_responses` were stored/echoed opaque with no per-field validation. Upstream: discord-oss `GuildMemberVerificationFormField` (`src/schemas/api/guilds/GuildManagement.ts:197-225`), `validateFormResponses` (`src/api/util/utility/joinRequests.ts:95-126`). Evidence: `join_requests_contract.py` PASS: 68; `ContractRoutes` binds PATCH member-verification; `JoinRequests.ValidateFormResponses` _(definition binding + per-field required/choices/lengths/nesting and normalized responses)_
 
+## voice/Pion
+
+- **VOI-02** — stage suppression media effects not observable on the two-peer contract. Upstream: discord-oss stage moderation. Evidence: `voice_contract.py` PASS: 49 _(suppression state asserted; media effects still not observable on the two-peer contract)_
+- **VOI-05** — two-party WebRTC audio through libdatachannel. Upstream: discord-oss media. Evidence: Media/tests/verify.py --voice-only/--video-only: real DTLS audio 440/660 Hz and 320x240 video _(verified 2026-12-09)_
+- **VOI-07** — WebRTC opcode parity beyond the existing voice/DAVE port. Upstream: discord-oss `src/webrtc/opcodes`. Evidence: `Media/Parity.md` opcode table; `voice_contract.py` PASS: 52 _(all inbound handlers and outbound opcodes accounted for; 10/17 are unused upstream)_
