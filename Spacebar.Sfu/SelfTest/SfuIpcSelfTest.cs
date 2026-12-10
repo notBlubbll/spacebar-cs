@@ -136,6 +136,39 @@ public static class SfuIpcSelfTest
                 Assert(leftDave?.Payload.Type == "left", $"encrypted peer {clientId} leaves");
             }
 
+            // Room policy: a user may hold many stream-room peers, but only one guild/DM
+            // voice peer; joining a second voice room evicts the first.
+            async Task<SfuIpcEnvelope> RequestAsync(string id, SfuIpcPayload payload)
+            {
+                await SendAsync(stream, new SfuIpcEnvelope { Id = id, Type = "request", Payload = payload }, cts.Token);
+                return (await ReceiveAsync(stream, cts.Token))!;
+            }
+            foreach (var (clientId, roomId, roomType) in new[]
+                     {
+                         ("stream-a", "stream-1", "stream"),
+                         ("stream-b", "stream-2", "stream"),
+                         ("voice-1", "voice-1", "guild-voice"),
+                     })
+            {
+                var joinedRoom = await RequestAsync("join-" + clientId, new SfuIpcPayload
+                {
+                    Type = "join", ClientId = clientId, RoomId = roomId, RoomType = roomType, UserId = "user-x",
+                });
+                Assert(joinedRoom.Payload.Type == "joined", $"join {roomType} room {roomId}");
+            }
+            var secondVoice = await RequestAsync("join-voice-2", new SfuIpcPayload
+            {
+                Type = "join", ClientId = "voice-2", RoomId = "voice-2", RoomType = "guild-voice", UserId = "user-x",
+            });
+            Assert(secondVoice.Payload.Type == "joined", "join a second guild-voice room");
+            var evicted = await RequestAsync("leave-voice-1", new SfuIpcPayload { Type = "leave", ClientId = "voice-1" });
+            Assert(evicted.Error is not null, "the first guild-voice peer was evicted");
+            foreach (var clientId in new[] { "stream-a", "stream-b", "voice-2" })
+            {
+                var left = await RequestAsync("leave-" + clientId, new SfuIpcPayload { Type = "leave", ClientId = clientId });
+                Assert(left.Payload.Type == "left", $"stream/voice peer {clientId} survived and left cleanly");
+            }
+
             cts.Cancel();
             try { await serverTask; } catch (OperationCanceledException) { }
 

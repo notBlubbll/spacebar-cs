@@ -53,6 +53,8 @@ public sealed class SfuEngine : IAsyncDisposable
                 "moderate" => Moderate(payload),
                 "keyframe" => Keyframe(payload),
                 "native" => Native(payload),
+                "drop" => Drop(payload),
+                "stats" => Stats(payload),
                 _ => SfuIpcResult.Fail($"unknown message type: {payload.Type}"),
             };
         }
@@ -135,7 +137,13 @@ public sealed class SfuEngine : IAsyncDisposable
 
         var answer = await media.CreateAnswerAsync(peer, p.Sdp, ct);
         AttachMediaHandlers(peer);
-        return SfuIpcResult.Ok(new SfuIpcPayload { Type = "answer", ClientId = p.ClientId, Sdp = answer });
+        return SfuIpcResult.Ok(new SfuIpcPayload
+        {
+            Type = "answer",
+            ClientId = p.ClientId,
+            Sdp = answer,
+            VideoCodec = peer.SelectedVideoCodec,
+        });
     }
 
     private SfuIpcResult Publish(SfuIpcPayload p)
@@ -329,9 +337,14 @@ public sealed class SfuEngine : IAsyncDisposable
         {
             if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
             if (rooms.TryGetValue(peer.RoomId, out var room))
-                room.ApplyModeration(peer.UniqueId, p.BlockAudio ?? false, p.BlockVideo ?? false, p.Deaf ?? false);
-            foreach (var subscription in peer.Subscriptions.Values)
-                subscription.Paused = peer.Deaf;
+            {
+                // An omitted field keeps its current value, so a deaf-only moderate does not
+                // silently unblock audio or video.
+                room.ApplyModeration(peer.UniqueId,
+                    p.BlockAudio ?? peer.BlockAudio,
+                    p.BlockVideo ?? peer.BlockVideo,
+                    p.Deaf ?? peer.Deaf);
+            }
         }
         return SfuIpcResult.Silence();
     }
@@ -348,6 +361,60 @@ public sealed class SfuEngine : IAsyncDisposable
             options.WriteLog($"DAVE-encrypted track {track.Id}: keyframe request ignored (SFU cannot verify or serve one).");
         else if (track is not null) rtcp.RequestKeyframe(track);
         return SfuIpcResult.Silence();
+    }
+
+    /// <summary>Test hook: drop the next N packets of one subscription without pausing the track.</summary>
+    private SfuIpcResult Drop(SfuIpcPayload p)
+    {
+        if (!options.TestHooks) return SfuIpcResult.Fail("test hooks are not enabled");
+        lock (gate)
+        {
+            if (!peers.TryGetValue(p.ClientId, out var subscriber)) return SfuIpcResult.Fail("peer not found");
+            if (!peers.TryGetValue(p.PublisherId ?? "", out var publisher)) return SfuIpcResult.Fail("publisher not found");
+            var key = publisher.UniqueId + "_" + p.TrackType;
+            if (!subscriber.Subscriptions.TryGetValue(key, out var subscription))
+                return SfuIpcResult.Fail("not subscribed");
+            subscription.DropNext(p.Count ?? 1);
+            return SfuIpcResult.Ok(new SfuIpcPayload
+            {
+                Type = "dropped",
+                ClientId = p.ClientId,
+                TrackType = p.TrackType,
+                Count = p.Count ?? 1,
+            });
+        }
+    }
+
+    /// <summary>RTCP and per-subscription counters, for the harness and for operators.</summary>
+    private SfuIpcResult Stats(SfuIpcPayload p)
+    {
+        long forwarded = 0, dropped = 0;
+        var kindFilter = ParseTrackKind(p.TrackType);
+        lock (gate)
+        {
+            var scope = string.IsNullOrEmpty(p.ClientId)
+                ? peers.Values
+                : peers.Values.Where(peer => peer.UniqueId == p.ClientId);
+            foreach (var peer in scope)
+                foreach (var subscription in peer.Subscriptions.Values)
+                {
+                    if (kindFilter is not null && subscription.Track.Kind != kindFilter) continue;
+                    forwarded += subscription.ForwardedCount;
+                    dropped += subscription.DroppedCount;
+                }
+        }
+        return SfuIpcResult.Ok(new SfuIpcPayload
+        {
+            Type = "stats",
+            ClientId = p.ClientId,
+            Nacks = rtcp.Nacks,
+            Resends = rtcp.Resends,
+            ResendMisses = rtcp.ResendMisses,
+            Keyframes = rtcp.KeyframesRelayed,
+            PublisherNacks = rtcp.PublisherNacks,
+            Forwarded = forwarded,
+            Dropped = dropped,
+        });
     }
 
     private SfuIpcResult Native(SfuIpcPayload p)
@@ -380,12 +447,14 @@ public sealed class SfuEngine : IAsyncDisposable
             var index = stream.Index;
             stream.OnRtpPacketReceivedByIndex += (_, _, _, packet) => OnRtpReceived(peer, SfuTrackKind.Audio, index, packet);
             stream.OnReceiveReportByIndex += (_, _, _, report) => rtcp.OnRtcp(peer, report);
+            stream.OnNackReceived += (lost, unsent) => rtcp.OnNackReceived(peer, lost, unsent);
         }
         foreach (var stream in peer.VideoStreams)
         {
             var index = stream.Index;
             stream.OnRtpPacketReceivedByIndex += (_, _, _, packet) => OnRtpReceived(peer, SfuTrackKind.Video, index, packet);
             stream.OnReceiveReportByIndex += (_, _, _, report) => rtcp.OnRtcp(peer, report);
+            stream.OnNackReceived += (lost, unsent) => rtcp.OnNackReceived(peer, lost, unsent);
         }
         options.WriteLog($"Media handlers attached for {peer.UniqueId}: {peer.AudioIngressStreams.Count} audio in, " +
                          $"{peer.AudioEgressStreams.Count} audio out, {peer.VideoIngressStreams.Count} video in, " +

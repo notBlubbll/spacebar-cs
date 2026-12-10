@@ -218,10 +218,13 @@ internal sealed class MlsExternalSender
     internal byte[] Package => MlsTls.Concat(MlsTls.Opaque(PublicKey), MlsTls.U16(1), MlsTls.Opaque(Identity));
 
     private byte[] Sign(string label, byte[] content) =>
-        privateKey.SignData(MlsTls.Concat(MlsTls.Opaque("MLS 1.0 " + label), MlsTls.Opaque(content)), HashAlgorithmName.SHA256);
+        privateKey.SignData(MlsTls.Concat(MlsTls.Opaque("MLS 1.0 " + label), MlsTls.Opaque(content)),
+            HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
 
-    /// <summary>Builds one external proposal and its reference hash. Signature format is raw r||s
-    /// (IEEE P1363), which is what Node's crypto.sign produces for EC keys.</summary>
+    /// <summary>Builds one external proposal and its reference hash. Signature format is the
+    /// ASN.1 DER ECDSA-Sig-Value (Rfc3279DerSequence), which is what mlspp/OpenSSL verify (and
+    /// what libdave's own leaf signatures use). A raw r||s (IEEE P1363) signature, Node's default,
+    /// is rejected by mlspp with "Message signature failed to verify".</summary>
     private (byte[] Message, byte[] Ref) Proposal(byte[] groupId, ulong epoch, byte[] proposal)
     {
         var content = MlsTls.Concat(MlsTls.Opaque(groupId), MlsTls.U64(epoch), MlsTls.U8(Mls.SenderTypeExternal), MlsTls.U32(0),
@@ -262,6 +265,19 @@ internal sealed partial class VoiceEndpoint
         private int nextTransitionId = 1;
         internal readonly VoiceEndpoint Endpoint;
         internal readonly MlsExternalSender ExternalSender;
+        // Upstream is a single-threaded Node process, so every DaveSession mutation is implicitly
+        // serialized. Here each voice connection runs its own socket loop, and two key packages
+        // arriving together raced in Update() (the same member proposed twice) and in the shared
+        // proposal list (a null element in MlsTls.Concat). One async gate per group restores the
+        // upstream ordering without blocking the other rooms.
+        private readonly SemaphoreSlim gate = new(1, 1);
+
+        internal async Task Serialize(Func<Task> action)
+        {
+            await gate.WaitAsync();
+            try { await action(); }
+            finally { gate.Release(); }
+        }
 
         internal DaveSession(VoiceEndpoint endpoint, string roomId, string channelId, MlsExternalSender externalSender)
         { Endpoint = endpoint; RoomId = roomId; GroupId = MlsTls.U64((ulong)long.Parse(channelId, System.Globalization.CultureInfo.InvariantCulture)); ExternalSender = externalSender; }
@@ -505,7 +521,9 @@ internal sealed partial class VoiceEndpoint
         private async Task ExecuteAfter(int transitionId, int delay)
         {
             try { await Task.Delay(delay); } catch { return; }
-            Execute(transitionId);
+            await gate.WaitAsync();
+            try { Execute(transitionId); }
+            finally { gate.Release(); }
         }
 
         private byte[] EncodeAppend(IReadOnlyList<MlsPendingProposal> items) => MlsTls.Concat(MlsTls.U8(0), MlsTls.Vector([.. items.Select(p => p.Message)]));
@@ -553,18 +571,35 @@ internal sealed partial class VoiceEndpoint
                 var channel = s.ChannelId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 endpoint.daveSessions[room] = session = new(endpoint, room, channel, endpoint.externalSender);
             }
-            return session.Join(s);
+            return session.Serialize(() => session.Join(s));
         }
         internal void Rebind(VoiceSession from, VoiceSession to)
         {
             if (!endpoint.daveSessions.TryGetValue(Room(to), out var session)) return;
-            session.Rebind(from.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), from, to);
+            var userId = from.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _ = session.Serialize(() => { session.Rebind(userId, from, to); return Task.CompletedTask; });
         }
-        internal Task Leave(VoiceSession s) => Find(s) is { } session ? session.Leave(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), s) : Task.CompletedTask;
-        internal Task OnKeyPackage(VoiceSession s, byte[] data) => Find(s) is { } session ? session.OnKeyPackage(s, data) : Task.CompletedTask;
-        internal Task OnCommitWelcome(VoiceSession s, byte[] data) => Find(s) is { } session ? session.OnCommitWelcome(s, data) : Task.CompletedTask;
-        internal void OnReadyForTransition(VoiceSession s, int transitionId) => Find(s)?.OnReadyForTransition(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), transitionId);
-        internal void OnInvalidCommitWelcome(VoiceSession s, int transitionId) => _ = Find(s)?.OnInvalidCommitWelcome(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), transitionId);
+        internal Task Leave(VoiceSession s) => Find(s) is { } session
+            ? session.Serialize(() => session.Leave(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), s))
+            : Task.CompletedTask;
+        internal Task OnKeyPackage(VoiceSession s, byte[] data) => Find(s) is { } session
+            ? session.Serialize(() => session.OnKeyPackage(s, data))
+            : Task.CompletedTask;
+        internal Task OnCommitWelcome(VoiceSession s, byte[] data) => Find(s) is { } session
+            ? session.Serialize(() => session.OnCommitWelcome(s, data))
+            : Task.CompletedTask;
+        internal void OnReadyForTransition(VoiceSession s, int transitionId)
+        {
+            if (Find(s) is not { } session) return;
+            var userId = s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _ = session.Serialize(() => { session.OnReadyForTransition(userId, transitionId); return Task.CompletedTask; });
+        }
+        internal void OnInvalidCommitWelcome(VoiceSession s, int transitionId)
+        {
+            if (Find(s) is not { } session) return;
+            var userId = s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _ = session.Serialize(() => session.OnInvalidCommitWelcome(userId, transitionId));
+        }
     }
     private VoiceEndpoint.DaveSession? FindDave(string roomId) => daveSessions.GetValueOrDefault(roomId);
     private readonly DaveFacade voiceDave;

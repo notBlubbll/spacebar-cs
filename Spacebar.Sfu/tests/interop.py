@@ -476,12 +476,22 @@ class Peer:
     video: PatternVideo
     ssrc_audio: int = 0
     ssrc_video: int = 0
+    video_codec: str | None = None
     answer_sdp: str = ""
     subscriptions: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
-async def create_peer(ctx: Context, name: str, tone_hz: int, video_codec: str) -> Peer:
-    joined = await ipc_call(ctx, "join", clientId=name)
+async def create_peer(ctx: Context, name: str, tone_hz: int, video_codec: str,
+                      room_id: str | None = None, room_type: str | None = None,
+                      user_id: str | None = None) -> Peer:
+    join_fields: dict = {"clientId": name}
+    if room_id is not None:
+        join_fields["roomId"] = room_id
+    if room_type is not None:
+        join_fields["roomType"] = room_type
+    if user_id is not None:
+        join_fields["userId"] = user_id
+    joined = await ipc_call(ctx, "join", **join_fields)
     if joined.get("error"):
         raise RuntimeError(f"join({name}) failed: {joined['error']}")
     if joined["payload"]["type"] != "joined":
@@ -520,6 +530,7 @@ async def create_peer(ctx: Context, name: str, tone_hz: int, video_codec: str) -
         raise RuntimeError(f"peer {name} did not connect (ICE {pc.iceConnectionState}, state {pc.connectionState})")
 
     peer = Peer(name=name, pc=pc, audio=audio, video=video, answer_sdp=answer_sdp)
+    peer.video_codec = answer["payload"].get("videoCodec")
     peer.ssrc_audio = parse_ssrc(offer_sdp, "audio")
     peer.ssrc_video = parse_ssrc(offer_sdp, "video")
     return peer
@@ -629,6 +640,15 @@ async def run_scenario(args, ctx: Context) -> None:
         results.check(f"peer-{index} answer has audio+video m-lines", answer_has_audio and answer_has_video,
                       f"audio={answer_has_audio} video={answer_has_video}")
 
+    results.check("offer answer reports the selected video codec",
+                  all(peer.video_codec for peer in peers),
+                  ", ".join(f"{p.name}={p.video_codec}" for p in peers))
+    if args.video_codec != "auto":
+        want = args.video_codec.upper()
+        results.check(f"selected video codec is {want}",
+                      all((p.video_codec or "").upper() == want for p in peers),
+                      ", ".join(f"{p.name}={p.video_codec}" for p in peers))
+
     # 3. publish + subscribe -----------------------------------------------------------
     for peer in peers:
         await publish(ctx, peer)
@@ -724,10 +744,20 @@ class Observer:
     name: str
     pc: RTCPeerConnection
     subscriptions: dict = field(default_factory=dict)
+    answer_sdp: str = ""
 
 
-async def create_observer(ctx: Context, name: str, video_codec: str) -> Observer:
-    joined = await ipc_call(ctx, "join", clientId=name)
+async def create_observer(ctx: Context, name: str, video_codec: str,
+                          room_id: str | None = None, room_type: str | None = None,
+                          user_id: str | None = None) -> Observer:
+    join_fields: dict = {"clientId": name}
+    if room_id is not None:
+        join_fields["roomId"] = room_id
+    if room_type is not None:
+        join_fields["roomType"] = room_type
+    if user_id is not None:
+        join_fields["userId"] = user_id
+    joined = await ipc_call(ctx, "join", **join_fields)
     if joined.get("error"):
         raise RuntimeError(f"join({name}) failed: {joined['error']}")
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -744,13 +774,14 @@ async def create_observer(ctx: Context, name: str, video_codec: str) -> Observer
     answer = await ipc_call(ctx, "offer", clientId=name, sdp=pc.localDescription.sdp)
     if answer.get("error"):
         raise RuntimeError(f"offer({name}) failed: {answer['error']}")
-    await pc.setRemoteDescription(RTCSessionDescription(sdp=answer["payload"]["sdp"], type="answer"))
+    answer_sdp = answer["payload"]["sdp"]
+    await pc.setRemoteDescription(RTCSessionDescription(sdp=answer_sdp, type="answer"))
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline and pc.connectionState not in ("connected", "failed", "closed"):
         await asyncio.sleep(0.2)
     if pc.connectionState != "connected":
         raise RuntimeError(f"observer {name} did not connect (ICE {pc.iceConnectionState})")
-    return Observer(name=name, pc=pc)
+    return Observer(name=name, pc=pc, answer_sdp=answer_sdp)
 
 
 async def close_observer(ctx: Context, observer: Observer) -> None:

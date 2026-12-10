@@ -43,6 +43,21 @@ public sealed class SfuIpcPayload
     [JsonPropertyName("rid")] public string? Rid { get; set; }
     [JsonPropertyName("quality")] public int? Quality { get; set; }
 
+    // Optional offer-answer detail (null-suppressed): the video codec the SFU selected for
+    // this peer, so the adapter or a harness does not have to re-parse the answer SDP.
+    [JsonPropertyName("videoCodec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VideoCodec { get; set; }
+
+    // Diagnostic/test-hook fields, not sent by the Pion adapter.
+    [JsonPropertyName("count")] public int? Count { get; set; }
+    [JsonPropertyName("nacks")] public long? Nacks { get; set; }
+    [JsonPropertyName("resends")] public long? Resends { get; set; }
+    [JsonPropertyName("resendMisses")] public long? ResendMisses { get; set; }
+    [JsonPropertyName("keyframes")] public long? Keyframes { get; set; }
+    [JsonPropertyName("publisherNacks")] public long? PublisherNacks { get; set; }
+    [JsonPropertyName("forwarded")] public long? Forwarded { get; set; }
+    [JsonPropertyName("dropped")] public long? Dropped { get; set; }
+
     // Optional DAVE/E2EE marker: the RTP payload is opaque end-to-end encrypted media.
     // Absent means false, which keeps the old clear-media behaviour. Accepted on join,
     // publish, subscribe and native; null-suppressed so outgoing frames stay unchanged

@@ -246,9 +246,37 @@ internal sealed partial class VoiceEndpoint
                 {
                     case 0: // IDENTIFY
                     {
-                        if (d.ValueKind != JsonValueKind.Object) throw new Closed(4004,"Invalid voice credentials");
-                        if (!long.TryParse(d.GetProperty("server_id").GetString(),out long server) || !long.TryParse(d.GetProperty("user_id").GetString(), out long user) ||
-                            d.GetProperty("session_id").GetString() is not { Length: > 0 and <= 256 } session || d.GetProperty("token").GetString() is not { Length: > 0 and <= 1024 } token) throw new Closed(4004,"Invalid voice credentials");
+                        // Identify.ts validates VoiceIdentifySchema before the handler runs, so a
+                        // shape violation is Message.ts Decode_error (4002); only a well-formed
+                        // payload whose credentials do not authenticate is 4004.
+                        if (d.ValueKind != JsonValueKind.Object) throw new Closed(4002,"Invalid voice payload");
+                        if (!d.TryGetProperty("server_id", out var serverId) || serverId.ValueKind != JsonValueKind.String
+                            || !d.TryGetProperty("user_id", out var userIdElement) || userIdElement.ValueKind != JsonValueKind.String
+                            || !d.TryGetProperty("session_id", out var sessionIdElement) || sessionIdElement.ValueKind != JsonValueKind.String
+                            || !d.TryGetProperty("token", out var tokenElement) || tokenElement.ValueKind != JsonValueKind.String)
+                            throw new Closed(4002,"Invalid voice payload");
+                        string session = sessionIdElement.GetString()!, token = tokenElement.GetString()!;
+                        // VoiceIdentifySchema: session_id maxLength 64, token maxLength 256,
+                        // streams maxItems 16 with {type: video|audio|screen, rid <= 16, quality: number}.
+                        if (session.Length > 64 || token.Length > 256) throw new Closed(4002,"Invalid voice payload");
+                        if (d.TryGetProperty("streams", out var requestedStreams))
+                        {
+                            if (requestedStreams.ValueKind != JsonValueKind.Array) throw new Closed(4002,"Invalid voice payload");
+                            var streamItems = requestedStreams.EnumerateArray().ToArray();
+                            if (streamItems.Length > 16) throw new Closed(4002,"Invalid voice payload");
+                            foreach (var item in streamItems)
+                            {
+                                if (item.ValueKind != JsonValueKind.Object
+                                    || !item.TryGetProperty("type", out var streamType) || streamType.ValueKind != JsonValueKind.String
+                                    || streamType.GetString() is not ("video" or "audio" or "screen")
+                                    || !item.TryGetProperty("rid", out var streamRid) || streamRid.ValueKind != JsonValueKind.String
+                                    || streamRid.GetString() is not { Length: <= 16 }
+                                    || !item.TryGetProperty("quality", out var streamQuality) || streamQuality.ValueKind != JsonValueKind.Number)
+                                    throw new Closed(4002,"Invalid voice payload");
+                            }
+                        }
+                        if (!long.TryParse(serverId.GetString(),out long server) || !long.TryParse(userIdElement.GetString(), out long user) || session.Length == 0 || token.Length == 0)
+                            throw new Closed(4004,"Invalid voice credentials");
                         credentials = new(server,user,session,token);
                         var candidate = new VoiceSession { UserId = user, SessionId = session, ServerId = server, Token = token, Socket = socket, Version = version };
                         await Identify(candidate, d, transport, credentials, ct);
@@ -266,9 +294,9 @@ internal sealed partial class VoiceEndpoint
                         long resumeServer = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("server_id", out var srv) && long.TryParse(srv.GetString(), out long rs) ? rs : 0;
                         string? resumeToken = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("token", out var tok) && tok.ValueKind == JsonValueKind.String ? tok.GetString() : null;
                         var previous = resumeSession is null ? null : FindSession(resumeServer, resumeSession);
-                        // A socket that is still open is a live session: taking it over would close the
-                        // other connection with 4000. The contract refuses that resume with 4006.
-                        if (previous is null || resumeToken is null || previous.Token != resumeToken || previous.SessionEnded || previous.ResumedBy is not null || previous.Socket is { Open: true }) throw new Closed(4006,"Session no longer valid");
+                        // Resume.ts has no readyState guard: a live session is taken over and its old
+                        // socket is closed with 4000 by ResumeSession (VoiceSessions.ts:118).
+                        if (previous is null || resumeToken is null || previous.Token != resumeToken || previous.SessionEnded || previous.ResumedBy is not null) throw new Closed(4006,"Session no longer valid");
                         if (!await SessionIsValid(previous, ct)) { await EndSession(previous, true); throw new Closed(4006,"Session no longer valid"); }
                         int seqAck = d.TryGetProperty("seq_ack", out var ack) && ack.TryGetInt32(out int a) ? a : -1;
                         var candidate = new VoiceSession { Socket = socket, Version = version };
@@ -445,17 +473,37 @@ internal sealed partial class VoiceEndpoint
         if (candidate.Type != VoiceSessionType.Stream && ticket is not null) await ApplyModeration(candidate, ticket, ct);
 
         // READY: upstream sends the server-generated SSRC plus a generated (ssrc, rtx_ssrc) pair per
-        // requested stream; UDP clients honour it, WebRTC clients generate their own.
-        var streams = new List<object>();
+        // requested stream; UDP clients honour it, WebRTC clients generate their own. Identify.ts
+        // spreads each requested descriptor and overrides only the ssrcs/type, and streams?.map
+        // drops the key entirely when the client requested none.
+        List<Dictionary<string, object?>>? streams = null;
         uint audioSsrc = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         if (d.TryGetProperty("streams", out var requested) && requested.ValueKind == JsonValueKind.Array)
-            foreach (var _ in requested.EnumerateArray())
-                streams.Add(new { ssrc = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue), rtx_ssrc = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue), type = "video" });
+        {
+            streams = [];
+            foreach (var element in requested.EnumerateArray())
+            {
+                var stream = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (var property in element.EnumerateObject()) stream[property.Name] = property.Value;
+                stream["ssrc"] = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
+                stream["rtx_ssrc"] = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
+                stream["type"] = "video";
+                streams.Add(stream);
+            }
+        }
         // The SSRC the client sends on: its own for WebRTC, the server-generated one for UDP.
         candidate.IncomingSsrc = candidate.PionClient is not null ? audioSsrc : candidate.TwoPeer?.AudioSsrc ?? audioSsrc;
         if (candidate.PionClient is { } ready) ready.Incoming = new PionSsrcs(Audio: audioSsrc);
-        await Send(candidate, 2, new { ssrc = candidate.IncomingSsrc, ip = transport.PublicIp.ToString(), port = transport.Port,
-            modes = NativeVoiceModes, experiments = Array.Empty<string>(), streams }, ct);
+        var readyPayload = new Dictionary<string, object?>
+        {
+            ["ssrc"] = candidate.IncomingSsrc,
+            ["ip"] = transport.PublicIp.ToString(),
+            ["port"] = transport.Port,
+            ["modes"] = NativeVoiceModes,
+            ["experiments"] = Array.Empty<string>(),
+        };
+        if (streams is not null) readyPayload["streams"] = streams;
+        await Send(candidate, 2, readyPayload, ct);
     }
 
     // NativeVoice.ts NATIVE_VOICE_MODES
@@ -491,6 +539,8 @@ internal sealed partial class VoiceEndpoint
     {
         if (d.ValueKind != JsonValueKind.Object) throw new Closed(4002,"Invalid voice payload");
         string protocol = d.GetProperty("protocol").GetString() ?? "";
+        // SelectProtocolSchema: protocol is "webrtc" | "udp"; anything else is a decode error.
+        if (protocol is not ("webrtc" or "udp")) throw new Closed(4002,"Invalid voice payload");
         var codecsList = new List<PionCodec>();
         PionCodec? opus = null, h264 = null;
         var videoCodecs = new List<RtcAudioPeer.VideoCodec>();
@@ -679,6 +729,12 @@ internal sealed partial class VoiceEndpoint
     private async Task Video(VoiceSession client, JsonElement d, CancellationToken ct)
     {
         if (d.ValueKind != JsonValueKind.Object) throw new Closed(4002,"Invalid voice payload");
+        // VoiceVideoSchema requires numeric audio_ssrc and video_ssrc; a shape violation is
+        // Decode_error (4002) before MEDIA_SINK_WANTS or any publish side effect.
+        if (!d.TryGetProperty("audio_ssrc", out var audioElement) || audioElement.ValueKind != JsonValueKind.Number || !audioElement.TryGetUInt32(out uint audioSsrc))
+            throw new Closed(4002,"Invalid voice payload");
+        if (!d.TryGetProperty("video_ssrc", out var videoElement) || videoElement.ValueKind != JsonValueKind.Number || !videoElement.TryGetUInt32(out uint videoSsrc))
+            throw new Closed(4002,"Invalid voice payload");
         // The SFU has no transport until SELECT_PROTOCOL. The two-peer path has none to select:
         // an audio-only VIDEO is the sink ack, and a video ssrc is 4012 (Video.ts / the contract).
         if (pion is not null && !client.Selected) throw new Closed(4003,"Select protocol first");
@@ -692,9 +748,8 @@ internal sealed partial class VoiceEndpoint
                 var state = VideoStreamState.From(element);
                 if (state is { Active: true } && (state.Quality ?? 0) > (best?.Quality ?? -1)) best = state;
             }
-        uint videoSsrc = best?.Ssrc is > 0 ? best.Ssrc : d.TryGetProperty("video_ssrc", out var v) && v.TryGetUInt32(out var vu) ? vu : 0;
+        if (best is { Ssrc: > 0 }) videoSsrc = best.Ssrc;
         uint rtxSsrc = best is not null ? best.RtxSsrc ?? 0 : d.TryGetProperty("rtx_ssrc", out var r) && r.TryGetUInt32(out var ru) ? ru : 0;
-        uint audioSsrc = d.TryGetProperty("audio_ssrc", out var a) && a.TryGetUInt32(out var au) ? au : 0;
         bool wantsAudio = audioSsrc != 0;
         bool wantsVideo = videoSsrc != 0 && best?.Active == true && client.Moderation?.Video != true;
 

@@ -14,7 +14,7 @@ public sealed class SfuLayer
     private const int MaxKeyframeBytes = 1024 * 1024;
 
     private readonly object gate = new();
-    private readonly List<byte[]> keyframe = [];
+    private readonly List<RTPPacket> keyframe = [];
     private bool caching;
     private uint cachingTimestamp;
     private int cachedBytes;
@@ -71,30 +71,30 @@ public sealed class SfuLayer
                 caching = false;
                 return;
             }
-            var bytes = packet.GetBytes();
-            if (keyframe.Count >= MaxKeyframePackets || cachedBytes + bytes.Length > MaxKeyframeBytes)
+            var size = packet.GetBytes().Length;
+            if (keyframe.Count >= MaxKeyframePackets || cachedBytes + size > MaxKeyframeBytes)
             {
                 caching = false;
                 keyframe.Clear();
                 cachedBytes = 0;
                 return;
             }
-            keyframe.Add(bytes);
-            cachedBytes += bytes.Length;
+            keyframe.Add(packet);
+            cachedBytes += size;
             if (packet.Header.MarkerBit == 1) caching = false;
         }
     }
 
-    public bool TryGetKeyframe(out IReadOnlyList<byte[]> packets)
+    public bool TryGetKeyframe(out IReadOnlyList<RTPPacket> packets)
     {
         if (Encrypted)
         {
-            packets = Array.Empty<byte[]>();
+            packets = Array.Empty<RTPPacket>();
             return false;
         }
         lock (gate)
         {
-            packets = keyframe.Count == 0 ? Array.Empty<byte[]>() : keyframe.ToArray();
+            packets = keyframe.Count == 0 ? Array.Empty<RTPPacket>() : keyframe.ToArray();
             return packets.Count > 0;
         }
     }

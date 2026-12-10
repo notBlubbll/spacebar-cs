@@ -17,6 +17,14 @@ public static class SfuRtpRewriter
 
     public static RTPPacket Rewrite(SfuSubscription subscription, RTPPacket source)
     {
+        // DAVE/E2EE: the authenticated header is part of the ciphertext's associated data.
+        // Rewriting the payload type or header-extension ids/MID would invalidate it, so an
+        // encrypted track is forwarded with its publisher header byte-for-byte unchanged.
+        // Tradeoff: the subscriber must accept the publisher's payload type and extension
+        // ids (Discord negotiates one codec/PT layout per DAVE session). RTX still wraps the
+        // original payload in a fresh header that the receiver depacketises before decrypting.
+        if (subscription.Track.Encrypted) return CopyUnchanged(source);
+
         var src = source.Header;
         var payload = source.GetPayloadBytes();
         var header = new RTPHeader
@@ -47,6 +55,36 @@ public static class SfuRtpRewriter
         var packet = new RTPPacket(payload.Length);
         packet.Header = header;
         packet.Payload = payload;
+        return packet;
+    }
+
+    /// <summary>
+    /// Exact copy of one RTP packet for a DAVE/E2EE track: every header field, header
+    /// extension and payload byte is kept, so the authenticated header is unchanged.
+    /// </summary>
+    private static RTPPacket CopyUnchanged(RTPPacket source)
+    {
+        var src = source.Header;
+        var payload = source.GetPayloadBytes();
+        var header = new RTPHeader
+        {
+            Version = src.Version,
+            PaddingFlag = src.PaddingFlag,
+            PaddingCount = src.PaddingCount,
+            MarkerBit = src.MarkerBit,
+            PayloadType = src.PayloadType,
+            SequenceNumber = src.SequenceNumber,
+            Timestamp = src.Timestamp,
+            SyncSource = src.SyncSource,
+            CSRCList = src.CSRCList ?? [],
+            CSRCCount = src.CSRCCount,
+            ExtensionProfile = src.ExtensionProfile,
+            ExtensionLength = src.ExtensionLength,
+            ExtensionPayload = src.ExtensionPayload,
+            HeaderExtensionFlag = src.HeaderExtensionFlag,
+            PayloadSize = payload.Length,
+        };
+        var packet = new RTPPacket(payload.Length) { Header = header, Payload = payload };
         return packet;
     }
 

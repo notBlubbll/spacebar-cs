@@ -453,8 +453,9 @@ def verify_proposal_signature(proposal, package):
     identity = reader.opaque()
     public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
     auth = proposal["auth"]
-    assert len(auth) == 64, len(auth)
-    signature = encode_dss_signature(int.from_bytes(auth[:32], "big"), int.from_bytes(auth[32:], "big"))
+    # mlspp/OpenSSL verify the ASN.1 DER ECDSA-Sig-Value (what libdave's own leaf signatures use),
+    # so the gateway signs Rfc3279DerSequence, not Node's raw r||s. Accept raw too for an older DLL.
+    signature = auth if auth[:1] == b"\x30" else encode_dss_signature(int.from_bytes(auth[:32], "big"), int.from_bytes(auth[32:], "big"))
     signed = tls_opaque(b"MLS 1.0 FramedContentTBS") + tls_opaque(proposal["tbs"])
     public.verify(signature, signed, ec.ECDSA(hashes.SHA256()))
     return identity
@@ -659,12 +660,14 @@ def run_contract(origin, datasource):
         checks += 1
         print("PASS: RESUME replays unacknowledged sequenced frames (seq 4, 5) after seq_ack=3")
 
-        # Resuming a session that is already live elsewhere is refused (4006)...
+        # Upstream Resume.ts has no readyState guard: resuming a live session takes it over,
+        # answers RESUMED on the new socket and closes the old one with 4000 (VoiceSessions.ts:118).
         resumed3, _ = voice_connect(origin)
-        frame(resumed3, 7, session_key)
-        vexpect_close(resumed3, 4006)
+        frame(resumed3, 7, dict(session_key, seq_ack=-1))
+        assert vrecv(resumed3, 9)["d"] is None
+        vexpect_close(resumed2, 4000)
         checks += 1
-        print("PASS: RESUME of a session already resumed elsewhere is refused with 4006")
+        print("PASS: RESUME of a live session takes it over (RESUMED) and closes the old socket with 4000")
 
         # ... and so is an unknown session.
         stranger, _ = voice_connect(origin)
@@ -676,7 +679,7 @@ def run_contract(origin, datasource):
         # After the resume window (30 s) with no resume, the session is gone: a late RESUME gets 4006.
         # A probe that successfully RESUMEs would adopt the session, and closing it would start a
         # fresh window, so this waits out the original drop instead of polling.
-        resumed2.close()
+        resumed3.close()
         time.sleep(0.3)
         # Resume.ts compares d.token with the stored token: a missing token is a mismatch, 4006.
         notoken, _ = voice_connect(origin)
@@ -979,12 +982,11 @@ def run_contract(origin, datasource):
             print("PASS: a commit for another MLS group closes with 4002")
             bob_ws.close()
 
-        # Local frame codec. The server installs a random per-sender key at the transition, which
-        # this process cannot read, so the round-trip uses the same construction in-process.
-        # unverified: a real libdave client derives that key from the MLS epoch exporter
-        # (mls_key_ratchet / mlspp HashRatchet). No MLS library is referenced, so a frame produced
-        # here is not decryptable by a Discord client, and one produced by a Discord client is not
-        # decryptable here. The gateway still does not decrypt relayed media for the SFU path.
+        # Local frame codec: the wire layout of a DAVE Opus frame (AES-128-GCM, 8-byte tag,
+        # leb128 nonce, 0xFAFA trailer). The real client-side MLS exporter and frame cryptor are
+        # covered by dave_libdave_contract.py (libdave 1.3.0), which joins two MLS clients through
+        # this gateway and encrypts/decrypts real Opus frames; the gateway itself never derives
+        # epoch/media keys (upstream DaveSession.ts:4, Mls.ts:143-179).
         sample_key = bytes(range(1, 17))
         sample = b"opus-payload-bytes!!"
         sealed = dave_frame(sample, sample_key, nonce=1)
@@ -998,9 +1000,8 @@ def run_contract(origin, datasource):
         print("PASS: DAVE Opus frame (AES-128-GCM, 8-byte tag, 0xFAFA trailer) round-trips locally")
         # Upstream's gateway is only the MLS external sender (src/webrtc/dave/DaveSession.ts:4
         # imports the local ./Mls; Mls.ts:143-179 is ExternalSender), never an MLS client: it does
-        # not derive epoch or media keys. Those come from the client's libdave/mlspp, which is not
-        # installed or buildable here, so this local codec cannot interoperate with a real client.
-        print("unverified: real libdave/MLS client interoperability — the gateway has no epoch exporter (upstream DaveSession.ts:4, Mls.ts:143-179); no libdave/mlspp on this machine")
+        # not derive epoch or media keys. The client side is exercised for real elsewhere.
+        print("covered elsewhere: real libdave/MLS client interoperability runs in dave_libdave_contract.py (libdave 1.3.0); this check only asserts the local frame layout")
 
         # --- 5. Go Live stream admission ------------------------------------------------------------
         # A streaming-capable region is required for Go Live; seed one into dbo.config (this instance only).

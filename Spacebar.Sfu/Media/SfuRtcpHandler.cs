@@ -141,14 +141,47 @@ public sealed class SfuRtcpHandler
 
     public void HandleNack(SfuSubscription subscription, RTCPFeedback feedback)
     {
+        var lost = feedback.LostSequenceNumbers;
+        if (lost is null || lost.Count == 0) lost = ExpandNack(feedback.PID, feedback.BLP);
+        HandleNackSequences(subscription, lost);
+    }
+
+    /// <summary>
+    /// SIPSorcery raises <c>MediaStream.OnNackReceived</c> after it has tried to resend from its
+    /// own buffer (which is empty for our raw-send path). <paramref name="unsent"/> are the
+    /// packets it could not recover; those are exactly the ones our resend buffer must serve.
+    /// </summary>
+    public void OnNackReceived(SfuPeer peer, IReadOnlyList<ushort> lost, IReadOnlyList<ushort> unsent)
+    {
+        var sequences = (unsent.Count > 0 ? unsent : lost).Distinct().ToList();
+        if (sequences.Count == 0) return;
+        foreach (var subscription in peer.Subscriptions.Values.ToArray())
+        {
+            var buffer = subscription.SelectedLayer?.ResendBuffer ?? subscription.Track.ResendBuffer;
+            var owned = sequences
+                .Where(s => buffer.Contains(s) || subscription.Track.ResendBuffer.Contains(s))
+                .ToList();
+            if (owned.Count == 0) continue;
+            HandleNackSequences(subscription, owned);
+            sequences.RemoveAll(owned.Contains);
+        }
+        if (sequences.Count == 0) return;
+        var first = peer.Subscriptions.Values.FirstOrDefault();
+        if (first is null) return;
+        var mediaSsrc = first.SelectedLayer?.Ssrc ?? first.Track.SourceSsrc;
+        Interlocked.Increment(ref resendMisses);
+        SendNackToPublisher(first.Track, mediaSsrc, sequences);
+        RequestKeyframe(first.Track, mediaSsrc);
+    }
+
+    public void HandleNackSequences(SfuSubscription subscription, IReadOnlyList<ushort> lost)
+    {
         Interlocked.Increment(ref nacks);
         var track = subscription.Track;
         var layer = subscription.SelectedLayer;
         var buffer = layer?.ResendBuffer ?? track.ResendBuffer;
         var mediaSsrc = layer?.Ssrc ?? track.SourceSsrc;
         var missing = new List<ushort>();
-        var lost = feedback.LostSequenceNumbers;
-        if (lost is null || lost.Count == 0) lost = ExpandNack(feedback.PID, feedback.BLP);
         foreach (var sequenceNumber in lost)
         {
             if (!buffer.TryGet(sequenceNumber, out var packet) &&

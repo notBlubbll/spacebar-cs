@@ -42,7 +42,14 @@ public sealed class SfuTrack
     public string Codec { get; set; } = "";
     public int PayloadType { get; set; }
     public int RtxPayloadType { get; set; }
+    /// <summary>Stopped by <c>stop-publish</c>.</summary>
     public bool Paused { get; set; }
+
+    /// <summary>Moderation block (<c>moderate</c> blockAudio/blockVideo); independent of <see cref="Paused"/>.</summary>
+    public bool Blocked { get; set; }
+
+    /// <summary>True when either a publisher stop or moderation suppresses forwarding.</summary>
+    public bool IsPaused => Paused || Blocked;
 
     private volatile bool encrypted;
     /// <summary>
@@ -156,7 +163,7 @@ public sealed class SfuTrack
         var ssrc = packet.Header.SyncSource;
         if (SourceSsrc == 0) UpdateSsrc(ssrc, RtxSsrc);
         MarkMediaReady();
-        if (Paused) return;
+        if (IsPaused) return;
         Interlocked.Increment(ref PacketCount);
         Interlocked.Add(ref ByteCount, packet.Header.PayloadSize);
         var bytes = packet.GetBytes();

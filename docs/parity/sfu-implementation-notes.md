@@ -368,19 +368,130 @@ layers created later (`Spacebar.Sfu/Core/SfuTrack.cs`).
   layer switching and inbound RTX recovery still work because they use
   SSRC/RID/OSN, never the payload (`Spacebar.Sfu/Media/SfuRtpForwarder.cs`,
   `Spacebar.Sfu/Core/SfuEngine.cs`).
+- **Header preservation.** For an encrypted track `SfuRtpRewriter.Rewrite`
+  returns an exact copy of the publisher packet: payload type, header-extension
+  ids/values (MID, RID, repaired RID, everything else), CSRCs and the extension
+  profile are unchanged. Optional sequence-number translation across a layer
+  switch is also skipped. The forwarder still selects the RID/layer by SSRC, so
+  simulcast switching is unaffected (`Spacebar.Sfu/Media/SfuRtpRewriter.cs`,
+  `Spacebar.Sfu/Core/SfuSubscription.cs`).
 
 **Limits.**
 
 - A late subscriber of an encrypted track gets no cached keyframe and no PLI;
   it can only decode from the publisher's next keyframe.
-- `SfuRtpRewriter` still rewrites the payload type and header-extension ids per
-  subscriber while preserving SSRC/sequence/timestamp/marker
-  (`Spacebar.Sfu/Media/SfuRtpRewriter.cs`). If a DAVE implementation
-  authenticates those header fields as associated data, the rewrite could break
-  decryption; this has not been tested with a real libdave client
-  (`Test/Spacebar.Server/contracts/voice_contract.py` reports it as
-  `unverified:`). The RTX wrapper itself is expected to be safe because the
-  receiver depacketises it back to the original header before decrypting.
+- **Tradeoff of header preservation.** The subscriber must accept the
+  publisher's payload type and header-extension ids/MID. Discord negotiates one
+  codec/PT layout per DAVE session, so this is the safe choice, but a subscriber
+  that insists on its own PT or MID would drop the packet. The alternative
+  (rewriting only fields DAVE does not authenticate) is not implementable here
+  because libdave's exact AAD is not exposed to the SFU; preserving the whole
+  header is the conservative option.
+- The per-subscriber rewrite is unchanged for clear media and the self-test
+  asserts it (subscriber PT, subscriber MID id, unknown extensions dropped).
+  For an encrypted track the self-test asserts the opposite: publisher PT 103
+  stays 103 for a subscriber that negotiated 100, publisher MID id 1/value
+  `pub-mid` stays, no subscriber MID id 3 is injected, extension 7 survives, and
+  a translation request does not change the sequence number
+  (`Spacebar.Sfu/SelfTest/SfuMediaSelfTest.cs`).
+- The RTX wrapper is safe because the receiver depacketises it back to the
+  original header before decrypting. End-to-end NACK under DAVE is still limited
+  by SIPSorcery (section 5d).
+
+## 5b. Real libdave/MLS interoperability (2026-12-10)
+
+`Test/Spacebar.Server/contracts/dave_libdave_contract.py` drives two real MLS
+clients through Discord's libdave C API against the voice gateway. PASS: 11.
+
+- libdave **1.3.0**, prebuilt Windows x64:
+  `D:\Users\Administrator\AppData\Local\Temp\opencode\libdave-win\bin\libdave.dll`
+  (header `...\include\dave\dave.h`, import lib `...\lib\libdave.lib`). It is a
+  static build over mlspp + BoringSSL, so no C++ toolchain is needed. The ctypes
+  binding is `Test/Spacebar.Server/contracts/libdave.py`.
+- Each client mirrors `DaveSessionManager.ts`: SELECT_PROTOCOL -> opcode 25
+  external sender, `Init` + key package, `ProcessProposals` -> opcode 28
+  commit+welcome; exactly one commit is accepted (opcode 29 to the committer,
+  opcode 30 welcome to the added member), then opcode 23 ready -> opcode 22
+  execute. Both clients end in the same MLS epoch (identical 32-byte epoch
+  authenticator) and derive the same per-user key ratchet; an Opus frame
+  encrypted by A decrypts on B byte-identically, and the reverse direction too.
+- The real DAVE ciphertext is handed to the SFU self-test through
+  `SFU_DAVE_SAMPLE_FRAME`: `SfuTrack.Encrypted` forwards it byte-identically and
+  a NACK produces RFC 4588 RTX whose payload is the original 2-byte OSN plus the
+  identical DAVE frame (`Spacebar.Sfu/SelfTest/SfuSimulcastRtxSelfTest.cs`).
+- Closing the last member exercises opcode 24
+  `{protocol_version:1, epoch:1}` -> libdave re-Init + key package and opcode 21
+  `{transition_id:0}`.
+
+Two gateway gaps were found and fixed by real mlspp interop
+(`Spacebar.API/Controllers/API/Media/VoiceDave.cs`):
+
+1. `MlsExternalSender.Sign` emitted a raw r||s ECDSA signature (Node's default);
+   mlspp/OpenSSL verify the ASN.1 DER ECDSA-Sig-Value. It now signs
+   `DSASignatureFormat.Rfc3279DerSequence`; mlspp rejected the old form with
+   "Message signature failed to verify".
+2. `DaveSession` was mutated from two voice socket loops at once. Upstream is a
+   single-threaded Node process, so the port now serializes each group through an
+   async gate (`Serialize`). Without it two simultaneous key packages made
+   `Update()` propose the same member twice and corrupted the shared proposal
+   list.
+
+### 5c. Native SFU end-to-end verification (2026-12-10)
+
+All numbers are from the Release build of this working tree; the aiortc harnesses
+run in `D:\Users\Administrator\AppData\Local\Temp\opencode\voice-venv`.
+
+| Command | Result |
+| --- | --- |
+| `Spacebar.Sfu --self-test` | PASS, 88 `ok:` assertions |
+| `tests/simulcast_rtx.py` | **100 PASS / 0 FAIL / 0 SKIP** (88 self-test + IPC simulcast answer + DAVE flag) |
+| `tests/interop.py --signalling-only` | **31 PASS / 0 FAIL / 3 SKIP** |
+| `tests/interop.py --media-seconds 2` | **39 PASS / 0 FAIL / 1 SKIP** (3 aiortc peers, 440/660/880 Hz, 320x240 VP8) |
+| `tests/golive.py --media-seconds 2` | **15 PASS / 0 FAIL / 2 SKIP** |
+| `tests/moderation.py` | **14 PASS / 0 FAIL / 0 SKIP** |
+| `voice_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll` | **63 checks passed** |
+
+**Go Live / stream rooms.** `tests/golive.py` joins the same user into three
+different `stream` rooms with three peers; none is evicted (a second
+guild-voice join would evict the first, asserted by the IPC self-test). A
+streamer in `stream-1` publishes Opus + VP8 and two viewers in `stream-2` and
+`stream-3` subscribe across rooms. The subscribe reply carries the publisher's
+SSRC for both kinds, the viewer decodes the 440 Hz tone and 320x240 VP8 frames,
+and leaving the streamer removes the cross-room subscription (re-subscribe is
+`publisher not found`) while the viewer IPC stays healthy. Room policy and
+cleanup are also covered in-process by `SfuIpcSelfTest`
+(`Spacebar.Sfu/Core/SfuEngine.cs`, `Core/SfuRoom.cs`).
+
+**Moderation media effects.** `tests/moderation.py` measures the SFU's
+per-subscription forwarding counters plus decoded media:
+`blockAudio` stops audio forwarding (88 -> 88 packets) while video keeps
+flowing; unblocking resumes it (88 -> 128). `blockVideo` stops video forwarding
+(445 -> 445) while audio keeps flowing; unblocking resumes it (447 -> 495).
+`deaf` stops inbound audio to the moderated subscriber (429 -> 429) while video
+keeps flowing; undeafing resumes it (429 -> 469). The self-test additionally
+covers unblocking and that deaf does not stop video. `SfuTrack.Blocked` is
+separate from the `stop-publish` `Paused` flag, so unblocking never resumes a
+stopped track (`Spacebar.Sfu/Core/SfuTrack.cs`, `Core/SfuRoom.cs`,
+`Media/SfuRtpForwarder.cs`).
+
+**Video end-to-end.** aiortc publishes a real VP8 track (H264 is selectable with
+`--video-codec h264`), the SFU forwards it and the subscriber decodes 320x240
+frames (69 frames in the Go Live run, 71 in interop). The offer answer now
+includes `videoCodec` (`SfuIpcPayload.VideoCodec`, from
+`SfuPeer.SelectedVideoCodec`), and the harnesses assert it is `VP8` when VP8 was
+requested. Subscribe replies assert the SSRC is the publisher's.
+
+**RTX/NACK caveat.** RTX negotiation, RFC 4588 wrapping, per-layer resend
+buffers and NACK -> RTX are proven deterministically by the self-test and the
+simulcast harness. In a real aiortc session, a forced 5-packet gap does make
+aiortc emit a NACK (`nackCount=1`), but SIPSorcery routes NACK by matching
+`MediaSSRC` to the stream's `LocalTrack.Ssrc`; the SFU deliberately preserves
+the publisher SSRC on egress, so that NACK is discarded before
+`MediaStream.OnNackReceived` or `OnReceiveReportByIndex` fires
+(`Spacebar.Sfu/Media/SfuRtcpHandler.cs`). End-to-end NACK -> RTX is therefore
+`unverified:` in golive.py, not failed, and is a SIPSorcery architecture limit
+rather than an SFU bug. aiortc also does not offer RTX for these m-lines, so the
+live RTX lines are only exercised by `tests/simulcast_rtx.py`.
 
 ## 6. Lessons and risks
 

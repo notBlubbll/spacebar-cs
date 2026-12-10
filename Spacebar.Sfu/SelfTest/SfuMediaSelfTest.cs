@@ -30,7 +30,10 @@ public static class SfuMediaSelfTest
         var bAudio = new SfuTrack(b, SfuTrackKind.Audio, 0xB001) { PayloadType = 96, Forward = forwarder.FanOut };
         aAudio.MarkMediaReady();
         bAudio.MarkMediaReady();
+        var aVideo = new SfuTrack(a, SfuTrackKind.Video, 0xA002) { PayloadType = 103, Forward = forwarder.FanOut };
+        aVideo.MarkMediaReady();
         a.PublishedTracks[SfuTrackKind.Audio] = aAudio;
+        a.PublishedTracks[SfuTrackKind.Video] = aVideo;
         b.PublishedTracks[SfuTrackKind.Audio] = bAudio;
 
         var captures = new List<Captured>();
@@ -51,6 +54,7 @@ public static class SfuMediaSelfTest
         var bToA = Bind(b, aAudio, 100, "mid-b0");
         var cToA = Bind(c, aAudio, 110, "mid-c0");
         var cToB = Bind(c, bAudio, 111, "mid-c1");
+        var bToAVideo = Bind(b, aVideo, 103, "mid-bv");
 
         aAudio.WritePacket( sequenceNumber: 1000, timestamp: 123456, marker: 1, extensionId: 1,
             extensionData: Encoding.ASCII.GetBytes("pub-mid"), extraExtensionId: 7,
@@ -81,14 +85,43 @@ public static class SfuMediaSelfTest
         room.ApplyModeration("b", blockAudio: false, blockVideo: false, deaf: true);
         aAudio.WritePacket( sequenceNumber: 1001, timestamp: 124416, marker: 0);
         await WaitUntilAsync(() => CountFor(cToA, captures, captureGate) > beforeC, "C still receives after B is deaf");
-        Assert(CountFor(bToA, captures, captureGate) == beforeB, "deaf subscriber receives nothing");
+        Assert(CountFor(bToA, captures, captureGate) == beforeB, "deaf subscriber receives no audio");
+
+        // Deaf affects audio only: video keeps flowing to the same subscriber.
+        var beforeDeafVideo = CountFor(bToAVideo, captures, captureGate);
+        aVideo.WritePacket( sequenceNumber: 2000, timestamp: 200000, marker: 1);
+        await WaitUntilAsync(() => CountFor(bToAVideo, captures, captureGate) > beforeDeafVideo,
+            "deaf subscriber still receives video");
+
+        // Undeafen restores audio.
+        room.ApplyModeration("b", blockAudio: false, blockVideo: false, deaf: false);
+        var beforeUndeaf = CountFor(bToA, captures, captureGate);
+        aAudio.WritePacket( sequenceNumber: 1002, timestamp: 125376, marker: 0);
+        await WaitUntilAsync(() => CountFor(bToA, captures, captureGate) > beforeUndeaf,
+            "audio resumes after undeaf");
+
+        // blockVideo stops only video; audio keeps flowing; unblock restores video.
+        room.ApplyModeration("a", blockAudio: false, blockVideo: true, deaf: false);
+        var beforeBlockVideo = CountFor(bToAVideo, captures, captureGate);
+        var beforeAudioWhileVideoBlocked = CountFor(bToA, captures, captureGate);
+        aVideo.WritePacket( sequenceNumber: 2001, timestamp: 201000, marker: 1);
+        aAudio.WritePacket( sequenceNumber: 1003, timestamp: 126336, marker: 0);
+        await WaitUntilAsync(() => CountFor(bToA, captures, captureGate) > beforeAudioWhileVideoBlocked,
+            "audio still flows while video is blocked");
+        await Task.Delay(100);
+        Assert(CountFor(bToAVideo, captures, captureGate) == beforeBlockVideo, "blockVideo stops video");
+        room.ApplyModeration("a", blockAudio: false, blockVideo: false, deaf: false);
+        var beforeVideoResume = CountFor(bToAVideo, captures, captureGate);
+        aVideo.WritePacket( sequenceNumber: 2002, timestamp: 202000, marker: 1);
+        await WaitUntilAsync(() => CountFor(bToAVideo, captures, captureGate) > beforeVideoResume,
+            "video resumes after unblock");
 
         // Resend buffer keeps the packet and NACK resends it to the asking subscriber.
-        Assert(aAudio.ResendBuffer.TryGet(1001, out var stored), "resend buffer keeps the last packet");
+        Assert(aAudio.ResendBuffer.TryGet(1003, out var stored), "resend buffer keeps the last packet");
         Assert(stored.Length > 0, "resend buffer stores packet bytes");
         var nack = new RTCPFeedback(0, aAudio.SourceSsrc, RTCPFeedbackTypesEnum.NACK)
         {
-            PID = 1001,
+            PID = 1003,
         };
         var beforeNack = CountFor(cToA, captures, captureGate);
         rtcp.HandleNack(cToA, nack);
@@ -101,14 +134,49 @@ public static class SfuMediaSelfTest
         rtcp.RequestKeyframe(aAudio);
         Assert(keyframes == 1, "keyframe request rate limited");
 
-        // Publisher moderation stops forwarding entirely.
+        // Publisher moderation stops forwarding entirely, and unblocking resumes it.
         room.ApplyModeration("a", blockAudio: true, blockVideo: false, deaf: false);
         var beforeBlocked = Count(captures, captureGate);
-        aAudio.WritePacket( sequenceNumber: 1002, timestamp: 125376, marker: 0);
+        aAudio.WritePacket( sequenceNumber: 1004, timestamp: 127296, marker: 0);
         await Task.Delay(150);
         Assert(Count(captures, captureGate) == beforeBlocked, "blocked publisher stops forwarding");
+        room.ApplyModeration("a", blockAudio: false, blockVideo: false, deaf: false);
+        var beforeUnblock = Count(captures, captureGate);
+        aAudio.WritePacket( sequenceNumber: 1005, timestamp: 128256, marker: 0);
+        await WaitUntilAsync(() => Count(captures, captureGate) > beforeUnblock,
+            "forwarding resumes after unblock");
 
-        foreach (var subscription in new[] { bToA, cToA, cToB }) subscription.Dispose();
+        // DAVE/E2EE header preservation: an encrypted track keeps the publisher's payload
+        // type, extension ids and MID even when the subscriber negotiated different ones.
+        var daveTrack = new SfuTrack(a, SfuTrackKind.Video, 0xA003)
+        {
+            PayloadType = 103,
+            Encrypted = true,
+            Forward = forwarder.FanOut,
+        };
+        daveTrack.MarkMediaReady();
+        var daveSub = Bind(c, daveTrack, 100, "mid-c-dave");
+        daveSub.SelectLayer(null, translateSequenceNumbers: true);
+        daveTrack.WritePacket( sequenceNumber: 3000, timestamp: 300000, marker: 1, extensionId: 1,
+            extensionData: Encoding.ASCII.GetBytes("pub-mid"), extraExtensionId: 7, extraExtensionData: [9, 9, 9, 9]);
+        await WaitUntilAsync(() => CountFor(daveSub, captures, captureGate) >= 1, "encrypted packet forwarded");
+        daveSub.SelectLayer(null, translateSequenceNumbers: true); // arm translation after the first send
+        daveTrack.WritePacket( sequenceNumber: 3005, timestamp: 300960, marker: 1, extensionId: 1,
+            extensionData: Encoding.ASCII.GetBytes("pub-mid"));
+        await WaitUntilAsync(() => CountFor(daveSub, captures, captureGate) >= 2, "second encrypted packet forwarded");
+        var davePackets = Snapshot(captures, captureGate).Where(c => c.Subscription == daveSub).ToList();
+        Assert(davePackets.All(c => c.Packet.Header.PayloadType == 103),
+            "encrypted track keeps the publisher payload type (no per-subscriber rewrite)");
+        var daveExtensions = SfuRtpRewriter.ParseExtensions(
+            davePackets[0].Packet.Header.ExtensionProfile, davePackets[0].Packet.Header.ExtensionPayload);
+        Assert(daveExtensions.Any(e => e.Id == 1 && Encoding.ASCII.GetString(e.Data) == "pub-mid"),
+            "encrypted track keeps the publisher MID extension id/value");
+        Assert(daveExtensions.Any(e => e.Id == 7), "encrypted track keeps other publisher extensions");
+        Assert(daveExtensions.All(e => e.Id != 3), "encrypted track does not inject the subscriber MID");
+        Assert(davePackets[1].Packet.Header.SequenceNumber == 3005,
+            "sequence translation is skipped for an encrypted track");
+
+        foreach (var subscription in new[] { bToA, bToAVideo, cToA, cToB, daveSub }) subscription.Dispose();
         Console.WriteLine("  ok: synthetic 3-peer RTP publish/subscribe");
     }
 

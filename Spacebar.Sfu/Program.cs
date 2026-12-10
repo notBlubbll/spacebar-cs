@@ -65,6 +65,7 @@ namespace Spacebar.Server
             string? certPassword = null;
             IReadOnlySet<SfuRoomType> roomTypes = new HashSet<SfuRoomType>(Enum.GetValues<SfuRoomType>());
             var selfTest = false;
+            var testHooks = false;
 
             for (var i = 0; i < args.Length; i++)
             {
@@ -88,6 +89,7 @@ namespace Spacebar.Server
                             .Select(ParseRoomType).ToHashSet();
                         break;
                     case "--self-test": selfTest = true; break;
+                    case "--test-hooks": testHooks = true; break;
                     case "--help" or "-h":
                         return (new SfuOptions(), false, Help);
                     default:
@@ -118,6 +120,7 @@ namespace Spacebar.Server
                 CertificatePath = cert,
                 CertificatePassword = certPassword,
                 AllowedRoomTypes = roomTypes,
+                TestHooks = testHooks,
                 Log = message => Console.WriteLine(message),
             }, selfTest, null);
         }
@@ -139,6 +142,7 @@ namespace Spacebar.Server
             "  --cert <pfx>              PKCS#12 DTLS certificate\n" +
             "  --cert-password <pwd>     Certificate password\n" +
             "  --room-types <list>       guild-voice,dm-voice,stream\n" +
-            "  --self-test               Run the in-process IPC test and exit";
+            "  --self-test               Run the in-process IPC test and exit\n" +
+            "  --test-hooks              Enable diagnostic IPC ops (drop, stats)";
     }
 }

@@ -136,7 +136,12 @@ public static class SfuSimulcastRtxSelfTest
         rtcp.FeedbackSender = (_, _) => Interlocked.Increment(ref pliCalls);
 
         // The first bytes are a valid VP8 keyframe header; the trailer makes it DAVE ciphertext.
-        var opaque = BuildDavePayload(keyframe: true, tone: 7, sequence: 40);
+        // A real libdave frame can be injected by the Python contract (SFU_DAVE_SAMPLE_FRAME) so the
+        // opaque-forwarding and RTX assertions run on actual DAVE ciphertext, not a synthetic pattern.
+        var injectedDaveFrame = Environment.GetEnvironmentVariable("SFU_DAVE_SAMPLE_FRAME");
+        var opaque = string.IsNullOrEmpty(injectedDaveFrame)
+            ? BuildDavePayload(keyframe: true, tone: 7, sequence: 40)
+            : Convert.FromHexString(injectedDaveFrame);
         WriteVideo(daveTrack, daveHigh, sequence: 40, timestamp: 4000, payload: opaque);
         await WaitUntilAsync(() => CountFor(daveSubscription, captures, captureGate) >= 1,
             "encrypted packet forwarded");

@@ -17,19 +17,18 @@ public sealed class SfuRtpForwarder
         lock (track.Subscribers) subscribers = [.. track.Subscribers];
         if (subscribers.Length == 0) return;
 
-        var bytes = packet.GetBytes();
         var ssrc = packet.Header.SyncSource;
         foreach (var subscription in subscribers)
         {
-            if (track.Paused || subscription.Paused) continue;
+            if (track.IsPaused || subscription.Paused) continue;
             if (track.Kind == SfuTrackKind.Audio && subscription.Subscriber.Deaf) continue;
             // Simulcast: only the selected layer is forwarded. A subscription that has not
             // resolved a layer yet accepts everything, as a single-layer track does.
             if (track.HasLayers && !subscription.AcceptsSsrc(ssrc)) continue;
-            subscription.Enqueue(bytes);
+            subscription.Enqueue(packet);
         }
     }
 
     public void Enqueue(SfuSubscription subscription, RTPPacket packet) =>
-        subscription.Enqueue(packet.GetBytes());
+        subscription.Enqueue(packet);
 }

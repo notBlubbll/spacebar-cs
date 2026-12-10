@@ -41,6 +41,9 @@ public sealed record SfuOptions
     /// </summary>
     public bool TranslateSequenceNumbers { get; init; }
 
+    /// <summary>Enables the diagnostic IPC ops used by the Python harness (drop, stats).</summary>
+    public bool TestHooks { get; init; }
+
     public Action<string>? Log { get; init; }
 
     public void WriteLog(string message) => Log?.Invoke(message);

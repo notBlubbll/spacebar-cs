@@ -40,13 +40,17 @@ public sealed class SfuRoom
         peer.BlockAudio = blockAudio;
         peer.BlockVideo = blockVideo;
         peer.Deaf = deaf;
+        // Moderation uses its own flag so unblocking never resumes a track that stop-publish
+        // stopped (and vice versa). The forwarder drops a blocked publisher's packets.
         foreach (var track in peer.PublishedTracks.Values)
         {
-            track.Paused = (track.Kind == SfuTrackKind.Audio && blockAudio) ||
-                           (track.Kind == SfuTrackKind.Video && blockVideo);
+            track.Blocked = (track.Kind == SfuTrackKind.Audio && blockAudio) ||
+                            (track.Kind == SfuTrackKind.Video && blockVideo);
         }
+        // Deaf stops inbound audio only. Video subscriptions keep flowing; the forwarder also
+        // checks Subscriber.Deaf for audio, this pause just discards what is already queued.
         foreach (var subscription in peer.Subscriptions.Values)
-            subscription.Paused = deaf;
+            if (subscription.Track.Kind == SfuTrackKind.Audio) subscription.Paused = deaf;
     }
 
     public SfuPeer[] Snapshot()

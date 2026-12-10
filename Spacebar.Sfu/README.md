@@ -13,7 +13,7 @@ dotnet run --project Spacebar.Sfu --artifacts-path .artifacts -- --ipc /tmp/sfu-
 ```
 
 Options: --ipc <unix-socket-path>, --pipe <name>, --public-ip, --port-min,
---port-max, --cert <pfx>, --cert-password, --room-types, --self-test.
+--port-max, --cert <pfx>, --cert-password, --room-types, --self-test, --test-hooks.
 On Windows the default endpoint is the named pipe sfu-ipc; --ipc still accepts an
 AF_UNIX path. The DTLS certificate is generated when --cert is absent.
 
@@ -22,7 +22,9 @@ AF_UNIX path. The DTLS certificate is generated when --cert is absent.
 join, leave, offer, publish, stop-publish, subscribe, unsubscribe, moderate,
 keyframe, native, ping (also a bare envelope type "ping"), plus the unsolicited
 connected frame. moderate, native and keyframe are C#-owned extensions: the pinned
-Go dispatcher has no cases for them.
+Go dispatcher has no cases for them. The offer answer optionally carries
+`videoCodec`. `stats` (always) and `drop` (only with `--test-hooks`) are
+diagnostic extensions used by the Python harnesses.
 
 ## Status
 
@@ -50,11 +52,15 @@ Simulcast/RID and RTX (2026-12-10):
   off by default).
 
 Verification:
-- `--self-test`: PASS (includes the synthetic 3-layer simulcast/switch/keyframe-cache/RTX checks)
-- `tests/simulcast_rtx.py`: **71 PASS / 0 FAIL / 0 SKIP** (self-test + live IPC simulcast answer)
-- `tests/interop.py --signalling-only`: **29 PASS / 0 FAIL / 3 SKIP**
-- `tests/interop.py --media-seconds 2`: **37 PASS / 0 FAIL / 1 SKIP** (3 aiortc peers, 440/660/880 Hz,
+- `--self-test`: PASS, 88 assertions (IPC, rooms, 3-peer media, moderation, 3-layer
+  simulcast/switch/keyframe-cache/RTX, DAVE-opaque RTX and DAVE header preservation)
+- `tests/simulcast_rtx.py`: **100 PASS / 0 FAIL / 0 SKIP** (self-test + live IPC simulcast answer)
+- `tests/interop.py --signalling-only`: **31 PASS / 0 FAIL / 3 SKIP**
+- `tests/interop.py --media-seconds 2`: **39 PASS / 0 FAIL / 1 SKIP** (3 aiortc peers, 440/660/880 Hz,
   320x240 VP8, PLI, unsubscribe, leave, reconnect)
+- `tests/golive.py --media-seconds 2`: **15 PASS / 0 FAIL / 2 SKIP** (Go Live stream rooms,
+  cross-room publish/subscribe, decoded audio+video, forced NACK)
+- `tests/moderation.py`: **14 PASS / 0 FAIL / 0 SKIP** (blockAudio/blockVideo/deaf and unblocking)
 
 Known limitations:
 - Simulcast layer discovery is best-effort. RID from the RTP header extension is authoritative;
@@ -72,6 +78,16 @@ Known limitations:
   SSRC, so it cannot decode two publishers on one m-line; browsers demux by SSRC. The harness uses
   one observer per publisher and marks the multi-SSRC decode SKIP.
 - The PLI test is a late-subscriber approximation (no packet-loss injection).
+- End-to-end NACK -> RTX in an aiortc session is unverified. aiortc does send a NACK after a
+  forced gap, but SIPSorcery routes a NACK by matching `MediaSSRC` to the stream's
+  `LocalTrack.Ssrc`; the SFU preserves the publisher SSRC on egress, so the NACK is discarded
+  before `MediaStream.OnNackReceived`. The SFU's NACK -> RFC 4588 RTX logic is asserted by
+  `--self-test` and `tests/simulcast_rtx.py`.
+- For a DAVE/E2EE track the per-subscriber header rewrite is bypassed entirely: the publisher's
+  payload type, header-extension ids (MID/RID), CSRCs and sequence number are preserved, because
+  libdave authenticates the header as associated data. The subscriber must therefore accept the
+  publisher's PT/extmap layout; sequence translation across a layer switch is disabled for these
+  tracks. Clear-media rewriting is unchanged.
 - Reconnect is kill/restart/rejoin; peer state is discarded on disconnect.
 
 ## SIPSorcery 10.0.21 API notes

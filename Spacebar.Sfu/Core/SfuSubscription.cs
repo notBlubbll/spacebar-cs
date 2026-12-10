@@ -12,12 +12,13 @@ namespace Spacebar.Server;
 /// </summary>
 public sealed class SfuSubscription : IDisposable
 {
-    private readonly Channel<byte[]> queue;
+    private readonly Channel<RTPPacket> queue;
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private CancellationTokenSource? drainCts;
     private Task? drainTask;
     private long forwarded;
     private long dropped;
+    private int dropNext;
     private int rtxSequence = Random.Shared.Next(0, ushort.MaxValue);
     private SfuLayer? selectedLayer;
     private bool pendingTranslation;
@@ -32,7 +33,7 @@ public sealed class SfuSubscription : IDisposable
         PayloadType = payloadType;
         RtxPayloadType = rtxPayloadType;
         var capacity = track.Kind == SfuTrackKind.Video ? 256 : 512;
-        queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(capacity)
+        queue = Channel.CreateBounded<RTPPacket>(new BoundedChannelOptions(capacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
@@ -69,6 +70,9 @@ public sealed class SfuSubscription : IDisposable
 
     public long ForwardedCount => Interlocked.Read(ref forwarded);
     public long DroppedCount => Interlocked.Read(ref dropped);
+
+    /// <summary>Test hook: silently discard the next N packets (they stay in the resend buffer).</summary>
+    public void DropNext(int count) => Interlocked.Exchange(ref dropNext, Math.Max(0, count));
 
     /// <summary>Test hook: replaces the SIPSorcery send with a captured sink.</summary>
     internal Func<SfuSubscription, RTPPacket, CancellationToken, Task>? SendOverride { get; set; }
@@ -108,7 +112,7 @@ public sealed class SfuSubscription : IDisposable
     /// Bounded enqueue. Video drops the oldest queued packet when full, audio drops the newest:
     /// the publisher's receive loop is never blocked and audio is never starved by video.
     /// </summary>
-    public void Enqueue(byte[] packet)
+    public void Enqueue(RTPPacket packet)
     {
         if (queue.Writer.TryWrite(packet)) return;
         if (Track.Kind == SfuTrackKind.Video && queue.Reader.TryRead(out _))
@@ -118,7 +122,7 @@ public sealed class SfuSubscription : IDisposable
         Interlocked.Increment(ref dropped);
     }
 
-    public void EnqueueRange(IEnumerable<byte[]> packets)
+    public void EnqueueRange(IEnumerable<RTPPacket> packets)
     {
         foreach (var packet in packets) Enqueue(packet);
     }
@@ -145,12 +149,21 @@ public sealed class SfuSubscription : IDisposable
     /// timestamp and marker are preserved; only the payload type and extension ids change
     /// (and the sequence number when translation was explicitly requested).
     /// </summary>
-    public async Task SendRtpAsync(byte[] packet, CancellationToken ct)
+    public Task SendRtpAsync(byte[] packet, CancellationToken ct) =>
+        SendRtpAsync(new RTPPacket(packet), ct);
+
+    public async Task SendRtpAsync(RTPPacket source, CancellationToken ct)
     {
         if (Paused) return;
-        var source = new RTPPacket(packet);
+        if (Interlocked.Decrement(ref dropNext) >= 0)
+        {
+            Interlocked.Increment(ref dropped);
+            return;
+        }
         var rewritten = SfuRtpRewriter.Rewrite(this, source);
-        if (TranslateSequenceNumbers)
+        // Sequence translation rewrites a DAVE-authenticated header field, so it is disabled
+        // for encrypted tracks just like the payload-type/extension rewrite.
+        if (TranslateSequenceNumbers && !Track.Encrypted)
         {
             if (pendingTranslation && !hasTranslation)
             {

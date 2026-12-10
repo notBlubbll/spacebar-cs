@@ -42,6 +42,11 @@ public sealed class SfuResendBuffer
         }
     }
 
+    public bool Contains(ushort sequenceNumber)
+    {
+        lock (gate) return entries.ContainsKey(sequenceNumber);
+    }
+
     public bool TryGet(ushort sequenceNumber, out byte[] packet, DateTime? now = null)
     {
         var timestamp = now ?? DateTime.UtcNow;
