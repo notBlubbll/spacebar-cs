@@ -321,6 +321,67 @@ The opcode *numbers* do not differ. These are the real differences:
 17. **Real port and address**: never hard-code the announced port
     (`MediasoupSignalingDelegate.ts:207-209`).
 
+## 5a. DAVE + RTX semantics in the native SFU (implemented 2026-12-10)
+
+DAVE (Discord Audio Video Encryption) encrypts the media frame inside the RTP
+payload. The SFU never has the MLS/epoch keys, so it must treat the payload as
+opaque ciphertext; it may still route, select a simulcast layer and retransmit.
+The native SFU now carries an explicit flag instead of guessing from the bytes.
+
+**IPC flag.** `SfuIpcPayload.Encrypted` (`bool?`, JSON `encrypted`,
+null-suppressed) is accepted on `join`, `publish`, `subscribe` and `native`
+(`Spacebar.Sfu/Ipc/SfuIpcProtocol.cs`). Absent means `false`, so the old
+clear-media behaviour is unchanged. The C# adapter sets `PionClient.Encrypted`
+from the negotiated `dave_protocol_version` in `VoiceEndpoint.SelectProtocol`
+(`Spacebar.API/Controllers/API/Media/VoiceEndpoint.cs:509-513`; resumed
+sessions re-sync it in `VoiceSessions.ResumeSession`) and sends it with
+`publish`, `subscribe` and `native`
+(`Spacebar.API/Util/Pion/PionSignalingAdapter.cs`). The flag is per track:
+`SfuTrack.Encrypted` propagates to every `SfuLayer.Encrypted`, including
+layers created later (`Spacebar.Sfu/Core/SfuTrack.cs`).
+
+**Behaviour when the flag is set:**
+
+- **No keyframe inspection or cache.** `SfuLayer.OnPacket` increments its
+  packet counter and returns before `SfuKeyframeDetector`; `TryGetKeyframe`
+  always returns false (`Spacebar.Sfu/Core/SfuLayer.cs`). Ciphertext can look
+  like a VP8/H264 keyframe by accident, and a cached "keyframe" would be
+  undecodable for a late subscriber.
+- **Resend buffer still records everything.** `SfuTrack.WriteRtp` adds every
+  forwarded packet to the track buffer and to the selected layer buffer before
+  fan-out, exactly as for clear media (`Spacebar.Sfu/Core/SfuTrack.cs`).
+- **NACK → RFC 4588 RTX unchanged.** `SfuRtcpHandler.HandleNack` reads the
+  cached opaque packet and `SfuSubscription.SendRtxAsync` prefixes the
+  original sequence number, keeps the original timestamp/marker and uses the
+  subscriber's RTX payload type and SSRC. The RTX payload after the two OSN
+  bytes is byte-identical to the cached payload, including the DAVE
+  `0xFAFA` trailer (`Spacebar.Sfu/Media/SfuRtcpHandler.cs`,
+  `Spacebar.Sfu/Core/SfuSubscription.cs`). A NACK for a packet that is gone is
+  still forwarded to the publisher as a generic NACK.
+- **No PLI/keyframe recovery.** `SfuRtcpHandler.RequestKeyframe` returns
+  immediately for an encrypted track, which also covers subscriber PLIs,
+  subscribe-time PLIs and the NACK-miss fallback; the `keyframe` IPC op is
+  ignored with a log line (`Spacebar.Sfu/Core/SfuEngine.cs`). The publisher
+  owns its keyframe cadence and late-subscriber recovery.
+- **Forwarding and layer selection unchanged.** The publisher SSRC, sequence
+  number, timestamp and marker bit are preserved; RID/quality selection,
+  layer switching and inbound RTX recovery still work because they use
+  SSRC/RID/OSN, never the payload (`Spacebar.Sfu/Media/SfuRtpForwarder.cs`,
+  `Spacebar.Sfu/Core/SfuEngine.cs`).
+
+**Limits.**
+
+- A late subscriber of an encrypted track gets no cached keyframe and no PLI;
+  it can only decode from the publisher's next keyframe.
+- `SfuRtpRewriter` still rewrites the payload type and header-extension ids per
+  subscriber while preserving SSRC/sequence/timestamp/marker
+  (`Spacebar.Sfu/Media/SfuRtpRewriter.cs`). If a DAVE implementation
+  authenticates those header fields as associated data, the rewrite could break
+  decryption; this has not been tested with a real libdave client
+  (`Test/Spacebar.Server/contracts/voice_contract.py` reports it as
+  `unverified:`). The RTX wrapper itself is expected to be safe because the
+  receiver depacketises it back to the original header before decrypting.
+
 ## 6. Lessons and risks
 
 - **mediasoup-webrtc is a demo, not a reference implementation.** README says

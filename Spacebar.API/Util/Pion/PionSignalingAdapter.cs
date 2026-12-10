@@ -45,6 +45,10 @@ public sealed class PionClient(string uniqueId, string userId, string roomId, Pi
     public PionVideoStream? VideoStream;
     /// <summary>SSRCs this peer *receives from* its own client (upstream getIncomingStreamSSRCs).</summary>
     public PionSsrcs Incoming { get; internal set; } = new();
+    /// <summary>DAVE/E2EE negotiated for this voice session (dave_protocol_version &gt; 0). The
+    /// SFU then treats this peer's RTP payloads as opaque: no keyframe sniffing or cache, but
+    /// RTX/NACK and simulcast layer selection still apply.</summary>
+    public bool Encrypted { get; set; }
     internal readonly Dictionary<string, PionSsrcs> Outgoing = []; // keyed by the other participant's userId
     private TaskCompletionSource? connected;
 
@@ -174,6 +178,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         {
             Type = "publish", ClientId = client.UniqueId, TrackType = Wire(type),
             Ssrc = type == PionTrackType.Video ? ssrcs.Video : null, RtxSsrc = type == PionTrackType.Video ? ssrcs.Rtx : null,
+            Encrypted = client.Encrypted ? true : null,
         }, ct);
     }
 
@@ -194,6 +199,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         {
             Type = "native", ClientId = client.UniqueId, Ssrc = ssrc, Mode = mode, Key = Convert.ToBase64String(key),
             AudioPayloadType = payloadTypes.Audio, VideoPayloadType = payloadTypes.Video, RtxPayloadType = payloadTypes.Rtx,
+            Encrypted = client.Encrypted ? true : null,
         }, requestTimeout, ct);
                 return key;
     }
@@ -239,7 +245,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
             return null;
         }
         PionIpcPayload result;
-        try { result = await ipc.RequestAsync(new() { Type = "subscribe", ClientId = subscriber.UniqueId, PublisherId = publisher.UniqueId, TrackType = Wire(type) }, requestTimeout, ct); }
+        try { result = await ipc.RequestAsync(new() { Type = "subscribe", ClientId = subscriber.UniqueId, PublisherId = publisher.UniqueId, TrackType = Wire(type), Encrypted = publisher.Encrypted ? true : null }, requestTimeout, ct); }
         catch (Exception e) when (e is PionIpcRemoteException or TimeoutException)
         {
             log(PionLogLevel.Warning, $"Pion: unable to subscribe {subscriber.UserId} to {publisherUserId}/{type}", e);
@@ -394,6 +400,10 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
         var answerFingerprint = answerLines.First(l => l.StartsWith("a=fingerprint:", StringComparison.Ordinal))[14..];
         var answerUfrag = answerLines.First(l => l.StartsWith("a=ice-ufrag:", StringComparison.Ordinal))[12..];
         var answerPwd = answerLines.First(l => l.StartsWith("a=ice-pwd:", StringComparison.Ordinal))[10..];
+        // The DTLS role is part of the answer contract: the Go SFU answers with a=setup:active,
+        // so a client that assumes passive would also become the DTLS client and the handshake
+        // fails with UnexpectedMessage. Keep the SFU's chosen role in the compact answer.
+        var answerSetup = answerLines.FirstOrDefault(l => l.StartsWith("a=setup:", StringComparison.Ordinal))?[8..];
         // Verified against the real, unmodified pion-sfu/main.go (ICE-lite + a single custom
         // UDP mux, no SetNAT1To1IPs): its SDP answers carry zero "a=candidate" lines even once
         // gathering is complete ("a=end-of-candidates" only). Upstream's literal
@@ -437,6 +447,7 @@ public sealed class PionSignalingAdapter : IAsyncDisposable
             $"a=ice-ufrag:{answerUfrag}\n" +
             $"a=ice-pwd:{answerPwd}\n" +
             $"a=fingerprint:{answerFingerprint}\n" +
+            (answerSetup is null ? "" : $"a=setup:{answerSetup}\n") +
             $"a=candidate:{candidate}\n";
         return (compact, selectedVideoCodec);
     }

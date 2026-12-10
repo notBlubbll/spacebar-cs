@@ -507,6 +507,10 @@ internal sealed partial class VoiceEndpoint
                     || name.Equals("H265", StringComparison.OrdinalIgnoreCase) || name.Equals("AV1", StringComparison.OrdinalIgnoreCase)) videoCodecs.Add(new(name, pt));
             }
         client.DaveVersion = Math.Min(client.MaxDaveVersion, DaveProtocolVersion);
+        // DAVE is negotiated here, before any publish/subscribe: mark the SFU session so the
+        // adapter sends `encrypted` with publish/subscribe/native and the SFU treats the RTP
+        // payload as opaque (no keyframe sniffing or caching, RTX/NACK still active).
+        if (client.PionClient is { } daveClient) daveClient.Encrypted = client.DaveVersion > 0;
 
         if (protocol == "udp")
         {

@@ -103,8 +103,13 @@ try {
         "fixturePath := os.Getenv(`"PION_FIXTURE_SOCKET`")`r`n`t`tos.RemoveAll(fixturePath)`r`n`t`treturn net.Listen(`"unix`", fixturePath)"
     ) | Set-Content $ipcGo -NoNewline
     $mainGo = Join-Path $goSrc 'pion-sfu/main.go'
-    (Get-Content $mainGo -Raw).Replace('net.IPv4zero', 'net.IPv4(127,0,0,1)') | Set-Content $mainGo -NoNewline
-    if ((Get-Content $ipcGo -Raw) -notmatch 'PION_FIXTURE_SOCKET' -or (Get-Content $mainGo -Raw) -notmatch 'net\.IPv4\(127,0,0,1\)') {
+    $main = (Get-Content $mainGo -Raw).Replace('net.IPv4zero', 'net.IPv4(127,0,0,1)')
+    # Pion filters loopback candidates by default; the fixture binds the mux to 127.0.0.1, so
+    # the agent must be allowed to gather that candidate or the SFU registers no mux connection
+    # and drops every STUN check (the original Tier 2 checking -> failed).
+    $main = $main.Replace('settingEngine.SetLite(true)', 'settingEngine.SetLite(true)' + [Environment]::NewLine + '    settingEngine.SetIncludeLoopbackCandidate(true)')
+    Set-Content $mainGo $main -NoNewline
+    if ((Get-Content $ipcGo -Raw) -notmatch 'PION_FIXTURE_SOCKET' -or (Get-Content $mainGo -Raw) -notmatch 'net\.IPv4\(127,0,0,1\)' -or (Get-Content $mainGo -Raw) -notmatch 'SetIncludeLoopbackCandidate') {
         throw 'Fixture patch did not apply (upstream source likely changed); update Verify.ps1.'
     }
 

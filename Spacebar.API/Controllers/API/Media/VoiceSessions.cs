@@ -238,6 +238,7 @@ internal sealed partial class VoiceEndpoint
         socket.ServerId = previous.ServerId; socket.Token = previous.Token; socket.ChannelId = previous.ChannelId;
         socket.PionClient = previous.PionClient; socket.TwoPeer = previous.TwoPeer;
         socket.MaxDaveVersion = previous.MaxDaveVersion; socket.DaveVersion = previous.DaveVersion;
+        if (socket.PionClient is { } resumed) resumed.Encrypted = socket.DaveVersion > 0;
         socket.VoiceSequence = previous.VoiceSequence;
         socket.SentMessages = previous.SentMessages; socket.SessionCleanups = previous.SessionCleanups;
         socket.LastActivity = previous.LastActivity; socket.Speaking = previous.Speaking;

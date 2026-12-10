@@ -59,6 +59,9 @@ public sealed class SfuPeer : IAsyncDisposable
     public bool BlockVideo { get; set; }
     public bool Deaf { get; set; }
 
+    /// <summary>DAVE/E2EE negotiated for this peer; inherited by tracks created without an explicit flag.</summary>
+    public bool Encrypted { get; set; }
+
     private readonly Dictionary<SfuTrackKind, int> egressCursor = [];
 
     public MediaStream? IngressStream(SfuTrackKind kind) =>

@@ -88,6 +88,9 @@ public sealed class SfuRtcpHandler
     /// <summary>Rate-limited to one request per 500 ms per (track, layer SSRC).</summary>
     public void RequestKeyframe(SfuTrack track, uint? mediaSsrc)
     {
+        // DAVE/E2EE: the payload is opaque, so a PLI cannot be tied to a verifiable keyframe
+        // and the publisher owns its keyframe cadence. NACK-to-publisher and RTX still run.
+        if (track.Encrypted) return;
         var ssrc = mediaSsrc is > 0 ? mediaSsrc.Value : track.SourceSsrc;
         if (ssrc == 0) return;
         var key = track.Id + ":" + ssrc.ToString("X8");
@@ -112,6 +115,7 @@ public sealed class SfuRtcpHandler
 
     private void SendKeyframe(SfuTrack track, RTCPFeedback feedback)
     {
+        if (track.Encrypted) return;
         Interlocked.Increment(ref keyframesRelayed);
         if (FeedbackSender is not null)
         {

@@ -43,9 +43,9 @@ public static class SfuSimulcastRtxSelfTest
 
         var captures = new List<Captured>();
         var captureGate = new object();
-        SfuSubscription Bind(string mid, int payloadType, int rtxPayloadType = 0)
+        SfuSubscription BindTo(SfuTrack target, string mid, int payloadType, int rtxPayloadType = 0)
         {
-            var subscription = new SfuSubscription(subscriber, track, payloadType, rtxPayloadType)
+            var subscription = new SfuSubscription(subscriber, target, payloadType, rtxPayloadType)
             {
                 StreamMid = mid,
                 RtxSsrc = subscriber.RtxSsrc,
@@ -56,9 +56,11 @@ public static class SfuSimulcastRtxSelfTest
                 return Task.CompletedTask;
             };
             subscription.Start();
-            lock (track.Subscribers) track.Subscribers.Add(subscription);
+            lock (target.Subscribers) target.Subscribers.Add(subscription);
             return subscription;
         }
+        SfuSubscription Bind(string mid, int payloadType, int rtxPayloadType = 0) =>
+            BindTo(track, mid, payloadType, rtxPayloadType);
 
         var first = Bind("mid-sub", 103, 104);
         first.SelectLayer(high);
@@ -110,6 +112,64 @@ public static class SfuSimulcastRtxSelfTest
         Assert(rtxPayload.Skip(2).SequenceEqual(BuildVp8(keyframe: true, tone: 2, sequence: 20)),
             "RTX payload carries the original media payload");
 
+        // DAVE/E2EE: opaque payloads (codec-looking bytes + the 0xFAFA trailer) must never be
+        // sniffed or cached, but every forwarded packet stays in the resend buffer and NACK
+        // still produces RFC 4588 RTX with the payload byte-identical.
+        var davePublisher = new SfuPeer("dave-pub", "dave-pub", "room", SfuRoomType.GuildVoice) { RidExtensionId = 6 };
+        var daveTrack = new SfuTrack(davePublisher, SfuTrackKind.Video, 0x2001)
+        {
+            Codec = "VP8",
+            PayloadType = 103,
+            RtxPayloadType = 104,
+            Encrypted = true,
+            Forward = forwarder.FanOut,
+        };
+        var daveLow = daveTrack.GetOrAddLayer(0x2001, "low", 0);
+        var daveHigh = daveTrack.GetOrAddLayer(0x2002, "high", 2);
+        daveTrack.MarkMediaReady();
+        davePublisher.PublishedTracks[SfuTrackKind.Video] = daveTrack;
+
+        var daveSubscription = BindTo(daveTrack, "mid-dave", 103, 104);
+        daveSubscription.SelectLayer(daveHigh);
+
+        var pliCalls = 0;
+        rtcp.FeedbackSender = (_, _) => Interlocked.Increment(ref pliCalls);
+
+        // The first bytes are a valid VP8 keyframe header; the trailer makes it DAVE ciphertext.
+        var opaque = BuildDavePayload(keyframe: true, tone: 7, sequence: 40);
+        WriteVideo(daveTrack, daveHigh, sequence: 40, timestamp: 4000, payload: opaque);
+        await WaitUntilAsync(() => CountFor(daveSubscription, captures, captureGate) >= 1,
+            "encrypted packet forwarded");
+        Assert(!daveHigh.TryGetKeyframe(out _), "encrypted layer caches no keyframe");
+        rtcp.RequestKeyframe(daveTrack, daveHigh.Ssrc);
+        Assert(pliCalls == 0, "no PLI is sent for an encrypted track");
+
+        var beforeDaveRtx = CountFor(daveSubscription, captures, captureGate);
+        rtcp.HandleNack(daveSubscription, new RTCPFeedback(0, daveHigh.Ssrc, RTCPFeedbackTypesEnum.NACK) { PID = 40 });
+        await WaitUntilAsync(() => CountFor(daveSubscription, captures, captureGate) > beforeDaveRtx,
+            "encrypted RTX retransmission delivered");
+        var daveRtx = Snapshot(captures, captureGate).Where(c => c.Subscription == daveSubscription).Last().Packet;
+        Assert(daveRtx.Header.PayloadType == 104, "encrypted RTX uses the negotiated RTX payload type");
+        Assert(daveRtx.Header.SyncSource == subscriber.RtxSsrc, "encrypted RTX uses the negotiated RTX SSRC");
+        var daveRtxPayload = daveRtx.GetPayloadBytes();
+        var daveOsn = (ushort)((daveRtxPayload[0] << 8) | daveRtxPayload[1]);
+        Assert(daveOsn == 40, "encrypted RTX carries the original sequence number");
+        Assert(daveRtxPayload.Skip(2).SequenceEqual(opaque),
+            "encrypted RTX payload is byte-identical, DAVE trailer included");
+
+        // RID switching still works: only the newly selected layer is forwarded.
+        daveSubscription.SelectLayer(daveLow);
+        var beforeDaveSwitch = CountFor(daveSubscription, captures, captureGate);
+        WriteVideo(daveTrack, daveHigh, sequence: 41, timestamp: 4120, payload: BuildDavePayload(false, 7, 41));
+        WriteVideo(daveTrack, daveLow, sequence: 10, timestamp: 1000, payload: BuildDavePayload(true, 1, 10));
+        await WaitUntilAsync(() => CountFor(daveSubscription, captures, captureGate) > beforeDaveSwitch,
+            "encrypted packet after RID switch");
+        await Task.Delay(100);
+        var afterDaveSwitch = Snapshot(captures, captureGate).Where(c => c.Subscription == daveSubscription)
+            .Skip(beforeDaveSwitch).ToList();
+        Assert(afterDaveSwitch.Count == 1 && afterDaveSwitch[0].Packet.Header.SyncSource == daveLow.Ssrc,
+            "encrypted RID switch forwards only the new layer");
+
         // SDP: parse a simulcast offer and post-process an answer with the receive-side lines.
         var info = SipsorceryMedia.ParseOffer(SimulcastOffer);
         Assert(info.RidExtensionId == 4, "offer RID extmap id parsed");
@@ -132,8 +192,8 @@ public static class SfuSimulcastRtxSelfTest
         Assert(answer.Contains("a=fmtp:104 apt=103", StringComparison.Ordinal), "answer maps RTX to the media PT");
         Assert(answer.Contains("a=ssrc-group:FID 4369 8738", StringComparison.Ordinal), "answer has FID group");
 
-        foreach (var subscription in new[] { first, late }) subscription.Dispose();
-        Console.WriteLine("  ok: simulcast layer selection, switch, keyframe cache and RTX");
+        foreach (var subscription in new[] { first, late, daveSubscription }) subscription.Dispose();
+        Console.WriteLine("  ok: simulcast layer selection, switch, keyframe cache, RTX and DAVE-opaque RTX");
     }
 
     private static void WriteVideo(SfuTrack track, SfuLayer layer, ushort sequence, uint timestamp, bool keyframe, int tone)
@@ -153,8 +213,36 @@ public static class SfuSimulcastRtxSelfTest
         track.WriteRtp(packet, layer);
     }
 
+    private static void WriteVideo(SfuTrack track, SfuLayer layer, ushort sequence, uint timestamp, byte[] payload)
+    {
+        var header = new RTPHeader
+        {
+            Version = 2,
+            PayloadType = track.PayloadType,
+            SequenceNumber = sequence,
+            Timestamp = timestamp,
+            SyncSource = layer.Ssrc,
+            MarkerBit = 1,
+            PayloadSize = payload.Length,
+        };
+        track.WriteRtp(new RTPPacket(payload.Length) { Header = header, Payload = payload }, layer);
+    }
+
     private static byte[] BuildVp8(bool keyframe, int tone, ushort sequence) =>
         [0x10, keyframe ? (byte)0x00 : (byte)0x01, (byte)tone, (byte)(sequence >> 8), (byte)sequence];
+
+    /// <summary>A VP8-looking payload followed by the DAVE frame trailer marker (0xFAFA).</summary>
+    private static byte[] BuildDavePayload(bool keyframe, int tone, ushort sequence)
+    {
+        var vp8 = BuildVp8(keyframe, tone, sequence);
+        var payload = new byte[vp8.Length + 4];
+        vp8.CopyTo(payload, 0);
+        payload[^4] = 0xFA;
+        payload[^3] = 0xFA;
+        payload[^2] = 0x01; // fake nonce byte
+        payload[^1] = 0x02; // fake tag byte
+        return payload;
+    }
 
     private static void Assert(bool condition, string what)
     {

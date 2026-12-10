@@ -177,6 +177,25 @@ async def phase_signalling(results: Results, executable: Path, repo: Path) -> No
                      "a=ssrc-group:SIM 111 222 333", "a=rtpmap:104 rtx/90000",
                      "a=fmtp:104 apt=103", "a=ssrc-group:FID"):
             results.check(f"answer contains {attr}", attr in sdp)
+
+        # DAVE/E2EE flag over the real IPC path. The payload stays opaque, so the live
+        # harness can only prove the flag is accepted and a subscription still forms;
+        # the opaque NACK -> byte-identical RTX assertion is in the C# self-test.
+        dave_joined = await in_daemon_thread(ipc.request, "join", clientId="dave-peer")
+        results.check("join for the encrypted peer",
+                      dave_joined.get("payload", {}).get("type") == "joined",
+                      str(dave_joined.get("error") or dave_joined.get("payload")))
+        await in_daemon_thread(ipc.request, "publish", expect_response=False,
+                               clientId="simulcast-peer", trackType="video",
+                               ssrc=0x1234, rtxSsrc=0x1235, encrypted=True)
+        dave_subscribed = await in_daemon_thread(ipc.request, "subscribe", clientId="dave-peer",
+                                                 publisherId="simulcast-peer", trackType="video",
+                                                 encrypted=True)
+        results.check("encrypted publish/subscribe accepted",
+                      not dave_subscribed.get("error") and
+                      dave_subscribed.get("payload", {}).get("type") == "subscribed",
+                      str(dave_subscribed.get("error") or dave_subscribed.get("payload")))
+        await in_daemon_thread(ipc.request, "leave", clientId="dave-peer")
         await in_daemon_thread(ipc.request, "leave", clientId="simulcast-peer")
     except Exception as exc:  # noqa: BLE001
         results.check("IPC simulcast signalling completed", False, f"{type(exc).__name__}: {exc}")

@@ -3,7 +3,7 @@
 ## Summary
 
 - Total unique items: **254** (from 214 raw mentions).
-- Status counts: **open 0**, **closed 211**, **stale 28**, **blocked 15**.
+- Status counts: **open 0**, **closed 213**, **stale 27**, **blocked 14**.
 
 ### Open items
 
@@ -157,7 +157,7 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | MED-10 | media/CDN | scheduled-event image URL end to end through the events worker | verify-media.md:76 | discord-oss events image | closed | `scheduled_events_contract.py` PASS: 226 | scheduled-event image end to end |
 | VOI-01 | voice/Pion | real libdave/MLS client interoperability | verify-voice.md:41 | discord-oss DAVE/MLS | blocked | server MLS external sender complete (commits/welcomes/epochs/external sender); client libdave/mlspp epoch exporter unavailable; AES-128-GCM stand-in removed | client-only crypto; no server media decrypt upstream |
 | VOI-02 | voice/Pion | stage suppression media effects not observable on the two-peer contract | verify-voice.md:42 | discord-oss stage moderation | closed | `voice_contract.py` PASS: 49 | suppression state asserted; media effects still not observable on the two-peer contract |
-| VOI-03 | voice/Pion | end-to-end Pion SFU media/video, native UDP transport and Go Live over the SFU | verify-voice.md:43 | discord-oss Pion SFU | blocked | Tier 1 against real Go SFU 9/9 PASS (IPC, join, offer/answer, publish, moderate, rooms, reconnect); Tier 2 media blocked: ICE/STUN unanswered | Go SDK is downloaded by Verify.ps1; pinned listener has no Windows IPC transport |
+| VOI-03 | voice/Pion | end-to-end Pion SFU media/video, native UDP transport and Go Live over the SFU | verify-voice.md:43 | discord-oss Pion SFU | closed | `Verify.ps1` Tier 2 decoded real 440/660 Hz tones through the genuine Go SFU (fixture-only Windows socket + loopback candidate); `PionSignalingAdapter` now carries the SFU `a=setup` role in the compact answer | Linux/macOS remain the supported platform for the unmodified pinned listener; the fixture patch is test-only |
 | VOI-04 | voice/Pion | real Discord client interop for the voice WebSocket opcodes | verify-voice.md:44 | Discord client | blocked | only the Python contract client was used | only the Python contract client was used |
 | VOI-05 | voice/Pion | two-party WebRTC audio through libdatachannel | verify-voice.md:45 | discord-oss media | closed | Media/tests/verify.py --voice-only/--video-only: real DTLS audio 440/660 Hz and 320x240 video | verified 2026-12-09 |
 | VOI-06 | voice/Pion | SFU moderation (`moderate` blockAudio/blockVideo/deaf) against a live Go SFU | verify-voice.md:46 | discord-oss SFU moderation | blocked | fake IPC named-pipe test asserts the moderate frame (blockAudio/blockVideo/deaf); live SFU media effects not observed | requires live Go SFU media |
@@ -301,7 +301,7 @@ the native SFU. `docs/parity/discord-api-spec.md` is the route-level summary.
 | SFU-02 | sfu | RFC 4588 RTX retransmission | Spacebar.Sfu/Media/SfuRtcpHandler.cs | RFC 4588 | closed | `tests/simulcast_rtx.py` PASS: 71 |  |
 | SFU-03 | sfu | late subscriber starts from the cached keyframe | Spacebar.Sfu/Core/SfuSubscription.cs | SFU semantics | closed | `tests/simulcast_rtx.py` PASS: 71 | PLI-on-subscribe |
 | SFU-S01 | sfu | SIPSorcery native simulcast/RTX/ICE-lite/single-mux/max_framerate/max_resolution | Spacebar.Sfu/Media/SipsorceryMedia.cs | SIPSorcery capabilities | stale | simulcast/RTX added at the SDP/RTP layer; rest documented |  |
-| SFU-S02 | sfu | DAVE + RTX interaction | Spacebar.Sfu/Media/SfuRtcpHandler.cs | DAVE media crypto | stale | unverified | SRTP-protected normally |
+| SFU-S02 | sfu | DAVE + RTX interaction | Spacebar.Sfu/Media/SfuRtcpHandler.cs | DAVE media crypto | closed | `Spacebar.Sfu --self-test` (74 assertions; opaque 0xFAFA payload -> NACK -> byte-identical RTX, no keyframe cache, RID switch); `tests/simulcast_rtx.py` PASS: 86 | no PLI/keyframe recovery on encrypted tracks; per-subscriber PT/extmap rewrite vs DAVE AAD and real libdave interop remain unverified |
 | SFU-S03 | sfu | Pion SFU Tier 2 media | Spacebar.API/Util/Pion | Pion listener | blocked | ICE/STUN unanswered in the Windows fixture; no Windows IPC | deployment fixture |
 | SFU-S04 | sfu | real Discord client interop | Spacebar.Sfu | Discord voice client | blocked | aiortc/synthetic harness only | no Discord client on this host |
 

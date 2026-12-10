@@ -39,7 +39,11 @@ async Task EmitAsync(JsonObject body)
     finally { writeLock.Release(); }
 }
 
-ipc.ClientConnected += uniqueId => _ = EmitAsync(new JsonObject { ["event"] = "connected", ["clientId"] = uniqueId });
+ipc.ClientConnected += uniqueId =>
+{
+    Console.Error.WriteLine($"[event] connected {uniqueId}");
+    _ = EmitAsync(new JsonObject { ["event"] = "connected", ["clientId"] = uniqueId });
+};
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };

@@ -43,6 +43,13 @@ public sealed class SfuIpcPayload
     [JsonPropertyName("rid")] public string? Rid { get; set; }
     [JsonPropertyName("quality")] public int? Quality { get; set; }
 
+    // Optional DAVE/E2EE marker: the RTP payload is opaque end-to-end encrypted media.
+    // Absent means false, which keeps the old clear-media behaviour. Accepted on join,
+    // publish, subscribe and native; null-suppressed so outgoing frames stay unchanged
+    // when the flag is not used.
+    [JsonPropertyName("encrypted"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Encrypted { get; set; }
+
     // Optional room extension (not sent by the current Pion adapter).
     [JsonPropertyName("roomId")] public string? RoomId { get; set; }
     [JsonPropertyName("userId")] public string? UserId { get; set; }

@@ -43,6 +43,24 @@ public sealed class SfuTrack
     public int PayloadType { get; set; }
     public int RtxPayloadType { get; set; }
     public bool Paused { get; set; }
+
+    private volatile bool encrypted;
+    /// <summary>
+    /// DAVE/E2EE track: the payload is opaque ciphertext. The track still forwards, keeps its
+    /// resend buffer and answers NACK with RFC 4588 RTX, but never sniffs or caches keyframes.
+    /// Setting it propagates to every simulcast layer, including layers created later.
+    /// </summary>
+    public bool Encrypted
+    {
+        get => encrypted;
+        set
+        {
+            encrypted = value;
+            lock (layerGate)
+                foreach (var layer in layers) layer.Encrypted = value;
+        }
+    }
+
     public bool MediaReady => ready.Task.IsCompletedSuccessfully;
     public Task ReadyTask => ready.Task;
     public List<SfuSubscription> Subscribers { get; } = [];
@@ -102,7 +120,7 @@ public sealed class SfuTrack
             if (layer is null)
             {
                 if (quality < 0) quality = layers.Count == 0 ? 0 : layers.Max(l => l.Quality) + 1;
-                layer = new SfuLayer(rid ?? "", ssrc, quality);
+                layer = new SfuLayer(rid ?? "", ssrc, quality) { Encrypted = encrypted };
                 layers.Add(layer);
             }
             else

@@ -29,6 +29,9 @@ public sealed class SfuLayer
     public string Rid { get; }
     public uint Ssrc { get; internal set; }
     public uint RtxSsrc { get; set; }
+    /// <summary>DAVE/E2EE track: the payload is opaque, so it is never sniffed for keyframes.</summary>
+    public bool Encrypted { get => encrypted; set => encrypted = value; }
+    private volatile bool encrypted;
     /// <summary>Higher is better. The default subscription layer is the highest one.</summary>
     public int Quality { get; }
     public SfuResendBuffer ResendBuffer { get; } = new();
@@ -45,6 +48,11 @@ public sealed class SfuLayer
     public void OnPacket(RTPPacket packet, string? codec)
     {
         Interlocked.Increment(ref PacketCount);
+        // DAVE/E2EE: the payload is ciphertext plus the 0xFAFA trailer. A codec sniff could
+        // false-positive on it, and a cached "keyframe" would be undecodable for a late
+        // subscriber, so encrypted layers never inspect or cache payloads. The resend buffer
+        // is filled by SfuTrack.WriteRtp regardless, so NACK/RTX still works.
+        if (Encrypted) return;
         var payload = packet.GetPayloadBytes();
         var isKeyframe = SfuKeyframeDetector.IsKeyframe(codec, payload, packet.Header.MarkerBit);
         lock (gate)
@@ -79,6 +87,11 @@ public sealed class SfuLayer
 
     public bool TryGetKeyframe(out IReadOnlyList<byte[]> packets)
     {
+        if (Encrypted)
+        {
+            packets = Array.Empty<byte[]>();
+            return false;
+        }
         lock (gate)
         {
             packets = keyframe.Count == 0 ? Array.Empty<byte[]>() : keyframe.ToArray();

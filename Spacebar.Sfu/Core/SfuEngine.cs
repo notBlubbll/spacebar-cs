@@ -95,7 +95,7 @@ public sealed class SfuEngine : IAsyncDisposable
             if (!rooms.TryGetValue(roomId, out var room))
                 rooms[roomId] = room = new SfuRoom(roomId, roomType);
 
-            peer = new SfuPeer(p.ClientId, userId, roomId, roomType) { Rtcp = rtcp };
+            peer = new SfuPeer(p.ClientId, userId, roomId, roomType) { Rtcp = rtcp, Encrypted = p.Encrypted ?? false };
             peer.Connection = media.CreatePeerConnection();
             peer.Connection.onconnectionstatechange += state => OnConnectionState(peer, state);
             room.TryAdd(peer);
@@ -154,6 +154,7 @@ public sealed class SfuEngine : IAsyncDisposable
             {
                 if (!existing.Paused && ssrc == 0) return SfuIpcResult.Fail($"{p.TrackType} track already published");
                 existing.Paused = false;
+                if (p.Encrypted.HasValue) existing.Encrypted = p.Encrypted.Value;
                 if (ssrc != 0) existing.UpdateSsrc(ssrc, rtx);
                 SeedLayers(peer, existing, kind.Value);
                 peer.IncomingSsrcs = kind == SfuTrackKind.Audio
@@ -167,6 +168,7 @@ public sealed class SfuEngine : IAsyncDisposable
                 Codec = kind == SfuTrackKind.Audio ? "opus" : peer.SelectedVideoCodec ?? "H264",
                 PayloadType = kind == SfuTrackKind.Audio ? peer.AudioPayloadType : peer.VideoPayloadType,
                 RtxPayloadType = kind == SfuTrackKind.Video ? peer.RtxPayloadType : 0,
+                Encrypted = p.Encrypted ?? peer.Encrypted,
                 Forward = forwarder.FanOut,
             };
             peer.PublishedTracks[kind.Value] = track;
@@ -232,6 +234,7 @@ public sealed class SfuEngine : IAsyncDisposable
         lock (gate)
         {
             var key = publisher.UniqueId + "_" + p.TrackType;
+            if (p.Encrypted.HasValue) track.Encrypted = p.Encrypted.Value;
             selected = track.HasLayers ? track.FindLayer(p.Rid, p.Quality) : null;
             if (subscriber.Subscriptions.TryGetValue(key, out var existing))
             {
@@ -270,10 +273,21 @@ public sealed class SfuEngine : IAsyncDisposable
             subscription.Start(SfuPacer.For(kind.Value));
             lock (track.Subscribers) track.Subscribers.Add(subscription);
         }
-        // A cached keyframe lets a late subscriber decode immediately; the PLI is still sent
-        // as a safety net (and is the only recovery path when no keyframe was cached).
-        if (selected is not null && selected.TryGetKeyframe(out var keyframe)) subscription.EnqueueRange(keyframe);
-        rtcp.RequestKeyframe(track, ssrcOut);
+        if (track.Encrypted)
+        {
+            // DAVE/E2EE: the SFU cannot identify, cache or recover a keyframe from opaque
+            // ciphertext, so it does not replay one or ask the publisher for one. The
+            // publisher is responsible for its own keyframe cadence and late-subscriber
+            // recovery; RID/layer selection and RTX still work normally.
+            options.WriteLog($"DAVE-encrypted track {track.Id}: skipping cached keyframe and PLI on subscribe.");
+        }
+        else
+        {
+            // A cached keyframe lets a late subscriber decode immediately; the PLI is still sent
+            // as a safety net (and is the only recovery path when no keyframe was cached).
+            if (selected is not null && selected.TryGetKeyframe(out var keyframe)) subscription.EnqueueRange(keyframe);
+            rtcp.RequestKeyframe(track, ssrcOut);
+        }
         return SfuIpcResult.Ok(new SfuIpcPayload
         {
             Type = "subscribed",
@@ -330,7 +344,9 @@ public sealed class SfuEngine : IAsyncDisposable
             if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
             peer.PublishedTracks.TryGetValue(SfuTrackKind.Video, out track);
         }
-        if (track is not null) rtcp.RequestKeyframe(track);
+        if (track is { Encrypted: true })
+            options.WriteLog($"DAVE-encrypted track {track.Id}: keyframe request ignored (SFU cannot verify or serve one).");
+        else if (track is not null) rtcp.RequestKeyframe(track);
         return SfuIpcResult.Silence();
     }
 
@@ -339,6 +355,7 @@ public sealed class SfuEngine : IAsyncDisposable
         lock (gate)
         {
             if (!peers.TryGetValue(p.ClientId, out var peer)) return SfuIpcResult.Fail("peer not found");
+            if (p.Encrypted.HasValue) peer.Encrypted = p.Encrypted.Value;
             peer.NativeMode = p.Mode;
             peer.NativeSsrc = p.Ssrc;
         }
@@ -389,6 +406,7 @@ public sealed class SfuEngine : IAsyncDisposable
                 {
                     Codec = kind == SfuTrackKind.Audio ? "opus" : peer.SelectedVideoCodec ?? "H264",
                     PayloadType = packet.Header.PayloadType,
+                    Encrypted = peer.Encrypted,
                     Forward = forwarder.FanOut,
                 };
                 peer.PublishedTracks[kind] = track;

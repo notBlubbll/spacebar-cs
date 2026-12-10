@@ -86,6 +86,9 @@ public sealed class PionIpcPayload
     [JsonPropertyName("audioPayloadType")] public int? AudioPayloadType { get; init; }
     [JsonPropertyName("videoPayloadType")] public int? VideoPayloadType { get; init; }
     [JsonPropertyName("rtxPayloadType")] public int? RtxPayloadType { get; init; }
+    // DAVE/E2EE: the RTP payload is opaque end-to-end encrypted media. Optional and
+    // null-suppressed, so frames for clear-media sessions stay byte-identical.
+    [JsonPropertyName("encrypted"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Encrypted { get; init; }
     // offer answer: the video codec the SFU selected. Not sent by the current media worker;
     // accept both the camelCase wire name and the snake_case spelling used in design notes.
     // Null-suppressed so outgoing Pion frames stay byte-identical to before.

@@ -81,6 +81,61 @@ public static class SfuIpcSelfTest
             var pong = await ReceiveAsync(stream, cts.Token);
             Assert(pong is not null && pong.Id == "ping-1" && pong.Payload.Type == "pong", "ping returns pong with the same id");
 
+            // DAVE/E2EE flag round-trip: publish/subscribe accept `encrypted`, and a keyframe op on
+            // such a track is silent (no keyframe can be served), while the IPC loop stays healthy.
+            foreach (var (id, clientId) in new[] { ("dave-join-pub", "dave-pub"), ("dave-join-sub", "dave-sub") })
+            {
+                await SendAsync(stream, new SfuIpcEnvelope
+                {
+                    Id = id,
+                    Type = "request",
+                    Payload = new SfuIpcPayload { Type = "join", ClientId = clientId, Encrypted = true },
+                }, cts.Token);
+                var joinedDave = await ReceiveAsync(stream, cts.Token);
+                Assert(joinedDave?.Payload.Type == "joined", $"encrypted join accepted for {clientId}");
+            }
+            await SendAsync(stream, new SfuIpcEnvelope
+            {
+                Id = "dave-publish",
+                Type = "request",
+                Payload = new SfuIpcPayload { Type = "publish", ClientId = "dave-pub", TrackType = "video", Ssrc = 0x1234, RtxSsrc = 0x1235, Encrypted = true },
+            }, cts.Token); // publish is silent
+            await SendAsync(stream, new SfuIpcEnvelope
+            {
+                Id = "dave-subscribe",
+                Type = "request",
+                Payload = new SfuIpcPayload { Type = "subscribe", ClientId = "dave-sub", PublisherId = "dave-pub", TrackType = "video", Encrypted = true },
+            }, cts.Token);
+            var daveSubscribed = await ReceiveAsync(stream, cts.Token);
+            Assert(daveSubscribed?.Id == "dave-subscribe" && daveSubscribed.Payload.Type == "subscribed",
+                "encrypted publish/subscribe succeeds");
+            await SendAsync(stream, new SfuIpcEnvelope
+            {
+                Id = "dave-keyframe",
+                Type = "request",
+                Payload = new SfuIpcPayload { Type = "keyframe", ClientId = "dave-pub" },
+            }, cts.Token); // silent by design on an encrypted track
+            await SendAsync(stream, new SfuIpcEnvelope
+            {
+                Id = "dave-ping",
+                Type = "request",
+                Payload = new SfuIpcPayload { Type = "ping", ClientId = "dave-pub" },
+            }, cts.Token);
+            var davePong = await ReceiveAsync(stream, cts.Token);
+            Assert(davePong?.Id == "dave-ping" && davePong.Payload.Type == "pong",
+                "keyframe op on an encrypted track is silent and the IPC loop still answers");
+            foreach (var clientId in new[] { "dave-pub", "dave-sub" })
+            {
+                await SendAsync(stream, new SfuIpcEnvelope
+                {
+                    Id = "leave-" + clientId,
+                    Type = "request",
+                    Payload = new SfuIpcPayload { Type = "leave", ClientId = clientId },
+                }, cts.Token);
+                var leftDave = await ReceiveAsync(stream, cts.Token);
+                Assert(leftDave?.Payload.Type == "left", $"encrypted peer {clientId} leaves");
+            }
+
             cts.Cancel();
             try { await serverTask; } catch (OperationCanceledException) { }
 
