@@ -337,7 +337,7 @@ internal sealed partial class VoiceEndpoint
             established = false; epoch = 0; leaves.Clear(); proposals.Clear();
             if (sole is null) return;
             keyPackages.Remove(sole);
-            await SendJson(sole, 24, new { protocol_version = DaveProtocolVersion, epoch = 1 });
+            await SendJson(sole, 24, new { protocol_version = 0, epoch = 1 }); // TEMP: passthrough
             await SendJson(sole, 21, new { protocol_version = 0, transition_id = 0 }); // TEMP: passthrough
         }
 

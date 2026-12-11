@@ -121,3 +121,10 @@ Capture rig for decoded audio: bob's capture device is `CABLE Output`
 played to cable A with `SDL_AUDIO_DEVICE_NAME` while cable B is recorded. The
 join chime and UI sounds are decoded on cable B; the remote tone is still
 missing because of the DAVE gap above.
+Update after the first end-to-end runs: the publisher emits 751 Opus packets over
+15 s and the relay forwards every packet (`udp relay ... -> 1`), the client maps
+the ssrc via SPEAKING and no longer logs unknown-ssrc drops. Cable B still only
+records short (~1 s) bursts around 350 Hz instead of a continuous 440 Hz tone,
+and the client keeps logging `DAVE decrypt failures` for the publisher's ssrc.
+`PrepareEpoch`/`PrepareTransition` were tried with `protocol_version = 0`
+(passthrough) without changing the client's "version: 1" epoch handling.
