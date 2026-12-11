@@ -2,8 +2,8 @@
 
 ## Summary
 
-- Total unique items: **266** (from 214 raw mentions plus the nine client-compatibility rows).
-- Status counts: **open 0**, **closed 256**, **stale 0**, **blocked 10**.
+- Total unique items: **273** (from 214 raw mentions plus the compatibility and audit rows).
+- Status counts: **open 0**, **closed 263**, **stale 0**, **blocked 10**.
 
 ### Open items
 
@@ -200,6 +200,14 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | CLIENT-04 | compatibility | old-Discord (2015-2018) route surface missing (43 routes: embed, hypesquad, tutorial, feed, redeem-code, single-click auth, instance invites, gifs, voice ICE, gitea webhooks, oauth2 application aliases, legacy admin) | oldcord `bc70d77a` | oldcord server routes | closed | `OldcordCompat.cs`; `oldcord_contract.py` PASS: 231; `route_coverage --oldcord` 186/186 | alias or real per route in `docs/parity/oldcord-routes.md` |
 | CLIENT-05 | compatibility | no Nitro/premium or billing data on a local instance | oldcord behaviour | oldcord fake billing | closed | user projection premium fallback; fake subscription/payment routes; visa payment-source fixture; `rate_limit_contract` PASS: 11 | nothing is charged |
 | CLIENT-06 | compatibility | `Zircord.Patcher` resolved a concrete `HostnamePatcher` that was never registered (every page 500) | local patcher | n/a | closed | both registrations in `Program.cs`; real Discord mobile web client login/READY/channel/send PASS | mobile web test path |
+
+| AUDIT2-01 | guilds | `PUT /guilds/{gid}/members/{id}` bot OAuth2 join ignored the access token and answered 403 50026 | discord-oss guilds/#guild_id/members/#member_id | discord-oss `guilds.join` | closed | `GuildMembers.cs` AddMemberWithAccessToken; `guild_depth_contract.py` PASS: 300 | token hash/application/expiry/scope/roles asserted |
+| AUDIT2-02 | chat | reaction listing rejected out-of-range `limit` with 422 | discord-oss reactions | discord-oss clamp | closed | `ReactionsAndPins.cs`; `chat_depth_contract.py` PASS: 188 | clamps like upstream |
+| AUDIT2-03 | chat | saved-message bookmark list rejected a bad `limit` | discord-oss saved-messages | discord-oss integer fallback | closed | `SavedMessages.cs`; `saved_scheduled_contract.py` PASS: 64 | integer fallback + clamp |
+| AUDIT2-04 | chat | poll answer listing rejected out-of-range `limit` | discord-oss polls | discord-oss clamp | closed | `Polls.cs`; `chat_depth_contract.py` PASS: 188 | clamps |
+| AUDIT2-05 | chat | `/users/{id}/messages` rejected a bad `limit` | discord-oss user messages | discord-oss `maxPreloadCount` | closed | `MessageFeeds.cs`; `chat_accounts_extra_contract.py` PASS: 76 | clamp |
+| CLIENT-07 | gateway | READY omitted merged-member users from `users`, breaking the client invariant | mobile web client console | discord-oss Identify.ts | closed | `GatewayState.cs` adds every merged-member user; client reaches READY |  |
+| CLIENT-08 | gateway | voice path could not connect: disabled transport, no region id, no IP SAN, wrong opcodes | Phoenix "Waiting for Voice Server" | discord-oss VoiceIdentify/SelectProtocol | closed | region config + IP SAN + opcode fixes; `voice-client-tests.md` | decoded audio still unverified (no audio endpoint) |
 
 ## Spec, deep-audit and SFU wave (2026-12-10)
 

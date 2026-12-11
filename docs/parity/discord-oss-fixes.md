@@ -6,7 +6,7 @@ Route surface reference: [`spacebarchat/server`](https://github.com/spacebarchat
 This is the closed half of [`unverified-register.md`](unverified-register.md): every item below is implemented and
 contract-covered. Per-area evidence lives in [`findings/`](findings/). Generated from the register table.
 
-Total closed: **256**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
+Total closed: **263**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
 
 ## auth
 
@@ -78,6 +78,8 @@ Total closed: **256**. Remaining: 0 open, 0 documented differences, 10 external/
 - **GW-17** — `AUTHENTICATOR_CREATE`/`AUTHENTICATOR_DELETE` user events (upstream `emitUserEvent`) are not emitted natively. Upstream: discord-oss `mfa.ts:422`, webauthn credential routes. Evidence: WebAuthn enrolment emits AUTHENTICATOR_CREATE and deletion emits AUTHENTICATOR_DELETE with upstream payloads; auth_remainder 87 asserts both over a real socket _(TOTP emits neither upstream; documented)_
 - **CLIENT-01** — WS-ping heartbeats were answered inside Kestrel and never reset the idle timer, so real clients were closed 4009 after 45s. Upstream: libdiscord/Phoenix + Gravecord heartbeat by ping. Evidence: `Gateway/RawWebSocket.cs` wire-activity + 90s grace; relay maps ping to op 1; `gateway_behavior_contract.py` PASS: 101; sessions hold >9 min _(found by the desktop-client probe)_
 - **CLIENT-02** — startup burst of user GETs hit 429 and bounced clients to the login/account chooser. Upstream: real client hydration burst. Evidence: `RatePolicy.cs` User GET 120/10s, UserProfile/DomainConnection GET 60; `rate_limit_contract.py` PASS: 11 _(modify budgets untouched)_
+- **CLIENT-07** — READY omitted merged-member users from `users`, breaking the client invariant. Upstream: discord-oss Identify.ts. Evidence: `GatewayState.cs` adds every merged-member user; client reaches READY
+- **CLIENT-08** — voice path could not connect: disabled transport, no region id, no IP SAN, wrong opcodes. Upstream: discord-oss VoiceIdentify/SelectProtocol. Evidence: region config + IP SAN + opcode fixes; `voice-client-tests.md` _(decoded audio still unverified (no audio endpoint))_
 - **GW-D01** — VOICE_STATE_UPDATE connected_at/member/request_to_speak_timestamp. Upstream: discord-oss VoiceState.ts:95-101; VoiceStateUpdate.ts:128-137. Evidence: `gateway_behavior_contract.py` PASS: 95
 - **GW-D02** — STREAM_CREATE rtc_channel_id. Upstream: discord-oss StreamCreate.ts. Evidence: `gateway_behavior_contract.py` PASS: 95 _(stream id - 1)_
 - **GW-D03** — embed avatar/group-avatar numeric ids. Upstream: discord-oss src/cdn/routes/embed.ts. Evidence: `cdn_contract.py` PASS: 181
@@ -250,6 +252,39 @@ Total closed: **256**. Remaining: 0 open, 0 documented differences, 10 external/
 - **CLIENT-05** — no Nitro/premium or billing data on a local instance. Upstream: oldcord fake billing. Evidence: user projection premium fallback; fake subscription/payment routes; visa payment-source fixture; `rate_limit_contract` PASS: 11 _(nothing is charged)_
 - **CLIENT-06** — `Zircord.Patcher` resolved a concrete `HostnamePatcher` that was never registered (every page 500). Upstream: n/a. Evidence: both registrations in `Program.cs`; real Discord mobile web client login/READY/channel/send PASS _(mobile web test path)_
 
+## guilds
+
+- **AUDIT2-01** — `PUT /guilds/{gid}/members/{id}` bot OAuth2 join ignored the access token and answered 403 50026. Upstream: discord-oss `guilds.join`. Evidence: `GuildMembers.cs` AddMemberWithAccessToken; `guild_depth_contract.py` PASS: 300 _(token hash/application/expiry/scope/roles asserted)_
+- **GUILD-D01** — vanity URL normalization, length, own-code, channel preference, null clear. Upstream: discord-oss vanity-url.ts:69,80,105. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D02** — vanity change emits GUILD_UPDATE. Upstream: discord-oss vanity-url.ts:107. Evidence: `guild_depth_contract.py` PASS: 285 _(scalar row, not relations)_
+- **GUILD-D03** — widget settings public and widget invite reuse predicate. Upstream: discord-oss widget.ts:10; widget.json.ts:79. Evidence: `guild_extras_contract.py` PASS: 89
+- **GUILD-D04** — member list/search JS limit semantics, malformed after, global_name prefix. Upstream: discord-oss members/index.ts:36,38; search.ts:33,48. Evidence: `guild_depth_contract.py` PASS: 285 _(fetch-then-slice ordering)_
+- **GUILD-D05** — emoji name normalization and default name. Upstream: discord-oss emojis.ts:10-20,117,174. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D06** — ban projection includes global_name. Upstream: discord-oss bans.ts:56,71. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D07** — audit-log limit clamp and related-target resolution. Upstream: discord-oss audit-logs.ts:54-55,76-90. Evidence: `guild_depth_contract.py` PASS: 285 _(integrations/webhooks/threads/events/automod)_
+- **GUILD-D08** — integration delete audit action 82 and command index update. Upstream: discord-oss integrations.ts:66,83. Evidence: `guild_depth_contract.py` PASS: 285
+- **GUILD-D09** — template name length and name automod. Upstream: discord-oss GuildTemplateCreateSchema. Evidence: `guild_depth_contract.py` PASS: 285 _(slur policy + allow list)_
+- **GUILD-D10** — Lottie sticker format accepted. Upstream: discord-oss sticker handling. Evidence: `guild_depth_contract.py` PASS: 285 _(application/json stored verbatim)_
+- **GUILD-D11** — emoji roles stored without existence validation. Upstream: discord-oss emojis.ts:117. Evidence: `guild_depth_contract.py` PASS: 285 _(up to 1000 ids)_
+- **GUILD-D12** — GUILD_UPDATE relation payload. Upstream: discord-oss Guild.toJSON relations. Evidence: `guild_depth_contract.py` PASS: 288 _(scalar guild row only; full roles/emojis/stickers relation payload)_
+- **GUILD-D13** — template name automod word lists and action effects. Upstream: discord-oss matchAutomod/applyAutomodMatch. Evidence: `guild_depth_contract.py` PASS: 288 _(slur policy + allow list only; matchAutomod word lists + applyAutomodMatch actions/ledger)_
+- **GUILD-D14** — audit-log automod rule target shape. Upstream: discord-oss auto_moderation_rules toJSON. Evidence: `guild_depth_contract.py` PASS: 288 _(native rules GET shape reused; upstream toJSON key order, trigger_metadata {}, exempt lists [])_
+
+## chat
+
+- **AUDIT2-02** — reaction listing rejected out-of-range `limit` with 422. Upstream: discord-oss clamp. Evidence: `ReactionsAndPins.cs`; `chat_depth_contract.py` PASS: 188 _(clamps like upstream)_
+- **AUDIT2-03** — saved-message bookmark list rejected a bad `limit`. Upstream: discord-oss integer fallback. Evidence: `SavedMessages.cs`; `saved_scheduled_contract.py` PASS: 64 _(integer fallback + clamp)_
+- **AUDIT2-04** — poll answer listing rejected out-of-range `limit`. Upstream: discord-oss clamp. Evidence: `Polls.cs`; `chat_depth_contract.py` PASS: 188 _(clamps)_
+- **AUDIT2-05** — `/users/{id}/messages` rejected a bad `limit`. Upstream: discord-oss `maxPreloadCount`. Evidence: `MessageFeeds.cs`; `chat_accounts_extra_contract.py` PASS: 76 _(clamp)_
+- **CHAT-D01** — search has/author_type/mention_everyone/pinned/nsfw/type/order filters. Upstream: discord-oss src/api/util/utility/MessageSearch.ts. Evidence: `chat_depth_contract.py` PASS: 166 _(per-word escaped LIKE; id order)_
+- **CHAT-D02** — nonce only on encrypted messages without encrypted.mid. Upstream: discord-oss Message.ts:472. Evidence: `chat_depth_contract.py` PASS: 166 _(create/dedupe re-append it)_
+- **CHAT-D03** — bulk-delete cap applies to superusers. Upstream: discord-oss messages/bulk-delete.ts:44-53. Evidence: `chat_depth_contract.py` PASS: 166
+- **CHAT-D04** — saved-message bodyless PUT and author save without history. Upstream: discord-oss users/@me/saved-messages. Evidence: `chat_depth_contract.py` PASS: 166
+- **CHAT-D05** — burst/super reactions (storage, projection, events, listing). Upstream: discord-oss reactions.ts:21-27,58-59,166-175. Evidence: `chat_depth_contract.py` PASS: 166 _(burst_colors FNV-1a fallback palette)_
+- **CHAT-S01** — mentions filter also matches role mentions. Upstream: discord-oss MessageSearch.ts:124-131. Evidence: `chat_depth_contract.py` PASS: 185 _(intentional superset)_
+- **CHAT-S02** — signed attachment URL bytes / CDN cache. Upstream: discord-oss messages/index.ts:199-205. Evidence: `cdn_contract.py` PASS: 191; `chat_depth_contract.py` PASS: 172 _(re-issues existing signatures; media-layer signing for REST, gateway and PublicMessage)_
+- **CHAT-S03** — PUT message backfill. Upstream: no upstream handler in e9d908f3. Evidence: native extra _(upstream-dead)_
+
 ## spec
 
 - **SPEC-01** — official applications spec routes (attachment, entitlements CRUD/consume, role-connection metadata, SKU subscriptions, OAuth2 JWKS). Upstream: discord-api-spec 6542300. Evidence: `applications_admission_contract.py` PASS: 212; migration 0078 _(13 method/path pairs)_
@@ -275,34 +310,6 @@ Total closed: **256**. Remaining: 0 open, 0 documented differences, 10 external/
 - **HARMONY-03** — GET /webhooks/{webhook_id}/{token} token auth. Upstream: Harmony c5f02e7 `webhooks/#webhook_id/#token/index.ts:9`. Evidence: `harmony_routes_contract.py` PASS: 52 _(no session required)_
 - **HARMONY-04** — GET /users/@me/settings-proto/{1,2}[/json]. Upstream: Harmony c5f02e7 `users/@me/settings-proto/1.ts:29`, `2.ts:29`. Evidence: `harmony_routes_contract.py` PASS: 52 _(base64 proto + JSON)_
 - **HARMONY-05** — GET /voice/regions (deprecated, auth). Upstream: Harmony c5f02e7 `voice/regions.ts:24`. Evidence: `harmony_routes_contract.py` PASS: 52 _(no guild filter)_
-
-## chat
-
-- **CHAT-D01** — search has/author_type/mention_everyone/pinned/nsfw/type/order filters. Upstream: discord-oss src/api/util/utility/MessageSearch.ts. Evidence: `chat_depth_contract.py` PASS: 166 _(per-word escaped LIKE; id order)_
-- **CHAT-D02** — nonce only on encrypted messages without encrypted.mid. Upstream: discord-oss Message.ts:472. Evidence: `chat_depth_contract.py` PASS: 166 _(create/dedupe re-append it)_
-- **CHAT-D03** — bulk-delete cap applies to superusers. Upstream: discord-oss messages/bulk-delete.ts:44-53. Evidence: `chat_depth_contract.py` PASS: 166
-- **CHAT-D04** — saved-message bodyless PUT and author save without history. Upstream: discord-oss users/@me/saved-messages. Evidence: `chat_depth_contract.py` PASS: 166
-- **CHAT-D05** — burst/super reactions (storage, projection, events, listing). Upstream: discord-oss reactions.ts:21-27,58-59,166-175. Evidence: `chat_depth_contract.py` PASS: 166 _(burst_colors FNV-1a fallback palette)_
-- **CHAT-S01** — mentions filter also matches role mentions. Upstream: discord-oss MessageSearch.ts:124-131. Evidence: `chat_depth_contract.py` PASS: 185 _(intentional superset)_
-- **CHAT-S02** — signed attachment URL bytes / CDN cache. Upstream: discord-oss messages/index.ts:199-205. Evidence: `cdn_contract.py` PASS: 191; `chat_depth_contract.py` PASS: 172 _(re-issues existing signatures; media-layer signing for REST, gateway and PublicMessage)_
-- **CHAT-S03** — PUT message backfill. Upstream: no upstream handler in e9d908f3. Evidence: native extra _(upstream-dead)_
-
-## guilds
-
-- **GUILD-D01** — vanity URL normalization, length, own-code, channel preference, null clear. Upstream: discord-oss vanity-url.ts:69,80,105. Evidence: `guild_depth_contract.py` PASS: 285
-- **GUILD-D02** — vanity change emits GUILD_UPDATE. Upstream: discord-oss vanity-url.ts:107. Evidence: `guild_depth_contract.py` PASS: 285 _(scalar row, not relations)_
-- **GUILD-D03** — widget settings public and widget invite reuse predicate. Upstream: discord-oss widget.ts:10; widget.json.ts:79. Evidence: `guild_extras_contract.py` PASS: 89
-- **GUILD-D04** — member list/search JS limit semantics, malformed after, global_name prefix. Upstream: discord-oss members/index.ts:36,38; search.ts:33,48. Evidence: `guild_depth_contract.py` PASS: 285 _(fetch-then-slice ordering)_
-- **GUILD-D05** — emoji name normalization and default name. Upstream: discord-oss emojis.ts:10-20,117,174. Evidence: `guild_depth_contract.py` PASS: 285
-- **GUILD-D06** — ban projection includes global_name. Upstream: discord-oss bans.ts:56,71. Evidence: `guild_depth_contract.py` PASS: 285
-- **GUILD-D07** — audit-log limit clamp and related-target resolution. Upstream: discord-oss audit-logs.ts:54-55,76-90. Evidence: `guild_depth_contract.py` PASS: 285 _(integrations/webhooks/threads/events/automod)_
-- **GUILD-D08** — integration delete audit action 82 and command index update. Upstream: discord-oss integrations.ts:66,83. Evidence: `guild_depth_contract.py` PASS: 285
-- **GUILD-D09** — template name length and name automod. Upstream: discord-oss GuildTemplateCreateSchema. Evidence: `guild_depth_contract.py` PASS: 285 _(slur policy + allow list)_
-- **GUILD-D10** — Lottie sticker format accepted. Upstream: discord-oss sticker handling. Evidence: `guild_depth_contract.py` PASS: 285 _(application/json stored verbatim)_
-- **GUILD-D11** — emoji roles stored without existence validation. Upstream: discord-oss emojis.ts:117. Evidence: `guild_depth_contract.py` PASS: 285 _(up to 1000 ids)_
-- **GUILD-D12** — GUILD_UPDATE relation payload. Upstream: discord-oss Guild.toJSON relations. Evidence: `guild_depth_contract.py` PASS: 288 _(scalar guild row only; full roles/emojis/stickers relation payload)_
-- **GUILD-D13** — template name automod word lists and action effects. Upstream: discord-oss matchAutomod/applyAutomodMatch. Evidence: `guild_depth_contract.py` PASS: 288 _(slur policy + allow list only; matchAutomod word lists + applyAutomodMatch actions/ledger)_
-- **GUILD-D14** — audit-log automod rule target shape. Upstream: discord-oss auto_moderation_rules toJSON. Evidence: `guild_depth_contract.py` PASS: 288 _(native rules GET shape reused; upstream toJSON key order, trigger_metadata {}, exempt lists [])_
 
 ## store
 
