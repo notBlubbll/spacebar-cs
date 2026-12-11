@@ -60,3 +60,22 @@ Verdict: FAIL (blocked by client/server READY interop).
 
 ### Stale voice state
 `dbo.voice_states` keeps rows after the session is gone (bob `XKMZZVOAHH`, `connected_at` NULL, still present 35+ min after the socket closed).
+
+## Audio capture setup (2026-12-11)
+
+VB-Audio Virtual Cable is installed (driver `vbaudio_cable64_win7.sys`, service
+`VBAudioVACMME`, endpoints `Speakers (VB-Audio Virtual Cable)` render and `CABLE Output`
+capture). Its catalog root/intermediate/signer were added to Root/CA/TrustedPublisher because
+the 2014 VeriSign chain is not trusted by default, then `pnputil /add-driver ... /install`
+bound `oem20.inf`.
+
+The default render endpoint is set to `{0.0.0.0}.{02424dc3-0bd1-4e08-b447-523418d42ff8}`
+(`SetDefaultEndpoint`, all roles). Capture with:
+
+    ffmpeg -f dshow -i audio="CABLE Output (VB-Audio Virtual Cable)" -t 15 out.wav
+
+and FFT the result for the 440 Hz publisher tone. `audio` endpoints only enumerate while the
+session is active (`tscon 1 /dest:console` if the RDP session shows `Disc`).
+
+The local stack (server 3002, proxy 3000, terminator 443) autostarts via the ONLOGON task
+"Zircord Local Stack" (`local-instance/start-stack.ps1`, idempotent, logs `logs/stack.log`).
