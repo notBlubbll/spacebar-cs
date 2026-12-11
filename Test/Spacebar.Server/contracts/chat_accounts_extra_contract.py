@@ -103,6 +103,9 @@ def check_contract(origin, ds):
     assert preview['message_preview']['id'] == msg['id'] and preview['message_preview']['attachments'] == []
     [shared] = call('GET', f'/users/{aid}/messages?limit=1', b)
     assert shared['id'] == msg['id'] and shared['author']['id'] == aid
+    # users/#user_id/messages.ts clamps ?limit (Math.min(Math.max(limit ? Number(limit) : 50, 1), maxPreloadCount)).
+    clamped = call('GET', f'/users/{aid}/messages?limit=0', b)
+    assert len(clamped) == 1 and clamped[0]['id'] == shared['id'], clamped
     group = call('POST', '/users/@me/channels', a, {'recipients': [bid, cid]})['id']
     call('POST', f'/channels/{dm}/blocked-user-warning-dismissal', b, status=404)
     call('POST', f'/channels/{group}/blocked-user-warning-dismissal', b, status=204)

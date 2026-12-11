@@ -102,12 +102,13 @@ public static partial class GuildEndpoints
         return Results.Json(rows);
     }
 
-    private static async Task CheckGuildLimit(GuildRequest r)
+    private static async Task CheckGuildLimit(GuildRequest r, long? memberId = null)
     {
+        long user = memberId ?? r.User;
         int max = await Setting(r, "limits_user_maxGuilds", 1048576);
         int count;
         await using (var ctx = GuildEfWrites.Bound(r))
-            count = await ctx.Members.AsNoTracking().CountAsync(m => m.Id == r.User, r.Http.RequestAborted);
+            count = await ctx.Members.AsNoTracking().CountAsync(m => m.Id == user, r.Http.RequestAborted);
         if (count >= max && !await r.HasRight(1UL << 2)) throw new GuildError(403, 30001, $"Maximum number of guilds reached ({max})");
     }
 
@@ -121,8 +122,10 @@ public static partial class GuildEndpoints
         return json == null ? fallback : JsonSerializer.Deserialize<T>(json) ?? fallback;
     }
 
-    private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null, long? inviter = null)
+    private static async Task AddMember(GuildRequest r, long gid, string? inviteCode = null, int? joinSource = null, long? inviter = null, long? memberId = null)
     {
+        // memberId is the OAuth2 guilds.join flow: the bot performs the request, the token owner joins.
+        long user = memberId ?? r.User;
         await r.Db.Write("""
             INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings,source_invite_code,join_source_type,inviter_id)
               SELECT @u,id,SYSUTCDATETIME(),0,0,0,N'',0,
@@ -130,37 +133,39 @@ public static partial class GuildEndpoints
                    '$.message_notifications',COALESCE(default_message_notifications,1)),@invite,@source,@inviter FROM dbo.guilds WHERE id=@g;
             INSERT dbo.member_roles([index],role_id) SELECT [index],@g FROM dbo.members WHERE guild_id=@g AND id=@u;
             UPDATE dbo.guilds SET member_count=COALESCE(member_count,0)+1 WHERE id=@g
-            """, ("g", gid), ("u", r.User), ("invite", inviteCode), ("source", joinSource), ("inviter", inviter));
+            """, ("g", gid), ("u", user), ("invite", inviteCode), ("source", joinSource), ("inviter", inviter));
         // discord-oss Member.addToGuild ends with GuildInsights.recordJoin(guild_id, source).
         await RecordInsightJoin(r.Db, gid, inviteCode, joinSource);
         // discord-oss safety.ts recordGuildJoin runs on the member-join path (join/DM raid
         // protection). Sequential on this request's connection, which the join transaction owns.
         await using (var ctx = GuildEfWrites.Bound(r))
         {
-            var accountCreatedAt = await ctx.Users.AsNoTracking().Where(u => u.Id == r.User)
+            var accountCreatedAt = await ctx.Users.AsNoTracking().Where(u => u.Id == user)
                 .Select(u => (DateTime?)u.CreatedAt).FirstOrDefaultAsync(r.Http.RequestAborted);
             if (accountCreatedAt is DateTime created)
                 await r.Http.RequestServices.GetRequiredService<RaidProtection>()
-                    .OnGuildJoinAsync(gid, r.User, created, r.Db.Connection, r.Http.RequestAborted, inviteCode, r.Db.Transaction);
+                    .OnGuildJoinAsync(gid, user, created, r.Db.Connection, r.Http.RequestAborted, inviteCode, r.Db.Transaction);
         }
     }
 
-    private static async Task<GuildRow> JoinedGuild(GuildRequest r, long gid)
+    private static async Task<GuildRow> JoinedGuild(GuildRequest r, long gid, long? joinedMember = null)
     {
+        long memberId = joinedMember ?? r.User;
         var guild = await LoadGuild(r, gid, true);
         var channels = await VisibleChannels(r, gid);
-        var member = await MemberRow(r, gid, r.User);
+        var member = await MemberRow(r, gid, memberId);
         guild["channels"] = channels.Where(x => x.Int("type") is not (10 or 11 or 12)).ToList();
         guild["threads"] = channels.Where(x => x.Int("type") is 10 or 11 or 12).ToList();
         guild["members"] = new[] { member };
+        // discord-oss Member.addToGuild emits GUILD_MEMBER_ADD to the guild and GUILD_CREATE to the joiner.
         r.Emit(await r.Audience(gid), "GUILD_MEMBER_ADD", member);
-        r.Emit([r.User], "GUILD_CREATE", guild);
+        r.Emit([memberId], "GUILD_CREATE", guild);
         return guild;
     }
 
     private static async Task<IResult> JoinGuild(GuildRequest r)
     {
-        if (r.Route("memberId") != "@me") throw new GuildError(403, 50026, "Missing required OAuth2 scope");
+        if (r.Route("memberId") != "@me") return await AddMemberWithAccessToken(r);
         if (!await r.HasRight(1UL << 19)) throw GuildError.Denied();
         bool bot;
         await using (var ctx = GuildEfWrites.Bound(r))
@@ -189,6 +194,101 @@ public static partial class GuildEndpoints
         // discord-oss members/#member_id/index.ts:93 records join_source_type 1 for a @me join.
         await AddMember(r, gid, null, 1);
         return Results.Json(await JoinedGuild(r, gid));
+    }
+
+    // discord-oss members/#member_id/index.ts addMemberWithAccessToken: a bot holding a
+    // guilds.join OAuth2 token adds the user who authorized it.
+    private static async Task<IResult> AddMemberWithAccessToken(GuildRequest r)
+    {
+        long gid = r.Guild, target = r.Member;
+        bool bot, targetExists;
+        await using (var ctx = GuildEfWrites.Bound(r))
+        {
+            bot = await ctx.Users.AsNoTracking().Where(u => u.Id == r.User).Select(u => (bool?)u.Bot).FirstOrDefaultAsync(r.Http.RequestAborted) == true;
+            targetExists = await ctx.Users.AsNoTracking().AnyAsync(u => u.Id == target, r.Http.RequestAborted);
+        }
+        // DiscordApiErrors.MISSING_REQUIRED_OAUTH2_SCOPE is a 400 with code 50026, not a 403.
+        if (!bot) throw new GuildError(400, 50026, "Missing required OAuth2 scope");
+        if (!targetExists) throw GuildError.Member();
+        var body = await r.Body();
+        Only(body, "access_token", "nick", "roles", "mute", "deaf");
+        if (!body.TryGetProperty("access_token", out var accessValue) || accessValue.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(accessValue.GetString()))
+            return Results.Json(new
+            {
+                code = 50035, message = "Invalid Form Body",
+                errors = new { access_token = new { _errors = new[] { new { code = "BASE_TYPE_REQUIRED", message = "This field is required" } } } }
+            }, statusCode: 400);
+        string accessToken = accessValue.GetString()!;
+        long? applicationId;
+        await using (var ctx = GuildEfWrites.Bound(r))
+            applicationId = await ctx.Applications.AsNoTracking().Where(a => a.BotUserId == r.User).Select(a => (long?)a.Id).FirstOrDefaultAsync(r.Http.RequestAborted);
+        long? tokenUser = null;
+        string? scopes = null;
+        if (applicationId != null)
+        {
+            await using var read = AccountSql.Command(r.Db.Connection,
+                "SELECT user_id,scopes FROM dbo.oauth2_tokens WHERE access_token_hash=@hash AND application_id=@app AND expires_at>SYSUTCDATETIME()",
+                r.Db.Transaction, ("hash", OAuth2Routes.Hash(accessToken)), ("app", applicationId.Value));
+            await using var reader = await read.ExecuteReaderAsync(r.Http.RequestAborted);
+            if (await reader.ReadAsync(r.Http.RequestAborted))
+            {
+                tokenUser = reader.GetInt64(0);
+                scopes = reader.IsDBNull(1) ? null : reader.GetString(1);
+            }
+        }
+        if (tokenUser != target) throw new GuildError(400, 50025, "Invalid OAuth2 access token provided");
+        bool hasScope;
+        try { hasScope = scopes != null && (JsonSerializer.Deserialize<string[]>(scopes) ?? []).Contains("guilds.join", StringComparer.Ordinal); }
+        catch (JsonException) { hasScope = false; }
+        if (!hasScope) throw new GuildError(400, 50026, "Missing required OAuth2 scope");
+
+        // CREATE_INSTANT_INVITE (bit 0) is the only gate for the join itself; role edits gate below.
+        var auth = await r.Authority(gid, 1UL << 0);
+        bool already, banned;
+        await using (var ctx = GuildEfWrites.Bound(r))
+        {
+            already = await ctx.Members.AsNoTracking().AnyAsync(m => m.GuildId == gid && m.Id == target, r.Http.RequestAborted);
+            banned = await ctx.Bans.AsNoTracking().AnyAsync(b => b.GuildId == gid && b.UserId == target, r.Http.RequestAborted);
+        }
+        if (already) return Results.NoContent();
+        if (banned) throw new GuildError(403, 40007, "The user is banned from this guild");
+
+        string? nick = body.TryGetProperty("nick", out var nickValue) && nickValue.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(nickValue.GetString())
+            ? String(nickValue, "nick", 0, 32).Replace("\n", "").Replace("\t", "") : null;
+        var roles = body.TryGetProperty("roles", out var rolesValue) && rolesValue.ValueKind == JsonValueKind.Array
+            ? rolesValue.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => Id(x, "roles")).Where(id => id != gid).Distinct().ToArray()
+            : Array.Empty<long>();
+        bool mute = body.TryGetProperty("mute", out var muteValue) && muteValue.ValueKind == JsonValueKind.True;
+        bool deaf = body.TryGetProperty("deaf", out var deafValue) && deafValue.ValueKind == JsonValueKind.True;
+        if (mute && (auth.Bits & MuteMembers) == 0) throw GuildError.Denied();
+        if (deaf && (auth.Bits & DeafenMembers) == 0) throw GuildError.Denied();
+        if (nick != null && (auth.Bits & GuildPerm.Nicknames) == 0) throw GuildError.Denied();
+        if (roles.Length != 0)
+        {
+            if ((auth.Bits & GuildPerm.Roles) == 0) throw GuildError.Denied();
+            await r.RequireMfa(gid, GuildPerm.Roles);
+            foreach (long roleId in roles)
+            {
+                var role = await RoleRow(r, gid, roleId);
+                // Managed roles are UNKNOWN_ROLE upstream; position is MISSING_PERMISSIONS.
+                if (role["managed"] is true) throw GuildError.Role();
+                CanManageRole(auth, role);
+            }
+        }
+        await CheckGuildLimit(r, target);
+        await AddMember(r, gid, null, 1, r.User, target);
+        var fields = new Dictionary<string, object?>();
+        if (mute) fields["mute"] = true;
+        if (deaf) fields["deaf"] = true;
+        if (nick != null) fields["nick"] = nick;
+        if (fields.Count != 0) await r.Db.Update("members", fields, "id=@m AND guild_id=@g", ("m", target), ("g", gid));
+        foreach (long roleId in roles)
+            await r.Db.Write("INSERT dbo.member_roles([index],role_id) SELECT [index],@role FROM dbo.members WHERE guild_id=@g AND id=@u",
+                ("g", gid), ("u", target), ("role", roleId));
+        var row = await MemberRow(r, gid, target);
+        row["roles"] = MemberRoleIds(row, gid);
+        await JoinedGuild(r, gid, target);
+        return Results.Json(row, statusCode: 201);
     }
 
     private static async Task<IResult> LurkerPreview(GuildRequest r, long gid)

@@ -67,7 +67,8 @@ public static partial class ChatEndpoints
         var reaction = FindReaction(await Reactions(r,ch,EfChatReads.Context(r.Services)),Emoji(r));
         if (reaction == null) return Results.Json(Array.Empty<object>());
         var burst = ReactionBurst(r, null);
-        var limit = r.Number("limit",25,1,100);
+        // reactions.ts usersOf: ?limit is clamped (Math.min(Math.max(Number(x) || 25, 1), 100)).
+        var limit = r.ClampNumber("limit",25,1,100);
         var after = QueryId(r,"after") ?? 0;
         // reactions.ts usersOf: ?type=1 (or ?burst=true) lists the burst reactors.
         var users = await r.Rows($"""

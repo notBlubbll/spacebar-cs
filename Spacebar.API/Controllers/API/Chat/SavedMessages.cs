@@ -55,7 +55,8 @@ public static partial class ChatEndpoints
 
     private static async Task<IResult> BookmarkPage(Request r)
     {
-        int limit = r.Number("limit", 25, 1, 100);
+        // saved-messages/bookmarks.ts: a non-integer falls back to 25, otherwise clamp 1..100.
+        int limit = r.IntegerNumber("limit", 25, 1, 100);
         DateTime? before = r.Query("before") is not { Length: > 0 } raw ? null
             : DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed)
                 ? parsed.UtcDateTime : throw new ChatError(400, 50035, "before must be a valid timestamp");

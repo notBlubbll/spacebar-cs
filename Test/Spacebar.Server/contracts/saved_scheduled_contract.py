@@ -96,6 +96,9 @@ def contract(origin, datasource):
     assert [r["save_data"]["message_id"] for r in page["results"]] == [third["id"]] and page["has_more"], page
     rest = call("GET", saved + f"/bookmarks?before={page['results'][0]['save_data']['saved_at']}", alice)
     assert [r["save_data"]["message_id"] for r in rest["results"]] == [message["id"]] and not rest["has_more"], rest
+    # bookmarks.ts clamps ?limit: limit=0 becomes 1, a non-integer falls back to 25, 101 becomes 100.
+    assert len(call("GET", saved + "/bookmarks?limit=0", alice)["results"]) == 1
+    assert call("GET", saved + "/bookmarks?limit=abc", alice)["results"] == call("GET", saved + "/bookmarks", alice)["results"]
     status, error = http(origin, "GET", "" + saved + "/bookmarks?before=nope", alice)
     assert status == 400 and error["code"] == 50035, (status, error)
     checks += 1

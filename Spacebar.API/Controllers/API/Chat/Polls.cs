@@ -127,7 +127,7 @@ public static partial class ChatEndpoints
         var users = await r.Rows($"""
             SELECT TOP(@limit) {UserFields} FROM dbo.users u JOIN OPENJSON(@ids) WITH(id bigint '$') ids ON ids.id=u.id
             WHERE u.id>@after ORDER BY u.id
-            """,ReadUser,("@limit",r.Number("limit",25,1,100)),("@after",QueryId(r,"after") ?? 0),
+            """,ReadUser,("@limit",r.ClampNumber("limit",25,1,100)),("@after",QueryId(r,"after") ?? 0),
             ("@ids",count == null ? "[]" : JsonSerializer.Serialize(StoredVoters(count))));
         return Results.Json(new {users});
     }

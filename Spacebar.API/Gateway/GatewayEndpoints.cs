@@ -541,7 +541,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         sub.Threshold = threshold;
         var presence = GatewayInput.Property(data, "presence");
         var properties = GatewayInput.Property(data, "properties");
-        bool clientStateV2 = (capabilities & (1 << 10)) != 0;
+        bool clientStateV2 = false; // (capabilities & (1 << 10)) != 0;
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
         long traceStart = Stopwatch.GetTimestamp();

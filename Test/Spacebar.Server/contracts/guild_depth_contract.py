@@ -393,6 +393,40 @@ def run_contract(origin, datasource):
         assert any(e["target_id"] == "7001" for e in audit["audit_log_entries"]), audit["audit_log_entries"]
         assert any(i["id"] == "7001" and i["application_id"] == "7001" for i in audit["integrations"]), audit["integrations"]
 
+        # ---- PUT /guilds/{gid}/members/{member_id}: the bot guilds.join OAuth2 flow -----------------
+        # discord-oss members/#member_id/index.ts addMemberWithAccessToken: a bot with a OAuth2
+        # token for the user adds that user. Registering a normal user and flipping bot=1 keeps a
+        # usable session token for the bot (the same trick the gateway contract uses).
+        bot_token, bot_id, _, _ = register("JoinBot")
+        target, target_id, _, _ = register("JoinTarget")
+        join_token = "gj_" + uuid4().hex
+        join_hash = base64.urlsafe_b64encode(hashlib.sha256(join_token.encode()).digest()).rstrip(b"=").decode()
+        no_scope_token = "ns_" + uuid4().hex
+        no_scope_hash = base64.urlsafe_b64encode(hashlib.sha256(no_scope_token.encode()).digest()).rstrip(b"=").decode()
+        sql(datasource, f"""
+            UPDATE dbo.users SET bot=1 WHERE id={bot_id};
+            INSERT dbo.applications(id,name,hook,bot_public,bot_require_code_grant,verify_key,flags,owner_id,bot_user_id)
+                VALUES (7002,N'Join Bot App',1,1,0,N'k',0,{owner_id},{bot_id});
+            INSERT dbo.members(id,guild_id,joined_at,deaf,mute,pending,bio,flags,settings)
+                VALUES ({bot_id},{gid},SYSUTCDATETIME(),0,0,0,N'',0,N'{{"message_notifications":1}}');
+            INSERT dbo.member_roles([index],role_id) SELECT [index],{gid} FROM dbo.members WHERE guild_id={gid} AND id={bot_id};
+            UPDATE dbo.guilds SET member_count=member_count+1 WHERE id={gid};
+            INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+                VALUES (940000000000000030,{target_id},7002,NULL,N'["guilds.join"]',N'{join_hash}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));
+            INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at)
+                VALUES (940000000000000031,{target_id},7002,NULL,N'["identify"]',N'{no_scope_hash}',NULL,NULL,DATEADD(day,1,SYSUTCDATETIME()));
+        """)
+        missing = call("PUT", f"/guilds/{gid}/members/{target_id}", bot_token, {}, expected=400)
+        assert missing["code"] == 50035 and "access_token" in missing.get("errors", {}), missing
+        assert call("PUT", f"/guilds/{gid}/members/{target_id}", bot_token, {"access_token": "nope"}, expected=400)["code"] == 50025
+        assert call("PUT", f"/guilds/{gid}/members/{target_id}", bot_token, {"access_token": no_scope_token}, expected=400)["code"] == 50026
+        # A non-bot caller is MISSING_REQUIRED_OAUTH2_SCOPE (400), not the old blanket 403.
+        assert call("PUT", f"/guilds/{gid}/members/{target_id}", owner, {"access_token": join_token}, expected=400)["code"] == 50026
+        joined = call("PUT", f"/guilds/{gid}/members/{target_id}", bot_token, {"access_token": join_token}, expected=201)
+        assert joined["user"]["id"] == target_id and gid not in joined["roles"], joined
+        assert call("GET", f"/guilds/{gid}/members/{target_id}", owner)["user"]["id"] == target_id
+        call("PUT", f"/guilds/{gid}/members/{target_id}", bot_token, {"access_token": join_token}, expected=204)
+
         # ---- part 1: widget settings / PNG / JSON / shield ------------------------------------------
         call("GET", f"/guilds/{gid}/widget.json", expected=400)  # disabled: EMBED_DISABLED
         settings = call("PATCH", f"/guilds/{gid}/widget", owner, {"enabled": True, "channel_id": cid})

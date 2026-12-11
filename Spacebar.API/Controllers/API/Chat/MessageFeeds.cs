@@ -50,7 +50,8 @@ public static partial class ChatEndpoints
                     && ef.Recipients.Count(rc => rc.ChannelId == c.Id) == expected)
                 .OrderBy(c => c.Id).Select(c => (long?)c.Id).FirstOrDefaultAsync(r.Ct);
         if (channel == null || !await r.CanRead(channel.Value)) return Results.Json(new JsonArray());
-        int limit = r.Number("limit",50,1,r.Policy.Number("limits_message_maxPreloadCount",100));
+        // users/#user_id/messages.ts clamps: Math.min(Math.max(limit ? Number(limit) : 50, 1), maxPreloadCount).
+        int limit = r.ClampNumber("limit",50,1,r.Policy.Number("limits_message_maxPreloadCount",100));
         var ids = await EfChatReads.HistoryPage(EfChatReads.Context(r.Services),r.Ct,channel.Value,limit,null,null,null);
         var partials = (await LoadMessages(r,ids,[channel.Value],false)).Select(m => new {id=m["id"],channel_id=m["channel_id"],type=m["type"],
             content=m["content"],author=m["author"],flags=m["flags"]});

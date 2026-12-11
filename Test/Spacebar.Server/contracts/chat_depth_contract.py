@@ -202,6 +202,10 @@ def contract(origin, datasource):
         assert normal_add["type"] == 0 and normal_add["burst"] is False and normal_add["burst_colors"] == []
         checks += 1
         burst_users = call("GET", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D?type=1", owner)
+        # reactions.ts clamps ?limit (Math.min(Math.max(Number(x) || 25, 1), 100)) instead of a 422.
+        assert len(call("GET", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D?limit=0", owner)) == 1
+        assert len(call("GET", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D?limit=101", owner)) <= 100
+        assert len(call("GET", f"/channels/{channel}/messages/{super_msg}/reactions/%F0%9F%91%8D?limit=abc", owner)) == len(burst_users)
         assert [u["id"] for u in burst_users] == [oid], burst_users
         checks += 1
         # DELETE /:emoji/:type/:user_id removes only the burst entry.

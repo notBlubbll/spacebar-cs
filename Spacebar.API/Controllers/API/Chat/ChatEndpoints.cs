@@ -205,6 +205,28 @@ public static partial class ChatEndpoints
                 throw new ChatError(422, 50035, $"{name} must be between {min} and {max}");
             return value;
         }
+        // JS Number(query): "" is 0, anything unparseable is NaN, whitespace is trimmed.
+        public double QueryNumber(string name, double fallback)
+        {
+            var v = Query(name);
+            if (v is null) return fallback;
+            if (v.Length == 0) return 0;
+            return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number) ? number : double.NaN;
+        }
+        // Upstream's "Math.min(Math.max(Number(x) || fallback, min), max)" paging clamp.
+        public int ClampNumber(string name, int fallback, int min, int max)
+        {
+            var number = QueryNumber(name, fallback);
+            if (double.IsNaN(number) || number == 0) number = fallback; // Number(x) || fallback
+            return (int)Math.Clamp(number, min, max);
+        }
+        // Upstream's "Number.isInteger(n) ? clamp(n) : fallback" variant.
+        public int IntegerNumber(string name, int fallback, int min, int max)
+        {
+            var number = QueryNumber(name, fallback);
+            if (double.IsNaN(number) || number != Math.Floor(number)) return fallback;
+            return (int)Math.Clamp(number, min, max);
+        }
         public async Task<JsonObject> Body()
         {
             if (Http.Request.HasFormContentType)

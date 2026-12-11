@@ -239,6 +239,10 @@ def main(dll):
         expiry = datetime.fromisoformat(poll["expiry"].replace("Z", "+00:00"))
         check(abs((expiry - datetime.now(timezone.utc)).total_seconds() - 48 * 3600) < 120, poll["expiry"])
         call(origin, "PUT", f"/channels/{channel}/polls/{polled['id']}/answers/@me", owner_token, {"answer_ids": [1]})
+        # answers/#answer_id.ts clamps ?limit (Math.min(Math.max(Number(x) || 25, 1), 100)) instead of a 422.
+        voters = call(origin, "GET", f"/channels/{channel}/polls/{polled['id']}/answers/1", owner_token)
+        check([u["id"] for u in voters["users"]] == [owner_id], voters)
+        check(len(call(origin, "GET", f"/channels/{channel}/polls/{polled['id']}/answers/1?limit=0", owner_token)["users"]) == 1, "poll voters limit clamp")
         status, after_vote = http(origin, "GET", hook + f"/messages/{polled['id']}")
         counts = after_vote["poll"]["results"]["answer_counts"]
         check(status == 200 and any(int(c["id"]) == 1 and c["count"] == 1 for c in counts), (status, after_vote.get("poll")))

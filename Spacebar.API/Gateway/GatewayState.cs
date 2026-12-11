@@ -184,6 +184,9 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             self["guild"] = new System.Text.Json.Nodes.JsonObject { ["id"] = id };
             self.Remove("settings");
             mergedMembers.Add(new[] { self });
+            // Identify.ts: merged_member users also ride READY.users; the client invariant requires
+            // every member user (including self) to resolve there.
+            if (self["user"] is JsonNode selfUser) relatedUsers[self["id"]!.ToString()] = selfUser;
             // Member.ts userGuildSettingsEntry: only members whose stored settings have a version
             // are listed, merged over DefaultUserGuildSettings, with the guild's default message
             // level filling in "3" (all messages) and channel_overrides as a list.
@@ -246,6 +249,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
                 List<MemberInfo> listed = presenceIds.Length == 0 ? new() : await Members(gid, presenceIds, null, 0, presenceIds.Length);
                 supplementalMergedMembers.Add(listed.Select(member => {
                     var entry = member.Member;
+                    if (entry["user"] is JsonNode memberUser) relatedUsers[memberUser["id"]!.ToString()] = memberUser;
                     entry["user_id"] = entry["id"]?.DeepClone();
                     entry.Remove("user");
                     return (object)entry;
@@ -266,7 +270,8 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
                 guilds.Add(clientStateV2 ? new { id, properties, channels = rooms, threads, roles = guild["roles"], emojis = guild["emojis"], stickers = guild["stickers"],
                     lazy = true, data_mode = "full", version = "1", member_count = guild["member_count"], large = guild["large"], joined_at = guild["joined_at"],
                     guild_scheduled_events = Empty, stage_instances = Empty, guild_hashes = new { } } : guild);
-                supplementalGuilds.Add(new { id, voice_states = voices, embedded_activities = Empty, activity_instances = Empty });
+                supplementalGuilds.Add(new { id, voice_states = voices, presences = guildPresences, members = Empty,
+                    embedded_activities = Empty, activity_instances = Empty });
             }
         }
 
@@ -310,7 +315,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ready["user_settings_proto"] = preloaded.Base64;
             ready["user_settings_proto_json"] = preloaded.Json;
         }
-        return new(ready, new { guilds = supplementalGuilds, merged_members = supplementalMergedMembers, merged_presences = new { friends = friendEntries, guilds = mergedPresenceGuilds },
+        return new(ready, new { guilds = supplementalGuilds, presences = friends, merged_members = supplementalMergedMembers, merged_presences = new { friends = friendEntries, guilds = mergedPresenceGuilds },
             lazy_private_channels = Empty, disclose = Empty, game_invites = Empty }, botGuilds, sessions);
     }
 }
