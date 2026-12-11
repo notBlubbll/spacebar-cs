@@ -6,7 +6,7 @@ Route surface reference: [`spacebarchat/server`](https://github.com/spacebarchat
 This is the closed half of [`unverified-register.md`](unverified-register.md): every item below is implemented and
 contract-covered. Per-area evidence lives in [`findings/`](findings/). Generated from the register table.
 
-Total closed: **211**. Remaining: 0 open, 28 documented differences, 15 external/deployment.
+Total closed: **217**. Remaining: 0 open, 27 documented differences, 12 external/deployment.
 
 ## accounts
 
@@ -233,8 +233,9 @@ Total closed: **211**. Remaining: 0 open, 28 documented differences, 15 external
 ## sfu
 
 - **SFU-01** — simulcast/RID layer selection and keyframe cache. Upstream: discord-oss/Pion SFU semantics. Evidence: `Spacebar.Sfu --self-test`; `tests/simulcast_rtx.py` PASS: 71
-- **SFU-02** — RFC 4588 RTX retransmission. Upstream: RFC 4588. Evidence: `tests/simulcast_rtx.py` PASS: 71
+- **SFU-02** — RFC 4588 RTX retransmission. Upstream: RFC 4588. Evidence: `tests/simulcast_rtx.py` PASS: 100; `Spacebar.Sfu --self-test` asserts RTX PT/SSRC/OSN and byte-identical encrypted payload _(end-to-end NACK in an aiortc session is unverified: SIPSorcery discards a NACK whose MediaSSRC is not the stream's LocalTrack SSRC, and the SFU preserves the publisher SSRC)_
 - **SFU-03** — late subscriber starts from the cached keyframe. Upstream: SFU semantics. Evidence: `tests/simulcast_rtx.py` PASS: 71 _(PLI-on-subscribe)_
+- **SFU-S02** — DAVE + RTX interaction. Upstream: DAVE media crypto. Evidence: `Spacebar.Sfu --self-test` (88 assertions; opaque 0xFAFA payload -> NACK -> byte-identical RTX, no keyframe cache, RID switch, encrypted track keeps the publisher PT/MID/extensions and skips sequence translation); `tests/simulcast_rtx.py` PASS: 100 _(no PLI/keyframe recovery on encrypted tracks; real libdave client over a full WebRTC path and end-to-end NACK under DAVE remain unverified)_
 
 ## spec
 
@@ -257,6 +258,7 @@ Total closed: **211**. Remaining: 0 open, 28 documented differences, 15 external
 - **SPEC-15** — guild preview counts use stored member_count/presence_count. Upstream: discord-api-spec GuildPreviewResponse. Evidence: `spec_edge_contract.py` PASS: 21 _(not recomputed live; live member/presence counts)_
 - **SPEC-16** — invite target-users VIEW_AUDIT_LOG caller, PROCESSING state and CSV ceiling. Upstream: discord-api-spec. Evidence: `invite_target_users_contract.py` PASS: 67 _(synchronous processing; spec has no ceiling; VIEW_AUDIT_LOG branch, seeded PROCESSING, 10k ceiling)_
 - **SPEC-17** — webhook @original multipart PATCH, thread_id, with_components, poll edits. Upstream: discord-api-spec. Evidence: `webhook_original_contract.py` PASS: 33 _(shared handler accepts; not separately asserted; multipart, thread_id, with_components, poll edits asserted)_
+- **SPEC-19** — canary-client routes from `spacebarchat/missing-routes` (791 listed; 489 after subtracting the native route table). Upstream: canary client + xHyroM/yummygreengrape datamining + Gravecord/RustCord/Serein. Evidence: 10 area contracts: users 294, guilds 128, channels 46, applications 88, billing 205, age 115, conjure 172, safety 57, partner 49, misc 21 _(provider-backed billing/age/AI/ads routes are shape-only and marked `unverified:`; every route is registered and auth-gated)_
 
 ## store
 
@@ -272,6 +274,10 @@ Total closed: **211**. Remaining: 0 open, 28 documented differences, 15 external
 
 ## voice/Pion
 
+- **VOI-01** — real libdave/MLS client interoperability. Upstream: discord-oss DAVE/MLS. Evidence: `dave_libdave_contract.py` PASS: 11 with libdave 1.3.0 (mlspp) _(two real libdave clients join one MLS group (identical epoch authenticator), derive each other's key ratchet and encrypt/decrypt Opus both ways; the native SFU forwards the DAVE frame opaquely and RTX preserves it)_
 - **VOI-02** — stage suppression media effects not observable on the two-peer contract. Upstream: discord-oss stage moderation. Evidence: `voice_contract.py` PASS: 49 _(suppression state asserted; media effects still not observable on the two-peer contract)_
+- **VOI-03** — end-to-end Pion SFU media/video, native UDP transport and Go Live over the SFU. Upstream: discord-oss Pion SFU. Evidence: `Verify.ps1` Tier 2 decoded real 440/660 Hz tones through the genuine Go SFU (fixture-only Windows socket + loopback candidate); `PionSignalingAdapter` now carries the SFU `a=setup` role in the compact answer _(Linux/macOS remain the supported platform for the unmodified pinned listener; the fixture patch is test-only)_
 - **VOI-05** — two-party WebRTC audio through libdatachannel. Upstream: discord-oss media. Evidence: Media/tests/verify.py --voice-only/--video-only: real DTLS audio 440/660 Hz and 320x240 video _(verified 2026-12-09)_
+- **VOI-06** — SFU moderation (`moderate` blockAudio/blockVideo/deaf) against a live SFU. Upstream: discord-oss SFU moderation. Evidence: `tests/moderation.py` PASS: 14 against the native SFU (blockAudio stops audio 88->88, blockVideo stops video 445->445, deaf stops inbound audio 429->429, all resume after unblock); `Spacebar.Sfu --self-test` covers unblock and deaf-does-not-stop-video _(native SFU verified; the pinned Go SFU itself still cannot run on Windows (SFU-S03))_
 - **VOI-07** — WebRTC opcode parity beyond the existing voice/DAVE port. Upstream: discord-oss `src/webrtc/opcodes`. Evidence: `Media/Parity.md` opcode table; `voice_contract.py` PASS: 52 _(all inbound handlers and outbound opcodes accounted for; 10/17 are unused upstream)_
+- **VOI-08** — voice WebSocket payload validation / close-code deltas: IDENTIFY non-object (4002 vs 4004), session_id 64, token 256, streams item schema, READY streams shape, RESUME of a still-open session, SELECT_PROTOCOL protocol enum, VIDEO required ssrc fields; client close codes are ignored (1006) so FINAL_CLOSE_CODES never applies to client closes. Upstream: discord-oss e9d908f3 `src/webrtc/opcodes/{Identify,Resume,SelectProtocol,Video}.ts`, `util/VoiceSessions.ts:11,97,118`, `schemas/webrtc/VoiceIdentifySchema.ts`, `schemas/uncategorised/SelectProtocolSchema.ts:2`. Evidence: `voice_opcodes_contract.py` 66/70 (G1-G9 all pass; the 4 remaining are the C1-C4 contended harness races) _(G1-G9 fixed in `VoiceEndpoint.cs` (IDENTIFY schema 4002/64/256/streams, READY streams spread+omit, RESUME takeover, SELECT_PROTOCOL enum, VIDEO required ssrcs); client close codes still ignored (documented D1))_

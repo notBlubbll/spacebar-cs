@@ -1388,3 +1388,238 @@ Core areas (users, guilds, channels, relationships): **202** routes. Strong evid
 - Several entries carry query strings (`?reward_type=orbs`, `?quest_ids=...`, `?refresh_token=...`); they are matched on the path and the query is preserved in the route key.
 - The official preview spec uses `{param}` placeholders; segment matching handles them, but none of the 489 routes are present in it.
 - Datamining `allowed_methods` often lists many verbs for one constant (route reuse); the table shows all non-OPTIONS/HEAD verbs rather than guessing the intended one.
+
+## Additional sources
+
+Merged from the split mining fixtures (missing-routes-datamining.json, missing-routes-constants.json, rustcord-missing-routes.json and serein-missing-routes.json) into Test/Spacebar.Server/fixtures/missing-routes-evidence.json. The per-area tables above are the original consolidated compilation and are left intact; the counts in this section supersede the summary and source table at the top of this document (in particular the original-Datamining row, which was 0 from commit notes alone). Existing consolidated entries are preserved verbatim (they remain the prefix of each route array); new entries are appended after them.
+
+Deduplication is by source + path + line + url, plus constant/name where a source carries one. The consolidated xHyroM routes.json, yummygreengrape and gist entries carry no line field (and gist entries carry no path), so those entries were matched on source + path + url + constant/name, with the line taken from the matching fixture entry for keying; when both sides carry a line, the lines must also match. Entries appended by this merge all carry explicit path and line fields.
+
+### Source revisions and coverage after the merge
+
+| Source label in fixture | Revision | Fixture evidence | Routes covered in merged fixture | Entries appended |
+|---|---|---|---:|---:|
+| xHyroM/discord-datamining routes.json | xHyroM/discord-datamining data/client/routes.json at c2faf65701aeaf71dc179f8ab0bcb256618a7741 (2026-12-10, Applications have been updated); consolidated entries already present at 4e44d7f4bb9a74c0cfec2ab3d7fcab4b5b4b8a8d (2026-12-04) | 276 entries, 274 routes (datamining fixture) | 298 | 0 (276 skipped as duplicates) |
+| xHyroM/discord-datamining routes.js | xHyroM/discord-datamining data/client/channels/canary/web/scripts/routes.js at c2faf65701aeaf71dc179f8ab0bcb256618a7741 (2026-12-10) | 117 entries, 117 routes | 117 | 117 |
+| yummygreengrape apis.json | yummygreengrape/discord-datamining data/web/apis.json at 004c089e4e33b76bf80d5e50db7c85d10724bad3 (2026-12-10) | 291 entries, 222 routes (datamining fixture) | 237 | 0 (291 skipped as duplicates) |
+| Discord-Datamining current.js (original Datamining) | Discord-Datamining/Discord-Datamining at fa0afd51c7c059d36d0efb3459e219a17557110c (2026-12-10, build 692151), file current.js line 23 | 478 entries, 478 routes (constants fixture) | 478 | 478 |
+| hackermondev gist (constants fixture) | hackermondev gist 5c928ca12b4f4e6320100b11f798c23b at c0a2cb3648510d2c0f6caf268a1bed0fbb202c0c (updated 2026-10-30), file api endpoints.md | 460 entries, 463 constant/fragment pairs after splitting 3 comma-joined pairs | 471 (470 before the merge, plus 1 below) | 1 (462 skipped as duplicates) |
+| rustcord | VRonGitHub/RustCord at 52c59b7f9c3e8fc22393641dd124f5f67534c46b (mined 2026-12-10, shallow clone) | 9 evidence entries, 7 routes | 7 | 9 |
+| serein | ViceVerse-cz/Serein at 41b857bd197cb3079d63a5b47f620d285cde8907 (shallow clone) | 11 matches, 17 evidence sites | 11 | 17 |
+| gravecord (unchanged) | LoreanXavier/gravecord main, call-site excerpts in docs/parity/gravecord-missing-routes.md | 174 entries, 108 routes | 108 | 0 |
+
+Merged summary (fixture summary object): 489 missing routes; 2041 evidence entries (1419 before, +622 appended, 1029 candidate entries skipped as duplicates); routes with 0 / 1 / 2+ entries are 0 / 4 / 485, and routes with 0 / 1 / 2+ distinct source labels are also 0 / 4 / 485. The 4 single-source routes after the merge are:
+
+- /api/guilds/:id/products/listings/:id (xHyroM/discord-datamining routes.json)
+- /api/guilds/:id/role-subscriptions/group-listings/:id (xHyroM/discord-datamining routes.json)
+- /api/guilds/:id/role-subscriptions/group-listings/:id/subscription-listings/:id (xHyroM/discord-datamining routes.json)
+- webapp:///billing/premium/subscribe/login-handoff?handoff_key=:id&handoff_token=:id&destination=:id (xHyroM/discord-datamining routes.js)
+
+newEvidence and newEvidenceBeyondGravecord are 381: routes that have evidence in the merged fixture but no Gravecord evidence (489 minus the 108 Gravecord-covered routes; this matches the datamining fixture count of new evidence beyond Gravecord). Separately, 481 routes gained at least one appended entry in this merge, and 8 routes gained their first evidence (next section). The official openapi_preview source still covers 0 of the 489 routes.
+
+### Datamining: xHyroM and yummygreengrape
+
+The datamining fixture cross-references all 489 routes against xHyroM routes.json at c2faf65701aeaf71dc179f8ab0bcb256618a7741, the xHyroM canary routes.js bundle at the same commit, and yummygreengrape apis.json at 004c089e4e33b76bf80d5e50db7c85d10724bad3. It holds 684 evidence entries in total (276 routes.json, 291 apis.json and 117 routes.js) and matches every route by at least one of those sources or the Gravecord baseline (381 routes beyond Gravecord, 0 unmatched).
+
+All 276 routes.json entries and all 291 apis.json entries were already represented in the consolidated fixture under the same source, path, url and constant/name (routes.json at the earlier 4e44d7f4bb9a74c0cfec2ab3d7fcab4b5b4b8a8d revision), so they were deduplicated rather than appended; their line numbers remain in missing-routes-datamining.json. The 117 canary routes.js entries are from a file that was not in the consolidated fixture and were all appended. With routes.js included, xHyroM evidence (routes.json or routes.js) covers 397 routes in the merged fixture; 99 of the 117 routes.js routes had no xHyroM routes.json entry before. Only 3 routes.js routes are not also covered by original Datamining: /api/game-organizations/%3Aid, /api/users/@me/connections/:id/%3Aid/refresh and the webapp login-handoff deep link.
+
+Routes gaining xHyroM routes.js evidence (117):
+
+- /api/ads/creatives/:id/preview/delivery-state
+- /api/ads/creatives/preview/delivery-state
+- /api/ads/ios-attributions/sign-payload
+- /api/age-verification/google-wallet/request
+- /api/age-verification/google-wallet/verify
+- /api/age-verification/methods
+- /api/age-verification/suspended/methods
+- /api/ai/fix-grammar
+- /api/ai/summarize-thread/:id
+- /api/ai/text-transform
+- /api/ai/title
+- /api/ai/translate
+- /api/apex/experiments/metadata
+- /api/applications/non-games/detectable
+- /api/auth/one-time-login
+- /api/billing/apple/acom-subscriptions/migrate
+- /api/billing/gift-card/redeem
+- /api/billing/gift-card/view
+- /api/billing/orders
+- /api/billing/store-country
+- /api/checkpoint
+- /api/checkpoint/complete
+- /api/checkpoint/reset
+- /api/clips/autoclips/game-capabilities/:id
+- /api/clips/module-assets
+- /api/conference-mode/:id/channels
+- /api/conference-mode/channels/:id
+- /api/conference-mode/channels/:id/users
+- /api/conference-mode/conference
+- /api/conference-mode/events
+- /api/conference-mode/guilds
+- /api/conjure/applications/:id/channels
+- /api/conjure/project-limit
+- /api/conjure/projects
+- /api/conjure/projects/:id
+- /api/conjure/projects/:id/preview-dm
+- /api/conjure/projects/:id/publish
+- /api/conjure/projects/:id/publish-preview
+- /api/conjure/projects/:id/remix-ticket
+- /api/conjure/projects/:id/unpublish
+- /api/conjure/projects/:id/ws-ticket
+- /api/conjure/users/@me/projects
+- /api/conjuring/projects/:id/ack/:id
+- /api/debug/applied-boosts/ends-at
+- /api/discoverable-guilds/mobile-game-communities
+- /api/emoji-packs
+- /api/family-center/:id/consents
+- /api/family-center/:id/restricted-schedule/rule
+- /api/family-center/:id/restricted-schedule/rules/:id
+- /api/family-center/:id/settings-and-consents
+- /api/family-center/:id/settings-proto
+- /api/family-center/share-iar-with-parents
+- /api/game-organization-invites/:id
+- /api/game-organization-invites/:id/characters
+- /api/game-organization-invites/:id/join
+- /api/game-organizations
+- /api/game-organizations/%3Aid
+- /api/game-organizations/:id/:id/invites
+- /api/game-organizations/invitable/@me
+- /api/game-organizations/linkable/@me/:id
+- /api/games/search
+- /api/games/trending
+- /api/generated-pools/:id
+- /api/generated-pools/@me
+- /api/giphy
+- /api/guild-space/:id/banner/:id.:id
+- /api/guild-space/:id/image-text-widget/:id/:id.:id
+- /api/holidays/redeem-prize
+- /api/index/servers/:id
+- /api/klipy
+- /api/layouts/:id/:id
+- /api/mod-report/:id/close
+- /api/mod-report/:id/reopen
+- /api/oauth2/account-linking-achievement
+- /api/orbs-arcade/games/:id/enrollment
+- /api/orbs-arcade/games/:id/reset
+- /api/orbs-arcade/games/:id/rewards/claim
+- /api/orbs-arcade/games/@me
+- /api/partner-sdk/applications/:id/application-storefront
+- /api/partner-sdk/applications/:id/storefront/skus/:id
+- /api/partner-sdk/guilds/:id/application-storefront
+- /api/partner-sdk/guilds/:id/application-storefront/announcement
+- /api/partner-sdk/guilds/:id/application-storefront/skus/:id
+- /api/platform-application
+- /api/private/clip-feedback
+- /api/quests/earned-decision?quest_ids=:id&content=:id&client_heartbeat_session_id=:id
+- /api/quests/reset-recent-quest-completions
+- /api/reporting/unauthenticated/capabilities
+- /api/roblox-applications-supplemental-data
+- /api/safety-flows/resend/email/reverification/pincode
+- /api/safety-flows/task
+- /api/storefront/pricing
+- /api/storefront/products
+- /api/storefront/products/sku/:id
+- /api/surveys/:id/session
+- /api/surveys/:id/session/submit
+- /api/templates/:id/:id
+- /api/threads/bulk
+- /api/user-offers/reverse-trial
+- /api/users/@me/affinities/v2/channels
+- /api/users/@me/age-verification/check
+- /api/users/@me/age-verification/reset
+- /api/users/@me/badges/:id/acknowledge
+- /api/users/@me/billing/payment-source-creation-context
+- /api/users/@me/billing/stripe/payment-elements/setup-intents
+- /api/users/@me/connections/:id/%3Aid/refresh
+- /api/users/@me/embedded-survey/action
+- /api/users/@me/notification-settings/muted-games
+- /api/users/@me/premium-group/invites
+- /api/users/@me/premium-group/membership
+- /api/users/@me/unclaimed-games
+- /api/users/@me/valid-collectibles-gift-recipients-batch
+- /api/users/@me/wishlist/items
+- /api/voice-hangouts/:id/:id
+- /api/wishlist/gift-recommendations
+- /api/wishlists/:id
+- webapp:///billing/premium/subscribe/login-handoff?handoff_key=:id&handoff_token=:id&destination=:id
+
+### Original Datamining and the gist constants fixture
+
+The constants fixture mined Discord-Datamining/Discord-Datamining current.js at fa0afd51c7c059d36d0efb3459e219a17557110c (2026-12-10, build 692151): 478 routes have a current.js fragment (all at current.js:23, constant unknown, method unknown in that source). Those 478 entries were appended under the Discord-Datamining current.js source label, which is the ORIG coverage in the merged summary. The 11 routes with no original-Datamining entry are:
+
+- /api/billing/popup-bridge/:id/callback/:id/:id
+- /api/content-inventory/users/@me?refresh_token=:id
+- /api/game-organizations/%3Aid
+- /api/guilds/:id/products/listings/:id
+- /api/guilds/:id/role-subscriptions/group-listings/:id
+- /api/guilds/:id/role-subscriptions/group-listings/:id/subscription-listings/:id
+- /api/users/:id/sessions/:id/activities/:id/metadata
+- /api/users/@me/achievements/list?reward_type=orbs
+- /api/users/@me/connections/:id/%3Aid/refresh
+- /api/users/@me/notification-center/items/:id
+- webapp:///billing/premium/subscribe/login-handoff?handoff_key=:id&handoff_token=:id&destination=:id
+
+The gist half of the constants fixture (hackermondev gist at c0a2cb3648510d2c0f6caf268a1bed0fbb202c0c) was already represented in the consolidated fixture: 462 of its 463 constant/fragment pairs (3 entries in the fixture use comma-joined pairs for two constants sharing a path, which split back onto the separate consolidated gist entries) duplicate existing gist entries. The one new gist entry is /api/users/@me/billing/subscriptions/:id/reward-eligibility (api endpoints.md:447, constant Billing_SUBSCRIPTION_REWARD_ELIGIBILITY), taking gist coverage from 470 to 471 routes.
+
+### RustCord
+
+RustCord (VRonGitHub/RustCord at 52c59b7f9c3e8fc22393641dd124f5f67534c46b) matched 7 of the 489 routes with 9 evidence entries; all 9 were appended. Three routes are new evidence beyond Gravecord: /api/users/@me/connections/:id/%3Aid/refresh (shape match: RustCord interpolates two parameters where the missing-route list has a literal encoded parameter), /api/entitlements/gift-codes/:id and /api/entitlements/gift-codes/:id/redeem. The other 4 routes corroborate Gravecord.
+
+| Route | RustCord site | Method | Gravecord |
+|---|---|---|---|
+| /api/users/@me/affinities/v2/users | apps/rustcord/src/ui/invite.rs:110 | GET | yes (corroboration) |
+| /api/users/@me/connections/:id/%3Aid/refresh | apps/rustcord/src/ui/connections.rs:412 | POST | no (new) |
+| /api/guilds/:id/skus/:id | apps/rustcord/src/ui/boosts.rs:1583 | POST (enable) / DELETE (disable, line 1592) | yes (corroboration) |
+| /api/guilds/:id/skus/:id | apps/rustcord/src/ui/boosts.rs:1592 | DELETE | yes (corroboration) |
+| /api/quests/:id/enroll | crates/discord/src/http.rs:1044 | POST | yes (corroboration) |
+| /api/quests/:id/video-progress | apps/rustcord/src/ui/store.rs:275 | POST | yes (corroboration) |
+| /api/quests/:id/video-progress | apps/rustcord/src/ui/store.rs:290 | POST | yes (corroboration) |
+| /api/entitlements/gift-codes/:id | apps/rustcord/src/ui/settings.rs:2169 | GET | no (new) |
+| /api/entitlements/gift-codes/:id/redeem | apps/rustcord/src/ui/settings.rs:2218 | POST | no (new) |
+
+### Serein
+
+Serein (ViceVerse-cz/Serein at 41b857bd197cb3079d63a5b47f620d285cde8907) has no exact REST route match in the 489: its 2 exact normalized matches are CDN asset URL builders (guild member avatars and banners, 4 code sites, fetched as image bytes, not REST calls), and its other 9 matches are curated parent-prefix relations (a Serein parent route exists, the missing subroute does not), covering 13 further code sites. All 17 evidence sites were appended as serein entries (11 routes). Of the parent-prefix routes, 6 are new evidence beyond Gravecord and 3 are Gravecord-corroborated; with the 2 exact CDN routes, 8 of the 11 Serein routes have no Gravecord coverage.
+
+| Route | Kind | Gravecord covered | Serein sites |
+|---|---|---|---|
+| /api/guilds/:id/users/:id/avatars/:id.:id | exact-normalized | no | apps\desktop\src\avatars.rs:806; crates\ui\src\profiles.rs:4216 |
+| /api/guilds/:id/users/:id/banners/:id.:id | exact-normalized | no | apps\desktop\src\avatars.rs:794; crates\model\src\profile.rs:607 |
+| /api/users/@me/channels/group-dm-shell | parent-prefix | no | crates\discord-api\src\user_actions.rs:23; crates\discord-api\src\user_actions.rs:66; crates\discord-api\src\restrictions.rs:25 |
+| /api/users/@me/badges/:id/acknowledge | parent-prefix | no | crates\discord-api\src\badges.rs:55 |
+| /api/users/@me/guilds/:id/member/ack-dm-upsell-settings | parent-prefix | yes | crates\discord-api\src\server_actions.rs:185 |
+| /api/guilds/:id/integrations/:id/sync | parent-prefix | no | crates\discord-api\src\server_integrations.rs:202 |
+| /api/guilds/:id/onboarding/allowed-applications | parent-prefix | no | crates\discord-api\src\onboarding.rs:42 |
+| /api/guilds/:id/roles/:id/connections/assign | parent-prefix | no | crates\discord-api\src\server_roles.rs:93; crates\discord-api\src\server_roles.rs:121 |
+| /api/guilds/:id/roles/:id/connections/eligibility | parent-prefix | yes | crates\discord-api\src\server_roles.rs:93; crates\discord-api\src\server_roles.rs:121 |
+| /api/guilds/:id/roles/:id/connections/unassign | parent-prefix | yes | crates\discord-api\src\server_roles.rs:121 |
+| /api/auth/login/generated-user/:id | parent-prefix | no | crates\discord-api\src\login.rs:378 |
+
+### Routes gaining first evidence
+
+Eight routes had no evidence in the consolidated fixture before this merge. All eight now have evidence: seven gained both an xHyroM routes.js entry and an original-Datamining entry, /api/users/@me/badges/:id/acknowledge also gained a Serein parent-prefix entry (crates\discord-api\src\badges.rs:55, the badge catalog; the acknowledge subroute itself is not implemented in Serein), and the webapp login-handoff deep link gained only its routes.js entry (it is an app deep link, not an HTTP route).
+
+| Route | Sources gained |
+|---|---|
+| /api/conjure/users/@me/projects | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/game-organizations | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/games/search | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/games/trending | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/surveys/:id/session | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/surveys/:id/session/submit | xHyroM/discord-datamining routes.js, Discord-Datamining current.js |
+| /api/users/@me/badges/:id/acknowledge | xHyroM/discord-datamining routes.js, Discord-Datamining current.js, serein |
+| webapp:///billing/premium/subscribe/login-handoff?handoff_key=:id&handoff_token=:id&destination=:id | xHyroM/discord-datamining routes.js |
+
+In total 481 routes gained at least one appended entry from the datamining, constants, RustCord or Serein fixtures. The 8 routes that gained nothing (their consolidated evidence was already complete under the dedupe above, and no new-source entry applies) are:
+
+- /api/billing/popup-bridge/:id/callback/:id/:id
+- /api/content-inventory/users/@me?refresh_token=:id
+- /api/guilds/:id/products/listings/:id
+- /api/guilds/:id/role-subscriptions/group-listings/:id
+- /api/guilds/:id/role-subscriptions/group-listings/:id/subscription-listings/:id
+- /api/users/:id/sessions/:id/activities/:id/metadata
+- /api/users/@me/achievements/list?reward_type=orbs
+- /api/users/@me/notification-center/items/:id
+
+Full per-route evidence, including file and line for every appended entry, is in Test/Spacebar.Server/fixtures/missing-routes-evidence.json; the split fixtures (missing-routes-datamining.json, missing-routes-constants.json, rustcord-missing-routes.json, serein-missing-routes.json) are retained unchanged.
+
