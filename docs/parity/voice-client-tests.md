@@ -162,3 +162,18 @@ What had to be fixed to get there:
 - With the group formed, both clients report `ready=true`, Gravecord transmits
   DAVE frames, and Phoenix decrypts and plays them. The server-side native relay
   still only handles the SRTP transport; DAVE stays end to end.
+## Gravecord local build
+
+The `gravecord-local` binary is built from `LoreanXavier/gravecord` (checkout at
+`%TEMP%\opencode\gravecord-desktop-build\gravecord`) with these edits:
+
+- `crates/dc-proto/src/pin.rs`: `API_BASE = http://127.0.0.1:3000/api/v9`,
+  `GATEWAY_ENDPOINT = ws://127.0.0.1:3000/gateway`, `WEBAPP_ORIGIN = http://127.0.0.1:3000`.
+- `crates/dc-http/src/lib.rs`: `ALT_API_BASE`/`ALT_WEBAPP_ORIGIN` local.
+- `crates/dc-http/src/chromium.rs`: `.tls_cert_verification(false)` in `builder_with`
+  and `open_with` (wreq uses a static Chromium root store).
+- Build (VS 2022 + Ninja, `LIBCLANG_PATH`, `INCLUDE`/`LIB` from the SDK/MSVC):
+  `cargo build --release -p gravecord`, then copy `target/release/gravecord.exe`.
+- The old binary is kept as `gravecord.exe.bak`. `start-gravecord.ps1` starts the
+  client and a title watcher that keeps the window title branded (the app otherwise
+  shows the package name).
