@@ -80,6 +80,7 @@ app.UseStatusCodePages(async status =>
 app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
+app.MapMissingClientRoutes();
 app.MapClientCompatibility();
 app.MapUserSafety();
 app.MapUserClient();

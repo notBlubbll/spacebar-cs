@@ -2,8 +2,8 @@
 
 ## Summary
 
-- Total unique items: **254** (from 214 raw mentions).
-- Status counts: **open 0**, **closed 214**, **stale 27**, **blocked 13**.
+- Total unique items: **256** (from 214 raw mentions).
+- Status counts: **open 0**, **closed 217**, **stale 27**, **blocked 12**.
 
 ### Open items
 
@@ -214,6 +214,7 @@ the native SFU. `docs/parity/discord-api-spec.md` is the route-level summary.
 | SPEC-15 | spec | guild preview counts use stored member_count/presence_count | Spacebar.API/Controllers/API/Guilds/GuildSpecRoutes.cs | discord-api-spec GuildPreviewResponse | closed | `spec_edge_contract.py` PASS: 21 | not recomputed live; live member/presence counts |
 | SPEC-16 | spec | invite target-users VIEW_AUDIT_LOG caller, PROCESSING state and CSV ceiling | Spacebar.API/Controllers/API/Community/InviteTargetUsers.cs | discord-api-spec | closed | `invite_target_users_contract.py` PASS: 67 | synchronous processing; spec has no ceiling; VIEW_AUDIT_LOG branch, seeded PROCESSING, 10k ceiling |
 | SPEC-17 | spec | webhook @original multipart PATCH, thread_id, with_components, poll edits | Spacebar.API/Controllers/API/Applications/WebhookMessages.cs | discord-api-spec | closed | `webhook_original_contract.py` PASS: 33 | shared handler accepts; not separately asserted; multipart, thread_id, with_components, poll edits asserted |
+| SPEC-19 | spec | canary-client routes from `spacebarchat/missing-routes` (791 listed; 489 after subtracting the native route table) | docs/parity/missing-routes-evidence.md | canary client + xHyroM/yummygreengrape datamining + Gravecord/RustCord/Serein | closed | 10 area contracts: users 294, guilds 128, channels 46, applications 88, billing 205, age 115, conjure 172, safety 57, partner 49, misc 21 | provider-backed billing/age/AI/ads routes are shape-only and marked `unverified:`; every route is registered and auth-gated |
 | HARMONY-01 | spec | GET /users/{user_id}/profile UserProfileResponse (public user, connected accounts, mutual guilds/friends, member, premium_guild_since) | docs/parity/harmony-audit.md | Harmony c5f02e7 `users/#user_id/profile.ts:27` | closed | `harmony_routes_contract.py` PASS: 52 | `premium_guild_since` null matches discord-oss |
 | HARMONY-02 | spec | GET /webhooks/{webhook_id} (guild MANAGE_WEBHOOKS or owner) | docs/parity/harmony-audit.md | Harmony c5f02e7 `webhooks/#webhook_id/index.ts:8` | closed | `harmony_routes_contract.py` PASS: 52 | APIWebhook + url |
 | HARMONY-03 | spec | GET /webhooks/{webhook_id}/{token} token auth | docs/parity/harmony-audit.md | Harmony c5f02e7 `webhooks/#webhook_id/#token/index.ts:9` | closed | `harmony_routes_contract.py` PASS: 52 | no session required |

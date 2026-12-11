@@ -1,0 +1,291 @@
+{
+  "source": {
+    "project": "Serein",
+    "repository": "https://github.com/ViceVerse-cz/Serein",
+    "commit": "41b857bd197cb3079d63a5b47f620d285cde8907",
+    "checkedOutAt": "D:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\serein"
+  },
+  "comparedAgainst": "missing-segwise.json (489 missing Spacebar routes)",
+  "normalization": "strip scheme/host and /api/vN; {param}, :param and numeric test ids become wildcards; query strings ignored; case-insensitive",
+  "counts": {
+    "missingRoutes": 489,
+    "exactNormalizedRouteMatches": 2,
+    "exactCodeSites": 4,
+    "restExactMatches": 0,
+    "cdnAssetExactMatches": 2,
+    "curatedRelatedRouteMatches": 9,
+    "relatedNewEvidence": 6,
+    "relatedGravecordCorroborated": 3
+  },
+  "matches": [
+    {
+      "missingRoute": "/api/guilds/:id/users/:id/avatars/:id.:id",
+      "kind": "exact-normalized",
+      "restCoverage": false,
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "apps\\desktop\\src\\avatars.rs",
+          "line": 806,
+          "routeString": "/guilds/{guild}/users/{user}/avatars/{hash}.{ext}",
+          "httpMethod": "none (CDN asset URL; fetched with GET)",
+          "requestFields": "query size=128",
+          "responseType": "image bytes (PNG/GIF)",
+          "note": "member avatar CDN URL for the avatar popout",
+          "excerpt": "  791| \t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  792| \t\treturn model::valid_avatar_hash(hash).then(|| {\n  793| \t\t\tformat!(\n  794| \t\t\t\t\"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512\"\n  795| \t\t\t)\n  796| \t\t});\n  797| \t}\n  798| \tif let Some(value) = key.strip_prefix(\"member-avatar-\") {\n  799| \t\tlet (guild, value) = value.split_once('-')?;\n  800| \t\tlet (user, hash) = value.split_once('-')?;\n  801| \t\tlet guild: Id = guild.parse().ok()?;\n  802| \t\tlet user: Id = user.parse().ok()?;\n  803| \t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  804| \t\treturn model::valid_avatar_hash(hash).then(|| {\n  805| \t\t\tformat!(\n  806| \t\t\t\t\"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128\"\n  807| \t\t\t)\n  808| \t\t});\n  809| \t}\n  810| \tif let Some(source) = key.strip_prefix(\"anim:\") {\n  811| \t\treturn (model::valid_gif_preview(source)\n  812| \t\t\t&& (source.ends_with(\".gif\") || source.ends_with(\".webp\")))\n  813| \t\t.then(|| source.to_owned());\n  814| \t}\n  815| \tif let Some(source) = key.strip_prefix(\"embed:\") {\n  816| \t\treturn embed_url(source, ui::EMBED_EDGE);\n  817| \t}\n  818| \t// Provider previews arrive only inside a service GIF result; the address is used verbatim.\n  819| \tif let Some(source) = key.strip_prefix(\"gif:\") {\n  820| \t\treturn model::valid_gif_preview(source).then(|| source.to_owned());\n  821| \t}"
+        },
+        {
+          "file": "crates\\ui\\src\\profiles.rs",
+          "line": 4216,
+          "routeString": "/guilds/{}/users/{}/avatars/{hash}.{ext}",
+          "httpMethod": "none (CDN asset URL; fetched with GET)",
+          "requestFields": "query size=128, rewritten to size=2048 for the viewer",
+          "responseType": "image bytes (PNG/GIF)",
+          "note": "profile avatar view",
+          "excerpt": " 4201| \t\t\t}\n 4202| \t\t\tif response.clicked() && !pointer_on_presence && !image_avatar {\n 4203| \t\t\t\texpand = true;\n 4204| \t\t\t} else if response.clicked() && !pointer_on_presence {\n 4205| \t\t\t\tconst AVATAR_VIEW_EDGE: u32 = 2048;\n 4206| \t\t\t\tlet mut url = data.map_or(user, |data| &data.user).avatar_url();\n 4207| \t\t\t\tif let Some(data) = data\n 4208| \t\t\t\t\t&& let Some(member) = data.guild.as_ref()\n 4209| \t\t\t\t\t&& let Some(hash) = member\n 4210| \t\t\t\t\t\t.avatar\n 4211| \t\t\t\t\t\t.as_deref()\n 4212| \t\t\t\t\t\t.filter(|hash| model::valid_avatar_hash(hash))\n 4213| \t\t\t\t{\n 4214| \t\t\t\t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n 4215| \t\t\t\t\turl = format!(\n 4216| \t\t\t\t\t\t\"https://cdn.discordapp.com/guilds/{}/users/{}/avatars/{hash}.{ext}?size=128\",\n 4217| \t\t\t\t\t\tmember.guild, data.user.id\n 4218| \t\t\t\t\t);\n 4219| \t\t\t\t}\n 4220| \t\t\t\tlet grid = if url.contains(\"size=128\") {\n 4221| \t\t\t\t\turl = url.replace(\"size=128\", &format!(\"size={AVATAR_VIEW_EDGE}\"));\n 4222| \t\t\t\t\tcrate::attachments::PixelGrid::Declared\n 4223| \t\t\t\t} else {\n 4224| \t\t\t\t\tcrate::attachments::PixelGrid::Decoded\n 4225| \t\t\t\t};\n 4226| \t\t\t\taction = Some(Action::Avatar {\n 4227| \t\t\t\t\tmedia: model::EmbedMedia {\n 4228| \t\t\t\t\t\turl: Some(url),\n 4229| \t\t\t\t\t\twidth: AVATAR_VIEW_EDGE,\n 4230| \t\t\t\t\t\theight: AVATAR_VIEW_EDGE,\n 4231| \t\t\t\t\t\t..Default::default()"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/guilds/:id/users/:id/banners/:id.:id",
+      "kind": "exact-normalized",
+      "restCoverage": false,
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "apps\\desktop\\src\\avatars.rs",
+          "line": 794,
+          "routeString": "/guilds/{guild}/users/{user}/banners/{hash}.{ext}",
+          "httpMethod": "none (CDN asset URL; fetched with GET)",
+          "requestFields": "query size=512",
+          "responseType": "image bytes (PNG/GIF)",
+          "note": "member banner CDN URL",
+          "excerpt": "  779| \tif let Some(value) = key.strip_prefix(\"banner-\") {\n  780| \t\tlet (id, hash) = value.split_once('-')?;\n  781| \t\tlet id: Id = id.parse().ok()?;\n  782| \t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  783| \t\treturn model::valid_avatar_hash(hash)\n  784| \t\t\t.then(|| format!(\"https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512\"));\n  785| \t}\n  786| \tif let Some(value) = key.strip_prefix(\"member-banner-\") {\n  787| \t\tlet (guild, value) = value.split_once('-')?;\n  788| \t\tlet (user, hash) = value.split_once('-')?;\n  789| \t\tlet guild: Id = guild.parse().ok()?;\n  790| \t\tlet user: Id = user.parse().ok()?;\n  791| \t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  792| \t\treturn model::valid_avatar_hash(hash).then(|| {\n  793| \t\t\tformat!(\n  794| \t\t\t\t\"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512\"\n  795| \t\t\t)\n  796| \t\t});\n  797| \t}\n  798| \tif let Some(value) = key.strip_prefix(\"member-avatar-\") {\n  799| \t\tlet (guild, value) = value.split_once('-')?;\n  800| \t\tlet (user, hash) = value.split_once('-')?;\n  801| \t\tlet guild: Id = guild.parse().ok()?;\n  802| \t\tlet user: Id = user.parse().ok()?;\n  803| \t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  804| \t\treturn model::valid_avatar_hash(hash).then(|| {\n  805| \t\t\tformat!(\n  806| \t\t\t\t\"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128\"\n  807| \t\t\t)\n  808| \t\t});\n  809| \t}"
+        },
+        {
+          "file": "crates\\model\\src\\profile.rs",
+          "line": 607,
+          "routeString": "/guilds/{}/users/{}/banners/{hash}.{ext}",
+          "httpMethod": "none (CDN asset URL; fetched with GET)",
+          "requestFields": "query size=2048",
+          "responseType": "image bytes (PNG/GIF)",
+          "note": "profile banner_url()",
+          "excerpt": "  592| \t\t\t\t\"member-banner-{}-{}-{hash}\",\n  593| \t\t\t\tguild.guild, self.user.id\n  594| \t\t\t));\n  595| \t\t}\n  596| \t\tself.banner\n  597| \t\t\t.as_deref()\n  598| \t\t\t.filter(|h| valid_avatar_hash(h))\n  599| \t\t\t.map(|h| format!(\"banner-{}-{h}\", self.user.id))\n  600| \t}\n  601| \tpub fn banner_url(&self) -> Option<String> {\n  602| \t\tif let Some(guild) = &self.guild\n  603| \t\t\t&& let Some(hash) = guild.banner.as_deref().filter(|h| valid_avatar_hash(h))\n  604| \t\t{\n  605| \t\t\tlet ext = if hash.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  606| \t\t\treturn Some(format!(\n  607| \t\t\t\t\"https://cdn.discordapp.com/guilds/{}/users/{}/banners/{hash}.{ext}?size=2048\",\n  608| \t\t\t\tguild.guild, self.user.id\n  609| \t\t\t));\n  610| \t\t}\n  611| \t\tself.banner\n  612| \t\t\t.as_deref()\n  613| \t\t\t.filter(|h| valid_avatar_hash(h))\n  614| \t\t\t.map(|h| {\n  615| \t\t\t\tlet ext = if h.starts_with(\"a_\") { \"gif\" } else { \"png\" };\n  616| \t\t\t\tformat!(\n  617| \t\t\t\t\t\"https://cdn.discordapp.com/banners/{}/{h}.{ext}?size=2048\",\n  618| \t\t\t\t\tself.user.id\n  619| \t\t\t\t)\n  620| \t\t\t})\n  621| \t}\n  622| \tpub fn avatar_key(&self) -> String {"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/users/@me/channels/group-dm-shell",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "users",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\user_actions.rs",
+          "line": 23,
+          "routeString": "/users/@me/channels",
+          "httpMethod": "POST",
+          "requestFields": "JSON {\"recipient_id\": <user id>} (captcha may be required)",
+          "responseType": "ChannelDto (decoded into model::Channel)",
+          "note": "open_dm",
+          "excerpt": "    8| \tpub(super) async fn open_dm(\n    9| \t\t&self,\n   10| \t\tuser: model::Id,\n   11| \t\tcaptcha: Option<&client_core::captcha::Retry>,\n   12| \t\tchallenge: Option<&mut Option<client_core::captcha::Challenge>>,\n   13| \t) -> Result<model::Channel, Failure> {\n   14| \t\tif user.0 == 0\n   15| \t\t\t|| captcha.is_some_and(|retry| {\n   16| \t\t\t\t!retry.matches_target(&client_core::captcha::Target::Direct { user })\n   17| \t\t\t}) {\n   18| \t\t\treturn Err(Failure::Protocol);\n   19| \t\t}\n   20| \t\tlet bytes = self\n   21| \t\t\t.request_with_captcha(\n   22| \t\t\t\tMethod::POST,\n   23| \t\t\t\t\"/users/@me/channels\",\n   24| \t\t\t\tSome(json!({\"recipient_id\": user})),\n   25| \t\t\t\t64 * 1024,\n   26| \t\t\t\tcaptcha,\n   27| \t\t\t\tchallenge,\n   28| \t\t\t)\n   29| \t\t\t.await\n   30| \t\t\t.map_err(|failure| {\n   31| \t\t\t\tif failure == Failure::Capacity {\n   32| \t\t\t\t\tFailure::Ambiguous\n   33| \t\t\t\t} else {\n   34| \t\t\t\t\tfailure\n   35| \t\t\t\t}\n   36| \t\t\t})?;\n   37| \t\tlet channel: discord_protocol::ChannelDto =\n   38| \t\t\tdiscord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;"
+        },
+        {
+          "file": "crates\\discord-api\\src\\user_actions.rs",
+          "line": 66,
+          "routeString": "/users/@me/channels",
+          "httpMethod": "POST",
+          "requestFields": "JSON {\"recipients\": [<user ids>]} (2..=MAX_GROUP_RECIPIENTS, sorted+deduped)",
+          "responseType": "ChannelDto (decoded into model::Channel)",
+          "note": "create_group",
+          "excerpt": "   51| \tpub(super) async fn create_group(\n   52| \t\t&self,\n   53| \t\trecipients: &[model::Id],\n   54| \t) -> Result<model::Channel, Failure> {\n   55| \t\tlet mut people = recipients.to_vec();\n   56| \t\tpeople.sort_unstable_by_key(|id| id.0);\n   57| \t\tpeople.dedup();\n   58| \t\tif !(2..=client_core::user_actions::MAX_GROUP_RECIPIENTS).contains(&people.len())\n   59| \t\t\t|| people.iter().any(|id| id.0 == 0)\n   60| \t\t{\n   61| \t\t\treturn Err(Failure::Protocol);\n   62| \t\t}\n   63| \t\tlet bytes = self\n   64| \t\t\t.request_limited(\n   65| \t\t\t\tMethod::POST,\n   66| \t\t\t\t\"/users/@me/channels\",\n   67| \t\t\t\tSome(json!({\"recipients\": people})),\n   68| \t\t\t\t64 * 1024,\n   69| \t\t\t)\n   70| \t\t\t.await\n   71| \t\t\t.map_err(|failure| {\n   72| \t\t\t\tif failure == Failure::Capacity {\n   73| \t\t\t\t\tFailure::Ambiguous\n   74| \t\t\t\t} else {\n   75| \t\t\t\t\tfailure\n   76| \t\t\t\t}\n   77| \t\t\t})?;\n   78| \t\tlet channel: discord_protocol::ChannelDto =\n   79| \t\t\tdiscord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;\n   80| \t\tlet channel = channel.into_model();\n   81| \t\tlet named = channel"
+        },
+        {
+          "file": "crates\\discord-api\\src\\restrictions.rs",
+          "line": 25,
+          "routeString": "/users/@me/channels",
+          "httpMethod": "POST",
+          "requestFields": "unknown (route-class constant OPEN_DM)",
+          "responseType": "unknown",
+          "note": "rate-limit/restriction bookkeeping for opening DMs",
+          "excerpt": "   10| };\n   11| use tokio::time::Instant;\n   12| use wreq::Method;\n   13| \n   14| pub(crate) const OPENING_TOO_FAST: &str =\n   15| \t\"Discord says you are opening DMs too fast; wait a while before opening another\";\n   16| pub(crate) const NOT_MESSAGEABLE: &str =\n   17| \t\"This person is not accepting messages from you; nothing was sent\";\n   18| \n   19| /// 40003 without a usable `retry_after`. A local, conservative choice; Discord documents none.\n   20| const OPENING_HOLD: Duration = Duration::from_secs(10 * 60);\n   21| /// The longest hold a service-supplied `retry_after` may start.\n   22| const MAX_OPENING_HOLD: Duration = Duration::from_secs(60 * 60);\n   23| const MAX_HELD_ROUTES: usize = 16;\n   24| const MAX_UNREACHABLE: usize = 64;\n   25| const OPEN_DM: &str = \"/users/@me/channels\";\n   26| \n   27| #[derive(Default)]\n   28| pub(crate) struct Restrictions {\n   29| \taccount: Option<Failure>,\n   30| \t/// Route class, the instant it frees, and the reason shown meanwhile.\n   31| \theld: Vec<(u64, Instant, &'static str)>,\n   32| \t/// Conversations that answered 50007, oldest first.\n   33| \tunreachable: VecDeque<model::Id>,\n   34| }\n   35| \n   36| /// One class of write: the method and the route with every id replaced.\n   37| fn route(method: &Method, path: &str) -> u64 {\n   38| \tlet mut hasher = std::collections::hash_map::DefaultHasher::new();\n   39| \tmethod.hash(&mut hasher);\n   40| \tlet path = path.split_once('?').map_or(path, |(path, _)| path);"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/users/@me/badges/:id/acknowledge",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "users",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\badges.rs",
+          "line": 55,
+          "routeString": "/users/@me/badges",
+          "httpMethod": "GET (catalog_path; PATCH belongs to /users/@me/badges/settings at line 43)",
+          "requestFields": "none",
+          "responseType": "badge catalog (crates/discord-protocol/src/badges.rs)",
+          "note": "catalog_path(own=true)",
+          "excerpt": "   40| \t\tlet body = badges::encode_settings(&settings).map_err(|_| Failure::Protocol)?;\n   41| \t\tself.request_limited(\n   42| \t\t\tMethod::PATCH,\n   43| \t\t\t\"/users/@me/badges/settings\",\n   44| \t\t\tSome(body),\n   45| \t\t\t64 * 1024,\n   46| \t\t)\n   47| \t\t.await?;\n   48| \t\tOk(settings)\n   49| \t}\n   50| }\n   51| \n   52| /// The official client reads the account's own catalog through `@me`.\n   53| fn catalog_path(user: Id, own: bool) -> String {\n   54| \tif own {\n   55| \t\t\"/users/@me/badges\".into()\n   56| \t} else {\n   57| \t\tformat!(\"/users/{user}/badges\")\n   58| \t}\n   59| }\n   60| "
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/users/@me/guilds/:id/member/ack-dm-upsell-settings",
+      "kind": "parent-prefix",
+      "confidence": "weak",
+      "area": "users",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\server_actions.rs",
+          "line": 185,
+          "routeString": "/users/@me/guilds/{guild}",
+          "httpMethod": "DELETE",
+          "requestFields": "none",
+          "responseType": "empty body expected",
+          "note": "Action::Leave; shares only the path prefix, not the feature",
+          "excerpt": "  170| \t\t\t// Unofficial normal-user route; deletion is owner-only and attempted once.\n  171| \t\t\tAction::Delete(guild) => self\n  172| \t\t\t\t.request_limited(Method::DELETE, &format!(\"/guilds/{guild}\"), None, 64 * 1024)\n  173| \t\t\t\t.await\n  174| \t\t\t\t.map_err(write_failure)\n  175| \t\t\t\t.and_then(|body| {\n  176| \t\t\t\t\tif body.is_empty() {\n  177| \t\t\t\t\t\tOk(None)\n  178| \t\t\t\t\t} else {\n  179| \t\t\t\t\t\tErr(Failure::Ambiguous)\n  180| \t\t\t\t\t}\n  181| \t\t\t\t}),\n  182| \t\t\tAction::Leave(guild) => self\n  183| \t\t\t\t.request_limited(\n  184| \t\t\t\t\tMethod::DELETE,\n  185| \t\t\t\t\t&format!(\"/users/@me/guilds/{guild}\"),\n  186| \t\t\t\t\tNone,\n  187| \t\t\t\t\t64 * 1024,\n  188| \t\t\t\t)\n  189| \t\t\t\t.await\n  190| \t\t\t\t.map_err(write_failure)\n  191| \t\t\t\t.and_then(|body| {\n  192| \t\t\t\t\tif body.is_empty() {\n  193| \t\t\t\t\t\tOk(None)\n  194| \t\t\t\t\t} else {\n  195| \t\t\t\t\t\tErr(Failure::Ambiguous)\n  196| \t\t\t\t\t}\n  197| \t\t\t\t}),\n  198| \t\t\tAction::CreateInvite {\n  199| \t\t\t\tguild,\n  200| \t\t\t\tchannel,"
+        }
+      ],
+      "gravecordCovered": true
+    },
+    {
+      "missingRoute": "/api/guilds/:id/integrations/:id/sync",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\server_integrations.rs",
+          "line": 202,
+          "routeString": "/guilds/{guild}/integrations/{integration}",
+          "httpMethod": "DELETE",
+          "requestFields": "none",
+          "responseType": "empty body expected",
+          "note": "DeleteIntegration; no /sync subroute",
+          "excerpt": "  187| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  188| \t\t\t\t}\n  189| \t\t\t}\n  190| \t\t\tAction::DeleteIntegration { integration } => {\n  191| \t\t\t\tlet latest = self.integration_snapshot(guild, true, false, None).await?;\n  192| \t\t\t\tif !latest\n  193| \t\t\t\t\t.integrations\n  194| \t\t\t\t\t.as_ref()\n  195| \t\t\t\t\t.is_some_and(|items| items.iter().any(|item| item.id == *integration))\n  196| \t\t\t\t{\n  197| \t\t\t\t\treturn Ok(latest);\n  198| \t\t\t\t}\n  199| \t\t\t\tlet bytes = self\n  200| \t\t\t\t\t.request_limited(\n  201| \t\t\t\t\t\tMethod::DELETE,\n  202| \t\t\t\t\t\t&format!(\"/guilds/{guild}/integrations/{integration}\"),\n  203| \t\t\t\t\t\tNone,\n  204| \t\t\t\t\t\t4096,\n  205| \t\t\t\t\t)\n  206| \t\t\t\t\t.await\n  207| \t\t\t\t\t.map_err(write_failure)?;\n  208| \t\t\t\tif !bytes.is_empty() {\n  209| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  210| \t\t\t\t}\n  211| \t\t\t}\n  212| \t\t}\n  213| \t\tlet integration_write = matches!(action, Action::DeleteIntegration { .. });\n  214| \t\tlet page = self\n  215| \t\t\t.integration_snapshot(guild, integration_write, !integration_write, scope)\n  216| \t\t\t.await\n  217| \t\t\t.map_err(reconcile_failure)?;"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/guilds/:id/onboarding/allowed-applications",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\onboarding.rs",
+          "line": 42,
+          "routeString": "/guilds/{guild}/onboarding",
+          "httpMethod": "GET (optional_form read)",
+          "requestFields": "none",
+          "responseType": "onboarding form JSON (wire::onboarding)",
+          "note": "no allowed-applications subroute",
+          "excerpt": "   27| \t) -> Result<Box<Form>, Failure> {\n   28| \t\tlet mut form = Form::default();\n   29| \t\t// Unofficial user endpoints; documented by discord-userdoccers (resources/guild, 2026-09-30).\n   30| \t\tif verification\n   31| \t\t\t&& let Some(bytes) = self\n   32| \t\t\t\t.optional_form(&format!(\n   33| \t\t\t\t\t\"/guilds/{guild}/member-verification?with_guild=false\"\n   34| \t\t\t\t))\n   35| \t\t\t\t.await?\n   36| \t\t{\n   37| \t\t\tform.verification = wire::verification(&bytes)\n   38| \t\t\t\t.map_err(|_| Failure::ProtocolAt(\"Server rules response was unsupported\"))?;\n   39| \t\t}\n   40| \t\tif onboarding\n   41| \t\t\t&& let Some(bytes) = self\n   42| \t\t\t\t.optional_form(&format!(\"/guilds/{guild}/onboarding\"))\n   43| \t\t\t\t.await?\n   44| \t\t{\n   45| \t\t\tform.onboarding = wire::onboarding(&bytes)\n   46| \t\t\t\t.map_err(|_| Failure::ProtocolAt(\"Server onboarding response was unsupported\"))?;\n   47| \t\t}\n   48| \t\tOk(Box::new(form))\n   49| \t}\n   50| \tasync fn submit_onboarding(\n   51| \t\t&self,\n   52| \t\tguild: Id,\n   53| \t\tform: &Form,\n   54| \t\tsubmission: &Submission,\n   55| \t) -> Result<Outcome, Failure> {\n   56| \t\tif let (Some(onboarding), Some(chosen)) = (&form.onboarding, &submission.onboarding) {\n   57| \t\t\tlet now = std::time::SystemTime::now()"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/guilds/:id/roles/:id/connections/assign",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\server_roles.rs",
+          "line": 93,
+          "routeString": "/guilds/{guild}/roles",
+          "httpMethod": "POST",
+          "requestFields": "role edit body (wire::encode_edit)",
+          "responseType": "role object",
+          "note": "Action::Create",
+          "excerpt": "   78| \t\t\treturn Ok(Outcome::Members { role: *role, page });\n   79| \t\t}\n   80| \t\tlet latest = self.load_role_catalog(guild).await?;\n   81| \t\tlet selected = match action {\n   82| \t\t\tAction::Load => {\n   83| \t\t\t\treturn Ok(Outcome::Catalog {\n   84| \t\t\t\t\tcatalog: latest,\n   85| \t\t\t\t\tselected: None,\n   86| \t\t\t\t});\n   87| \t\t\t}\n   88| \t\t\tAction::Create(edit) => {\n   89| \t\t\t\tlet body = wire::encode_edit(edit, None).map_err(|_| Failure::Protocol)?;\n   90| \t\t\t\tlet bytes = self\n   91| \t\t\t\t\t.request_limited(\n   92| \t\t\t\t\t\tMethod::POST,\n   93| \t\t\t\t\t\t&format!(\"/guilds/{guild}/roles\"),\n   94| \t\t\t\t\t\tSome(body),\n   95| \t\t\t\t\t\t64 * 1024,\n   96| \t\t\t\t\t)\n   97| \t\t\t\t\t.await\n   98| \t\t\t\t\t.map_err(write_failure)?;\n   99| \t\t\t\tlet created = wire::role(&bytes).map_err(|_| Failure::Ambiguous)?;\n  100| \t\t\t\tif latest.items.iter().any(|role| role.id == created.id)\n  101| \t\t\t\t\t|| !wire::matches_edit(edit, &created, true)\n  102| \t\t\t\t{\n  103| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  104| \t\t\t\t}\n  105| \t\t\t\tSome(created.id)\n  106| \t\t\t}\n  107| \t\t\tAction::Edit { id, edit } => {\n  108| \t\t\t\tlet existing = latest"
+        },
+        {
+          "file": "crates\\discord-api\\src\\server_roles.rs",
+          "line": 121,
+          "routeString": "/guilds/{guild}/roles/{id}",
+          "httpMethod": "PATCH",
+          "requestFields": "role edit body (wire::encode_edit)",
+          "responseType": "role object",
+          "note": "Action::Edit",
+          "excerpt": "  106| \t\t\t}\n  107| \t\t\tAction::Edit { id, edit } => {\n  108| \t\t\t\tlet existing = latest\n  109| \t\t\t\t\t.items\n  110| \t\t\t\t\t.iter()\n  111| \t\t\t\t\t.find(|role| role.id == *id)\n  112| \t\t\t\t\t.ok_or(Failure::Forbidden)?;\n  113| \t\t\t\tif existing.managed || *id == guild && !edit.only_permissions() {\n  114| \t\t\t\t\treturn Err(Failure::Forbidden);\n  115| \t\t\t\t}\n  116| \t\t\t\tlet body =\n  117| \t\t\t\t\twire::encode_edit(edit, Some(existing)).map_err(|_| Failure::Protocol)?;\n  118| \t\t\t\tlet bytes = self\n  119| \t\t\t\t\t.request_limited(\n  120| \t\t\t\t\t\tMethod::PATCH,\n  121| \t\t\t\t\t\t&format!(\"/guilds/{guild}/roles/{id}\"),\n  122| \t\t\t\t\t\tSome(body),\n  123| \t\t\t\t\t\t64 * 1024,\n  124| \t\t\t\t\t)\n  125| \t\t\t\t\t.await\n  126| \t\t\t\t\t.map_err(write_failure)?;\n  127| \t\t\t\tlet saved = wire::role(&bytes).map_err(|_| Failure::Ambiguous)?;\n  128| \t\t\t\tif saved.id != *id || !wire::matches_edit(edit, &saved, false) {\n  129| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  130| \t\t\t\t}\n  131| \t\t\t\tSome(*id)\n  132| \t\t\t}\n  133| \t\t\tAction::Delete(id) => {\n  134| \t\t\t\tif *id == guild\n  135| \t\t\t\t\t|| latest\n  136| \t\t\t\t\t\t.items"
+        }
+      ],
+      "gravecordCovered": false
+    },
+    {
+      "missingRoute": "/api/guilds/:id/roles/:id/connections/eligibility",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\server_roles.rs",
+          "line": 93,
+          "routeString": "/guilds/{guild}/roles",
+          "httpMethod": "POST",
+          "requestFields": "role edit body",
+          "responseType": "role object",
+          "note": "same parent as assign",
+          "excerpt": "   78| \t\t\treturn Ok(Outcome::Members { role: *role, page });\n   79| \t\t}\n   80| \t\tlet latest = self.load_role_catalog(guild).await?;\n   81| \t\tlet selected = match action {\n   82| \t\t\tAction::Load => {\n   83| \t\t\t\treturn Ok(Outcome::Catalog {\n   84| \t\t\t\t\tcatalog: latest,\n   85| \t\t\t\t\tselected: None,\n   86| \t\t\t\t});\n   87| \t\t\t}\n   88| \t\t\tAction::Create(edit) => {\n   89| \t\t\t\tlet body = wire::encode_edit(edit, None).map_err(|_| Failure::Protocol)?;\n   90| \t\t\t\tlet bytes = self\n   91| \t\t\t\t\t.request_limited(\n   92| \t\t\t\t\t\tMethod::POST,\n   93| \t\t\t\t\t\t&format!(\"/guilds/{guild}/roles\"),\n   94| \t\t\t\t\t\tSome(body),\n   95| \t\t\t\t\t\t64 * 1024,\n   96| \t\t\t\t\t)\n   97| \t\t\t\t\t.await\n   98| \t\t\t\t\t.map_err(write_failure)?;\n   99| \t\t\t\tlet created = wire::role(&bytes).map_err(|_| Failure::Ambiguous)?;\n  100| \t\t\t\tif latest.items.iter().any(|role| role.id == created.id)\n  101| \t\t\t\t\t|| !wire::matches_edit(edit, &created, true)\n  102| \t\t\t\t{\n  103| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  104| \t\t\t\t}\n  105| \t\t\t\tSome(created.id)\n  106| \t\t\t}\n  107| \t\t\tAction::Edit { id, edit } => {\n  108| \t\t\t\tlet existing = latest"
+        },
+        {
+          "file": "crates\\discord-api\\src\\server_roles.rs",
+          "line": 121,
+          "routeString": "/guilds/{guild}/roles/{id}",
+          "httpMethod": "PATCH",
+          "requestFields": "role edit body",
+          "responseType": "role object",
+          "note": "same parent as assign",
+          "excerpt": "  106| \t\t\t}\n  107| \t\t\tAction::Edit { id, edit } => {\n  108| \t\t\t\tlet existing = latest\n  109| \t\t\t\t\t.items\n  110| \t\t\t\t\t.iter()\n  111| \t\t\t\t\t.find(|role| role.id == *id)\n  112| \t\t\t\t\t.ok_or(Failure::Forbidden)?;\n  113| \t\t\t\tif existing.managed || *id == guild && !edit.only_permissions() {\n  114| \t\t\t\t\treturn Err(Failure::Forbidden);\n  115| \t\t\t\t}\n  116| \t\t\t\tlet body =\n  117| \t\t\t\t\twire::encode_edit(edit, Some(existing)).map_err(|_| Failure::Protocol)?;\n  118| \t\t\t\tlet bytes = self\n  119| \t\t\t\t\t.request_limited(\n  120| \t\t\t\t\t\tMethod::PATCH,\n  121| \t\t\t\t\t\t&format!(\"/guilds/{guild}/roles/{id}\"),\n  122| \t\t\t\t\t\tSome(body),\n  123| \t\t\t\t\t\t64 * 1024,\n  124| \t\t\t\t\t)\n  125| \t\t\t\t\t.await\n  126| \t\t\t\t\t.map_err(write_failure)?;\n  127| \t\t\t\tlet saved = wire::role(&bytes).map_err(|_| Failure::Ambiguous)?;\n  128| \t\t\t\tif saved.id != *id || !wire::matches_edit(edit, &saved, false) {\n  129| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  130| \t\t\t\t}\n  131| \t\t\t\tSome(*id)\n  132| \t\t\t}\n  133| \t\t\tAction::Delete(id) => {\n  134| \t\t\t\tif *id == guild\n  135| \t\t\t\t\t|| latest\n  136| \t\t\t\t\t\t.items"
+        }
+      ],
+      "gravecordCovered": true
+    },
+    {
+      "missingRoute": "/api/guilds/:id/roles/:id/connections/unassign",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "guilds",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\server_roles.rs",
+          "line": 121,
+          "routeString": "/guilds/{guild}/roles/{id}",
+          "httpMethod": "PATCH|DELETE",
+          "requestFields": "role edit body for PATCH; none for DELETE",
+          "responseType": "role object or empty",
+          "note": "role edit/delete",
+          "excerpt": "  106| \t\t\t}\n  107| \t\t\tAction::Edit { id, edit } => {\n  108| \t\t\t\tlet existing = latest\n  109| \t\t\t\t\t.items\n  110| \t\t\t\t\t.iter()\n  111| \t\t\t\t\t.find(|role| role.id == *id)\n  112| \t\t\t\t\t.ok_or(Failure::Forbidden)?;\n  113| \t\t\t\tif existing.managed || *id == guild && !edit.only_permissions() {\n  114| \t\t\t\t\treturn Err(Failure::Forbidden);\n  115| \t\t\t\t}\n  116| \t\t\t\tlet body =\n  117| \t\t\t\t\twire::encode_edit(edit, Some(existing)).map_err(|_| Failure::Protocol)?;\n  118| \t\t\t\tlet bytes = self\n  119| \t\t\t\t\t.request_limited(\n  120| \t\t\t\t\t\tMethod::PATCH,\n  121| \t\t\t\t\t\t&format!(\"/guilds/{guild}/roles/{id}\"),\n  122| \t\t\t\t\t\tSome(body),\n  123| \t\t\t\t\t\t64 * 1024,\n  124| \t\t\t\t\t)\n  125| \t\t\t\t\t.await\n  126| \t\t\t\t\t.map_err(write_failure)?;\n  127| \t\t\t\tlet saved = wire::role(&bytes).map_err(|_| Failure::Ambiguous)?;\n  128| \t\t\t\tif saved.id != *id || !wire::matches_edit(edit, &saved, false) {\n  129| \t\t\t\t\treturn Err(Failure::Ambiguous);\n  130| \t\t\t\t}\n  131| \t\t\t\tSome(*id)\n  132| \t\t\t}\n  133| \t\t\tAction::Delete(id) => {\n  134| \t\t\t\tif *id == guild\n  135| \t\t\t\t\t|| latest\n  136| \t\t\t\t\t\t.items"
+        }
+      ],
+      "gravecordCovered": true
+    },
+    {
+      "missingRoute": "/api/auth/login/generated-user/:id",
+      "kind": "parent-prefix",
+      "confidence": "medium",
+      "area": "auth",
+      "evidence": [
+        {
+          "file": "crates\\discord-api\\src\\login.rs",
+          "line": 378,
+          "routeString": "/auth/login",
+          "httpMethod": "POST",
+          "requestFields": "form {login, password, undelete, login_source, gift_code_sku_id}",
+          "responseType": "login answer (see login.rs)",
+          "note": "no generated-user subroute",
+          "excerpt": "  363| \t\t&self,\n  364| \t\tlogin: &str,\n  365| \t\tpassword: &str,\n  366| \t\tsolved: Option<&Solved>,\n  367| \t) -> Result<Step, LoginError> {\n  368| \t\t#[derive(serde::Serialize)]\n  369| \t\tstruct Form<'a> {\n  370| \t\t\tlogin: &'a str,\n  371| \t\t\tpassword: &'a str,\n  372| \t\t\tundelete: bool,\n  373| \t\t\tlogin_source: Option<()>,\n  374| \t\t\tgift_code_sku_id: Option<()>,\n  375| \t\t}\n  376| \t\tlet answer = self\n  377| \t\t\t.post(\n  378| \t\t\t\t\"/auth/login\",\n  379| \t\t\t\t&Form {\n  380| \t\t\t\t\tlogin,\n  381| \t\t\t\t\tpassword,\n  382| \t\t\t\t\tundelete: false,\n  383| \t\t\t\t\tlogin_source: None,\n  384| \t\t\t\t\tgift_code_sku_id: None,\n  385| \t\t\t\t},\n  386| \t\t\t\tsolved,\n  387| \t\t\t)\n  388| \t\t\t.await?;\n  389| \t\tif let Some(challenge) = captcha(&answer) {\n  390| \t\t\treturn if solved.is_some() {\n  391| \t\t\t\tErr(LoginError::CaptchaRejected)\n  392| \t\t\t} else {\n  393| \t\t\t\tOk(Step::Captcha(challenge?))"
+        }
+      ],
+      "gravecordCovered": false
+    }
+  ]
+}
