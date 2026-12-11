@@ -123,11 +123,7 @@ public static partial class ChatEndpoints
             AND (@authors=N'[]' OR m.author_id IN (SELECT id FROM OPENJSON(@authors) WITH (id bigint '$')))
             AND (@min IS NULL OR m.id>@min)
             AND (@max IS NULL OR m.id<@max)
-            AND (@mentions=N'[]' OR m.mention_everyone=1 OR EXISTS (
-                SELECT 1 FROM dbo.message_user_mentions u JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=u.user_id WHERE u.message_id=m.id)
-                OR EXISTS (SELECT 1 FROM dbo.message_role_mentions mr JOIN dbo.member_roles rr ON rr.role_id=mr.role_id
-                    JOIN dbo.members mb ON mb.[index]=rr.[index] JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=mb.id
-                    WHERE mr.message_id=m.id AND mb.guild_id=m.guild_id))
+            {MentionsCondition()}
             {conditions}
             """;
         (string, object?)[] args = [("@channels", Ids(channels)), ("@authors", Ids(authors)), ("@mentions", Ids(mentions)),

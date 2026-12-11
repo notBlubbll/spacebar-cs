@@ -781,15 +781,15 @@ def phase_ip_screening(origin, datasource, ip_received, ip_lock, ip_state, abuse
     config_set(datasource, "security_abuseIpDbApiKey", '"abuse-key"')
 
     token, _, _ = register(origin, "IpCountry")
-    # Fail closed: the billing country lookup answers 502 when IPData errors ...
+    # Fail open: the billing country lookup answers 200 {} when IPData errors (upstream).
     ip_state["status"] = 500
     with ip_lock:
         before_failure = len(ip_received)
-    call("GET", "/users/@me/billing/country-code", token, expected=502)
+    assert call("GET", "/users/@me/billing/country-code", token) == {}
     with ip_lock:
         assert len(ip_received) == before_failure + 1, (
             "the IPData stub was not called: Spacebar:Security:IpDataBaseUrl is not wired into this build "
-            "(a stale or isolated dll predating the base-URL change reproduces the 502)")
+            "(a stale or isolated dll predating the change reproduces the 502)")
     # ... and a successful answer is projected and cached (no second provider request).
     ip_state["status"] = 200
     ip_state["body"] = b'{"country_code":"CA"}'
@@ -847,7 +847,7 @@ def phase_ip_screening(origin, datasource, ip_received, ip_lock, ip_state, abuse
         assert len(abuse_received) == sent
     checks += 1
 
-    print(f"PASS: {checks} IP screening checks (IPData country lookup + 502, location-metadata US default, "
+    print(f"PASS: {checks} IP screening checks (IPData country lookup + 200 {{}}, location-metadata US default, "
           "IPData/AbuseIPDB gates, fail-open, 24h block)")
 
 

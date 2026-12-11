@@ -567,9 +567,14 @@ def run_contract(origin, datasource):
     raids = call("GET", "/admin/automod/raids?days=7", admin_token)
     assert any(i["id"] == "999000000000000501" for i in raids["live"]), raids
     assert raids["recent"]["total"] >= 1 and raids["offenders"], raids
+    assert raids["offenders"][0]["user"] is not None and {"global_name", "suspended_until"} <= set(raids["offenders"][0]["user"]), raids["offenders"]
     incident = call("GET", "/admin/automod/raids/999000000000000501", admin_token)
     assert incident["incident"]["kind"] == "join_raid" and incident["incident"]["live"] is True, incident
     assert {u["id"] for u in incident["incident"]["users"]} == {str(member_id), str(admin_id)}, incident
+    # Legacy-only seed: kind falls back to type and user_ids to affected_users (ADM-12),
+    # and embedded accounts use upstream publicRaidUser.
+    assert incident["incident"]["user_ids"] == [str(member_id), str(admin_id)], incident
+    assert incident["users"][0]["user"] is not None and {"global_name", "suspended_until"} <= set(incident["users"][0]["user"]), incident
     call("GET", "/admin/automod/raids/999999999999999999", admin_token, expected=404)
     call("POST", "/admin/automod/raids/999000000000000501/action", admin_token, {"action": "explode"}, expected=400)
     call("POST", "/admin/automod/raids/999000000000000501/action", outsider_token, {"action": "delete_messages"}, expected=403)
@@ -583,6 +588,14 @@ def run_contract(origin, datasource):
     assert ended["ended_at"] is not None and ended["live"] is False, ended
     assert call("GET", "/admin/automod/raids", admin_token)["live"] == []
     call("POST", "/admin/automod/raids/999000000000000501/end", admin_token)  # idempotent
+    # ADM-12: when both column sets are populated the upstream kind/user_ids win.
+    sql(datasource, f"""
+        INSERT INTO dbo.raid_incidents (id, guild_id, type, status, started_at, affected_users, metadata, kind, user_ids)
+        VALUES (999000000000000502, NULL, N'join_raid', N'active', SYSUTCDATETIME(), N'["{admin_id}"]', N'{{}}', N'dm_raid', N'["{member_id}"]');""")
+    upstream_incident = call("GET", "/admin/automod/raids/999000000000000502", admin_token)
+    assert upstream_incident["kind"] == "dm_raid" and upstream_incident["user_ids"] == [str(member_id)], upstream_incident
+    assert {u["id"] for u in upstream_incident["users"]} == {str(member_id)}, upstream_incident
+    sql(datasource, "DELETE FROM dbo.raid_incidents WHERE id = 999000000000000502;")
     assert call("GET", "/admin/automod", admin_token)["counts"]["day"]["by_rule"]["flood"] == 2
     assert next(r for r in call("GET", "/admin/automod/rules", admin_token)["rules"] if r["key"] == "flood")["counts"]["hits"] == 2
 

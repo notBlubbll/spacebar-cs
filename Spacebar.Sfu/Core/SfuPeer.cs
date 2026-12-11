@@ -81,6 +81,36 @@ public sealed class SfuPeer : IAsyncDisposable
     public string? MidFor(bool audio, int index) =>
         StreamMids.GetValueOrDefault((audio, index));
 
+    /// <summary>
+    /// Registers publisher SSRCs in every egress LocalTrack's SdpSsrc dictionary. SIPSorcery's
+    /// RTPSession demux (GetMediaStream(ssrc) via MediaStreamTrack.IsSsrcMatch) accepts a track
+    /// whose Ssrc matches OR whose SdpSsrc contains the SSRC. Egress preserves the publisher
+    /// SSRC while LocalTrack.Ssrc is the SFU's own advertised SSRC, so without this registration
+    /// a receiver NACK/PLI (MediaSSRC = publisher SSRC) matches no stream, GetMediaStream(compound)
+    /// returns null, and RaiseOnReceiveReportByIndex never fires. SDP generation uses
+    /// LocalTrack.Ssrc only, so this adds no a=ssrc lines to answers. Called at subscribe/switch
+    /// and lazily on first fan-out of a (new) SSRC.
+    /// </summary>
+    public void RegisterEgressDemuxSsrcs(SfuTrackKind kind, IEnumerable<uint> ssrcs)
+    {
+        var egress = kind == SfuTrackKind.Audio ? AudioEgressStreams : VideoEgressStreams;
+        var all = kind == SfuTrackKind.Audio ? AudioStreams : VideoStreams;
+        var streams = egress.Count > 0 ? egress : all;
+        foreach (var stream in streams)
+        {
+            var local = stream.LocalTrack;
+            if (local is null) continue;
+            foreach (var ssrc in ssrcs)
+            {
+                if (ssrc == 0 || local.SdpSsrc.ContainsKey(ssrc)) continue;
+                local.SdpSsrc[ssrc] = new SDPSsrcAttribute(ssrc, null, null);
+            }
+        }
+    }
+
+    public void RegisterEgressDemuxSsrc(SfuTrackKind kind, uint ssrc) =>
+        RegisterEgressDemuxSsrcs(kind, [ssrc]);
+
     public void ClearStreams()
     {
         AudioStreams.Clear();
@@ -137,5 +167,8 @@ public sealed class SfuPeer : IAsyncDisposable
     }
 }
 
-/// <summary>One simulcast encoding announced in an offer: RID, SSRC (may be 0) and quality rank.</summary>
-public readonly record struct SimulcastLayer(string Rid, uint Ssrc, int Quality);
+/// <summary>One simulcast encoding announced in an offer: RID, SSRC (may be 0) and quality rank.
+/// MaxWidth/MaxHeight/MaxFramerate carry the a=rid restriction parameters when the offer
+/// declares them (RFC 8858); they are advisory publisher declarations, parsed and stored
+/// but not enforced by the SFU (see README "Known limitations").</summary>
+public readonly record struct SimulcastLayer(string Rid, uint Ssrc, int Quality, int? MaxWidth = null, int? MaxHeight = null, double? MaxFramerate = null);

@@ -6,7 +6,10 @@
 // 0078_app_role_connections.sql.
 using System.Data;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
@@ -36,8 +39,9 @@ public static partial class ApplicationEndpoints
         MapOAuth("GET", "/api/skus/{skuId}/subscriptions", ["applications.store.update"], SkuSubscriptions);
         MapOAuth("GET", "/api/skus/{skuId}/subscriptions/{subscriptionId}", ["applications.store.update"], SkuSubscriptions);
 
-        // Public JWKS. No session: anyone may fetch the current signing public key.
-        app.MapGet(OAuth + "/keys", (SpacebarSessions sessions) => OAuthPublicKeys(sessions));
+        // Public JWKS. No session: anyone may fetch the current signing public keys.
+        app.MapGet(OAuth + "/keys", (SpacebarSessions sessions, IConfiguration configuration, IHostEnvironment environment) =>
+            OAuthPublicKeys(sessions, configuration, environment));
         // The role-connection routes are OAuth2-only (role_connections.write); they cannot go
         // through Run, which authenticates session/bot credentials.
         foreach (string method in new[] { "GET", "PUT", "DELETE" })
@@ -308,16 +312,89 @@ public static partial class ApplicationEndpoints
 
     // ---- OAuth2 public keys --------------------------------------------------------------------
 
-    private static IResult OAuthPublicKeys(SpacebarSessions sessions)
+    private static IResult OAuthPublicKeys(SpacebarSessions sessions, IConfiguration configuration, IHostEnvironment environment)
     {
-        object[] keys = sessions.SigningPublicJwk() is { } key
-            ? [new Dictionary<string, object?>
+        var keys = new List<object?>();
+        if (sessions.SigningPublicJwk() is { } key)
+            keys.Add(new Dictionary<string, object?>
             {
                 ["kty"] = "EC", ["use"] = "sig", ["kid"] = key.Kid, ["crv"] = "P-521",
                 ["x"] = key.X, ["y"] = key.Y, ["alg"] = "ES512",
-            }]
-            : [];
+            });
+        // The official OAuth2Key shape also documents an RSA signing key (RS256, use=sig).
+        // Publish the instance RSA public key alongside the ES512 session key; it is persisted
+        // like the EC signing key (Spacebar:Auth:RsaPrivateKeyPath, else the per-instance
+        // LocalAppData/Spacebar/auth/<instance>/rsa.key) so the kid/modulus survive restarts.
+        if (RsaPublicJwk(configuration, environment) is { } rsa)
+            keys.Add(new Dictionary<string, object?>
+            {
+                ["kty"] = "RSA", ["use"] = "sig", ["kid"] = rsa.Kid, ["alg"] = "RS256",
+                ["n"] = rsa.N, ["e"] = rsa.E,
+            });
         return Results.Json(new { keys });
+    }
+
+    private static readonly Lock RsaKeyLock = new();
+    private static (string Kid, string N, string E)? cachedRsaJwk;
+
+    private static (string Kid, string N, string E) RsaPublicJwk(IConfiguration configuration, IHostEnvironment environment)
+    {
+        lock (RsaKeyLock)
+        {
+            if (cachedRsaJwk is { } cached) return cached;
+            using var rsa = LoadOrCreateRsaKey(configuration, environment);
+            var parameters = rsa.ExportParameters(false);
+            var publicPem = rsa.ExportSubjectPublicKeyInfoPem().ReplaceLineEndings("\n").TrimEnd() + "\n";
+            string kid = Convert.ToHexStringLower(SHA256.HashData(Encoding.ASCII.GetBytes(publicPem)));
+            var jwk = (kid, WebEncoders.Base64UrlEncode(parameters.Modulus!), WebEncoders.Base64UrlEncode(parameters.Exponent!));
+            cachedRsaJwk = jwk;
+            return jwk;
+        }
+    }
+
+    // Mirrors SpacebarSessions.LoadKey for the ES512 key: an operator-configured path wins,
+    // otherwise a per-instance file under LocalAppData; a missing key is generated once and
+    // installed atomically so concurrent instances never publish a torn PEM.
+    private static RSA LoadOrCreateRsaKey(IConfiguration configuration, IHostEnvironment environment)
+    {
+        string path;
+        var configured = configuration["Spacebar:Auth:RsaPrivateKeyPath"];
+        if (!string.IsNullOrWhiteSpace(configured))
+            path = Path.GetFullPath(configured, environment.ContentRootPath);
+        else
+        {
+            var instance = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(environment.ContentRootPath)))[..16];
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(home)) throw new InvalidOperationException("Configure Spacebar:Auth:RsaPrivateKeyPath for this service account.");
+            path = Path.Combine(home, "Spacebar", "auth", instance, "rsa.key");
+        }
+        if (File.Exists(path)) return ReadRsaKey(path);
+        var directory = Path.GetDirectoryName(path)!;
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+        else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var generated = RSA.Create(2048);
+        var temporary = Path.Combine(directory, Path.GetRandomFileName());
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var writer = new StreamWriter(new FileStream(temporary, options))) writer.Write(generated.ExportPkcs8PrivateKeyPem());
+            try { File.Move(temporary, path); }
+            catch (IOException) when (File.Exists(path)) { /* Another instance installed its complete key first. */ }
+        }
+        finally { File.Delete(temporary); }
+        return ReadRsaKey(path);
+    }
+
+    private static RSA ReadRsaKey(string path)
+    {
+        var key = RSA.Create();
+        try
+        {
+            key.ImportFromPem(File.ReadAllText(path));
+            return key;
+        }
+        catch { key.Dispose(); throw; }
     }
 
     // ---- SKU subscriptions --------------------------------------------------------------------

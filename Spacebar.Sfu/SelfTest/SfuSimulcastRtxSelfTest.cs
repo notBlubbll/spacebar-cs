@@ -27,6 +27,15 @@ public static class SfuSimulcastRtxSelfTest
             RtxPayloadType = 104,
             RtxSsrc = 0x5555,
         };
+        // Fake egress stream: its LocalTrack.Ssrc (0x9999) is the SFU-advertised SSRC, which
+        // intentionally differs from every publisher SSRC. FanOut must register the publisher
+        // SSRCs in its SdpSsrc so SIPSorcery's GetMediaStream demux matches receiver NACKs.
+        var egressTrack = new MediaStreamTrack(SDPMediaTypesEnum.video, false, [], MediaStreamStatusEnum.SendOnly) { Ssrc = 0x9999 };
+        subscriber.VideoEgressStreams.Add(new MediaStream(new RtpSessionConfig(), 0)
+        {
+            MediaType = SDPMediaTypesEnum.video,
+            LocalTrack = egressTrack,
+        });
 
         var track = new SfuTrack(publisher, SfuTrackKind.Video, 0x1001)
         {
@@ -57,6 +66,8 @@ public static class SfuSimulcastRtxSelfTest
             };
             subscription.Start();
             lock (target.Subscribers) target.Subscribers.Add(subscription);
+            // Mirror the engine: peer-level RTCP routing looks the subscription up here.
+            subscriber.Subscriptions[target.Id + ":" + mid] = subscription;
             return subscription;
         }
         SfuSubscription Bind(string mid, int payloadType, int rtxPayloadType = 0) =>
@@ -76,6 +87,11 @@ public static class SfuSimulcastRtxSelfTest
             "subscriber receives only the selected (highest) layer");
         Assert(firstPackets.Select(c => c.Packet.Header.SyncSource).Distinct().Count() == 1,
             "no packet from another layer leaked through");
+        Assert(egressTrack.Ssrc == 0x9999 && egressTrack.Ssrc != high.Ssrc,
+            "egress advertised SSRC is the SFU's own, not the publisher's");
+        Assert(egressTrack.IsSsrcMatch(high.Ssrc),
+            "egress LocalTrack demux matches the preserved publisher SSRC (NACK routing fix)");
+        Assert(!egressTrack.IsSsrcMatch(0xDEAD), "unknown SSRC is not registered for demux");
 
         // Switch down to mid; only mid packets should arrive afterwards.
         first.SelectLayer(mid);
@@ -111,6 +127,26 @@ public static class SfuSimulcastRtxSelfTest
         Assert(osn == 20, "RTX payload carries the original sequence number");
         Assert(rtxPayload.Skip(2).SequenceEqual(BuildVp8(keyframe: true, tone: 2, sequence: 20)),
             "RTX payload carries the original media payload");
+
+        // Peer-level routing (the live aiortc path): a compound RTCP packet whose NACK
+        // MediaSSRC is the preserved publisher SSRC must resolve through TrackResolver to
+        // this peer's subscription and produce an RTX retransmission. This is the mapping
+        // SIPSorcery's LocalTrack.Ssrc filter used to discard before OnRtcp ever ran.
+        rtcp.TrackResolver = ssrc => ssrc is 0x1001 or 0x1002 or 0x1003 ? track : null;
+        // Peer-level routing picks the peer's (single, per-track) subscription for the resolved
+        // track; both bindings here subscribe the same track, so count either resend.
+        var beforePeerNack = CountFor(first, captures, captureGate) + CountFor(late, captures, captureGate);
+        var nackBytes = new RTCPFeedback(subscriber.RtxSsrc, mid.Ssrc, RTCPFeedbackTypesEnum.NACK, 20, 0).GetBytes();
+        var compound = new RTCPCompoundPacket(nackBytes);
+        Assert(compound.FeedbackMessages.Count == 1, "parsed compound carries the peer NACK feedback");
+        rtcp.OnRtcp(subscriber, compound);
+        await WaitUntilAsync(() => CountFor(first, captures, captureGate) + CountFor(late, captures, captureGate) > beforePeerNack,
+            "peer-level NACK (MediaSSRC=publisher SSRC) retransmitted");
+        var peerRtx = Snapshot(captures, captureGate).Where(c => c.Subscription == first || c.Subscription == late).Last().Packet;
+        Assert(peerRtx.Header.PayloadType == 104, "peer-level NACK answered with the RTX payload type");
+        var peerRtxPayload = peerRtx.GetPayloadBytes();
+        Assert(((peerRtxPayload[0] << 8) | peerRtxPayload[1]) == 20,
+            "peer-level NACK retransmission carries the original sequence number");
 
         // DAVE/E2EE: opaque payloads (codec-looking bytes + the 0xFAFA trailer) must never be
         // sniffed or cached, but every forwarded packet stays in the resend buffer and NACK
@@ -182,6 +218,14 @@ public static class SfuSimulcastRtxSelfTest
         Assert(info.SimulcastRids.SequenceEqual(["low", "mid", "high"]), "offer simulcast send rids parsed");
         Assert(info.SimSsrcs is { Count: 3 }, "offer SIM SSRC group parsed");
         Assert(info.RtxPayloadType == 104, "offer RTX payload type parsed");
+        Assert(info.RidLimits is not null && info.RidLimits["low"] == new RidStreamLimits(320, 180, 15),
+            "a=rid low restrictions parsed (maxwidth/maxheight/max-fps)");
+        Assert(info.RidLimits is not null && info.RidLimits["high"] == new RidStreamLimits(1280, 720, 30),
+            "a=rid high restrictions parsed (maxwidth/maxheight/max-fps)");
+        Assert(info.VideoMaxFramerate == 30, "video fmtp max-framerate parsed");
+        Assert(info.VideoMaxResolutionDescription == "1280x720", "video fmtp max-resolution parsed");
+        Assert(info.VideoFmtpParameters is not null && info.VideoFmtpParameters["max-framerate"] == "30",
+            "video fmtp parameter dictionary parsed");
 
         var answerPeer = new SfuPeer("answer", "answer", "room", SfuRoomType.GuildVoice)
         {
@@ -282,10 +326,13 @@ public static class SfuSimulcastRtxSelfTest
         "a=mid:1\r\n" +
         "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n" +
         "a=extmap:5 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n" +
-        "a=rid:low send\r\na=rid:mid send\r\na=rid:high send\r\n" +
+        "a=rid:low send;maxwidth=320;maxheight=180;max-fps=15\r\n" +
+        "a=rid:mid send;maxwidth=640;maxheight=360;max-fps=30\r\n" +
+        "a=rid:high send;maxwidth=1280;maxheight=720;max-fps=30\r\n" +
         "a=simulcast:send low;mid;high\r\n" +
         "a=ssrc-group:SIM 111 222 333\r\n" +
         "a=rtpmap:103 VP8/90000\r\n" +
+        "a=fmtp:103 max-framerate=30;max-resolution=1280x720\r\n" +
         "a=rtpmap:104 rtx/90000\r\n" +
         "a=fmtp:104 apt=103\r\n";
 

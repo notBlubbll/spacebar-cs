@@ -482,15 +482,17 @@ public sealed class RaidProtection
 
             await using var cmd = SqlScope.Command(db);
             if (transaction is not null) cmd.Transaction = transaction;
-            // Legacy columns (type/affected_users/metadata/paused_until) and the upstream
-            // RaidIncident columns added by 0047 are written together.
+            // Legacy columns (type/affected_users/metadata/paused_until), the upstream
+            // RaidIncident columns added by 0047 (last_event_at/event_count/details/
+            // actions/...) and the upstream kind/user_ids columns (Sql/0074, ADM-12)
+            // are written together so both projections read the same incident.
             cmd.CommandText = """
                 INSERT INTO dbo.raid_incidents
                     (id, guild_id, type, status, started_at, last_event_at, paused_until, affected_users, metadata,
-                     event_count, deleted_messages, invite_code, details, actions)
+                     event_count, deleted_messages, invite_code, details, actions, kind, user_ids)
                 VALUES
                     (@id, @guildId, @type, @status, SYSUTCDATETIME(), SYSUTCDATETIME(), @pausedUntil, @users, @metadata,
-                     @eventCount, 0, NULL, @metadata, N'[]')
+                     @eventCount, 0, NULL, @metadata, N'[]', @type, @users)
             """;
             cmd.Parameters.AddWithValue("@id", id);
             cmd.Parameters.AddWithValue("@guildId", guildId);

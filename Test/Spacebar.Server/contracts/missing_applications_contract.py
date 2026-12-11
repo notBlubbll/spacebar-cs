@@ -109,9 +109,7 @@ METHODS = {
     "/content-inventory/users/@me/applications/1": "PATCH",
     "/content-inventory/users/@me/outbox/entries/id/1/history": "DELETE",
     "/content-inventory/users/@me/spotify": "POST",
-    # dbo-side GET /content-inventory/users/@me already exists natively; the hub pattern is the
-    # method-agnostic one, so exercise it with POST to avoid a pre-existing ambiguous GET match.
-    "/content-inventory/users/@me?refresh_token=abc": "POST",
+    "/content-inventory/users/@me?refresh_token=abc": "GET",
     "/streams/1/stream": "PATCH",
 }
 

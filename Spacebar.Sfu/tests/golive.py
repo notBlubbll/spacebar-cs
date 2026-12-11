@@ -123,17 +123,22 @@ async def run_scenario(args, ctx: H.Context) -> None:
         results.skip("publisher answer negotiates RTX for video",
                      "aiortc's offer carries no RTX payload type; RTX negotiation is covered by tests/simulcast_rtx.py")
     if client_nack and (after.get("nacks") or 0) == 0:
-        # Documented SIPSorcery limit: it routes a NACK by matching MediaSSRC against the
-        # stream's LocalTrack.Ssrc. The SFU preserves the publisher SSRC on egress, so the
-        # NACK never reaches the stream (or OnNackReceived). The SFU's own NACK -> RFC 4588
-        # RTX path is asserted deterministically by Spacebar.Sfu --self-test.
-        results.skip("end-to-end NACK -> RTX retransmission",
-                     "aiortc sent a NACK but SIPSorcery routes NACK by LocalTrack SSRC; "
-                     "egress preserves the publisher SSRC (self-test covers NACK -> RTX)")
+        # Regression guard: SIPSorcery demuxes RTCP by LocalTrack.Ssrc/SdpSsrc. Egress
+        # preserves the publisher SSRC, so the SFU registers publisher SSRCs in the egress
+        # track's SdpSsrc (SfuPeer.RegisterEgressDemuxSsrcs) to deliver the NACK to OnRtcp.
+        # If that registration regresses, the NACK is discarded again and this becomes SKIP.
+        results.skip("end-to-end NACK -> retransmission",
+                     "aiortc sent a NACK but the SFU received none (SIPSorcery demux regression?)")
     else:
+        waited = await wait_for_stat(
+            ctx, lambda s: (s.get("resends") or 0) > (before.get("resends") or 0),
+            timeout=5.0, client_id="viewer")
         results.check("SFU retransmitted the missing video packets",
-                      (after.get("resends") or 0) > (before.get("resends") or 0),
-                      f"resends {before.get('resends')} -> {after.get('resends')}")
+                      (waited.get("resends") or 0) > (before.get("resends") or 0),
+                      f"resends {before.get('resends')} -> {waited.get('resends')}")
+        results.check("SFU received the aiortc NACK (MediaSSRC mapped to subscription)",
+                      (waited.get("nacks") or 0) > (before.get("nacks") or 0),
+                      f"nacks {before.get('nacks')} -> {waited.get('nacks')}")
 
     # 5. Leaving the streamer cleans the cross-room subscriptions up.
     left = await H.ipc_call(ctx, "leave", clientId="streamer")

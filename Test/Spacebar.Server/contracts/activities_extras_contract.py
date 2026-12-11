@@ -10,6 +10,7 @@ Covers:
   - GET /application-directory-static/{categories,collections,search,applications/:id,similar}.
   - GET/POST /applications/:id/disclosures: unknown id is 404 UNKNOWN_APPLICATION, POST is 204.
   - GET entitlements for an application, a guild and the current user.
+  - GET quests/promotions/outbound-promotion codes: upstream's empty fixtures (STORE-S02).
 
 Run from the repo root after building:
   python Test/Spacebar.Server/contracts/activities_extras_contract.py --dll <Spacebar.Server.dll>
@@ -92,6 +93,24 @@ def contract(origin, datasource):
     missing = call("GET", "/applications/999999999999999999/disclosures", owner, expected=404)
     assert missing["code"] == 10002, missing
     assert call("POST", f"/applications/{app_id}/disclosures", owner, {"disclosures": []}, expected=204) == b""
+
+    # ---- quests / promotions (STORE-S02) -------------------------------------------------------
+    # Upstream's own fixtures (discord-oss quests.ts/promotions.ts/outbound-promotions.ts at
+    # e9d908f3): there is no ad or promotion provider, so the deterministic local decision is the
+    # null decision for every caller - no quest or creative is issued, no outbound code is minted,
+    # and nothing is charged. The 86400 response_ttl_seconds is only the client's cache hint.
+    quests = call("GET", "/quests/@me", owner)
+    assert quests == {"quests": [], "excluded_quests": [], "quest_enrollment_blocked_until": None, "quest_access_suspended_until": None}, quests
+    assert call("GET", "/quests/@me/claimed", owner) == {"quests": []}
+    decision = call("GET", "/quests/decision", owner)
+    assert decision == {"request_id": None, "quest": None, "creative": None, "ad_identifiers": None, "ad_context": None, "response_ttl_seconds": 86400}, decision
+    assert call("GET", "/quests/decision", outsider) == decision
+    assert call("GET", "/quests/get-decisions", owner) == {"request_id": None, "decisions": []}
+    assert call("GET", "/promotions", owner) == []
+    assert call("GET", "/users/@me/outbound-promotions/codes", owner) == []
+    assert call("GET", "/users/@me/outbound-promotions/codes", owner) == []
+    denied_decision = call("GET", "/quests/decision", expected=400)
+    assert denied_decision["code"] == 40001, denied_decision
 
     # ---- entitlements -----------------------------------------------------------------------
     assert call("GET", f"/applications/{app_id}/entitlements", owner) == []

@@ -25,6 +25,9 @@ public sealed class SfuRtpForwarder
             // Simulcast: only the selected layer is forwarded. A subscription that has not
             // resolved a layer yet accepts everything, as a single-layer track does.
             if (track.HasLayers && !subscription.AcceptsSsrc(ssrc)) continue;
+            // Ensure SIPSorcery's RTCP demux can match this peer's future NACK/PLI for the
+            // forwarded SSRC (see SfuPeer.RegisterEgressDemuxSsrcs). Cheap no-op once registered.
+            subscription.Subscriber.RegisterEgressDemuxSsrc(track.Kind, ssrc);
             subscription.Enqueue(packet);
         }
     }

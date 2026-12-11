@@ -41,6 +41,7 @@ def disposable_host(dll):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-resume-") as directory:
+        run("icacls", directory, "/inheritance:e")
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

@@ -14,6 +14,13 @@ internal static class StubCosmetics
         var api = app.MapGroup("/api").AddEndpointFilter(InstanceEndpoints.RequireSession);
         void Fixture(string path, string json) => api.MapGet(path, () => Results.Content(json, "application/json"));
 
+        // Quests/promotions are upstream's own empty fixtures, kept verbatim (STORE-S02): discord-oss
+        // e9d908f3 src/api/routes/quests.ts answers [] for @me/claimed and a null quest/creative with
+        // response_ttl_seconds 86400 for /decision (request_id null, decisions [] for /get-decisions),
+        // promotions.ts answers [], and users/@me/outbound-promotions.ts answers [] for /codes
+        // (outbound-promotions.ts is a TODO returning []). There is no ad or promotion provider to
+        // decision against upstream, so the deterministic local decision is the same null decision for
+        // every caller: no quest is issued, no outbound code is minted, and nothing is charged.
         Fixture("/quests/@me", """{"quests":[],"excluded_quests":[],"quest_enrollment_blocked_until":null,"quest_access_suspended_until":null}""");
         Fixture("/quests/@me/claimed", """{"quests":[]}""");
         Fixture("/quests/decision", """{"request_id":null,"quest":null,"creative":null,"ad_identifiers":null,"ad_context":null,"response_ttl_seconds":86400}""");

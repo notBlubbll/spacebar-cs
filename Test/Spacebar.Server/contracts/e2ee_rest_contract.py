@@ -654,6 +654,28 @@ def run_contract(origin, datasource):
         assert fetched["encrypted"]["backup"][0]["wrapped"] == deterministic_wrapped
         assert fetched["content"] == stored["content"]
 
+        # E2EE-02 (shape-only, documented non-gap): flipping the last byte of a 48-byte wrapped
+        # value (the AES-GCM tag byte) still stores. The server holds only recipient public
+        # prekeys/backup keys, so it cannot HPKE-open keys[]/backup[]; upstream isEnvelope
+        # (e2ee.ts:261-295) likewise checks only shape (32-byte enc, b64url wrapped) and never
+        # opens the wrap. Tag rejection exists only where the private key is known:
+        # HpkeBase.Open's static Node @hpke/core vector (HpkeBase.cs:42-53) rejects a flipped
+        # tag bit and a truncated ciphertext at startup. Native is stricter than upstream
+        # isEnvelope on length alone (48 bytes, asserted above for 24/47/49-byte wraps).
+        tampered_bytes = bytearray(base64.urlsafe_b64decode(deterministic_wrapped + "=="))
+        tampered_bytes[-1] ^= 0x01
+        tampered_wrapped = b64url(bytes(tampered_bytes))
+        assert tampered_wrapped != deterministic_wrapped and len(tampered_bytes) == 48
+        tamper_nonce = "envelope" + uuid4().hex[:16]
+        tamper_slots = [seal_slot(frank_id, frank_device, enc=deterministic_enc, wrapped=tampered_wrapped),
+                        seal_slot(grace_id, grace_device, enc=deterministic_enc, wrapped=tampered_wrapped)]
+        tamper_env = signed_envelope(frank_device, tamper_slots, tamper_nonce, frank_device_key, frank_grace, frank_id,
+                                     backup=[{"user_id": grace_id, "enc": deterministic_enc, "wrapped": tampered_wrapped}])
+        tamper_stored = call("POST", f"/channels/{frank_grace}/messages", frank, {"nonce": tamper_nonce, "content": "", "encrypted": tamper_env})
+        assert {k["wrapped"] for k in tamper_stored["encrypted"]["keys"]} == {tampered_wrapped}, tamper_stored
+        assert tamper_stored["encrypted"]["backup"][0]["wrapped"] == tampered_wrapped
+        checks += 1
+
         dropped = call("PATCH", f"/channels/{frank_grace}/messages/{stored['id']}", frank, {"encrypted": signed_envelope(
             frank_device, [seal_slot(frank_id, frank_device)], nonce, frank_device_key, frank_grace, frank_id, mid=stored["id"])}, expected=409)
         assert dropped["code"] == 90001, dropped

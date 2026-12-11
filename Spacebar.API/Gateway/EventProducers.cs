@@ -13,6 +13,22 @@
 //   src/api/routes/guilds/#guild_id/integrations.ts:79 - GUILD_INTEGRATIONS_UPDATE (guild-addressed)
 // Each method is a one-line addressing wrapper; the payload shape is the caller's, since every owner
 // already holds the handler-scoped projection for its event.
+//
+// GW-S01 (upstream-dead producer): APPLICATION_COMMAND_CREATE/UPDATE/DELETE are declared in the
+// EVENT union (src/util/interfaces/Event.ts:605,610,615; enum :963-965; union :1069-1071) and
+// passed through by the gateway listener (src/gateway/listener/listener.ts:703-705), but no
+// emitEvent producer exists anywhere in discord-oss e9d908f3 src/ (git grep finds only those
+// declarations and listener cases). Native therefore deliberately has no producer for them here;
+// the Members-audience routing in Gateway/Replication/GuildAudience.cs:103 and
+// ReplicationRouter.cs:103 is listener parity only, retained in case a custom publish ever occurs.
+// Do not confuse them with the two producers below that DO have upstream emit sites:
+// APPLICATION_COMMAND_PERMISSIONS_UPDATE (ApplicationCommands.ts:325) and
+// GUILD_APPLICATION_COMMAND_INDEX_UPDATE (ApplicationCommands.ts:162).
+//
+// GW-S02 (documented non-gap): no ENTITLEMENT_* gateway event exists upstream. Event.ts has no
+// entitlement member (git grep ENTITLEMENT over e9d908f3 src/ finds only UNKNOWN_ENTITLEMENT in
+// src/util/util/Constants.ts:385,577), and native publishes no ENTITLEMENT_* event either.
+// Entitlement REST routes are Discord-spec surface (SPEC-01/SPEC-10), not gateway dispatches.
 using System.Text.Json.Nodes;
 
 namespace Spacebar.Server;

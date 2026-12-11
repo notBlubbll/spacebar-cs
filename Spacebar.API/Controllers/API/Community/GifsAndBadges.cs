@@ -198,9 +198,16 @@ public static partial class CommunityEndpoints
         return Math.Max(0, years);
     }
 
-    // similar-games/#game_id.ts: ids of detectable games sharing at least two themes. The native catalog
-    // (Community/Games.cs) is fixture-backed and its sample games have empty themes, so this is [] unless
-    // a loaded game actually shares themes. unverified: Discord's live catalog is not fetched here.
+    // content-inventory/users/@me/similar-games/#game_id.ts over DetectableGames.similar
+    // (discord-oss src/api/util/utility/games.ts): ids of detectable games sharing at least two
+    // themes, Jaccard-scored, top 6. The data source is external and live-only: upstream loads
+    // https://discord.com/api/v10/games/detectable (games.ts SOURCE) behind
+    // externalRequests.discordGames, cached 6h in assets/detectable.json, merged custom-first with
+    // dbo.custom_games (themes []). The CDN minimal catalogs (cdn.discordapp.com/detectables/
+    // {games,non-games}-v1.json) carry no themes, so they cannot feed this projection. Native
+    // GameCatalog.LoadAsync mirrors that merge (live list only while the same switch is on,
+    // otherwise the committed two-game fixture with empty themes), so this stays [] for fixture
+    // and custom games and scores real themed games whenever the live catalog is loaded.
     private static async Task<IResult> SimilarGames(Request r)
     {
         var id = r.Param("game_id");
@@ -211,7 +218,7 @@ public static partial class CommunityEndpoints
         var scored = new List<(string Id, double Score)>();
         foreach (var other in index.Games)
         {
-            if (other.Id == id || other.IconHash == null || other.Themes.Length == 0) continue;
+            if (other.Id == id || string.IsNullOrEmpty(other.IconHash) || other.Themes.Length == 0) continue;
             var shared = other.Themes.Count(themes.Contains);
             if (shared >= 2) scored.Add((other.Id, shared / (double)(themes.Count + other.Themes.Length - shared)));
         }

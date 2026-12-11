@@ -425,6 +425,20 @@ def main():
             check(isinstance(merged, list) and len(merged) == len(member.ready["guilds"]), merged)
             print("PASS: READY carries the account-derived fields and supplemental merged_members per guild")
 
+            # GW-S03: discord-oss Identify.ts:892-898,968-971 sets
+            # d._trace = [JSON.stringify([gatewayShardName, {micros, calls}])] unconditionally
+            # (Event.ts:130 TraceRoot/_trace?: string[]). Debug-only: assert shape, not timings.
+            trace = member.ready.get("_trace")
+            check(isinstance(trace, list) and len(trace) == 1 and isinstance(trace[0], str), trace)
+            trace_root = json.loads(trace[0])
+            check(isinstance(trace_root, list) and len(trace_root) == 2 and isinstance(trace_root[0], str)
+                  and isinstance(trace_root[1], dict), trace_root)
+            check(isinstance(trace_root[1].get("micros"), (int, float)) and trace_root[1]["micros"] >= 0, trace_root)
+            trace_calls = trace_root[1].get("calls")
+            check(isinstance(trace_calls, list) and len(trace_calls) >= 2 and trace_calls[0] == "buildTraceTime"
+                  and isinstance(trace_calls[1], dict) and isinstance(trace_calls[1].get("micros"), (int, float)), trace_calls)
+            print("PASS: READY carries the upstream-shaped debug _trace (GW-S03)")
+
             member.send(4, {"guild_id": gid, "channel_id": lobby, "self_mute": False, "self_deaf": False})
             started = None
             deadline = time.monotonic() + 10

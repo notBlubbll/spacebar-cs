@@ -272,6 +272,16 @@ public sealed class SfuEngine : IAsyncDisposable
                     ? current with { Audio = forwarded }
                     : current with { Video = forwarded, Rtx = subscriber.RtxSsrc };
             }
+            // NACK demux: register every SSRC this subscriber may be sent (source, RTX and all
+            // simulcast layers) so SIPSorcery delivers its RTCP feedback to OnRtcp instead of
+            // discarding it by LocalTrack.Ssrc mismatch.
+            var demuxSsrcs = new List<uint> { track.SourceSsrc, track.RtxSsrc };
+            foreach (var layer in track.SnapshotLayers())
+            {
+                demuxSsrcs.Add(layer.Ssrc);
+                demuxSsrcs.Add(layer.RtxSsrc);
+            }
+            subscriber.RegisterEgressDemuxSsrcs(kind.Value, demuxSsrcs);
         }
 
         if (subscription is null) return SfuIpcResult.Fail("subscription was not created");
@@ -508,7 +518,13 @@ public sealed class SfuEngine : IAsyncDisposable
     {
         if (kind == SfuTrackKind.Rtx) return;
         var specs = kind == SfuTrackKind.Audio ? peer.AudioSimulcast : peer.VideoSimulcast;
-        foreach (var spec in specs) track.GetOrAddLayer(spec.Ssrc, spec.Rid, spec.Quality);
+        foreach (var spec in specs)
+        {
+            var layer = track.GetOrAddLayer(spec.Ssrc, spec.Rid, spec.Quality);
+            if (spec.MaxWidth.HasValue) layer.MaxWidth = spec.MaxWidth;
+            if (spec.MaxHeight.HasValue) layer.MaxHeight = spec.MaxHeight;
+            if (spec.MaxFramerate.HasValue) layer.MaxFramerate = spec.MaxFramerate;
+        }
     }
 
     private static int QualityFor(SfuPeer peer, SfuTrackKind kind, string? rid, uint ssrc)

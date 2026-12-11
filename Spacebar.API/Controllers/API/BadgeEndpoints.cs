@@ -17,9 +17,12 @@ public static class BadgeEndpoints
         auth.MapGet("/{userId}/badges", GetUserBadges);
         auth.MapPatch("/@me/badges/settings", UpdateBadgeSettings);
         
-        // Admin badge routes. Upstream src/api/routes/admin/badges: reads need VIEW_USERS,
-        // writes need OPERATOR. GET /{id}, grant and revoke are extra surface, kept because
-        // they are OPERATOR-gated and do not change the upstream shapes.
+        // Admin badge routes (upstream e9d908f3 src/api/routes/admin/badges): reads need
+        // VIEW_USERS, writes need OPERATOR, and staff badge id "1" (staffBadge.ts
+        // ensureStaffBadge, AdminUserDirectory) is an ordinary row in this list.
+        // GET /{id}, grant and revoke are native extra surface with no upstream counterpart
+        // (upstream only lists, creates, patches and deletes); they stay OPERATOR-gated
+        // and do not change the upstream shapes above.
         var admin = app.MapGroup("/api/admin/badges").AddEndpointFilter(InstanceEndpoints.RequireSession);
         admin.MapGet("", ListBadges).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
         admin.MapGet("/{badgeId}", GetBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewUsers));
@@ -305,10 +308,9 @@ public static class BadgeEndpoints
         if (body.ValueKind != JsonValueKind.Object)
             return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
 
-        var id = body.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
-            ? idProp.GetString()!
-            : snowflakes.Next().ToString();
-        if (!body.TryGetProperty("description", out var descProp) || descProp.ValueKind != JsonValueKind.String || descProp.GetString()!.Trim().Length == 0)
+        // Upstream always generates the id (Snowflake.generate()); a client-sent id is ignored.
+        var id = snowflakes.Next().ToString();
+        if (!body.TryGetProperty("description", out var descProp) || descProp.ValueKind != JsonValueKind.String || descProp.GetString()!.Trim().Length is 0 or > 120)
             return Results.BadRequest(new { code = 50035, message = "description is required" });
         var description = descProp.GetString()!.Trim();
 
@@ -316,9 +318,30 @@ public static class BadgeEndpoints
         if (resolved.Error is not null) return resolved.Error;
         if (resolved.Icon is null) return Results.BadRequest(new { code = 50035, message = "A badge needs an icon (icon or icon_data)" });
 
-        var link = body.TryGetProperty("link", out var linkProp) && linkProp.ValueKind == JsonValueKind.String ? linkProp.GetString()!.Trim() : null;
-        int? rarity = body.TryGetProperty("rarity", out var rarityProp) && rarityProp.ValueKind == JsonValueKind.Number ? rarityProp.GetInt32() : null;
-        string? details = body.TryGetProperty("details", out var detailsProp) && detailsProp.ValueKind == JsonValueKind.String ? detailsProp.GetString()!.Trim() : null;
+        // AdminBadgeCreateSchema: link <= 2048 and details <= 300, both trimmed with empty
+        // collapsing to null (upstream `link?.trim() || undefined`, `details?.trim() || null`);
+        // rarity is AdminBadgeRarity 1|2|3|5 or null.
+        string? link = null;
+        if (body.TryGetProperty("link", out var linkProp) && linkProp.ValueKind != JsonValueKind.Null)
+        {
+            if (linkProp.ValueKind != JsonValueKind.String || linkProp.GetString()!.Trim().Length > 2048)
+                return Results.BadRequest(new { code = 50035, message = "link is invalid" });
+            link = linkProp.GetString()!.Trim() is { Length: > 0 } trimmed ? trimmed : null;
+        }
+        int? rarity = null;
+        if (body.TryGetProperty("rarity", out var rarityProp) && rarityProp.ValueKind != JsonValueKind.Null)
+        {
+            if (rarityProp.ValueKind != JsonValueKind.Number || !rarityProp.TryGetInt32(out var r) || !ValidRarities.Contains(r))
+                return Results.BadRequest(new { code = 50035, message = "rarity must be 1, 2, 3 or 5" });
+            rarity = r;
+        }
+        string? details = null;
+        if (body.TryGetProperty("details", out var detailsProp) && detailsProp.ValueKind != JsonValueKind.Null)
+        {
+            if (detailsProp.ValueKind != JsonValueKind.String || detailsProp.GetString()!.Trim().Length > 300)
+                return Results.BadRequest(new { code = 50035, message = "details is invalid" });
+            details = detailsProp.GetString()!.Trim() is { Length: > 0 } trimmed ? trimmed : null;
+        }
 
         await using var db = await database.OpenAsync(ct);
         await using var cmd = AccountSql.Command(db,
@@ -356,7 +379,7 @@ public static class BadgeEndpoints
         if (body.TryGetProperty("icon", out var iconProp) && iconProp.ValueKind == JsonValueKind.String)
         {
             var icon = iconProp.GetString()!.Trim();
-            if (icon.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) icon = icon[..^4];
+            if (icon.EndsWith(".png", StringComparison.Ordinal)) icon = icon[..^4];
             if (!System.Text.RegularExpressions.Regex.IsMatch(icon, "^[a-zA-Z0-9_-]{1,64}$"))
                 return new BadgeIcon(null, Results.BadRequest(new { code = 50035, message = "icon must be an icon hash" }));
             return new BadgeIcon(icon, null);
@@ -396,23 +419,29 @@ public static class BadgeEndpoints
         if (body.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String)
         {
             var text = desc.GetString()!.Trim();
-            if (text.Length == 0) return Results.BadRequest(new { code = 50035, message = "description is required" });
+            if (text.Length is 0 or > 120) return Results.BadRequest(new { code = 50035, message = "description is required" });
             updates.Add("description = @desc"); parameters.Add(("desc", text));
         }
         if (body.TryGetProperty("link", out var link))
         {
+            if (link.ValueKind != JsonValueKind.Null && (link.ValueKind != JsonValueKind.String || link.GetString()!.Trim().Length > 2048))
+                return Results.BadRequest(new { code = 50035, message = "link is invalid" });
             updates.Add("link = @link");
-            parameters.Add(("link", link.ValueKind == JsonValueKind.String ? link.GetString()!.Trim() : null));
+            parameters.Add(("link", link.ValueKind == JsonValueKind.String && link.GetString()!.Trim() is { Length: > 0 } trimmed ? trimmed : null));
         }
         if (body.TryGetProperty("rarity", out var rarity))
         {
+            if (rarity.ValueKind != JsonValueKind.Null && (rarity.ValueKind != JsonValueKind.Number || !rarity.TryGetInt32(out var r) || !ValidRarities.Contains(r)))
+                return Results.BadRequest(new { code = 50035, message = "rarity must be 1, 2, 3 or 5" });
             updates.Add("rarity = @rarity");
             parameters.Add(("rarity", rarity.ValueKind == JsonValueKind.Null ? DBNull.Value : rarity.GetInt32()));
         }
         if (body.TryGetProperty("details", out var details))
         {
+            if (details.ValueKind != JsonValueKind.Null && (details.ValueKind != JsonValueKind.String || details.GetString()!.Trim().Length > 300))
+                return Results.BadRequest(new { code = 50035, message = "details is invalid" });
             updates.Add("details = @details");
-            parameters.Add(("details", details.ValueKind == JsonValueKind.String ? details.GetString()!.Trim() : null));
+            parameters.Add(("details", details.ValueKind == JsonValueKind.String && details.GetString()!.Trim() is { Length: > 0 } trimmed ? trimmed : null));
         }
 
         if (updates.Count == 0)

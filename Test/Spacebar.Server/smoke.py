@@ -77,6 +77,12 @@ def compare_reference(origin, identity, reference):
     expected = json.loads(reference.read_bytes())
     upstream_origin = expected["/.well-known/spacebar/client"]["body"]["api"]["baseUrl"]
     upstream_id = expected["/api/ping"]["body"]["instance"]["id"]
+    # Documented divergence (SPEC-11): upstream answered GET /api/gateway/bot publicly, but the
+    # official discord-api-spec marks it BotToken and the spec wins here. The capture entry is
+    # kept as upstream evidence and excluded from the body comparison; the native BotToken gate
+    # (40001 with no credential) is asserted explicitly below. The authenticated bot success
+    # path is covered by contracts/client_extras_contract.py.
+    expected.pop("/api/gateway/bot", None)
     differences = []
     for path, response in expected.items():
         target = json.dumps(response["body"], sort_keys=True)
@@ -87,6 +93,8 @@ def compare_reference(origin, identity, reference):
             differences.append((path, status, body))
     if differences:
         raise AssertionError(f"{len(expected) - len(differences)}/{len(expected)} reference matches; differences: {differences}")
+    status, body = http(origin, "/api/gateway/bot")
+    assert status == 400 and isinstance(body, dict) and body.get("code") == 40001, (status, body)
     print(f"PASS: {len(expected)} upstream HTTP statuses and response bodies (normalized host/instance ID)")
 
 
@@ -147,6 +155,9 @@ def smoke(dll, reference, workflows=False):
     instance = "ZircordCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-native-") as directory:
+        # Python's private DACL hides the directory from LocalDB's service account (same fix as
+        # spec_route_auth_contract.py); without it CREATE DATABASE fails with access denied.
+        run("icacls", directory, "/inheritance:e")
         run("sqllocaldb", "create", instance, "-s")
         try:
             path = str(Path(directory)).replace("'", "''")

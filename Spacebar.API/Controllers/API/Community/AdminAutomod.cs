@@ -953,16 +953,60 @@ public static class AdminAutomod
     // Raids
     // ========================================================================
 
-    private sealed record RaidRow(long Id, long? GuildId, string Type, string Status, DateTime StartedAt, DateTime? EndedAt, DateTime? PausedUntil, string AffectedUsers, string? Metadata);
+    // ADM-12: dbo.raid_incidents carries both the legacy native columns
+    // (type/affected_users, Sql/0004+0047) and the upstream discord-oss RaidIncident
+    // columns (kind/user_ids, Sql/0074). Writes fill both (RaidProtection); reads
+    // prefer the upstream columns and fall back to the legacy ones for rows seeded
+    // or written before 0074 (kind = '' and user_ids = '[]' by default).
+    private sealed record RaidRow(long Id, long? GuildId, string Type, string Status, DateTime StartedAt, DateTime? EndedAt, DateTime? PausedUntil, string AffectedUsers, string? Metadata, string Kind, string UserIds);
+
+    private static string EffectiveKind(RaidRow incident) => !string.IsNullOrEmpty(incident.Kind) ? incident.Kind : incident.Type;
+
+    private static string[] EffectiveUserIds(RaidRow incident)
+    {
+        var upstream = string.IsNullOrEmpty(incident.UserIds) ? null : JsonSerializer.Deserialize<string[]>(incident.UserIds);
+        if (upstream is { Length: > 0 }) return upstream;
+        return JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? [];
+    }
+
+    // Upstream publicRaidUser (automod/raids/index.ts): the exact user shape the raid
+    // surfaces embed. global_name lives in users.data JSON and suspended_until in
+    // dbo.automod_user_state in this schema, hence the left join.
+    private static async Task<Dictionary<long, object>> PublicRaidUsersAsync(SqlConnection db, IReadOnlyList<long> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0) return [];
+        await using var ctx = EfCommunityReads.Bound(db);
+        var targets = ids.Distinct().ToArray();
+        var rows = await (from u in ctx.Users.AsNoTracking().Where(u => targets.Contains(u.Id))
+                          join s in ctx.AutomodUserStates.AsNoTracking() on u.Id equals s.UserId into states
+                          from s in states.DefaultIfEmpty()
+                          select new
+                          {
+                              u.Id, u.Username, u.Discriminator, u.Avatar, u.CreatedAt, u.Disabled,
+                              GlobalName = EF.Functions.JsonValue(u.Data, "$.global_name"),
+                              SuspendedUntil = s != null ? s.SuspendedUntil : null,
+                          }).ToListAsync(ct);
+        return rows.ToDictionary(r => r.Id, r => (object)new
+        {
+            id = AccountSql.Id(r.Id),
+            username = r.Username,
+            discriminator = r.Discriminator,
+            global_name = r.GlobalName,
+            avatar = r.Avatar,
+            created_at = r.CreatedAt,
+            suspended_until = r.SuspendedUntil,
+            disabled = r.Disabled,
+        });
+    }
 
     private static async Task<RaidRow?> LoadIncidentAsync(SqlConnection db, long id, CancellationToken ct)
     {
         // EF twin of the single-row incident read.
         await using var ctx = EfCommunityReads.Bound(db);
         var row = await ctx.RaidIncidents.Where(i => i.Id == id)
-            .Select(i => new { i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata })
+            .Select(i => new { i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata, i.Kind, i.UserIds })
             .FirstOrDefaultAsync(ct);
-        return row is null ? null : new RaidRow(row.Id, row.GuildId, row.Type, row.Status, row.StartedAt, row.EndedAt, row.PausedUntil, row.AffectedUsers, row.Metadata);
+        return row is null ? null : new RaidRow(row.Id, row.GuildId, row.Type, row.Status, row.StartedAt, row.EndedAt, row.PausedUntil, row.AffectedUsers, row.Metadata, row.Kind, row.UserIds);
     }
 
     // The upstream RaidIncident columns added by 0047. Legacy rows have them null/zero.
@@ -988,14 +1032,16 @@ public static class AdminAutomod
         catch (JsonException) { return null; }
     }
 
-    // RaidIncident JSON: the upstream fields (kind, user_ids, last_event_at, event_count,
-    // deleted_messages, invite_code, details, actions, ended_by, live) plus the legacy native
-    // aliases (type-shaped metadata, paused_until) the existing dashboard reads.
+    // RaidIncident JSON: the upstream serializeIncidents fields (id, kind, guild,
+    // started_at, last_event_at, ended_at, live, user_count, event_count,
+    // deleted_messages, invite_code, details, actions, users) sourced from the
+    // upstream kind/user_ids columns when present (ADM-12), plus documented native
+    // extras the dashboard reads: user_ids, ended_by, paused_until and metadata.
     private static async Task<Dictionary<string, object?>> SerializeIncidentAsync(SqlConnection db, RaidRow incident, int sample, CancellationToken ct)
     {
-        var ids = JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? [];
+        var ids = EffectiveUserIds(incident);
         var longIds = ids.Select(s => long.TryParse(s, out var v) ? v : (long?)null).Where(v => v.HasValue).Select(v => v!.Value).ToList();
-        var summaries = sample > 0 ? await UserSummariesAsync(db, longIds.Take(sample).ToList(), ct) : new Dictionary<long, object>();
+        var summaries = sample > 0 ? await PublicRaidUsersAsync(db, longIds.Take(sample).ToList(), ct) : new Dictionary<long, object>();
         object? guild = null;
         if (incident.GuildId is long gid)
         {
@@ -1010,7 +1056,7 @@ public static class AdminAutomod
         return new Dictionary<string, object?>
         {
             ["id"] = AccountSql.Id(incident.Id),
-            ["kind"] = incident.Type,
+            ["kind"] = EffectiveKind(incident),
             ["guild"] = guild,
             ["started_at"] = incident.StartedAt,
             ["last_event_at"] = lastEventAt,
@@ -1026,7 +1072,7 @@ public static class AdminAutomod
             ["metadata"] = metadata,
             ["details"] = ParsedJson(extra?.Details) ?? metadata,
             ["actions"] = ParsedJson(extra?.Actions) ?? ParsedJson("[]"),
-            ["users"] = longIds.Take(sample).Select(id => summaries.GetValueOrDefault(id) ?? UserRef(id)!),
+            ["users"] = longIds.Take(sample).Where(summaries.ContainsKey).Select(id => summaries[id]),
         };
     }
 
@@ -1041,10 +1087,10 @@ public static class AdminAutomod
         await using var ctx = EfCommunityReads.Bound(db);
         // EF twins of the two paged incident reads and their count.
         var live = await ctx.RaidIncidents.Where(i => i.EndedAt == null).OrderByDescending(i => i.StartedAt).Take(50)
-            .Select(i => new RaidRow(i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata))
+            .Select(i => new RaidRow(i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata, i.Kind, i.UserIds))
             .ToListAsync(ct);
         var recent = await ctx.RaidIncidents.Where(i => i.StartedAt > since).OrderByDescending(i => i.StartedAt).Skip(skip).Take(take)
-            .Select(i => new RaidRow(i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata))
+            .Select(i => new RaidRow(i.Id, i.GuildId, i.Type, i.Status, i.StartedAt, i.EndedAt, i.PausedUntil, i.AffectedUsers, i.Metadata, i.Kind, i.UserIds))
             .ToListAsync(ct);
         var total = await ctx.RaidIncidents.CountAsync(i => i.StartedAt > since, ct);
 
@@ -1052,7 +1098,7 @@ public static class AdminAutomod
         // Retained raw: OPENJSON/CROSS APPLY over affected_users is irreducible for EF.
         await using (var cmd = AccountSql.Command(db, """
             SELECT CAST(j.value AS bigint) AS user_id, COUNT(*) AS incidents
-            FROM dbo.raid_incidents ri CROSS APPLY OPENJSON(ri.affected_users) j
+            FROM dbo.raid_incidents ri CROSS APPLY OPENJSON(CASE WHEN ri.user_ids IS NOT NULL AND ri.user_ids <> N'[]' THEN ri.user_ids ELSE ri.affected_users END) j
             WHERE ri.started_at > @since
             GROUP BY j.value ORDER BY COUNT(*) DESC OFFSET 0 ROWS FETCH NEXT 25 ROWS ONLY;
             """, null, ("since", since)))
@@ -1061,7 +1107,7 @@ public static class AdminAutomod
             var offenderIds = new List<(long Id, long Count)>();
             while (await reader.ReadAsync(ct)) offenderIds.Add((reader.GetInt64(0), reader.GetInt32(1)));
             await reader.CloseAsync();
-            var summaries = await UserSummariesAsync(db, offenderIds.Select(o => o.Id).ToList(), ct);
+            var summaries = await PublicRaidUsersAsync(db, offenderIds.Select(o => o.Id).ToList(), ct);
             foreach (var (id, count) in offenderIds)
                 offenders.Add(new { user_id = AccountSql.Id(id), user = summaries.GetValueOrDefault(id), incidents = count });
         }
@@ -1095,7 +1141,7 @@ public static class AdminAutomod
                 });
         // Upstream GET answers the incident itself plus a per-account {id, user, actions} list.
         // The native "incident" wrapper and "staff_actions" stay as extra keys for the dashboard.
-        var userIds = (JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? [])
+        var userIds = EffectiveUserIds(incident)
             .Select(s => long.TryParse(s, out var v) ? v : 0).Where(v => v != 0).ToList();
         var counts = new Dictionary<long, int>();
         await using (var countCmd = AccountSql.Command(db,
@@ -1103,11 +1149,11 @@ public static class AdminAutomod
             null, ("id", incidentId)))
         await using (var reader = await countCmd.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct)) counts[reader.GetInt64(0)] = reader.GetInt32(1);
-        var summaries = await UserSummariesAsync(db, userIds, ct);
+        var summaries = await PublicRaidUsersAsync(db, userIds, ct);
         var users = userIds.Select(id => new
         {
             id = AccountSql.Id(id),
-            user = summaries.GetValueOrDefault(id) ?? UserRef(id),
+            user = summaries.GetValueOrDefault(id),
             actions = counts.GetValueOrDefault(id),
         });
         var response = new Dictionary<string, object?>(serialized)
@@ -1134,7 +1180,8 @@ public static class AdminAutomod
         var incident = await LoadIncidentAsync(db, incidentId, ct);
         if (incident is null) return Results.NotFound(new { code = 10041, message = "Unknown incident" });
 
-        var members = (JsonSerializer.Deserialize<string[]>(incident.AffectedUsers) ?? []).Select(s => long.Parse(s, CultureInfo.InvariantCulture)).ToHashSet();
+        var members = EffectiveUserIds(incident).Select(s => long.TryParse(s, out var v) ? v : (long?)null).Where(v => v.HasValue).Select(v => v!.Value).ToHashSet();
+        var kind = EffectiveKind(incident);
         var requested = ParseIds(body, "user_ids");
         var wanted = (requested.Length > 0 ? requested.Where(members.Contains) : members).ToList();
         if (wanted.Count == 0) return Results.BadRequest(new { code = 50035, message = "Nobody in this incident matches" });
@@ -1164,7 +1211,7 @@ public static class AdminAutomod
                 await using var del = AccountSql.Command(db, "DELETE FROM dbo.messages WHERE author_id = @id;", null, ("id", id));
                 var count = await del.ExecuteNonQueryAsync(ct);
                 messagesDeleted += count;
-                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), incident.Type, "delete", "admin", reason, count, null, snowflakes, ct);
+                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), kind, "delete", "admin", reason, count, null, snowflakes, ct);
             }
         }
         else if (action is "suspend" or "disable")
@@ -1188,7 +1235,7 @@ public static class AdminAutomod
             foreach (var id in targets)
             {
                 events.PublishToUser(id, "USER_UPDATE", new { id = AccountSql.Id(id) });
-                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), incident.Type, action, "admin", reason, null, null, snowflakes, ct);
+                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), kind, action, "admin", reason, null, null, snowflakes, ct);
             }
         }
         else // ban_ip
@@ -1221,7 +1268,7 @@ public static class AdminAutomod
                 await logout.ExecuteNonQueryAsync(ct);
             }
             foreach (var id in targets)
-                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), incident.Type, "ban", "admin", reason, null, null, snowflakes, ct);
+                await LogAutomodActionAsync(db, incident.GuildId, id, incident.Id, GetUsername(summaries, id), kind, "ban", "admin", reason, null, null, snowflakes, ct);
         }
 
         // RaidIncident.actions: one entry per staff response, appended (upstream action.ts).
@@ -1269,8 +1316,9 @@ public static class AdminAutomod
             await update.ExecuteNonQueryAsync(ct);
             if (incident.GuildId is long gid)
             {
-                if (incident.Type == RaidProtection.TypeJoinRaid) raidProtection.ResumeInvites(gid);
-                else if (incident.Type == RaidProtection.TypeDmRaid) raidProtection.ResumeDms(gid);
+                var kind = EffectiveKind(incident);
+                if (kind == RaidProtection.TypeJoinRaid) raidProtection.ResumeInvites(gid);
+                else if (kind == RaidProtection.TypeDmRaid) raidProtection.ResumeDms(gid);
             }
             incident = incident with { EndedAt = DateTime.UtcNow, Status = "resolved" };
         }

@@ -2,7 +2,8 @@
 
 Covers the discord-oss thread archiver (src/api/util/handlers/Thread.ts) and the chat
 limits this slice closes: bulk-ack size and MESSAGE_ACK, pinned-list paging and the pin
-cap, reaction clearing, hard delete, and bulk-delete length. The archiver's first pass
+cap, reaction clearing, hard delete, and bulk-delete length. Also the MessageSearch mentions
+filter (user/@everyone only, CHAT-S01) and the native-only PUT backfill route (CHAT-S03). The archiver's first pass
 is 10s after the host is ready and then every 60s, so the archive checks poll for up
 to 90s. Run from R:\\ after building:
 
@@ -497,6 +498,49 @@ def contract(origin, datasource):
     invite = call("POST", f"/channels/{channel}/invites", owner, {"max_age": 0, "max_uses": 0}, expected=201)["code"]
     call("POST", f"/invites/{invite}", peer)
     sql(datasource, f"UPDATE dbo.users SET rights=rights&~32768 WHERE id={oid}")
+    # From here the peer is a guild member, so the CHAT-S01 role assignment and the
+    # CHAT-S03 bit-42 gate below exercise their real preconditions.
+    # mentions filter (CHAT-S01, MessageSearch.ts:124-131): explicit user mentions and
+    # @everyone only; a role mention is NOT expanded to members holding the role. The
+    # stored role-mention row assertion keeps the negative check non-vacuous, and the
+    # tabs route applies the same predicate.
+    ping_role = call("POST", f"/guilds/{guild}/roles", owner, {"name": "MentionRole", "mentionable": True})["id"]
+    call("PUT", f"/guilds/{guild}/members/{pid}/roles/{ping_role}", owner, expected=204)
+    roleping = call("POST", f"/channels/{channel}/messages", owner, {"content": f"roleping <@&{ping_role}>"})["id"]
+    userping = call("POST", f"/channels/{channel}/messages", owner, {"content": f"userping <@{pid}>"})["id"]
+    assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.message_role_mentions WHERE message_id={roleping} AND role_id={ping_role}") == "1"
+    mentioned = search_ids(f"/channels/{channel}/messages/search?mentions={pid}")
+    assert userping in mentioned and everyone in mentioned and roleping not in mentioned, mentioned
+    tab_mentioned = call("POST", f"/channels/{channel}/messages/search/tabs", owner,
+                         {"tabs": {"m": {"mentions": [pid]}}})["tabs"]["m"]["messages"]
+    tab_ids = [entry[0]["id"] for entry in tab_mentioned]
+    assert userping in tab_ids and roleping not in tab_ids, tab_ids
+    checks += 2
+    # PUT backfill (CHAT-S03): intentional native extra with no discord-oss e9d908f3 handler.
+    # The documented OpenAPI and both route inventories list the PUT pair and ContractRoutes
+    # validates it, so it stays, gated on the SEND_BACKDATED_EVENTS right (bit 42). Default
+    # registration rights carry the operator bit 0, which bypasses every Right check, so the
+    # peer's bits 0+42 are cleared (and restored) to isolate the gate; the owner has neither
+    # bit here, so granting 42 alone must suffice. Reusing the id is rejected.
+    backfill_id = "980000000000000001"
+    peer_rights = sql_scalar(datasource, f"SET NOCOUNT ON; SELECT rights FROM dbo.users WHERE id={pid}")
+    sql(datasource, f"UPDATE dbo.users SET rights=rights&~CAST(4398046511105 AS bigint) WHERE id={pid}")
+    try:
+        denied_put = call("PUT", f"/channels/{channel}/messages/{backfill_id}", peer, {"content": "backfilled native extra"}, expected=403)
+        assert denied_put["code"] == 50013, denied_put
+    finally:
+        sql(datasource, f"UPDATE dbo.users SET rights={peer_rights} WHERE id={pid}")
+    sql(datasource, f"UPDATE dbo.users SET rights=rights|CAST(4398046511104 AS bigint) WHERE id={oid}")
+    try:
+        created_put = call("PUT", f"/channels/{channel}/messages/{backfill_id}", owner, {"content": "backfilled native extra"})
+        assert created_put["id"] == backfill_id and created_put["content"] == "backfilled native extra", created_put
+        fetched_put = call("GET", f"/channels/{channel}/messages/{backfill_id}", owner)
+        assert fetched_put["id"] == backfill_id and fetched_put["timestamp"].startswith("2022-05-28"), fetched_put
+        replaced_put = call("PUT", f"/channels/{channel}/messages/{backfill_id}", owner, {"content": "again"}, expected=400)
+        assert replaced_put["code"] == 50035 and "backfill" in replaced_put["message"], replaced_put
+    finally:
+        sql(datasource, f"UPDATE dbo.users SET rights=rights&~CAST(4398046511104 AS bigint) WHERE id={oid}")
+    checks += 1
     nohist = call("POST", f"/guilds/{guild}/channels", owner, {"name": "no-history", "type": 0,
         "permission_overwrites": [{"id": guild, "type": 0, "allow": str((1 << 10) | (1 << 11)), "deny": str(1 << 16)}]}, expected=201)["id"]
     peer_msg = call("POST", f"/channels/{nohist}/messages", peer, {"content": "own but unreadable"})["id"]

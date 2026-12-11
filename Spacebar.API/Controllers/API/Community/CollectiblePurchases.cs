@@ -45,7 +45,7 @@ public static partial class AccountEndpoints
     {
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
-        var catalog = await LoadCollectibleCatalog(db, null, ct);
+        var catalog = await LoadCollectibleCatalog(db, null, http, ct);
         if (!catalog.TryGetValue(sku_id, out var product) || !SellsForOrbs(product))
             return UnknownSku();
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
@@ -68,12 +68,12 @@ public static partial class AccountEndpoints
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var catalog = await LoadCollectibleCatalog(db, tx, ct);
+        var catalog = await LoadCollectibleCatalog(db, tx, http, ct);
         var granted = await GrantCollectible(db, tx, user, skuId, catalog, http, ct);
         var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
         foreach (var grantedSku in granted)
             await GrantEntitlement(db, tx, snowflakes, user, grantedSku, catalog[grantedSku], CollectiblesRedemptionApplication, EntitlementCollectible, ct);
-        var list = await OwnedCollectibles(db, tx, user, ct);
+        var list = await OwnedCollectibles(db, tx, user, http, ct);
         await tx.CommitAsync(ct);
         return Results.Json(list);
     }
@@ -81,7 +81,7 @@ public static partial class AccountEndpoints
     private static async Task<IResult> ListCollectiblePurchases(HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        return Results.Json(await OwnedCollectibles(db, null, ClientCompatibility.UserId(http), ct));
+        return Results.Json(await OwnedCollectibles(db, null, ClientCompatibility.UserId(http), http, ct));
     }
 
     // grantCollectible: an empty grantable() list is UNKNOWN_SKU. Inserts use the composite primary
@@ -126,9 +126,9 @@ public static partial class AccountEndpoints
 
     // listCollectiblePurchases drops bundles (1000) and variant groups (2000). Everything else is
     // the catalog product plus purchased_at, purchase_type 0 and expires_at null.
-    private static async Task<List<Dictionary<string, object?>>> OwnedCollectibles(SqlConnection db, SqlTransaction? tx, long user, CancellationToken ct)
+    private static async Task<List<Dictionary<string, object?>>> OwnedCollectibles(SqlConnection db, SqlTransaction? tx, long user, HttpContext http, CancellationToken ct)
     {
-        var catalog = await LoadCollectibleCatalog(db, tx, ct);
+        var catalog = await LoadCollectibleCatalog(db, tx, http, ct);
         var rows = new List<(string Sku, DateTime At)>();
         await using (var query = AccountSql.Command(db, """
             SELECT sku_id, purchased_at FROM dbo.user_collectibles WHERE user_id=@user ORDER BY purchased_at DESC, sku_id;
@@ -204,11 +204,12 @@ public static partial class AccountEndpoints
             http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(user, "USER_UPDATE", await ReadUser(db, user, true, tx, ct));
     }
 
-    // The shop's PublicCatalog is private to another partial and hides packs taken out of the shop.
-    // A grant still resolves a hidden product, matching Collectibles.product over the full index.
-    private static async Task<Dictionary<string, Dictionary<string, object?>>> LoadCollectibleCatalog(SqlConnection db, SqlTransaction? tx, CancellationToken ct)
+    // The grant index is the shop's merged index: mirrored builtin products (hidden packs included,
+    // matching Collectibles.product over the full index) plus custom packs overriding a colliding
+    // sku. Custom rows come from the database; the mirror is the embedded asset snapshot.
+    private static async Task<Dictionary<string, Dictionary<string, object?>>> LoadCollectibleCatalog(SqlConnection db, SqlTransaction? tx, HttpContext http, CancellationToken ct)
     {
-        var products = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+        var custom = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
         var packs = await CollectibleRows(db, tx, """
             SELECT CONVERT(varchar(20),id) id, name, summary FROM dbo.store_packs
             """, ct);
@@ -221,10 +222,10 @@ public static partial class AccountEndpoints
         {
             if (item["pack_id"] is not string packId || !packsById.TryGetValue(packId, out var pack)) continue;
             if (CollectibleProduct(pack, item) is not { } product || product["sku_id"] is not string sku) continue;
-            products[sku] = product;
+            custom[sku] = product;
         }
-        products.TryAdd(OrbsBadgeSku, OrbsApprenticeProduct());
-        return products;
+        custom.TryAdd(OrbsBadgeSku, OrbsApprenticeProduct());
+        return CommunityEndpoints.GrantCatalog(custom.Values, http.RequestServices.GetRequiredService<InstanceSettings>());
     }
 
     private static Dictionary<string, object?> OrbsApprenticeProduct() => new()

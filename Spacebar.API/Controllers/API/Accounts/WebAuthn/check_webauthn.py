@@ -114,17 +114,24 @@ class Browser:
             raise RuntimeError(reply['exceptionDetails'].get('exception', {}).get('description', 'Browser WebAuthn failed'))
         return reply['result']['value']
 
-    def credential(self, options, create):
+    def credential(self, options, create, mediation=None, resident=False):
         # Decode the pinned Spacebar options envelope exactly as a web client does; use the browser's own response serialization.
+        # Conditional/passwordless start options carry raw base64url fields, so normalize before atob.
+        # A usernameless get() can only find a discoverable credential, so the conditional
+        # key is created with residentKey=required (a client-side create option; the
+        # server-issued creation options do not request a resident credential).
+        mediation_js = ', mediation: ' + json.dumps(mediation) if mediation else ''
+        resident_js = "pk.authenticatorSelection = {...(pk.authenticatorSelection || {}), residentKey: 'required'};" if resident else ''
         return self.evaluate('''(async () => {
             const pk = %s;
-            const bytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+            const bytes = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
             pk.challenge = bytes(pk.challenge);
             if (pk.user) pk.user.id = bytes(pk.user.id);
             for (const d of pk.allowCredentials ?? pk.excludeCredentials ?? []) d.id = bytes(d.id);
-            const credential = await navigator.credentials.%s({publicKey: pk});
+            %s
+            const credential = await navigator.credentials.%s({publicKey: pk%s});
             return credential.toJSON();
-        })()''' % (json.dumps(options), 'create' if create else 'get'))
+        })()''' % (json.dumps(options), resident_js, 'create' if create else 'get', mediation_js))
 
 
 def check(dll):
@@ -156,6 +163,8 @@ def check(dll):
         origin = f'http://localhost:{number}'
         env = dict(os.environ, ASPNETCORE_URLS=f'http://127.0.0.1:{number}', Spacebar__WebAuthn__Origin=origin,
                    Spacebar__Auth__PrivateKeyPath=str(private), Logging__LogLevel__Default='Warning',
+                   # The ceremony makes many auth calls; rate limiting is covered by its own contracts.
+                   Spacebar__Limits__Rate__Enabled='false',
                    ConnectionStrings__Spacebar=f'Server={quoted(server)};Initial Catalog={database};{auth};Encrypt=false')
         env['Logging__LogLevel__Microsoft.Hosting.Lifetime'] = 'Information'
         launch(stack, ['dotnet', str(dll)], r'Now listening on: (http://\S+)', env=env, cwd=temp)
@@ -198,7 +207,7 @@ def check(dll):
         registration = api('POST', keys, 200, alice, {'password': password})
         creation = json.loads(registration['challenge'])['publicKey']
         assert creation['rp']['id'] == 'localhost' and creation['attestation'] == 'none'
-        credential = browser.credential(creation, True)
+        credential = browser.credential(creation, True, resident=True)
         proof = dict(ticket=registration['ticket'], credential=json.dumps(credential), name='Browser key')
         api('POST', keys, 400, bob, proof)
         api('POST', keys, 400, other_device, proof)
@@ -213,6 +222,32 @@ def check(dll):
         session = finish(challenge['ticket'], assertion, 200)['token']
         assert int(api('GET', '/auth/whoami', 200, session)['id']) == alice_id
         finish(challenge['ticket'], assertion, 400)
+
+        # Conditional/passwordless (usernameless) success: no user is known at start; the
+        # resident credential identifies Alice at finish and a session token is issued.
+        # The ticket is single-use: replaying the same ticket + assertion is refused.
+        # Headless Edge has no conditional-mediation (autofill) UI for the virtual
+        # authenticator, so a conditional get() is refused with NotAllowedError; the
+        # identical assertion ceremony is then driven as a plain passwordless get()
+        # against the same start ticket (finish endpoint and UV/discoverable logic
+        # are shared). The mediation=conditional start options are still asserted.
+        for start_path, mediation in (('/auth/conditional/start', 'conditional'),
+                                      ('/auth/passwordless/start', None)):
+            started = api('POST', start_path, 200)
+            envelope = json.loads(started['challenge'])
+            assert envelope['publicKey']['userVerification'] == 'required', envelope
+            assert envelope.get('mediation') == mediation, envelope
+            try:
+                assertion = browser.credential(envelope['publicKey'], False, mediation)
+            except RuntimeError:
+                assert mediation == 'conditional'
+                assertion = browser.credential(envelope['publicKey'], False, None)
+            done = api('POST', '/auth/conditional/finish', 200,
+                       body=dict(ticket=started['ticket'], credential=json.dumps(assertion)))
+            assert int(api('GET', '/auth/whoami', 200, done['token'])['id']) == alice_id, done
+            api('POST', '/auth/conditional/finish', 400,
+                body=dict(ticket=started['ticket'], credential=json.dumps(assertion)))
+
         outstanding = login_alice()
         assertion = browser.credential(json.loads(outstanding['webauthn'])['publicKey'], False)
         fresh = login_alice()
@@ -272,7 +307,7 @@ def check(dll):
         api('DELETE', f'{keys}/{imported}', 204, session)
         finish(challenge['ticket'], assertion, 400)
         assert api('GET', keys, 200, session) == [] and login_alice()['token']
-    print('Passed real CTAP2 registration, password-MFA, imported PEM, origin, ownership, counter, replay, expiry, ban and revocation checks.')
+    print('Passed real CTAP2 registration, password-MFA, conditional/passwordless success + replay, imported PEM, origin, ownership, counter, replay, expiry, ban and revocation checks.')
 
 
 if __name__ == '__main__':

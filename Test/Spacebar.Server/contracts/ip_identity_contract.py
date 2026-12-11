@@ -4,7 +4,8 @@ Login and registration persist upstream iph1_ HMAC-SHA256 address hashes (not th
 address) on dbo.users.registration_ip / registration_ip_group and dbo.sessions.last_seen_ip /
 last_seen_ip_group. A ban stored as either the plaintext address or that hash still blocks
 register, login and an existing session. GET/PUT /users/@me/widgets and suggested-games follow
-the upstream widget routes.
+the upstream widget routes. Billing country (ACC-S05) answers 200 {} when the ipdata provider
+fails and the provider country_code when it works, against a local stub.
 
 The catalog name SpacebarTest is created on a brand-new sqllocaldb instance ZircordCheck<random>
 and dropped with that instance. It is not the shared Spacebar or SpacebarTest database.
@@ -79,7 +80,7 @@ def field_code(body, name):
     return body["errors"][name]["_errors"][0]
 
 
-def run_contract(origin, datasource, secret, screen_received, screen_lock):
+def run_contract(origin, datasource, secret, screen_received, screen_lock, ipdata_state):
     checks = 0
     loopback = ip_hash(secret, "127.0.0.1")
 
@@ -451,6 +452,21 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock):
         assert len(screen_received) == before, screen_received
     checks += 1
 
+    # ACC-S05: upstream CountryLookup answers 200 {} when the ipdata provider fails
+    # (non-2xx or malformed payload); a working provider still returns its country_code.
+    # Failures are not cached, so each phase reaches the stub.
+    ipdata_state["status"], ipdata_state["body"] = 500, b'{"error":"boom"}'
+    assert call("GET", "/users/@me/billing/country-code", token) == {}
+    assert call("GET", "/users/@me/billing/location-info", token) == {}
+    checks += 2
+    ipdata_state["status"], ipdata_state["body"] = 200, b"not-json"
+    assert call("GET", "/users/@me/billing/country-code", token) == {}
+    checks += 1
+    ipdata_state["body"] = json.dumps({"country_code": "DE"}).encode()
+    assert call("GET", "/users/@me/billing/country-code", token) == {"country_code": "DE"}
+    checks += 1
+    ipdata_state["status"], ipdata_state["body"] = 200, b"{}"
+
     print(f"PASS: {checks} ip-identity and profile-widget checks")
 
 
@@ -459,6 +475,7 @@ def main(dll):
     datasource = "(localdb)\\" + instance
     secret = secrets.token_urlsafe(32)
     screen_port, screen_received, screen_lock, screen_stop, _screen_state = make_stub()
+    ipdata_port, _ipdata_received, _ipdata_lock, ipdata_stop, ipdata_state = make_stub()
     with tempfile.TemporaryDirectory(prefix="spacebar-ip-") as directory:
         # The SQL Server service account needs write access to the data/log files.
         grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
@@ -481,6 +498,8 @@ def main(dll):
                 "Spacebar__guild__autoJoin__enabled": "false",
                 "Spacebar__Security__IpHashSecret": secret,
                 "Spacebar__Security__AbuseIpDbBaseUrl": "http://127.0.0.1:" + str(screen_port),
+                "Spacebar__Security__IpDataBaseUrl": "http://127.0.0.1:" + str(ipdata_port) + "/",
+                "Spacebar__Security__IpDataApiKey": "country-test-key",
                 "Spacebar__Limits__Rate__Enabled": "false",
             })
             run("dotnet", str(dll), "--migrate", env=env, cwd=directory)
@@ -502,7 +521,7 @@ def main(dll):
                     if not ready:
                         log.seek(0)
                         raise RuntimeError("Native host did not become ready:\n" + log.read().decode(errors="replace"))
-                    run_contract(origin, datasource, secret, screen_received, screen_lock)
+                    run_contract(origin, datasource, secret, screen_received, screen_lock, ipdata_state)
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -512,6 +531,7 @@ def main(dll):
                             process.kill()
                             process.wait()
         finally:
+            ipdata_stop()
             screen_stop()
             subprocess.run(["sqllocaldb", "stop", instance, "-k"], check=False)
             run("sqllocaldb", "delete", instance)

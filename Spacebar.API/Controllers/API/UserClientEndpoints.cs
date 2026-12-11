@@ -75,13 +75,15 @@ internal sealed class CountryLookup(IConfiguration configuration, IHttpClientFac
             {
                 var address = Uri.EscapeDataString(ip.ToString());
                 using var response = await client.GetAsync(new Uri(ScreeningProviders.IpData, $"{address}?api-key={Uri.EscapeDataString(key)}"), ct);
-                if (!response.IsSuccessStatusCode) return Results.StatusCode(502);
+                // Upstream CountryLookup answers 200 {} when the provider fails (ACC-S05);
+                // only a successful payload may carry a country_code.
+                if (!response.IsSuccessStatusCode) return Results.Ok(new { });
                 var payload = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
                 country = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("country_code", out var code) && code.ValueKind == JsonValueKind.String ? code.GetString() : null;
                 cache.Set(ip, country, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(12) });
             }
             catch (Exception e) when (!ct.IsCancellationRequested && e is HttpRequestException or JsonException or OperationCanceledException)
-            { return Results.StatusCode(502); }
+            { return Results.Ok(new { }); }
         }
         return country is null ? Results.Ok(new { }) : Results.Ok(new { country_code = country });
     }

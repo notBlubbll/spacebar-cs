@@ -50,7 +50,6 @@ public static partial class MissingClientRoutes
         ApplicationsHandle("/api/content-inventory/users/@me/applications/{id}", ApplicationsContentInventoryApplication);
         ApplicationsHandle("/api/content-inventory/users/@me/outbox/entries/id/{id}/history", ApplicationsContentInventoryOutboxHistory);
         ApplicationsHandle("/api/content-inventory/users/@me/spotify", ApplicationsContentInventorySpotify);
-        ApplicationsHandle("/api/content-inventory/users/@me", ApplicationsContentInventoryMe);
         ApplicationsHandle("/api/game-invite/@me", ApplicationsGameInvites);
         ApplicationsHandle("/api/game-invite/@me/{id}", ApplicationsGameInvite);
         ApplicationsHandle("/api/game-organizations", ApplicationsGameOrganizations);

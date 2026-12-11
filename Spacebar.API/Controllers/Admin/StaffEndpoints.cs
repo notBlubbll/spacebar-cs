@@ -23,14 +23,18 @@ public static class StaffEndpoints
         admin.MapPatch("/roles/{roleId:long}", UpdateRole);
         admin.MapDelete("/roles/{roleId:long}", DeleteRole);
         
-        // Role member management. These four routes (and the audit log) are extra surface kept
-        // for the native admin panel; upstream e9d908f3 admin/staff/roles has no such endpoints.
+        // Role member management is native extra surface kept deliberately (ADM-02):
+        // upstream e9d908f3 has no /admin/staff/roles/{id}/members routes -- assignment
+        // there is PUT /admin/users/{userId}/staff-roles -- but these routes are the only
+        // assignment path in this file that runs StaffAlumniBadge sync, and the native
+        // admin panel uses them. They apply the same rules as upstream's staff-roles PUT
+        // (below-actor roles only, no self-change, no bot/deleted targets, alumni sync).
+        // The former GET /admin/staff/audit-log was removed: it duplicated upstream
+        // GET /api/admin/audit-log (Admin/AdminSystem.cs, VIEW_AUDIT_LOG, same
+        // staff_audit_logs table), so there are no longer two audit surfaces.
         admin.MapGet("/roles/{roleId:long}/members", GetRoleMembers);
         admin.MapPut("/roles/{roleId:long}/members/{userId:long}", AddRoleMember);
         admin.MapDelete("/roles/{roleId:long}/members/{userId:long}", RemoveRoleMember);
-        
-        // Audit log
-        admin.MapGet("/audit-log", GetAuditLog);
     }
 
     // Rights flags: AdminAccess (discord-oss src/util/util/Rights.ts numbering, the same
@@ -328,7 +332,7 @@ public static class StaffEndpoints
             if (!item.TryGetProperty("id", out var idProp) || !item.TryGetProperty("position", out var posProp))
                 return Results.BadRequest(new { code = 50035, message = "Each entry must have id and position" });
             
-            if (!long.TryParse(idProp.GetString(), out var id))
+            if (idProp.ValueKind != JsonValueKind.String || !long.TryParse(idProp.GetString(), out var id))
                 return Results.BadRequest(new { code = 50035, message = "Invalid role id" });
             
             if (posProp.ValueKind != JsonValueKind.Number || !posProp.TryGetInt32(out var position) || position is < 1 or > 1000)
@@ -348,25 +352,31 @@ public static class StaffEndpoints
             actorLevel = await ActorLevel(db, tx, actorId, ct);
         }
 
-        foreach (var (id, newPosition) in updates)
+        // Upstream resolves every id first (404 if any is unknown) and only asserts,
+        // moves, audits and alumni-syncs the roles whose position actually changes.
+        var ids = updates.Select(entry => entry.id).ToList();
+        var existing = await EfAdminReads.Read(db, tx, ctx => ctx.StaffRoles.AsNoTracking()
+            .Where(r => ids.Contains(r.Id)).Select(r => new { r.Id, r.Position }).ToListAsync(ct));
+        if (existing.Count != ids.Count)
+            return Results.NotFound(new { code = 10041, message = "Unknown staff role" });
+        var currentById = existing.ToDictionary(r => r.Id, r => r.Position);
+        var changed = updates.Where(entry => currentById[entry.id] != entry.position).ToList();
+
+        foreach (var (id, newPosition) in changed)
         {
-            var current = await EfAdminReads.Read(db, tx, ctx => ctx.StaffRoles.AsNoTracking()
-                .Where(r => r.Id == id).Select(r => (int?)r.Position).FirstOrDefaultAsync(ct));
-            if (current is null)
-                return Results.NotFound(new { code = 10041, message = "Unknown staff role" });
-            
-            var oldPosition = current.Value;
-            
+            var oldPosition = currentById[id];
             // Verify actor can move this role
             if (!IsOperator(actorRights) && (oldPosition >= actorLevel || newPosition >= actorLevel))
                 return Results.Json(new { code = 50013, message = "You can only reorder roles below your own" }, statusCode: 403);
-
+        }
+        foreach (var (id, newPosition) in changed)
+        {
             await EfAdminReads.Write(db, tx, ctx => ctx.StaffRoles.Where(r => r.Id == id)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.Position, newPosition), ct));
         }
 
         await tx.CommitAsync(ct);
-        foreach (var (id, _) in updates) await SyncAlumniForRole(db, id, ct);
+        foreach (var (id, _) in changed) await SyncAlumniForRole(db, id, ct);
         // staff/roles/index.ts PATCH answers { roles } only; the listing superset stays on GET.
         return Results.Json(new { roles = await LoadRolesWithMembers(db, ct) });
     }
@@ -580,9 +590,24 @@ public static class StaffEndpoints
                 return Results.Json(new { code = 50013, message = "You can only assign roles below your own" }, statusCode: 403);
         }
 
-        // Verify target user exists
-        if (!await EfAccountReads.UserExists(http, userId, ct))
+        // Verify target user exists, mirroring upstream's user staff-roles PUT:
+        // only active human accounts, no self-change (unless OPERATOR), and the
+        // target must sit below the actor (canActOn).
+        var target = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking()
+            .Where(u => u.Id == userId).Select(u => new { u.Bot, u.Deleted, u.Rights }).FirstOrDefaultAsync(ct));
+        if (target is null)
             return Results.NotFound(new { code = 10013, message = "Unknown User" });
+        if (target.Bot || target.Deleted)
+            return Results.BadRequest(new { code = 50035, message = "Only active human accounts can hold staff roles" });
+        if (!IsOperator(actorRights))
+        {
+            if (userId == actorId)
+                return Results.Json(new { code = 50013, message = "You can't change your own staff roles" }, statusCode: 403);
+            var actorLevel = await ActorLevel(db, null, actorId, ct);
+            var targetLevel = await ActorLevel(db, null, userId, ct);
+            if ((target.Rights & OperatorRight) != 0 || targetLevel >= actorLevel)
+                return Results.Json(new { code = 50013, message = "You can't change the roles of staff at or above your own role" }, statusCode: 403);
+        }
 
         await using var insertCmd = AccountSql.Command(db, """
             IF NOT EXISTS (SELECT 1 FROM dbo.staff_role_members WHERE user_id = @userId AND role_id = @roleId)
@@ -613,12 +638,24 @@ public static class StaffEndpoints
         var rolePosition = role.Value.Position;
         var roleName = role.Value.Name;
 
-        // Check if actor can remove from this role
+        // Check if actor can remove from this role. Same target rules as the
+        // upstream user staff-roles PUT: no self-change (unless OPERATOR), and
+        // the target must sit below the actor (canActOn).
         if (!IsOperator(actorRights))
         {
             var actorLevel = await ActorLevel(db, null, actorId, ct);
             if (rolePosition >= actorLevel)
                 return Results.Json(new { code = 50013, message = "You can only remove from roles below your own" }, statusCode: 403);
+            if (userId == actorId)
+                return Results.Json(new { code = 50013, message = "You can't change your own staff roles" }, statusCode: 403);
+            var target = await EfAdminReads.Read(db, null, ctx => ctx.Users.AsNoTracking()
+                .Where(u => u.Id == userId).Select(u => new { u.Rights }).FirstOrDefaultAsync(ct));
+            if (target is not null)
+            {
+                var targetLevel = await ActorLevel(db, null, userId, ct);
+                if ((target.Rights & OperatorRight) != 0 || targetLevel >= actorLevel)
+                    return Results.Json(new { code = 50013, message = "You can't change the roles of staff at or above your own role" }, statusCode: 403);
+            }
         }
 
         await EfAdminReads.Write(db, null, ctx => ctx.StaffRoleMembers.Where(m => m.UserId == userId && m.RoleId == roleId).ExecuteDeleteAsync(ct));
@@ -628,36 +665,6 @@ public static class StaffEndpoints
         await StaffAlumniBadge.SyncAsync(db, null, [userId], ct);
 
         return Results.NoContent();
-    }
-
-    /// <summary>
-    /// GET /api/admin/staff/audit-log - Get staff audit log
-    /// </summary>
-    private static async Task<IResult> GetAuditLog(HttpContext http, SpacebarDatabase database, int? limit, long? before, CancellationToken ct)
-    {
-        var take = Math.Clamp(limit ?? 50, 1, 100);
-        
-        await using var db = await database.OpenAsync(ct);
-        var rows = await EfAdminReads.Read(db, null, ctx => ctx.StaffAuditLogs.AsNoTracking()
-            .Where(a => !before.HasValue || a.Id < before.Value)
-            .OrderByDescending(a => a.Id)
-            .Take(take)
-            .Select(a => new { a.Id, a.ActorId, a.Action, a.Area, a.ActionType, a.TargetId, a.Options, a.Changes, a.CreatedAt })
-            .ToListAsync(ct));
-        var entries = rows.Select(a => new
-        {
-            id = a.Id.ToString(),
-            actor_id = a.ActorId.ToString(),
-            action = a.Action,
-            area = a.Area,
-            action_type = a.ActionType,
-            target_id = a.TargetId,
-            options = a.Options is null ? null : JsonSerializer.Deserialize<object>(a.Options),
-            changes = a.Changes is null ? null : JsonSerializer.Deserialize<object>(a.Changes),
-            created_at = a.CreatedAt
-        }).ToList();
-
-        return Results.Json(new { entries });
     }
 
     private static async Task LogStaffAction(SqlConnection db, long actorId, string action, string area, string? targetId, object? options, CancellationToken ct, SqlTransaction? tx = null)

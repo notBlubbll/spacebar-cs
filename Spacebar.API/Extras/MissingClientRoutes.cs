@@ -150,7 +150,6 @@ public static partial class MissingClientRoutes
         "/api/content-inventory/users/@me/applications/{id}",
         "/api/content-inventory/users/@me/outbox/entries/id/{id}/history",
         "/api/content-inventory/users/@me/spotify",
-        "/api/content-inventory/users/@me",
         "/api/debug-logs/{id}/{id2}",
         "/api/debug-logs/multi/{id}",
         "/api/debug/applied-boosts/ends-at",

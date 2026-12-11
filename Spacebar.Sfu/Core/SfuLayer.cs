@@ -34,6 +34,10 @@ public sealed class SfuLayer
     private volatile bool encrypted;
     /// <summary>Higher is better. The default subscription layer is the highest one.</summary>
     public int Quality { get; }
+    /// <summary>Advisory limits parsed from a=rid restrictions / fmtp max-* in the offer; null when undeclared. Never enforced by dropping frames (that would corrupt inter-frame references); layer selection is the mechanism a subscriber uses instead.</summary>
+    public int? MaxWidth { get; set; }
+    public int? MaxHeight { get; set; }
+    public double? MaxFramerate { get; set; }
     public SfuResendBuffer ResendBuffer { get; } = new();
     public long PacketCount;
     public long KeyframeCount;

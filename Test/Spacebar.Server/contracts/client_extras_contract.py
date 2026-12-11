@@ -122,9 +122,21 @@ def run_contract(origin, datasource):
     call("POST", "/beaker", owner, {}, expected=204)
     unauthorized = call("POST", "/beaker", expected=400)
     assert unauthorized["code"] == 40001, unauthorized
-    bot = call("GET", "/gateway/bot")
-    assert bot["shards"] == 1 and isinstance(bot["url"], str), bot
-    assert bot["session_start_limit"] == {"total": 1000, "remaining": 999, "reset_after": 14400000, "max_concurrency": 1}, bot
+    # GET /gateway/bot is BotToken in the official spec (measured upstream answered publicly;
+    # the spec wins here, see spec_route_auth_contract.py): no credential gets the native 40001
+    # shape, an authenticated user token gets the native bot-only 403/50001 shape, and only a
+    # bot token (Bot-prefixed or raw) sees the limits payload. GET /gateway stays public and is
+    # asserted by smoke.py / spec_route_auth.
+    no_credential = call("GET", "/gateway/bot", expected=400)
+    assert no_credential["code"] == 40001, no_credential
+    user_denied = call("GET", "/gateway/bot", owner, expected=403)
+    assert user_denied["code"] == 50001, user_denied
+    gateway_app = call("POST", "/applications", owner, {"name": "GatewayBot" + uuid4().hex[:8]})
+    bot_token = call("POST", f"/applications/{gateway_app['id']}/bot", owner, {})["token"]
+    for credential in ("Bot " + bot_token, bot_token):
+        bot = call("GET", "/gateway/bot", credential)
+        assert bot["shards"] == 1 and isinstance(bot["url"], str), bot
+        assert bot["session_start_limit"] == {"total": 1000, "remaining": 999, "reset_after": 14400000, "max_concurrency": 1}, bot
 
     # ---- attachments ----------------------------------------------------------------
     message = call("POST", f"/channels/{cid}/messages", owner, {"content": "attachment probe"})

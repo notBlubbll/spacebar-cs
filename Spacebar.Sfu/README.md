@@ -52,14 +52,17 @@ Simulcast/RID and RTX (2026-12-10):
   off by default).
 
 Verification:
-- `--self-test`: PASS, 88 assertions (IPC, rooms, 3-peer media, moderation, 3-layer
-  simulcast/switch/keyframe-cache/RTX, DAVE-opaque RTX and DAVE header preservation)
-- `tests/simulcast_rtx.py`: **100 PASS / 0 FAIL / 0 SKIP** (self-test + live IPC simulcast answer)
+- `--self-test`: PASS, 99 assertions (IPC, rooms, 3-peer media, moderation, 3-layer
+  simulcast/switch/keyframe-cache/RTX, DAVE-opaque RTX, DAVE header preservation, NACK demux
+  registration + peer-level MediaSSRC routing, a=rid/fmtp limit parsing)
+- `tests/simulcast_rtx.py`: **111 PASS / 0 FAIL / 0 SKIP** (self-test + live IPC simulcast answer)
 - `tests/interop.py --signalling-only`: **31 PASS / 0 FAIL / 3 SKIP**
 - `tests/interop.py --media-seconds 2`: **39 PASS / 0 FAIL / 1 SKIP** (3 aiortc peers, 440/660/880 Hz,
   320x240 VP8, PLI, unsubscribe, leave, reconnect)
-- `tests/golive.py --media-seconds 2`: **15 PASS / 0 FAIL / 2 SKIP** (Go Live stream rooms,
-  cross-room publish/subscribe, decoded audio+video, forced NACK)
+- `tests/golive.py --media-seconds 2`: **17 PASS / 0 FAIL / 1 SKIP** (Go Live stream rooms,
+  cross-room publish/subscribe, decoded audio+video, forced gap -> aiortc NACK -> SFU resend;
+  the remaining SKIP is aiortc not offering an RTX payload type, so the live path is a plain
+  resend and RFC 4588 wrapping is asserted by the self-test)
 - `tests/moderation.py`: **14 PASS / 0 FAIL / 0 SKIP** (blockAudio/blockVideo/deaf and unblocking)
 
 Known limitations:
@@ -72,17 +75,53 @@ Known limitations:
   protected like any other packet, but RTX under DAVE (which authenticates RTP headers) is unverified.
 - Sequence translation across a layer switch is optional and off by default; it only matters for a
   client that shares one jitter buffer across SSRCs, since layers keep their own SSRC.
-- No `max_framerate`/`max_resolution` (SIPSorcery 10.0.21).
+- `max_framerate`/`max_resolution`: parsed, not enforced. SIPSorcery 10.0.21 models
+  `a=fmtp` only as an opaque string on `SDPAudioVideoMediaFormat.Fmtp` and does not model
+  `a=imageattr` or `a=rid` restrictions at all, so `SipsorceryMedia.ParseOffer` parses the
+  raw offer text: video fmtp parameters (`max-framerate`/`max-fps`, `max-resolution`,
+  `max-fs`, ...) into `SdpOfferInfo.VideoFmtpParameters` and per-layer `a=rid`
+  restrictions (`maxwidth`/`maxheight`/`max-fps`) into `SfuLayer.MaxWidth/MaxHeight/
+  MaxFramerate`. They are advisory publisher declarations: the SFU forwards opaque encoded
+  packets and cannot transcode, resize or frame-drop to a declared limit without corrupting
+  inter-frame references (only the publisher encoder can honour them); subscribers pick a
+  layer instead. Discord's own `VideoStream.max_framerate/max_resolution` are relayed by the
+  API adapter (`VoiceEndpoint` constants), not carried over SFU IPC, and the Go SFU likewise
+  forwards regardless of them.
+- ICE-lite is advertisement-only, and there is no single-UDP-mux across peers (both
+  SIPSorcery 10.0.21 limits, documented rather than faked):
+  - ICE-lite: SIPSorcery parses `a=ice-lite` from a remote offer only to force the
+    controlling role and never emits it or runs a lite agent (no equivalent of Pion's
+    `SetLite(true)` / `SetIncludeLoopbackCandidate`); its `RtpIceChannel` always gathers
+    candidates and runs connectivity checks. `PostProcessAnswer` textually inserts
+    `a=ice-lite` so the answer shape matches the Go SFU/adapter, but functionally the peer
+    runs full ICE as the controlled agent (the `IsController` reflection flip in
+    `CreateAnswerAsync`). Clients must tolerate the extra checks; aiortc/browsers do, as the
+    suites above show.
+  - Single UDP mux: `RTCPeerConnection` is constructed media- and RTCP-multiplexed *within*
+    one peer (one `RtpIceChannel` socket, `a=rtcp-mux`), but every peer owns its own channel
+    bound to a port from `--port-min/--port-max`. SIPSorcery exposes no API to inject a shared
+    socket or a pre-demux packet tap keyed by ICE ufrag, so the Go SFU's one-socket-for-all-peers
+    mux cannot be reproduced without forking its socket layer. Peer count is therefore bounded
+    by the configured port range (roughly one even port pair per peer), on top of the one
+    downstream m-line per kind described below.
 - The SFU multiplexes all publishers of a media kind onto one downstream m-line and preserves the
   publisher SSRC, matching the Go SFU. aiortc keys its jitter buffer by sequence number rather than
   SSRC, so it cannot decode two publishers on one m-line; browsers demux by SSRC. The harness uses
   one observer per publisher and marks the multi-SSRC decode SKIP.
 - The PLI test is a late-subscriber approximation (no packet-loss injection).
-- End-to-end NACK -> RTX in an aiortc session is unverified. aiortc does send a NACK after a
-  forced gap, but SIPSorcery routes a NACK by matching `MediaSSRC` to the stream's
-  `LocalTrack.Ssrc`; the SFU preserves the publisher SSRC on egress, so the NACK is discarded
-  before `MediaStream.OnNackReceived`. The SFU's NACK -> RFC 4588 RTX logic is asserted by
-  `--self-test` and `tests/simulcast_rtx.py`.
+- NACK routing is fixed (SFU-S01). SIPSorcery's `RTPSession` only resends (and only raises
+  `OnReceiveReportByIndex`) when `GetMediaStream(MediaSSRC)` finds a stream whose
+  `LocalTrack.Ssrc` matches or whose `SdpSsrc` contains the SSRC; egress preserves the
+  publisher SSRC, so a receiver NACK was discarded before any SFU handler ran. The SFU now
+  registers every forwarded publisher/layer SSRC in the subscriber egress track's `SdpSsrc`
+  (`SfuPeer.RegisterEgressDemuxSsrcs`, called at subscribe/switch in `SfuEngine` and lazily
+  on first fan-out in `SfuRtpForwarder`); SDP generation uses `LocalTrack.Ssrc` only, so no
+  extra `a=ssrc` lines appear. The delivered NACK is then mapped back via
+  `SfuRtcpHandler.TrackResolver` (engine `FindTrackBySsrc`) to the subscription and answered
+  from the resend buffer with RFC 4588 RTX when negotiated, plain resend otherwise. Receiver
+  PLI/FIR delivered the same way now reach the relay too. Verified live: `tests/golive.py`
+  forced-gap check (aiortc `nackCount=1` -> SFU `nacks 0->1`, `resends 0->5`) plus
+  self-test peer-level assertions.
 - For a DAVE/E2EE track the per-subscriber header rewrite is bypassed entirely: the publisher's
   payload type, header-extension ids (MID/RID), CSRCs and sequence number are preserved, because
   libdave authenticates the header as associated data. The subscriber must therefore accept the
@@ -118,6 +157,14 @@ The design doc was written against SIPSorcery master; 10.0.21 differs:
 - SIPSorcery does not negotiate RTX: it parses `rtx/90000` in an offer but never emits an RTX
   format in the answer, and its NACK path only resends original packets. The SFU adds the
   answer lines and wraps retransmissions (RFC 4588) itself.
+- RTCP demux: `RTPSession.OnReceiveRTCPPacket` calls `MediaStream.ResendLostPackets` only when
+  `MediaSSRC == LocalTrack.Ssrc`, and raises `OnReceiveReportByIndex` only when
+  `GetMediaStream(compound)` finds a stream (matching `LocalTrack.Ssrc` or an `SdpSsrc` entry).
+  The SFU therefore registers forwarded publisher SSRCs in the egress track's `SdpSsrc`
+  (see Known limitations, NACK routing).
+- ICE-lite/single-mux: see Known limitations. `RtpIceChannel` has no lite mode and
+  `RTCPeerConnection` always creates its own per-peer socket; there is no shared-socket or
+  ufrag-demux injection point.
 
 
 ## IPC note for the API adapter (video codec)

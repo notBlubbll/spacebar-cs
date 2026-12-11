@@ -178,14 +178,20 @@ def run_contract(origin, datasource):
     assert script["raid"]["mentions"] == [False, True], script["raid"]["mentions"]
     join_incident = int(sql(datasource, "SELECT TOP(1) id FROM dbo.raid_incidents WHERE type = N'join_raid' ORDER BY started_at DESC;"))
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.raid_events WHERE incident_id = {join_incident} AND event_type = N'join_raid';") == "5"
+    # ADM-12: writes fill the upstream kind/user_ids columns alongside legacy type/affected_users.
+    assert sql(datasource, f"SELECT kind FROM dbo.raid_incidents WHERE id = {join_incident};") == "join_raid"
+    assert json.loads(sql(datasource, f"SELECT user_ids FROM dbo.raid_incidents WHERE id = {join_incident};")) == \
+        json.loads(sql(datasource, f"SELECT affected_users FROM dbo.raid_incidents WHERE id = {join_incident};"))
     # Pause state semantics: the guild row carries the pause the join hook must consult.
     assert int(sql(datasource, f"SELECT DATEDIFF(second, SYSUTCDATETIME(), invites_paused_until) FROM dbo.guild_raid_state WHERE guild_id = {guild_id};")) > 0
     # DM and mention raids write their incident and one raid_events row per affected account.
     dm_incident = int(sql(datasource, "SELECT TOP(1) id FROM dbo.raid_incidents WHERE type = N'dm_raid' ORDER BY started_at DESC;"))
+    assert sql(datasource, f"SELECT kind FROM dbo.raid_incidents WHERE id = {dm_incident};") == "dm_raid"
     assert sql(datasource, "SELECT COUNT(*) FROM dbo.raid_incidents WHERE type = N'dm_raid';") == "1"
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.raid_events WHERE incident_id = {dm_incident} AND event_type = N'dm_raid';") == "2"
     assert int(sql(datasource, f"SELECT DATEDIFF(second, SYSUTCDATETIME(), dms_paused_until) FROM dbo.guild_raid_state WHERE guild_id = {guild_id};")) > 0
     mention_incident = int(sql(datasource, "SELECT TOP(1) id FROM dbo.raid_incidents WHERE type = N'mention_raid' ORDER BY started_at DESC;"))
+    assert sql(datasource, f"SELECT kind FROM dbo.raid_incidents WHERE id = {mention_incident};") == "mention_raid"
     assert sql(datasource, "SELECT COUNT(*) FROM dbo.raid_incidents WHERE type = N'mention_raid';") == "1"
     assert sql(datasource, f"SELECT COUNT(*) FROM dbo.raid_events WHERE incident_id = {mention_incident} AND event_type = N'mention_raid';") == "2"
 

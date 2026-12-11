@@ -199,6 +199,17 @@ def contract(origin, datasource):
     assert permission(f"/channels/{masked}/permissions/role/{perm_role}", owner) == 0
     assert permission(f"/channels/{masked}/permissions/role/{perm_role}?implicit=false", owner) == raw_masked
 
+    # Bot subjects are exempt from implicit masking on the member route: the same masked
+    # channel returns the raw bitfield for a bot member while a human member is masked to 0.
+    perm_bot_id = call("POST", "/applications", owner, {"name": "AppChPermBot"})["id"]
+    call("POST", f"/applications/{perm_bot_id}/bot", owner, {})
+    granted_bot = call("POST", f"/oauth2/authorize?client_id={perm_bot_id}&scope=bot", owner,
+                       {"authorize": True, "guild_id": gid})
+    assert granted_bot["location"] == "/oauth2/authorized", granted_bot
+    call("PUT", f"/guilds/{gid}/members/{perm_bot_id}/roles/{perm_role}", owner, expected=204)
+    assert permission(f"/channels/{masked}/permissions/member/{perm_bot_id}?implicit=false", owner) == raw_masked
+    assert permission(f"/channels/{masked}/permissions/member/{perm_bot_id}", owner) == raw_masked
+
     # Caller gating: VIEW_CHANNEL everywhere, CONNECT on voice/stage.
     voice = call("POST", f"/guilds/{gid}/channels", owner, {"name": "perm-voice", "type": 2}, expected=201)["id"]
     call("PUT", f"/channels/{voice}/permissions/{gid}", owner,
@@ -215,6 +226,32 @@ def contract(origin, datasource):
     expect_code("GET", f"/channels/999999999999999999/permissions/member/{member_id}", owner, None, 404, 10003)
     expect_code("GET", f"/channels/{perm_channel}/permissions/member/{member_id}?implicit=maybe", owner, None, 400, 50035)
     expect_code("GET", f"/channels/{perm_channel}/permissions/member/{outsider_id}", owner, None, 404, 10007)
+
+    # DM/group-DM reads: recipients only, no roles to cascade, so the member route returns the
+    # DM mask (group owner: every bit) and the role route has no role to resolve. The official
+    # spec documents no visibility gate for these reads; the native viewer requirement (403
+    # 50001 for a non-recipient caller) is kept deliberately and asserted here.
+    dm_bits = ((1 << 10) | (1 << 16) | (1 << 4) | (1 << 6) | (1 << 9) | (1 << 11) | (1 << 14)
+               | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 20) | (1 << 21) | (1 << 51))
+    all_bits = (1 << 53) - 1
+    stranger, stranger_id, _ = register(origin, "AppChStr")
+    dm_channel = call("POST", "/users/@me/channels", owner, {"recipients": [member_id]})["id"]
+    assert permission(f"/channels/{dm_channel}/permissions/member/{member_id}", owner) == dm_bits
+    assert permission(f"/channels/{dm_channel}/permissions/member/{member_id}?implicit=false", owner) == dm_bits
+    assert permission(f"/channels/{dm_channel}/permissions/member/{owner_id}", member) == dm_bits
+    expect_code("GET", f"/channels/{dm_channel}/permissions/member/{outsider_id}", owner, None, 404, 10007)
+    expect_code("GET", f"/channels/{dm_channel}/permissions/member/{member_id}", stranger, None, 403, 50001)
+    expect_code("GET", f"/channels/{dm_channel}/permissions/role/{gid}", owner, None, 404, 10011)
+    expect_code("GET", f"/channels/{dm_channel}/permissions/role/{gid}", stranger, None, 403, 50001)
+
+    group_perm = call("POST", "/users/@me/channels", owner, {"recipients": [member_id, outsider_id]})["id"]
+    assert permission(f"/channels/{group_perm}/permissions/member/{owner_id}", owner) == all_bits
+    assert permission(f"/channels/{group_perm}/permissions/member/{member_id}", owner) == dm_bits
+    assert permission(f"/channels/{group_perm}/permissions/member/{member_id}", member) == dm_bits
+    expect_code("GET", f"/channels/{group_perm}/permissions/member/{stranger_id}", owner, None, 404, 10007)
+    expect_code("GET", f"/channels/{group_perm}/permissions/member/{member_id}", stranger, None, 403, 50001)
+    expect_code("GET", f"/channels/{group_perm}/permissions/role/{gid}", owner, None, 404, 10011)
+
     category = call("POST", f"/guilds/{gid}/channels", owner, {"name": "cat", "type": 4}, expected=201)
     nested = call("POST", f"/guilds/{gid}/channels", owner, {"name": "nested", "type": 0, "parent_id": category["id"]}, expected=201)
     listed = {row["id"]: row for row in call("GET", f"/guilds/{gid}/channels", owner)}
@@ -251,7 +288,24 @@ def contract(origin, datasource):
     expect_code("PATCH", f"/channels/{convertible['id']}", owner, {"type": 2}, 400, 50024)
     expect_code("POST", f"/guilds/{gate_guild}/channels", owner, {"name": "stage", "type": 13}, 400, 50035)
     call("PATCH", f"/guilds/{gate_guild}", owner, {"features": ["NEWS", "COMMUNITY"]})
-    create_type(13)
+    stage = create_type(13)
+
+    # Stage-channel CONNECT (type 13), mirroring the voice caller gate above: the official spec
+    # documents no gate for these reads, so the native visibility requirement is kept. A member
+    # caller without CONNECT is refused on both reads; as a subject, implicit masking leaves
+    # only VIEW_CHANNEL while implicit=false returns the raw bitfield.
+    call("PATCH", f"/guilds/{gate_guild}", owner, {"features": ["NEWS", "COMMUNITY", "DISCOVERABLE"]})
+    call("PUT", f"/guilds/{gate_guild}/members/@me", member)
+    gate_everyone = int(sql_scalar(datasource, f"SET NOCOUNT ON; SELECT permissions FROM dbo.roles WHERE guild_id={gate_guild} AND id={gate_guild}"))
+    call("PUT", f"/channels/{stage['id']}/permissions/{gate_guild}", owner,
+         {"type": 0, "allow": str(1 << 10), "deny": str(1 << 20)}, expected=204)
+    stage_raw = overwrite(gate_everyone, 1 << 10, 1 << 20)
+    expect_code("GET", f"/channels/{stage['id']}/permissions/member/{member_id}", member, None, 403, 50013)
+    expect_code("GET", f"/channels/{stage['id']}/permissions/role/{gate_guild}", member, None, 403, 50013)
+    assert permission(f"/channels/{stage['id']}/permissions/member/{member_id}?implicit=false", owner) == stage_raw
+    assert permission(f"/channels/{stage['id']}/permissions/member/{member_id}", owner) == stage_raw & (1 << 10)
+    assert permission(f"/channels/{stage['id']}/permissions/role/{gate_guild}?implicit=false", owner) == stage_raw
+    assert permission(f"/channels/{stage['id']}/permissions/role/{gate_guild}", owner) == stage_raw & (1 << 10)
 
     # Deleting a channel clears every guild pointer column that referenced it (0049 adds
     # safety_alerts_channel_id alongside the system/rules/public-updates/afk/widget columns).

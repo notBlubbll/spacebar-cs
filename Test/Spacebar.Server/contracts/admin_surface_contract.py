@@ -320,14 +320,25 @@ def run_contract(origin, datasource):
     refreshed = call("POST", "/admin/system/collectibles/refresh", operator_token)
     assert refreshed["last_refresh"]["ok"] is False and refreshed["last_refresh"]["error"], refreshed
 
-    # Admin badges: the upstream array shape with holders, plus icon_data/rarity/details.
+    # Admin badges: upstream serializeBadge (badges/index.ts) -- a bare array list with
+    # holders, create answering serializeBadge(badge, 0), PATCH answering it without
+    # holders. VIEW_USERS reads / OPERATOR writes; icon_data or an icon hash, rarity
+    # 1|2|3|5, details; a client-sent id is ignored (upstream always generates it) and
+    # an empty link/details collapses to null.
     made_badge = call("POST", "/admin/badges", operator_token,
-                      {"description": "contract badge", "icon_data": PNG, "rarity": 3, "details": "contract details"}, expected=201)
+                      {"id": "contract-supplied-id", "description": "contract badge", "icon_data": PNG,
+                       "link": "  ", "rarity": 3, "details": "contract details"}, expected=201)
     assert made_badge["holders"] == 0 and made_badge["rarity"] == 3 and made_badge["details"] == "contract details" and made_badge["icon"], made_badge
+    assert made_badge["id"] != "contract-supplied-id" and made_badge["link"] is None, made_badge
+    assert set(made_badge) == {"id", "description", "icon", "link", "rarity", "details", "holders"}, made_badge
+    call("POST", "/admin/badges", operator_token,
+         {"description": "bad rarity", "icon_data": PNG, "rarity": 4}, expected=400, record=False)
     badge_list = call("GET", "/admin/badges", operator_token)
     assert isinstance(badge_list, list) and any(b["id"] == made_badge["id"] and b["holders"] == 0 for b in badge_list), badge_list
+    assert set(next(b for b in badge_list if b["id"] == made_badge["id"])) == set(made_badge), badge_list
     edited_badge = call("PATCH", f"/admin/badges/{made_badge['id']}", operator_token, {"rarity": 5, "details": "updated"})
     assert edited_badge["rarity"] == 5 and edited_badge["details"] == "updated", edited_badge
+    assert set(edited_badge) == {"id", "description", "icon", "link", "rarity", "details"}, edited_badge
     call("DELETE", f"/admin/badges/{made_badge['id']}", operator_token, expected=204)
 
     # ================================================== 3. user directory (operator)
@@ -706,7 +717,7 @@ def run_contract(origin, datasource):
     assert call("GET", f"/admin/guilds/{guild_id}", staff_token, expected=404)["code"] == 10004
     assert call("GET", "/admin/users", staff_token, expected=403)["code"] == 50013          # no VIEW_USERS
     assert call("GET", "/admin/staff/roles", staff_token, expected=403)["code"] == 50013      # no MANAGE_STAFF
-    assert call("GET", "/admin/badges", staff_token, expected=403)["code"] == 50013           # no MANAGE_USERS
+    assert call("GET", "/admin/badges", staff_token, expected=403)["code"] == 50013           # no VIEW_USERS
     overview = call("GET", "/admin", staff_token)
     assert overview["access"]["guilds"] is True and overview["access"]["users"] is False, overview["access"]
     assert [r["id"] for r in overview["staff_roles"]] == ["990000000000001002"], overview["staff_roles"]
@@ -751,7 +762,8 @@ def run_contract(origin, datasource):
     # Staff roles PATCH answers upstream's { roles } only, not the listing superset.
     reordered = call("PATCH", "/admin/staff/roles", staff_token, [{"id": "990000000000001001", "position": 1}])
     assert set(reordered) == {"roles"} and isinstance(reordered["roles"], list), reordered
-    # and a MANAGE_USERS role opens the badge surface
+    call("PATCH", "/admin/staff/roles", staff_token, [{"id": "990000000000009999", "position": 1}], expected=404, record=False)
+    # and a MANAGE_USERS role opens the badge surface (MANAGE_USERS implies VIEW_USERS)
     assign(990000000000001005)
     assert [b for b in call("GET", "/admin/badges", staff_token) if b["id"] != "1"] == []
     assert call("GET", "/admin/staff/roles", staff_token, expected=403)["code"] == 50013
@@ -763,7 +775,13 @@ def run_contract(origin, datasource):
     # Staff alumni badge sync (moderatorBadge.ts syncModeratorAlumni): a moderation-only role
     # sets CERTIFIED_MODERATOR (1 << 18) and removing it clears the flag again.
     mod_role = call("POST", "/admin/staff/roles", operator_token, {"name": "contract-mod", "rights": str(1 << 52), "position": 1}, expected=201)
+    # ADM-02: the /members routes are kept, documented native extra surface (the only
+    # assignment path that syncs the moderator-alumni badge); the duplicate
+    # /admin/staff/audit-log route was removed in favour of upstream /admin/audit-log.
     call("PUT", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)
+    members = call("GET", f"/admin/staff/roles/{mod_role['id']}/members", operator_token)
+    assert {m["id"] for m in members["members"]} == {str(staff_id)}, members
+    call("GET", "/admin/staff/audit-log", operator_token, expected=404, record=False)
     assert sql(datasource, f"SELECT public_flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
     assert sql(datasource, f"SELECT flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
     call("DELETE", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)

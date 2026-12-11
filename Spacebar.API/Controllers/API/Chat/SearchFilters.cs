@@ -88,6 +88,14 @@ public static partial class ChatEndpoints
         _ => null,
     };
 
+    // MessageSearch.ts:124-131: the mentions filter matches an explicit user mention or an
+    // @everyone message only; role mentions are not expanded to their members (CHAT-S01).
+    // Shared by the GET search (MessageReads.cs) and the POST tabs search (SearchTabs.cs);
+    // both bind @mentions as a JSON array of user ids.
+    private static string MentionsCondition() =>
+        " AND (@mentions=N'[]' OR m.mention_everyone=1 OR EXISTS (" +
+        "SELECT 1 FROM dbo.message_user_mentions u JOIN OPENJSON(@mentions) WITH (id bigint '$') j ON j.id=u.user_id WHERE u.message_id=m.id))";
+
     // searchMessages' WHERE additions after the channel list: searchable types, every content
     // word, author_type, mentions-everyone, has, pinned and the nsfw channel gate.
     private static (string Sql, List<(string Name, object? Value)> Args) SearchConditions(SearchOptions o)

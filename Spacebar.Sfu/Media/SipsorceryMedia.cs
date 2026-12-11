@@ -26,12 +26,44 @@ public sealed record SdpOfferInfo(
     int RepairedRidExtensionId = 0,
     IReadOnlyList<string>? SimulcastSendRids = null,
     IReadOnlyList<uint>? SimSsrcs = null,
-    IReadOnlyList<string>? RidSendIds = null)
+    IReadOnlyList<string>? RidSendIds = null,
+    IReadOnlyDictionary<string, RidStreamLimits>? RidLimits = null,
+    IReadOnlyDictionary<string, string>? VideoFmtpParameters = null)
 {
     /// <summary>RIDs from <c>a=simulcast:send</c>, falling back to <c>a=rid:... send</c>.</summary>
     public IReadOnlyList<string> SimulcastRids =>
         SimulcastSendRids is { Count: > 0 } ? SimulcastSendRids : RidSendIds ?? [];
+
+    /// <summary>Video fmtp max-framerate: <c>max-framerate</c> (VP8/VP9) or <c>max-fps</c> (H264), when declared.</summary>
+    public double? VideoMaxFramerate =>
+        TryFmtpDouble("max-framerate") ?? TryFmtpDouble("max-fps");
+
+    /// <summary>Video fmtp max-resolution as declared: <c>max-resolution=WxH</c>, <c>maxwidth</c>/<c>maxheight</c>, or H264 <c>max-fs</c> in macroblocks (returned raw).</summary>
+    public string? VideoMaxResolutionDescription
+    {
+        get
+        {
+            if (VideoFmtpParameters is null) return null;
+            if (VideoFmtpParameters.TryGetValue("max-resolution", out var r)) return r;
+            if (VideoFmtpParameters.TryGetValue("maxwidth", out var w) && VideoFmtpParameters.TryGetValue("maxheight", out var h)) return w + "x" + h;
+            if (VideoFmtpParameters.TryGetValue("max-fs", out var fs)) return fs + " macroblocks";
+            return null;
+        }
+    }
+
+    private double? TryFmtpDouble(string key) =>
+        VideoFmtpParameters is not null && VideoFmtpParameters.TryGetValue(key, out var v) &&
+        double.TryParse(v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : null;
 }
+
+/// <summary>
+/// Per-RID restrictions parsed from <c>a=rid:&lt;id&gt; send ...;maxwidth=..;maxheight=..;max-fps=..</c>
+/// (RFC 8858) in the offer. SIPSorcery 10.0.21 does not model a=rid at all (its SDP parser keeps
+/// rid/simulcast lines as raw extra attributes and SDPAudioVideoMediaFormat exposes fmtp only as
+/// an opaque string), so this SFU parses them from the raw offer text. Values are advisory:
+/// they declare what the publisher sends on that layer; the SFU stores them on the layer and
+/// does not enforce them by dropping frames (see README).</summary>
+public sealed record RidStreamLimits(int? MaxWidth, int? MaxHeight, double? MaxFramerate);
 
 /// <summary>
 /// Owns the SIPSorcery WebRTC endpoint factory: one <see cref="RTCPeerConnection"/> per peer,
@@ -141,8 +173,12 @@ public sealed class SipsorceryMedia : IDisposable
         peer.SelectedVideoCodec = offer.VideoCodec;
         peer.RidExtensionId = offer.RidExtensionId;
         peer.RepairedRidExtensionId = offer.RepairedRidExtensionId;
-        SeedSimulcast(peer.VideoSimulcast, offer.SimulcastRids, offer.SimSsrcs ?? []);
+        SeedSimulcast(peer.VideoSimulcast, offer.SimulcastRids, offer.SimSsrcs ?? [], offer.RidLimits);
         SeedSimulcast(peer.AudioSimulcast, [], []);
+        if (offer.VideoMaxFramerate is not null || offer.VideoMaxResolutionDescription is not null)
+            options.WriteLog($"Video fmtp limits declared by {peer.UniqueId} (advisory, not enforced): " +
+                $"max_framerate={offer.VideoMaxFramerate?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}, " +
+                $"max_resolution={offer.VideoMaxResolutionDescription ?? "?"}.");
 
         var ssrc = (uint)Random.Shared.Next(0x01000000, 0x7F000000);
         for (var i = 0; i < pc.AudioStreamList.Count; i++)
@@ -164,7 +200,8 @@ public sealed class SipsorceryMedia : IDisposable
             options.WriteLog("Offer has a video m-line but no usable video stream was configured.");
     }
 
-    private static void SeedSimulcast(List<SimulcastLayer> target, IReadOnlyList<string> rids, IReadOnlyList<uint> ssrcs)
+    private static void SeedSimulcast(List<SimulcastLayer> target, IReadOnlyList<string> rids, IReadOnlyList<uint> ssrcs,
+        IReadOnlyDictionary<string, RidStreamLimits>? ridLimits = null)
     {
         target.Clear();
         var count = Math.Max(rids.Count, ssrcs.Count);
@@ -172,8 +209,24 @@ public sealed class SipsorceryMedia : IDisposable
         {
             var rid = i < rids.Count ? rids[i] : "";
             var ssrc = i < ssrcs.Count ? ssrcs[i] : 0;
-            target.Add(new SimulcastLayer(rid, ssrc, QualityFor(rid, i)));
+            RidStreamLimits? limits = null;
+            if (ridLimits is not null && rid.Length > 0 && ridLimits.TryGetValue(rid, out var byRid))
+                limits = byRid;
+            target.Add(new SimulcastLayer(rid, ssrc, QualityFor(rid, i), limits?.MaxWidth, limits?.MaxHeight, limits?.MaxFramerate));
         }
+    }
+
+    /// <summary>Parses <c>a=fmtp</c> parameters (key=value pairs separated by ';') into a case-insensitive-key dictionary preserving values verbatim.</summary>
+    public static IReadOnlyDictionary<string, string> ParseFmtpParameters(string? fmtp)
+    {
+        var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(fmtp)) return parameters;
+        foreach (var pair in fmtp.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = pair.IndexOf('=');
+            if (eq > 0) parameters[pair[..eq].Trim()] = pair[(eq + 1)..].Trim();
+        }
+        return parameters;
     }
 
     /// <summary>Best-effort quality rank: known RID names win, otherwise the announcement order is low to high.</summary>
@@ -272,6 +325,7 @@ public sealed class SipsorceryMedia : IDisposable
         var repairedRidExtensionId = 0;
         var simulcastSendRids = new List<string>();
         var ridSendIds = new List<string>();
+        var ridLimits = new Dictionary<string, RidStreamLimits>(StringComparer.OrdinalIgnoreCase);
         var simSsrcs = new List<uint>();
 
         foreach (var raw in lines)
@@ -312,9 +366,36 @@ public sealed class SipsorceryMedia : IDisposable
             }
             if (media == "video" && line.StartsWith("a=rid:", StringComparison.Ordinal))
             {
-                var parts = line["a=rid:".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2 && parts[1].Equals("send", StringComparison.OrdinalIgnoreCase))
-                    ridSendIds.Add(parts[0]);
+                // RFC 8858: a=rid:<id> <direction> [<fmt>] *( ";" <restriction> )
+                // Restrictions (maxwidth/maxheight/max-fps/max-bitrate) may be attached to the
+                // direction token ("send;maxwidth=640") or follow it; parse every ';' segment.
+                var rest = line["a=rid:".Length..];
+                var space = rest.IndexOf(' ');
+                if (space > 0)
+                {
+                    var rid = rest[..space].Trim();
+                    var tokens = rest[(space + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    var direction = tokens.Length > 0 ? tokens[0].Split(';')[0] : "";
+                    if (direction.Equals("send", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ridSendIds.Add(rid);
+                        int? maxWidth = null, maxHeight = null;
+                        double? maxFps = null;
+                        foreach (var segment in string.Join(";", tokens).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            var eq = segment.IndexOf('=');
+                            if (eq <= 0) continue;
+                            var key = segment[..eq].Trim();
+                            var value = segment[(eq + 1)..].Trim();
+                            if (key.Equals("maxwidth", StringComparison.OrdinalIgnoreCase) && int.TryParse(value, out var w)) maxWidth = w;
+                            else if (key.Equals("maxheight", StringComparison.OrdinalIgnoreCase) && int.TryParse(value, out var h)) maxHeight = h;
+                            else if (key.Equals("max-fps", StringComparison.OrdinalIgnoreCase) &&
+                                     double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var fps)) maxFps = fps;
+                        }
+                        if (maxWidth.HasValue || maxHeight.HasValue || maxFps.HasValue)
+                            ridLimits[rid] = new RidStreamLimits(maxWidth, maxHeight, maxFps);
+                    }
+                }
                 continue;
             }
             if (media == "video" && line.StartsWith("a=ssrc-group:SIM", StringComparison.Ordinal))
@@ -373,7 +454,9 @@ public sealed class SipsorceryMedia : IDisposable
             repairedRidExtensionId,
             simulcastSendRids,
             simSsrcs,
-            ridSendIds);
+            ridSendIds,
+            ridLimits.Count > 0 ? ridLimits : null,
+            videoPt != 0 ? ParseFmtpParameters(videoFmtps.GetValueOrDefault(videoPt)) : null);
     }
 
     private static string NormalizeOffer(string offerSdp)
@@ -469,6 +552,11 @@ public sealed class SipsorceryMedia : IDisposable
             }
         }
 
+        // a=ice-lite is advertisement-only here: SIPSorcery 10.0.21 has no ICE-lite agent
+        // (it parses a=ice-lite from a remote offer only to force the controlling role, and
+        // never emits it). The line is kept so the answer shape matches the Go SFU / adapter
+        // expectations; functionally this peer runs full ICE as the controlled agent (see the
+        // IsController reflection flip in CreateAnswerAsync). Documented, not faked as a mode.
         if (!lines.Any(l => l.StartsWith("a=ice-lite", StringComparison.Ordinal)))
         {
             var idx = lines.FindIndex(l => l.StartsWith("a=ice-pwd:", StringComparison.Ordinal));

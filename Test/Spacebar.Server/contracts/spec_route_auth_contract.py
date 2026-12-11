@@ -97,15 +97,16 @@ def concrete(path):
 
 
 # discord-oss src/api/routes/gateway/bot.ts sets authentication: "never" and the checked-in
-# reference capture (fixtures/upstream-http.json) records a 200 without credentials; the official
-# spec marks it BotToken. Keep the measured upstream behavior, assert the documented body instead.
-INTENTIONALLY_PUBLIC = {("GET", "/gateway/bot")}
+# reference capture (fixtures/upstream-http.json) records a 200 without credentials, but the
+# official spec marks GET /gateway/bot BotToken. The official spec wins for this pass: the route
+# is swept like every other BotToken route below (the native 40001 shape for a missing
+# credential) and the measured-upstream public behavior stays a documented divergence, handled
+# explicitly in smoke.py. GET /gateway carries the empty {} requirement and stays public.
 
 
 def public(entry):
     method, path, security = entry["method"], entry["path"], entry["security"]
-    return (method, path) in INTENTIONALLY_PUBLIC or not security \
-        or any(not requirement for requirement in security)
+    return not security or any(not requirement for requirement in security)
 
 
 def run_contract(origin):
@@ -125,8 +126,6 @@ def run_contract(origin):
                 failures.append((method, path, "public route rejected with " + str(status), body))
             elif status >= 500:
                 failures.append((method, path, "public route failed with " + str(status), body))
-            elif (method, path) in INTENTIONALLY_PUBLIC:
-                assert isinstance(body, dict) and body.get("shards") == 1, (method, path, body)
             checks += 1
             continue
         # Native deliberately mirrors the measured Spacebar Route middleware: a missing credential

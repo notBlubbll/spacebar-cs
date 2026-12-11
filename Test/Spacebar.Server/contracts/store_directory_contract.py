@@ -92,36 +92,105 @@ def run_contract(origin, datasource):
     denied, body = call("GET", "/shop/search", expected=400)
     assert body["code"] == 40001, body
     checks += 1
-    ORBS = "8100000000000000000"
+    ORBS = "8100000000000000000"  # synthetic category sku, only synthesized when no mirrored product is the badge
     BADGE = "1342211853484429445"
+    # STORE-S01: the shop serves the embedded discord-oss assets/collectibles.json mirror (e9d908f3)
+    # through Collectibles.parse/withCustom: 102 categories in descending-sku order, prices zeroed,
+    # premium_type 2, hide_badge = not orbs-exclusive, position = parse index until overridden.
+    def _currencies(product):
+        return [price["currency"] for price in product.get("prices", {}).get("0", {}).get("country_prices", {}).get("prices", [])]
+
+    def _orbs_exclusive(product):
+        currencies = _currencies(product)
+        return "discord_orb" in currencies and all(currency == "discord_orb" for currency in currencies)
+
+    def _sells_orbs(product):
+        return "discord_orb" in _currencies(product)
+
+    def _amounts(product):
+        return [price["amount"] for group in product.get("prices", {}).values() for price in group.get("country_prices", {}).get("prices", [])]
+
+    def _searchable_skus(cats):
+        seen, found = set(), []
+        for category in cats:
+            for product in category["products"]:
+                if product["sku_id"] in seen:
+                    continue
+                seen.add(product["sku_id"])
+                ptype = product.get("type")
+                if ptype == 2000:
+                    variants = product.get("variants") or []
+                    ptype = variants[0].get("type") if variants else None
+                if ptype in (0, 1, 2, 3, 1000):
+                    found.append(product["sku_id"])
+        return found
+
+    def _snow_iso(sku):
+        from datetime import datetime, timedelta, timezone
+        moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=(int(sku) >> 22) + 1420070400000)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
     _, categories = call("GET", "/collectibles-categories/v2", owner)
-    assert categories["collections"] == [] and len(categories["categories"]) == 1, categories
-    orbs = categories["categories"][0]
-    assert orbs["sku_id"] == ORBS and orbs["name"] == "Orbs Exclusives", orbs
-    assert orbs["products"][0]["sku_id"] == BADGE and orbs["products"][0]["type"] == 3000, orbs["products"][0]
-    assert orbs["products"][0]["hide_badge"] is False and orbs["products"][0]["premium_type"] == 2
-    assert orbs["position"] == 0 and orbs["customized"] is False, orbs
-    assert orbs["products"][0]["prices"]["0"]["country_prices"]["prices"][0]["currency"] == "discord_orb"
+    mirrored = categories["categories"]
+    assert categories["collections"] == [] and len(mirrored) == 102, len(mirrored)
+    assert [category["position"] for category in mirrored] == list(range(102)), mirrored[:1]
+    assert all(category["customized"] is False for category in mirrored)
+    assert mirrored[0]["sku_id"] == "1561844530079076372" and mirrored[0]["name"] == "Deadpool/Wolverine", mirrored[0]
+    assert ORBS not in {category["sku_id"] for category in mirrored}  # badge is mirrored, so no synthetic Orbs category
+    assert mirrored[0]["products"][0]["prices"] and all(amount == 0 for amount in _amounts(mirrored[0]["products"][0])), mirrored[0]["products"][0]
+    orbs = next(category for category in mirrored if any(product["sku_id"] == BADGE for product in category["products"]))
+    ORBS_CAT = orbs["sku_id"]
+    badge = next(product for product in orbs["products"] if product["sku_id"] == BADGE)
+    assert badge["name"] == "Orbs Apprentice Badge" and badge["type"] == 3000, badge
+    assert badge["hide_badge"] is False and badge["premium_type"] == 2, badge
+    assert badge["prices"] and _currencies(badge) == ["discord_orb"] and all(amount == 0 for amount in _amounts(badge)), badge
     checks += 1
     _, categories_v1 = call("GET", "/collectibles-categories", owner)
-    assert categories_v1 == categories["categories"], categories_v1
+    assert categories_v1 == mirrored, categories_v1[:1]
     checks += 1
-    # collectibles-shop.ts over the empty custom catalog: the Orbs category is the only listing,
-    # it is orbs-exclusive, so the default page has no hero and no ranked products.
+    # collectibles-shop.ts over the mirrored catalog: hero is the first non-orbs-exclusive category,
+    # ranked is every non-orbs-exclusive listed product in category order.
     _, shop = call("GET", "/collectibles-shop", owner)
-    assert [category["sku_id"] for category in shop["categories"]] == [ORBS], shop["categories"]
-    assert [block["type"] for block in shop["shop_blocks"]] == [1, 2], shop["shop_blocks"]
-    assert shop["shop_blocks"][0]["subblocks"] == [] and shop["shop_blocks"][1]["ranked_sku_ids"] == [], shop["shop_blocks"]
+    listed = [category for category in mirrored if category["products"]]
+    assert [category["sku_id"] for category in shop["categories"]] == [category["sku_id"] for category in listed], shop["categories"][:1]
+    hero_cat = next(category for category in listed if not all(_orbs_exclusive(product) for product in category["products"]))
+    hero = shop["shop_blocks"][0]
+    assert hero["type"] == 0 and hero["category_sku_id"] == hero_cat["sku_id"] and hero["name"] == hero_cat["name"], hero
+    assert hero["ranked_sku_ids"] == (hero_cat["hero_ranking"] if hero_cat.get("hero_ranking") is not None else [product["sku_id"] for product in hero_cat["products"]]), hero
+    ranked_expected = []
+    for category in listed:
+        for product in category["products"]:
+            if not _orbs_exclusive(product) and product["sku_id"] not in ranked_expected:
+                ranked_expected.append(product["sku_id"])
+    assert shop["shop_blocks"][-1]["type"] == 2 and shop["shop_blocks"][-1]["ranked_sku_ids"] == ranked_expected, shop["shop_blocks"][-1]["ranked_sku_ids"][:3]
+    # orbs tab: one type-4 block per category holding an orbs-exclusive product (the Orbs category),
+    # then the non-exclusive orb-priced products.
     _, orb_shop = call("GET", "/collectibles-shop?tab=orbs", owner)
-    assert [block["type"] for block in orb_shop["shop_blocks"]] == [4], orb_shop["shop_blocks"]
-    assert orb_shop["shop_blocks"][0]["category_sku_id"] == ORBS and orb_shop["shop_blocks"][0]["ranked_sku_ids"] == [BADGE]
-    assert orb_shop["shop_blocks"][0]["show_button"] is False and [category["sku_id"] for category in orb_shop["categories"]] == [ORBS]
+    excl_cats = [category for category in listed if any(_orbs_exclusive(product) for product in category["products"])]
+    assert [block["category_sku_id"] for block in orb_shop["shop_blocks"] if block["type"] == 4] == [category["sku_id"] for category in excl_cats], orb_shop["shop_blocks"]
+    assert orb_shop["shop_blocks"][0]["ranked_sku_ids"] == [product["sku_id"] for product in excl_cats[0]["products"] if _orbs_exclusive(product)], orb_shop["shop_blocks"][0]
+    either_expected = []
+    for category in listed:
+        for product in category["products"]:
+            if _sells_orbs(product) and not _orbs_exclusive(product) and product["sku_id"] not in either_expected:
+                either_expected.append(product["sku_id"])
+    assert orb_shop["shop_blocks"][-1]["type"] == 2 and orb_shop["shop_blocks"][-1]["ranked_sku_ids"] == either_expected, orb_shop["shop_blocks"][-1]
+    assert [category["sku_id"] for category in orb_shop["categories"]] == [category["sku_id"] for category in listed if any(_sells_orbs(product) for product in category["products"])], orb_shop["categories"][:1]
     checks += 1
     _, product = call("GET", f"/collectibles-products/{BADGE}", owner)
     assert product["name"] == "Orbs Apprentice Badge" and product["sku_id"] == BADGE, product
     checks += 1
+    # Products nested inside bundles are indexed by sku directly (Collectibles.product over the full map).
+    bundle = next(product for category in mirrored for product in category["products"] if product["type"] == 1000 and product.get("bundled_products"))
+    _, nested = call("GET", f"/collectibles-products/{bundle['bundled_products'][0]['sku_id']}", owner)
+    assert nested["sku_id"] == bundle["bundled_products"][0]["sku_id"], nested
+    checks += 1
     _, missing = call("GET", "/collectibles-products/123", owner, expected=404)
     assert missing["code"] == 10027 and missing["message"] == "Unknown SKU", missing
+    checks += 1
+    # The one non-badge external SKU in the mirror (3-Day Nitro Credit) is unusable and unindexed.
+    _, external = call("GET", "/collectibles-products/1333912750274904064", owner, expected=404)
+    assert external["code"] == 10027, external
     checks += 1
 
     # virtual-currency redeem and the premium claim. The Orbs badge is the only orb-priced SKU.
@@ -136,6 +205,31 @@ def run_contract(origin, datasource):
     checks += 1
     _, missing_claim = call("PUT", "/users/@me/claim-premium-collectibles-product", owner, {}, expected=404)
     assert missing_claim["code"] == 10027, missing_claim
+    checks += 1
+    # A mirrored (non-custom) product resolves through the same grant index: redeem and claim both
+    # grant it, and the purchase list returns the mirrored shape. A second owner keeps the
+    # single-owner counts below intact.
+    orb_product = next(product for category in mirrored for product in category["products"]
+                       if product["sku_id"] != BADGE and product.get("type") in (0, 1, 2, 3) and _sells_orbs(product))
+    flat_product = next(product for category in mirrored for product in category["products"]
+                        if product.get("type") in (0, 1, 2, 3) and not _sells_orbs(product))
+    _, orb_read = call("GET", f"/collectibles-products/{orb_product['sku_id']}", other)
+    assert orb_read["sku_id"] == orb_product["sku_id"], orb_read
+    checks += 1
+    _, flat_redeem = call("POST", f"/virtual-currency/skus/{flat_product['sku_id']}/redeem", other, expected=404)
+    assert flat_redeem["code"] == 10027 and flat_redeem["message"] == "Unknown SKU", flat_redeem
+    checks += 1
+    _, mirrored_redeem = call("POST", f"/virtual-currency/skus/{orb_product['sku_id']}/redeem", other)
+    assert len(mirrored_redeem) == 1 and mirrored_redeem[0]["sku_id"] == orb_product["sku_id"], mirrored_redeem
+    assert mirrored_redeem[0]["type"] == 12 and mirrored_redeem[0]["user_id"] != user_id, mirrored_redeem
+    checks += 1
+    _, mirrored_claim = call("PUT", "/users/@me/claim-premium-collectibles-product", other, {"sku_id": orb_product["sku_id"]})
+    assert [row["sku_id"] for row in mirrored_claim] == [orb_product["sku_id"]], mirrored_claim
+    assert mirrored_claim[0]["purchase_type"] == 0 and mirrored_claim[0]["expires_at"] is None, mirrored_claim
+    checks += 1
+    _, mirrored_purchases = call("GET", "/users/@me/collectibles-purchases", other)
+    assert [row["sku_id"] for row in mirrored_purchases] == [orb_product["sku_id"]], mirrored_purchases
+    assert mirrored_purchases[0]["name"] == orb_product["name"] and mirrored_purchases[0]["type"] == orb_product["type"], mirrored_purchases
     checks += 1
     _, redeemed = call("POST", f"/virtual-currency/skus/{BADGE}/redeem", owner)
     assert len(redeemed) == 1, redeemed
@@ -161,8 +255,10 @@ def run_contract(origin, datasource):
     # the pinned upstream listing fixtures are [] only because they never grant anything.
     ENTITLEMENTS_APP = "521842831262875670"
     _, skus = call("GET", f"/applications/{ENTITLEMENTS_APP}/skus", owner)
-    assert len(skus) == 1 and skus[0]["id"] == BADGE and skus[0]["application_id"] == ENTITLEMENTS_APP, skus
-    assert skus[0]["name"] == "Orbs Apprentice Badge" and skus[0]["type"] == 3000, skus
+    assert {row["id"] for row in skus} == {BADGE, orb_product["sku_id"]}, skus
+    assert all(row["application_id"] == ENTITLEMENTS_APP for row in skus), skus
+    badge_sku = next(row for row in skus if row["id"] == BADGE)
+    assert badge_sku["name"] == "Orbs Apprentice Badge" and badge_sku["type"] == 3000, badge_sku
     _, no_skus = call("GET", "/applications/1/skus", owner)
     assert no_skus == [], no_skus
     checks += 1
@@ -173,7 +269,9 @@ def run_contract(origin, datasource):
     assert all(item["consumed"] is False and item["starts_at"] is None and item["ends_at"] is None for item in mine)
     checks += 1
     _, app_entitlements = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements", owner)
-    assert len(app_entitlements) == 3, app_entitlements
+    # The listing is application-wide (no user filter): three owner grants plus the other owner's
+    # mirrored redemption and claim.
+    assert len(app_entitlements) == 5, app_entitlements
     _, no_app_entitlements = call("GET", "/applications/1/entitlements", owner)
     assert no_app_entitlements == [], no_app_entitlements
     checks += 1
@@ -192,7 +290,7 @@ def run_contract(origin, datasource):
     sql(datasource, f"UPDATE dbo.entitlements SET consumed=1 WHERE id={mine[0]['id']};")
     _, unexcluded = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements", owner)
     _, excluded = call("GET", f"/applications/{ENTITLEMENTS_APP}/entitlements?exclude_consumed=true", owner)
-    assert len(unexcluded) == 3 and len(excluded) == 2, (unexcluded, excluded)
+    assert len(unexcluded) == 5 and len(excluded) == 4, (unexcluded, excluded)
     checks += 1
     call("DELETE", f"/users/@me/entitlements/{mine[1]['id']}", owner, expected=204)
     _, after_revoke = call("GET", "/users/@me/entitlements", owner)
@@ -219,18 +317,25 @@ def run_contract(origin, datasource):
     assert search["skus"] == [] and search["pagination"] == {"offset": 5, "limit": 1, "total": 0, "has_more": False}, search
     checks += 1
     _, capped = call("GET", "/shop/search?limit=9999&offset=nope&item_types=0,1&item_types=2", owner)
-    assert capped["pagination"] == {"offset": 0, "limit": 200, "total": 0, "has_more": False}, capped
+    assert capped["pagination"] == {"offset": 0, "limit": 200, "total": len(_searchable_skus(mirrored)), "has_more": True}, capped["pagination"]
+    assert len(capped["skus"]) == 200, capped["skus"][:3]
     checks += 1
     _, front = call("GET", "/storefront/collections?collection_ids=1,2", owner)
     assert front == {"collections": []}, front
     checks += 1
-    _, asked = call("GET", f"/storefront/collections?collection_ids={ORBS}", owner)
+    # The synthetic Orbs category sku is not a mirrored collection (the badge lives in the Orbs category).
+    _, synthetic = call("GET", f"/storefront/collections?collection_ids={ORBS}", owner)
+    assert synthetic == {"collections": []}, synthetic
+    checks += 1
+    _, asked = call("GET", f"/storefront/collections?collection_ids={ORBS_CAT}", owner)
     collection = asked["collections"][0]
-    assert collection["id"] == ORBS and collection["is_orbs_exclusive"] is True and collection["application_id"] == COLLECTIBLES, collection
-    assert collection["created_at"] == "2076-03-12T17:48:10.722Z" and collection["products"][0]["sku_ids"] == [BADGE], collection
+    assert collection["id"] == ORBS_CAT and collection["application_id"] == COLLECTIBLES, collection
+    assert collection["is_orbs_exclusive"] == all(_orbs_exclusive(product) for product in orbs["products"]), collection
+    assert collection["product_ids"] == [product["sku_id"] for product in orbs["products"]], collection
+    assert collection["created_at"] == _snow_iso(ORBS_CAT) and collection["products"][0]["sku_ids"] == [BADGE], collection
     # storefrontCollection copies every category field outside CATEGORY_FIELDS into tenant metadata.
     meta = collection["tenant_metadata"]["collectibles"]
-    assert meta["hero_ranking"] == [BADGE], meta
+    assert meta["hero_ranking"] == orbs["hero_ranking"], meta
     assert collection["products"][0]["tenant_metadata"]["collectibles"]["hide_badge"] is False
     assert collection["products"][0]["skus"][0]["tenant_metadata"]["collectibles"]["option_selector_display_value"] is None
     checks += 1
@@ -238,7 +343,8 @@ def run_contract(origin, datasource):
     assert foreign == {"collections": [], "total": 0}, foreign
     checks += 1
     _, home = call("GET", f"/storefront/collections/applications?application_id={COLLECTIBLES}&include_products=false&limit=5", owner)
-    assert home["total"] == 1 and home["collections"][0]["products"] == [] and home["collections"][0]["product_ids"] == [BADGE], home
+    assert home["total"] == len(listed) and home["collections"][0]["id"] == listed[0]["sku_id"], home["total"]
+    assert home["collections"][0]["products"] == [] and home["collections"][0]["product_ids"] == [product["sku_id"] for product in listed[0]["products"]], home["collections"][0]
     checks += 1
     _, empty_listings = call("GET", "/store/published-listings/skus", owner)
     assert empty_listings == []
@@ -365,8 +471,19 @@ def run_contract(origin, datasource):
     assert gif_auth["code"] == 40001
     checks += 1
 
+    # STORE-S03: similar-games scores the merged detectable catalog by shared themes upstream
+    # (games.ts similar()); with discordGames off the catalog is the themeless fixture plus custom
+    # games, so every id here deterministically answers []. Themed scoring needs the live
+    # https://discord.com/api/v10/games/detectable list behind Spacebar:externalRequests:discordGames.
     _, games = call("GET", "/content-inventory/users/@me/similar-games/900000000000000001", owner)
     assert games == {"similar_games": []}
+    checks += 1
+    _, games_mobile = call("GET", "/content-inventory/users/@me/similar-games/900000000000000002", owner)
+    assert games_mobile == {"similar_games": []}
+    _, games_unknown = call("GET", "/content-inventory/users/@me/similar-games/999999999999999999", owner)
+    assert games_unknown == {"similar_games": []}
+    _, games_again = call("GET", "/content-inventory/users/@me/similar-games/900000000000000001", owner)
+    assert games_again == games
     checks += 1
     _, games_auth = call("GET", "/content-inventory/users/@me/similar-games/1", expected=400)
     assert games_auth["code"] == 40001
@@ -485,29 +602,35 @@ def run_contract(origin, datasource):
     _, unknown_builtin = call("PATCH", "/admin/store/builtin/1", owner, {"hidden": True}, expected=404)
     assert unknown_builtin["message"] == "Unknown pack", unknown_builtin
     checks += 1
-    _, builtin = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"hidden": True, "name": "Local Orbs"})
-    assert builtin["sku_id"] == ORBS and builtin["hidden"] is True and builtin["name"] == "Local Orbs" and builtin["customized"] is True, builtin
+    # STORE-S01: builtin packs are the mirrored categories; exercise hide/override on the first one.
+    BUILTIN = mirrored[0]["sku_id"]
+    BUILTIN_NAME = mirrored[0]["name"]
+    _, builtin = call("PATCH", f"/admin/store/builtin/{BUILTIN}", owner, {"hidden": True, "name": "Local Pack"})
+    assert builtin["sku_id"] == BUILTIN and builtin["hidden"] is True and builtin["name"] == "Local Pack" and builtin["customized"] is True, builtin
     checks += 1
     _, with_builtin = call("GET", "/admin/store", owner)
-    orbs_row = next(row for row in with_builtin["builtin"] if row["sku_id"] == ORBS)
-    assert orbs_row["hidden"] is True and orbs_row["name"] == "Local Orbs" and orbs_row["customized"] is True, orbs_row
+    builtin_rows = with_builtin["builtin"]
+    assert len(builtin_rows) == len(mirrored), len(builtin_rows)
+    builtin_row = next(row for row in builtin_rows if row["sku_id"] == BUILTIN)
+    assert builtin_row["hidden"] is True and builtin_row["name"] == "Local Pack" and builtin_row["customized"] is True and builtin_row["items"] > 0, builtin_row
     checks += 1
     # A hidden builtin pack leaves the public shop. Custom packs stay in front of it.
     _, hidden_public = call("GET", "/collectibles-categories/v2", owner)
     hidden_ids = [row["sku_id"] for row in hidden_public["categories"]]
-    assert ORBS not in hidden_ids and hidden_ids[0] == other_pack["id"] and pack_id in hidden_ids, hidden_public
+    assert BUILTIN not in hidden_ids and hidden_ids[0] == other_pack["id"] and pack_id in hidden_ids, hidden_ids[:3]
+    assert len(hidden_ids) == len(mirrored) + 1, len(hidden_ids)  # both custom packs, one hidden builtin
     checks += 1
-    _, restored = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"reset": True, "hidden": False})
-    assert restored["name"] == "Orbs Exclusives" and restored["hidden"] is False and restored["customized"] is False, restored
+    _, restored = call("PATCH", f"/admin/store/builtin/{BUILTIN}", owner, {"reset": True, "hidden": False})
+    assert restored["name"] == BUILTIN_NAME and restored["hidden"] is False and restored["customized"] is False, restored
     checks += 1
     _, still_public = call("GET", "/collectibles-categories/v2", owner)
     public_ids = [row["sku_id"] for row in still_public["categories"]]
-    assert public_ids[:2] == [other_pack["id"], pack_id] and public_ids[-1] == ORBS, still_public
+    assert public_ids[:2] == [other_pack["id"], pack_id] and len(public_ids) == len(mirrored) + 2, public_ids[:3]
     custom = still_public["categories"][0]
     assert custom["name"] == "Second" and custom["products"][0]["sku_id"] == item_id, custom
     assert custom["products"][0]["name"] == "Nameplate" and custom["products"][0]["type"] == 2 and custom["products"][0]["hide_badge"] is True
     assert custom["products"][0]["prices"]["0"]["country_prices"]["prices"][0] == {"amount": 0, "currency": "usd", "exponent": 2}
-    assert still_public["categories"][1]["products"] == [] and still_public["categories"][-1]["name"] == "Orbs Exclusives"
+    assert still_public["categories"][1]["products"] == [] and still_public["categories"][-1]["name"] == mirrored[-1]["name"]
     checks += 1
     _, custom_v1 = call("GET", "/collectibles-categories", owner)
     assert custom_v1 == still_public["categories"], custom_v1
@@ -515,8 +638,9 @@ def run_contract(origin, datasource):
     hero = custom_shop["shop_blocks"][0]
     assert hero["type"] == 0 and hero["category_sku_id"] == other_pack["id"] and hero["ranked_sku_ids"] == [item_id], hero
     assert hero["title"] == "Second" and hero["category_store_listing_id"] == other_pack["id"], hero
-    assert custom_shop["shop_blocks"][-1]["type"] == 2 and custom_shop["shop_blocks"][-1]["ranked_sku_ids"] == [item_id], custom_shop["shop_blocks"][-1]
-    assert [category["sku_id"] for category in custom_shop["categories"]] == [other_pack["id"], ORBS], custom_shop["categories"]
+    assert custom_shop["shop_blocks"][-1]["type"] == 2 and item_id in custom_shop["shop_blocks"][-1]["ranked_sku_ids"] and len(custom_shop["shop_blocks"][-1]["ranked_sku_ids"]) > 1000, custom_shop["shop_blocks"][-1]["ranked_sku_ids"][:3]
+    shop_ids = [category["sku_id"] for category in custom_shop["categories"]]
+    assert shop_ids[0] == other_pack["id"] and ORBS not in shop_ids and BUILTIN in shop_ids and len(shop_ids) == len(mirrored) + 1, shop_ids[:3]
     checks += 1
     _, custom_product = call("GET", f"/collectibles-products/{item_id}", owner)
     assert custom_product["category_sku_id"] == other_pack["id"] and custom_product["items"][0]["asset"] == f"nameplates/custom/{item_id}/", custom_product
@@ -536,29 +660,31 @@ def run_contract(origin, datasource):
     assert custom_collection["products"][0]["tenant_metadata"]["collectibles"]["hide_badge"] is True
     checks += 1
     # A builtin override fans its name, position and uploaded art into the public catalogue.
-    _, styled = call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {
-        "name": "Styled Orbs", "summary": "Styled", "position": 7, "banner_data": png, "logo_data": png,
+    _, styled = call("PATCH", f"/admin/store/builtin/{BUILTIN}", owner, {
+        "name": "Styled Pack", "summary": "Styled", "position": 7, "banner_data": png, "logo_data": png,
     })
     assert styled["customized"] is True and styled["position"] == 7, styled
     _, styled_public = call("GET", "/collectibles-categories/v2", owner)
-    styled_orbs = next(row for row in styled_public["categories"] if row["sku_id"] == ORBS)
-    assert styled_orbs["name"] == "Styled Orbs" and styled_orbs["hero_block_title"] == "Styled Orbs"
-    assert styled_orbs["position"] == 7 and styled_orbs["customized"] is True
-    assert styled_orbs["hero_banner_url"] == styled_orbs["catalog_banner_url"] == styled_orbs["featured_block_url"] == styled["banner"]
-    assert styled_orbs["hero_logo_url"] == styled_orbs["logo_url"] == styled["logo"]
-    _, styled_front = call("GET", f"/storefront/collections?collection_ids={ORBS}", owner)
-    assert styled_front["collections"][0]["name"] == "Styled Orbs"
-    call("PATCH", f"/admin/store/builtin/{ORBS}", owner, {"reset": True, "hidden": False})
+    styled_pack = next(row for row in styled_public["categories"] if row["sku_id"] == BUILTIN)
+    assert styled_pack["name"] == "Styled Pack" and styled_pack["hero_block_title"] == "Styled Pack"
+    assert styled_pack["summary"] == "Styled"
+    assert styled_pack["position"] == 7 and styled_pack["customized"] is True
+    assert styled_pack["hero_banner_url"] == styled_pack["catalog_banner_url"] == styled_pack["featured_block_url"] == styled["banner"]
+    assert styled_pack["hero_logo_url"] == styled_pack["logo_url"] == styled["logo"]
+    _, styled_front = call("GET", f"/storefront/collections?collection_ids={BUILTIN}", owner)
+    assert styled_front["collections"][0]["name"] == "Styled Pack"
+    call("PATCH", f"/admin/store/builtin/{BUILTIN}", owner, {"reset": True, "hidden": False})
     checks += 1
-    # shop/search.ts over the custom catalog: only searchable item types, filters, ordering and paging.
-    _, searched = call("GET", "/shop/search?item_types=NAMEPLATE&search=nameplate&sort_type=alphabetical&sort_direction=asc", owner)
+    # shop/search.ts over the full catalog plus custom packs: only searchable item types, filters,
+    # ordering and paging. The custom item's patched summary ("Brighter") occurs in no mirrored text.
+    _, searched = call("GET", "/shop/search?item_types=NAMEPLATE&search=brighter&sort_type=alphabetical&sort_direction=asc", owner)
     assert searched["skus"] == [item_id] and searched["pagination"] == {"offset": 0, "limit": 50, "total": 1, "has_more": False}, searched
     checks += 1
-    _, excluded_type = call("GET", "/shop/search?item_types=AVATAR_DECORATION", owner)
+    _, excluded_type = call("GET", "/shop/search?item_types=AVATAR_DECORATION&search=brighter", owner)
     assert excluded_type["skus"] == [] and excluded_type["pagination"]["total"] == 0, excluded_type
     checks += 1
     _, paged = call("GET", "/shop/search?offset=1&limit=1", owner)
-    assert paged["skus"] == [] and paged["pagination"] == {"offset": 1, "limit": 1, "total": 1, "has_more": False}, paged
+    assert paged["skus"] and paged["pagination"] == {"offset": 1, "limit": 1, "total": len(_searchable_skus(mirrored)) + 1, "has_more": True}, paged
     checks += 1
     _, missing_term = call("GET", "/shop/search?search=not-a-real-name", owner)
     assert missing_term["skus"] == [] and missing_term["pagination"]["total"] == 0, missing_term

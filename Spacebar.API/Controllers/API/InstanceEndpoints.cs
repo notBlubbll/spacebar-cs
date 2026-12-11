@@ -33,8 +33,7 @@ internal static class InstanceEndpoints
         // policies/instance/index.ts returns Config.get().general verbatim (GeneralConfiguration).
         app.MapGet("/api/policies/instance", (InstanceSettings s) => General(s));
         app.MapGet("/api/gateway", (InstanceSettings s) => new { url = s.Gateway });
-        app.MapGet("/api/gateway/bot", (InstanceSettings s) => new { url = s.Gateway, shards = 1,
-            session_start_limit = new { total = 1000, remaining = 999, reset_after = 14400000, max_concurrency = 1 } });
+        app.MapGet("/api/gateway/bot", GatewayBot);
         app.MapGet("/.well-known/spacebar", (InstanceSettings s) => new { api = s.Api + "/api/" });
         app.MapGet("/.well-known/spacebar/client", (InstanceSettings s) =>
         {
@@ -78,6 +77,21 @@ internal static class InstanceEndpoints
         }
         payload["guild_experiments"] = Array.Empty<object>();
         return Results.Json(payload);
+    }
+
+    // discord-api-spec marks GET /gateway/bot BotToken (GET /gateway stays public). Measured
+    // spacebar answered it publicly, but the official spec wins here: no usable credential gets
+    // the native 40001 shape, an authenticated non-bot gets the native bot-only 403/50001 shape
+    // (see LobbyEndpoints.Access), and only a bot session sees the limits payload.
+    private static async Task<IResult> GatewayBot(HttpRequest request, InstanceSettings settings, SpacebarSessions sessions, CancellationToken ct)
+    {
+        var identity = await sessions.InspectForRateLimitAsync(request.Headers.Authorization.ToString(),
+            request.HttpContext.Connection.RemoteIpAddress?.ToString(), SpacebarSessions.RequestFingerprint(request.HttpContext), ct);
+        if (identity is null) return SpacebarHttp.Unauthenticated(request);
+        if (!identity.Value.Bot)
+            return Results.Json(new { code = 50001, message = "Missing Access", request = SpacebarHttp.RequestLine(request) }, statusCode: 403);
+        return Results.Json(new { url = settings.Gateway, shards = 1,
+            session_start_limit = new { total = 1000, remaining = 999, reset_after = 14400000, max_concurrency = 1 } });
     }
 
     private static string Base64Url(byte[] bytes) =>

@@ -305,10 +305,28 @@ def run_oauth2_workflows(http, origin, datasource):
     # --- /oauth2/keys (public JWKS) and the user role-connection OAuth2 surface ---
     keys = call("GET", "/api/oauth2/keys")
     assert isinstance(keys, dict) and isinstance(keys.get("keys"), list) and keys["keys"], keys
-    jwk = keys["keys"][0]
-    assert jwk["kty"] == "EC" and jwk["crv"] == "P-521" and jwk["alg"] == "ES512" and jwk["use"] == "sig", jwk
+    by_kty = {entry["kty"]: entry for entry in keys["keys"]}
+    jwk = by_kty["EC"]
+    assert jwk["crv"] == "P-521" and jwk["alg"] == "ES512" and jwk["use"] == "sig", jwk
     assert jwk["kid"] and jwk["x"] and jwk["y"] and "d" not in jwk, jwk
-    print("PASS: /oauth2/keys publishes the public ES512 JWK without private material")
+    # SPEC-12: the official OAuth2Key shape also documents an RSA signing key. The JWKS must
+    # publish a real RS256 RSA JWK (n/e, use=sig, kid) alongside the EC key, with no private
+    # material, and the key must be the persisted instance key (stable across fetches).
+    rsa = by_kty["RSA"]
+    assert rsa["alg"] == "RS256" and rsa["use"] == "sig" and rsa["kid"] and rsa["kid"] != jwk["kid"], rsa
+    assert all(field not in rsa for field in ("d", "p", "q", "dp", "dq", "qi")), rsa
+
+    def _b64url_decode(value):
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+    modulus = _b64url_decode(rsa["n"])
+    exponent = _b64url_decode(rsa["e"])
+    assert len(modulus) == 256 and int.from_bytes(modulus, "big").bit_length() == 2048, rsa
+    assert int.from_bytes(exponent, "big") == 65537, rsa
+    again = call("GET", "/api/oauth2/keys")
+    rsa_again = {entry["kty"]: entry for entry in again["keys"]}["RSA"]
+    assert rsa_again["kid"] == rsa["kid"] and rsa_again["n"] == rsa["n"] and rsa_again["e"] == rsa["e"], rsa_again
+    print("PASS: /oauth2/keys publishes the public ES512 and RSA (RS256) JWKs without private material")
 
     role_token = "rc_" + secrets.token_urlsafe(24)
     sql(f"INSERT dbo.oauth2_tokens(id,user_id,application_id,authorization_id,scopes,access_token_hash,refresh_token_hash,code_hash,expires_at) "

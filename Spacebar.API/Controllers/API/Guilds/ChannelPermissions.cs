@@ -30,7 +30,10 @@ public static partial class GuildEndpoints
     }
 
     // Caller gate shared by both routes (docs.discord.com "Get Channel Member/Role Permissions"):
-    // VIEW_CHANNEL, plus CONNECT for voice and stage channels.
+    // VIEW_CHANNEL, plus CONNECT for voice and stage channels. The discord-api-spec documents no
+    // such gate for these reads; the native visibility requirement is kept deliberately and is
+    // asserted (with the bot-masking exemption, DM/group-DM and stage CONNECT) in
+    // app_channels_contract.py.
     private static async Task<GuildRow> RequirePermissionChannel(GuildRequest r, long channelId)
     {
         var bits = await RequireChannel(r, channelId);

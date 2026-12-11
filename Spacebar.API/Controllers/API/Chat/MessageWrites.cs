@@ -116,6 +116,10 @@ public static partial class ChatEndpoints
         // Upstream Channel.isWritable: category, forum, media and directory cannot receive
         // messages; stage/voice/news/store/text/threads/DMs can.
         if (ch.Type is 4 or 14 or 15 or 16) throw new ChatError(400,0,$"Cannot send messages to channel of type {ch.Type}");
+        // Intentional native extra (CHAT-S03): PUT /channels/{channelId}/messages/{messageId} is
+        // registered in ChatEndpoints.MapChat as a staff-gated backfill. discord-oss e9d908f3 has
+        // no handler for it, but the documented OpenAPI and both route inventories list the PUT
+        // pair and ContractRoutes validates its payload, so the route stays deliberately.
         var backfill = r.Method == "PUT";
         if (backfill) await r.Right(RightBackdate);
         // Same-connection EF probe: inside the write transaction the Bound() context sees the same

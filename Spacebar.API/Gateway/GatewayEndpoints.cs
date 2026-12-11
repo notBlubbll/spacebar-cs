@@ -477,6 +477,11 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         };
         isBot = bot;
         intents = requestedIntents;
+        // GW-05 (documented non-gap): discord-oss e9d908f3 declares 4011 SHARDING_REQUIRED and
+        // 4013 INVALID_INTENTS in src/util/util/Constants.ts:13-14 and the CLOSECODES enum in
+        // src/gateway/util/Constants.ts:45,47, but src/gateway never emits them. The only intent/
+        // shard closes upstream emits are Disallowed_intent here (Identify.ts:156 -> 4014) and
+        // Invalid_shard below (Identify.ts:170 -> 4010); native matches both and adds neither 4011 nor 4013.
         if (bot && !GatewayIntents.BotIntentsAllowed(requestedIntents, applicationFlags, guildCount))
             throw new GatewayError(4014, "Disallowed intent(s)");
         // discord-oss gateway identify bucket: 12 requests / 60s (bot 60), keyed per identified account.
@@ -509,10 +514,27 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         bool clientStateV2 = (capabilities & (1 << 10)) != 0;
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
+        long traceStart = Stopwatch.GetTimestamp();
         var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url, gatewaySessionId);
         await using (db)
         {
-            if (snapshot.Ready is Dictionary<string, object?> ready) ready["session_id"] = gatewaySessionId;
+            if (snapshot.Ready is Dictionary<string, object?> ready)
+            {
+                ready["session_id"] = gatewaySessionId;
+                // GW-S03: discord-oss Identify.ts:892-898,968-971 builds
+                // _trace = [JSON.stringify([gatewayShardName, {micros, calls:[...]}])] and assigns
+                // d._trace unconditionally; Event.ts:130 declares _trace?: string[] on ReadyEventData.
+                // gatewayShardName is WORKER_NAME ?? "sb-gateway" (Identify.ts:99). Native READY has
+                // no per-phase stopwatches, so the trace carries the hydration elapsed and the
+                // upstream terminal buildTraceTime node (Identify.ts:968) with the same shape.
+                long micros = (long)((Stopwatch.GetTimestamp() - traceStart) * 1_000_000.0 / Stopwatch.Frequency);
+                string shardName = Environment.GetEnvironmentVariable("WORKER_NAME") ?? "sb-gateway";
+                var traceRoot = new object[] {
+                    shardName,
+                    new { micros, calls = new object[] { "buildTraceTime", new { micros } } }
+                };
+                ready["_trace"] = new[] { JsonSerializer.Serialize(traceRoot) };
+            }
             resumeState = events.CreateResume(sub, gatewaySessionId!, me.DeviceId, deviceLease, CreateCleanup(DateTime.UtcNow, me, deviceLease), this);
             await Dispatch("READY", snapshot.Ready);
             foreach (var guild in snapshot.BotGuilds) await Dispatch("GUILD_CREATE", guild);

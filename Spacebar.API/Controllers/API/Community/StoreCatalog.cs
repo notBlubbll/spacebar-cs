@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// discord-oss e9d908f3 shop and storefront GET routes. The mirrored catalog is the empty snapshot
-// Collectibles.parse("[]") produces, which still synthesises the free "Orbs Exclusives" category and
-// its Orbs Apprentice Badge. Custom packs from dbo.store_packs are merged in front of it
-// (Collectibles.withCustom), and a hidden builtin pack is left out of the shop.
+// discord-oss e9d908f3 shop and storefront GET routes. The mirrored catalog is the embedded
+// Resources/Assets/collectibles.json snapshot of discord-oss assets/collectibles.json at
+// e9d908f3d373fe4b18621e6862300739814c600c (src/util/util/Collectibles.ts parse/withCustom),
+// served unless the resource is missing or corrupt, in which case parse("[]") synthesising the
+// free "Orbs Exclusives" category and its Orbs Apprentice Badge remains the fallback. Custom
+// packs from dbo.store_packs are merged in front of it (Collectibles.withCustom), and a hidden
+// builtin pack is left out of the shop while staying in the product index.
 //   GET /api/collectibles-categories/v2          { categories: [...custom, orbs], collections: [] }
 //   GET /api/collectibles-products/{sku_id}      the orbs product, or 404 Unknown SKU
 //   GET /api/shop/search                         { skus: [], pagination }
@@ -11,6 +14,8 @@
 //   GET /api/store/published-listings/skus       [] , or the guild-powerup fixture when application_id matches
 //   GET /api/sticker-packs/{pack_id}             one pack, or 404 Unknown sticker pack
 using System.Globalization;
+using System.IO;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -373,8 +378,16 @@ public static partial class CommunityEndpoints
         return Results.Json(pack, DirectoryJson);
     }
 
-    // Collectibles.withCustom over parse("[]"): custom packs first, then the Orbs fixture unless hidden.
+    // Collectibles.withCustom over parse(<embedded collectibles.json>): custom packs first, then the
+    // mirrored builtin packs (position-stamped and override-merged, hidden ones left out of the shop
+    // but kept in the product index, matching Collectibles.product over the full index).
     private sealed record PublicShop(List<Dictionary<string, object?>> Categories, List<Dictionary<string, object?>> Products);
+
+    private sealed record MirroredCatalog(List<Dictionary<string, object?>> Categories, Dictionary<string, Dictionary<string, object?>> Products);
+
+    private static readonly object MirroredGate = new();
+
+    private static readonly Dictionary<string, MirroredCatalog> MirroredCache = new(StringComparer.Ordinal);
 
     private static async Task<PublicShop> PublicCatalog(Request r)
     {
@@ -389,7 +402,7 @@ public static partial class CommunityEndpoints
         var hidden = await r.Rows("SELECT CONVERT(varchar(20),sku_id) sku_id,hidden,customization FROM dbo.store_hidden_packs");
         var byPack = items.ToLookup(row => row["pack_id"] as string);
         var categories = new List<Dictionary<string, object?>>();
-        var products = new List<Dictionary<string, object?>>();
+        var customProducts = new List<Dictionary<string, object?>>();
         foreach (var pack in packs)
         {
             var packProducts = new List<Dictionary<string, object?>>();
@@ -398,7 +411,7 @@ public static partial class CommunityEndpoints
                 var product = CustomProduct(pack, item);
                 if (product is null) continue;
                 packProducts.Add(product);
-                products.Add(product);
+                customProducts.Add(product);
             }
             var id = pack["id"] as string;
             var banner = PackArt(id, "banner", pack["banner_hash"] as string);
@@ -421,46 +434,295 @@ public static partial class CommunityEndpoints
                 ["mobile_bg_url"] = null,
             });
         }
-        var orbsHidden = hidden.Any(row => Equals(row["sku_id"], OrbsCategorySku) && row["hidden"] is true);
-        if (!orbsHidden)
+        var settings = r.Http.RequestServices.GetRequiredService<InstanceSettings>();
+        var mirrored = MirroredCatalogFor(settings);
+        var overrides = new Dictionary<string, JsonObject?>(StringComparer.Ordinal);
+        var hiddenSkus = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in hidden)
         {
-            var orbs = OrbsCategory();
-            var over = hidden.FirstOrDefault(row => Equals(row["sku_id"], OrbsCategorySku));
+            if (row["sku_id"] is not string sku) continue;
+            if (row["hidden"] is true) hiddenSkus.Add(sku);
             JsonObject? meta = null;
-            if (over?["customization"] is string json && json.Length > 0)
+            if (row["customization"] is string json && json.Length > 0)
                 try { meta = JsonNode.Parse(json) as JsonObject; }
                 catch (JsonException) { meta = null; }
+            overrides[sku] = meta;
+        }
+        var builtin = new List<Dictionary<string, object?>>();
+        for (var index = 0; index < mirrored.Categories.Count; index++)
+        {
+            var source = mirrored.Categories[index];
+            var sku = source["sku_id"] as string ?? "";
+            var copy = new Dictionary<string, object?>(source);
+            overrides.TryGetValue(sku, out var meta);
+            // withCustom stamps every builtin pack: position is the override or its parse index, and
+            // customized records whether an override row carries any customization at all.
+            copy["position"] = meta is not null && meta["position"] is JsonNode position && position.GetValueKind() == JsonValueKind.Number ? position.GetValue<int>() : index;
+            copy["customized"] = meta is { Count: > 0 };
             if (meta is not null)
             {
                 // Collectibles.withCustom: name also becomes the hero title, and the banner/logo
                 // overrides fan out over every art field the shop reads.
                 if (meta["name"]?.GetValue<string>() is string name)
                 {
-                    orbs["name"] = name;
-                    orbs["hero_block_title"] = name;
+                    copy["name"] = name;
+                    copy["hero_block_title"] = name;
                 }
-                if (meta["summary"]?.GetValue<string>() is string summary) orbs["summary"] = summary;
-                if (meta["position"] is JsonNode position && position.GetValueKind() == JsonValueKind.Number)
-                    orbs["position"] = position.GetValue<int>();
+                if (meta["summary"]?.GetValue<string>() is string summary) copy["summary"] = summary;
                 if (meta["banner_hash"]?.GetValue<string>() is string bannerHash)
                 {
-                    var banner = BuiltinArt(r, OrbsCategorySku, "banner", bannerHash);
+                    var banner = BuiltinArt(r, sku, "banner", bannerHash);
                     foreach (var field in new[] { "hero_banner_url", "catalog_banner_url", "featured_block_url", "mobile_banner_url", "mobile_hero_url" })
-                        orbs[field] = banner;
-                    orbs["hero_banner_animated_url"] = null;
+                        copy[field] = banner;
+                    copy["hero_banner_animated_url"] = null;
                 }
                 if (meta["logo_hash"]?.GetValue<string>() is string logoHash)
                 {
-                    var logo = BuiltinArt(r, OrbsCategorySku, "logo", logoHash);
-                    orbs["logo_url"] = logo;
-                    orbs["hero_logo_url"] = logo;
+                    var logo = BuiltinArt(r, sku, "logo", logoHash);
+                    copy["logo_url"] = logo;
+                    copy["hero_logo_url"] = logo;
                 }
-                orbs["customized"] = meta.Count > 0;
             }
-            categories.Add(orbs);
-            products.Add((Dictionary<string, object?>)((object[])orbs["products"]!)[0]);
+            builtin.Add(copy);
         }
-        return new PublicShop(categories, products);
+        // OrderBy is stable, so equal positions keep the mirrored order, as JS Array.sort does upstream.
+        categories.AddRange(builtin
+            .Where(category => !hiddenSkus.Contains(category["sku_id"] as string ?? ""))
+            .OrderBy(category => category["position"] is int position ? position : 0));
+        var products = new Dictionary<string, Dictionary<string, object?>>(mirrored.Products, StringComparer.Ordinal);
+        foreach (var product in customProducts)
+            if (product["sku_id"] is string sku) products[sku] = product;
+        return new PublicShop(categories, products.Values.ToList());
+    }
+
+    // The embedded mirror is parsed once per (instance name, CDN) pair, like upstream's cached
+    // catalog promise; localization is baked in at parse time. Admin builtin rows arrive without
+    // request settings, so they reuse a public parse when one exists and otherwise parse
+    // unlocalized under the empty key.
+    private static MirroredCatalog MirroredCatalogFor(InstanceSettings? settings)
+    {
+        lock (MirroredGate)
+        {
+            if (settings == null)
+            {
+                foreach (var (cachedKey, cached) in MirroredCache)
+                    if (cachedKey.Length > 0) return cached;
+                if (MirroredCache.TryGetValue("", out var plain)) return plain;
+                var parsed = ParseMirroredCatalog(null);
+                MirroredCache[""] = parsed;
+                return parsed;
+            }
+            var key = settings.Name + "\n" + settings.Cdn.TrimEnd('/');
+            if (MirroredCache.TryGetValue(key, out var hit)) return hit;
+            var catalog = ParseMirroredCatalog(settings);
+            MirroredCache[key] = catalog;
+            return catalog;
+        }
+    }
+
+    // CollectiblePurchases resolves grants over the same merged product index the shop uses:
+    // mirrored builtin products (hidden packs included, matching Collectibles.product over the
+    // full index), then custom packs overriding a colliding sku.
+    internal static Dictionary<string, Dictionary<string, object?>> GrantCatalog(
+        IEnumerable<Dictionary<string, object?>> custom, InstanceSettings settings)
+    {
+        var products = new Dictionary<string, Dictionary<string, object?>>(MirroredCatalogFor(settings).Products, StringComparer.Ordinal);
+        foreach (var product in custom)
+            if (product.GetValueOrDefault("sku_id") is string sku) products[sku] = product;
+        return products;
+    }
+
+    // Collectibles.localize: the instance name replaces the word Discord, and Discord's CDN asset
+    // prefixes are rewritten onto this instance's CDN.
+    private static string LocalizeCatalog(string raw, InstanceSettings settings)
+    {
+        var branded = Regex.Replace(raw, @"\bDiscord\b", _ => JsonSerializer.Serialize(settings.Name)[1..^1]);
+        var cdn = settings.Cdn.TrimEnd('/');
+        if (cdn.Length == 0) return branded;
+        return branded
+            .Replace("https://cdn.discordapp.com/assets/content/", cdn + "/content-assets/")
+            .Replace("https://cdn.discordapp.com/media/v1/", cdn + "/media/v1/");
+    }
+
+    private static MirroredCatalog ParseMirroredCatalog(InstanceSettings? settings)
+    {
+        string raw;
+        try
+        {
+            using var stream = typeof(CommunityEndpoints).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.collectibles.json");
+            if (stream == null) raw = "[]";
+            else
+            {
+                using var reader = new StreamReader(stream);
+                raw = reader.ReadToEnd();
+            }
+        }
+        catch (IOException) { raw = "[]"; }
+        if (settings != null) raw = LocalizeCatalog(raw, settings);
+        List<Dictionary<string, object?>> categories;
+        try
+        {
+            var root = JsonNode.Parse(raw) as JsonArray ?? [];
+            categories = root.OfType<JsonObject>().Select(node => (Dictionary<string, object?>)NodeToObject(node)!).ToList();
+        }
+        catch (JsonException) { categories = []; }
+        // Collectibles.parse sorts the mirror by descending sku_id (BigInt), then appends the
+        // synthetic Orbs category only when no mirrored product is the Orbs badge.
+        categories = categories.OrderByDescending(category => CatalogSkuId(category)).ToList();
+        if (!categories.Any(category => Products(category).Any(product => Equals(product.GetValueOrDefault("sku_id"), OrbsBadgeSku))))
+            categories.Add(OrbsCategory());
+        var effects = CatalogEffects();
+        var products = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+        var items = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+        foreach (var category in categories)
+        {
+            category["unpublished_at"] = null;
+            foreach (var product in Products(category)) IndexCatalogProduct(product, products, items, effects);
+        }
+        var hydrated = new HashSet<Dictionary<string, object?>>(ReferenceEqualityComparer.Instance);
+        foreach (var sku in products.Keys.ToArray())
+            if (!CatalogUsable(products[sku], items, hydrated)) products.Remove(sku);
+        foreach (var sku in items.Keys.ToArray())
+            if (ItemType(items[sku]) == 1 && items[sku].GetValueOrDefault("effects") is not object[]) items.Remove(sku);
+        foreach (var category in categories)
+        {
+            category["products"] = Products(category).Where(product => CatalogUsable(product, items, hydrated)).ToArray();
+            if (category.GetValueOrDefault("hero_ranking") is object[] ranking)
+                category["hero_ranking"] = ranking.OfType<string>().Where(products.ContainsKey).ToArray();
+        }
+        return new MirroredCatalog(categories, products);
+    }
+
+    private static BigInteger CatalogSkuId(Dictionary<string, object?> category) =>
+        BigInteger.TryParse(category["sku_id"] as string, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sku) ? sku : BigInteger.Zero;
+
+    // profile-effects.json (the second Collectibles source) is not committed at e9d908f3 and every
+    // PROFILE_EFFECT item in the embedded mirror already carries its effects inline, so this map is
+    // normally empty; it fills effect items lacking effects only when the resource is present.
+    private static Dictionary<string, Dictionary<string, object?>> CatalogEffects()
+    {
+        try
+        {
+            using var stream = typeof(CommunityEndpoints).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.profile-effects.json");
+            if (stream == null) return new(StringComparer.Ordinal);
+            using var reader = new StreamReader(stream);
+            if (JsonNode.Parse(reader.ReadToEnd()) is not JsonArray rows) return new(StringComparer.Ordinal);
+            var map = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+            foreach (var row in rows.OfType<JsonObject>())
+                if (NodeToObject(row) is Dictionary<string, object?> item && item["sku_id"] is string sku) map[sku] = item;
+            return map;
+        }
+        catch (Exception e) when (e is JsonException or IOException) { return new(StringComparer.Ordinal); }
+    }
+
+    // JSON -> the dictionary/array/scalar shape the shop handlers read (type stays an int, sku ids stay strings).
+    private static object? NodeToObject(JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return null;
+            case JsonObject obj:
+                var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (var (key, value) in obj) dict[key] = NodeToObject(value);
+                return dict;
+            case JsonArray arr:
+                var list = new object[arr.Count];
+                for (var i = 0; i < arr.Count; i++) list[i] = NodeToObject(arr[i]);
+                return list;
+            case JsonValue val:
+                return val.GetValueKind() switch
+                {
+                    JsonValueKind.String => val.GetValue<string>(),
+                    JsonValueKind.Number => CatalogNumber(val),
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    _ => null,
+                };
+            default:
+                return null;
+        }
+    }
+
+    // Boxed as the narrowest numeric type that holds the value: the shop handlers test `is int`
+    // for a product's type, so numbers must not widen to long/double through a common-type ternary.
+    private static object CatalogNumber(JsonValue val)
+    {
+        if (val.TryGetValue<int>(out var i)) return i;
+        if (val.TryGetValue<long>(out var l)) return l;
+        return val.GetValue<double>();
+    }
+
+    private static Dictionary<string, object?>[] CatalogItems(Dictionary<string, object?> product) =>
+        product.GetValueOrDefault("items") is object[] items ? items.OfType<Dictionary<string, object?>>().ToArray() : [];
+
+    private static Dictionary<string, object?>[] CatalogChildren(Dictionary<string, object?> product, string key) =>
+        product.GetValueOrDefault(key) is object[] rows ? rows.OfType<Dictionary<string, object?>>().ToArray() : [];
+
+    private static int ItemType(Dictionary<string, object?> item) => item.GetValueOrDefault("type") is int type ? type : -1;
+
+    private static bool CatalogDetailed(Dictionary<string, object?> product) =>
+        CatalogItems(product).Any(item =>
+            item.GetValueOrDefault("asset") is string { Length: > 0 } ||
+            item.GetValueOrDefault("effects") is object[] ||
+            item.GetValueOrDefault("layers") is object[]);
+
+    // Collectibles.parse index(): effects fill-in, free prices, listing/premium/badge stamps, and
+    // the detailed-copy-wins product/item maps. Bundled and variant children index recursively.
+    private static void IndexCatalogProduct(Dictionary<string, object?> product, Dictionary<string, Dictionary<string, object?>> products, Dictionary<string, Dictionary<string, object?>> items, Dictionary<string, Dictionary<string, object?>> effects)
+    {
+        if (product.GetValueOrDefault("items") is object[] rawItems)
+        {
+            var merged = new object[rawItems.Length];
+            for (var i = 0; i < rawItems.Length; i++)
+            {
+                if (rawItems[i] is Dictionary<string, object?> item && ItemType(item) == 1 && item.GetValueOrDefault("effects") is not object[]
+                    && item.GetValueOrDefault("sku_id") is string effectSku && effects.TryGetValue(effectSku, out var fill))
+                {
+                    var combined = new Dictionary<string, object?>(fill);
+                    foreach (var (key, value) in item) combined[key] = value;
+                    merged[i] = combined;
+                }
+                else merged[i] = rawItems[i];
+            }
+            product["items"] = merged;
+        }
+        // parse() rebuilds prices through Object.fromEntries, so a missing prices becomes {}.
+        if (product.GetValueOrDefault("prices") is not Dictionary<string, object?> prices) product["prices"] = prices = new();
+        foreach (var group in prices.Values.OfType<Dictionary<string, object?>>())
+            if (group.GetValueOrDefault("country_prices") is Dictionary<string, object?> country && country["prices"] is object[] listed)
+                foreach (var price in listed.OfType<Dictionary<string, object?>>()) price["amount"] = 0;
+        product["unpublished_at"] = null;
+        if (product.GetValueOrDefault("store_listing_id") is null) product["store_listing_id"] = product.GetValueOrDefault("sku_id");
+        product["premium_type"] = 2;
+        product["hide_badge"] = !OrbsExclusive(product);
+        if (product.GetValueOrDefault("sku_id") is string sku)
+        {
+            var known = products.GetValueOrDefault(sku);
+            if (known == null || (CatalogDetailed(product) && !CatalogDetailed(known)) || CatalogItems(product).Length > CatalogItems(known).Length)
+                products[sku] = product;
+        }
+        foreach (var item in CatalogItems(product))
+        {
+            if (item.GetValueOrDefault("sku_id") is not string itemSku) continue;
+            var known = items.GetValueOrDefault(itemSku);
+            if (known == null || item.Count > known.Count) items[itemSku] = item;
+        }
+        foreach (var child in CatalogChildren(product, "bundled_products")) IndexCatalogProduct(child, products, items, effects);
+        foreach (var child in CatalogChildren(product, "variants")) IndexCatalogProduct(child, products, items, effects);
+    }
+
+    // Collectibles.parse usable(): hydrate items from the items map (once per product object), then
+    // the external-SKU gate (the Orbs badge is the one exception) and the profile-effect gate,
+    // recursing into bundled and variant children.
+    private static bool CatalogUsable(Dictionary<string, object?> product, Dictionary<string, Dictionary<string, object?>> items, HashSet<Dictionary<string, object?>> hydrated)
+    {
+        if (hydrated.Add(product))
+            product["items"] = CatalogItems(product).Select(item => item.GetValueOrDefault("sku_id") is string sku && items.TryGetValue(sku, out var canonical) ? (object)canonical : item).ToArray();
+        if (product.GetValueOrDefault("type") is int type && type == 3000 && !Equals(product["sku_id"], OrbsBadgeSku)) return false;
+        if (CatalogItems(product).Any(item => ItemType(item) == 1 && item.GetValueOrDefault("effects") is not object[])) return false;
+        return CatalogChildren(product, "bundled_products").All(child => CatalogUsable(child, items, hydrated))
+            && CatalogChildren(product, "variants").All(child => CatalogUsable(child, items, hydrated));
     }
 
     private static Dictionary<string, object?> ShopStyles() => new()
@@ -778,16 +1040,33 @@ public static partial class CommunityEndpoints
         return new Dictionary<string, object?> { ["0"] = price, ["4"] = price };
     }
 
-    // admin/store/index.ts builtin row for a listed category. The Orbs product has no counted item types.
-    internal static object[] BuiltinStorePacks() =>
-    [
-        new Dictionary<string, object?>
+    // admin/store/index.ts builtin rows over Collectibles.builtinCategories(): every mirrored pack
+    // with its counted item types and catalog art. StoreIndex/PatchBuiltinPack overlay the local
+    // customization rows (hidden/name/summary/position/art hashes) on top of these base rows, and
+    // PatchBuiltinPack treats this list as the known-pack check, as upstream does.
+    internal static object[] BuiltinStorePacks()
+    {
+        var mirrored = MirroredCatalogFor(null);
+        var rows = new object[mirrored.Categories.Count];
+        for (var i = 0; i < mirrored.Categories.Count; i++)
         {
-            ["sku_id"] = OrbsCategorySku, ["name"] = "Orbs Exclusives",
-            ["summary"] = "Free to claim, like everything else in the Shop.",
-            ["position"] = 0, ["customized"] = false, ["logo"] = null, ["banner"] = null, ["items"] = 0, ["hidden"] = false,
-        },
-    ];
+            var category = mirrored.Categories[i];
+            var counted = Products(category).Sum(product => CatalogItems(product).Count(item => ItemType(item) is 0 or 1 or 2 or 3));
+            rows[i] = new Dictionary<string, object?>
+            {
+                ["sku_id"] = category["sku_id"],
+                ["name"] = category.GetValueOrDefault("name") ?? "",
+                ["summary"] = category.GetValueOrDefault("summary") ?? "",
+                ["position"] = i,
+                ["customized"] = false,
+                ["logo"] = category.GetValueOrDefault("logo_url"),
+                ["banner"] = category.GetValueOrDefault("catalog_banner_url") ?? category.GetValueOrDefault("hero_banner_url"),
+                ["items"] = counted,
+                ["hidden"] = false,
+            };
+        }
+        return rows;
+    }
 
     // shop/search.ts list(): one or many values, each split on commas, empties dropped.
     private static List<string> QueryList(Request r, string name)
