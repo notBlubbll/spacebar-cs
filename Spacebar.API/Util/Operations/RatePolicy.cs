@@ -79,8 +79,11 @@ internal sealed class RatePolicy
         Add(RateScope.GuildCreate, "Routes:GuildCreate", 10, 3600);
         Add(RateScope.Webhook, "Routes:Webhook", 10, 5);
         Add(RateScope.Channel, "Routes:Channel", 10, 5, get: 50);
-        Add(RateScope.User, "Routes:User", 10, 10);
-        Add(RateScope.UserProfile, "Routes:UserProfile", 5, 60);
+        // Real desktop clients burst ~59 user GETs in 10s at startup (route-probe log
+        // 2026-12-11), so 60/10s clips reconnect storms; the GET budget is 120/10s.
+        // The modify budget (10/10s) and every write bucket are unchanged.
+        Add(RateScope.User, "Routes:User", 10, 10, get: 120);
+        Add(RateScope.UserProfile, "Routes:UserProfile", 5, 60, get: 60);
         Add(RateScope.Invite, "Routes:Invite", 5, 10);
         Add(RateScope.Application, "Routes:Application", 10, 10, bot: 50);
         Add(RateScope.Expression, "Routes:Expression", 20, 60);
@@ -90,7 +93,7 @@ internal sealed class RatePolicy
         Add(RateScope.ReadState, "Routes:ReadState", 10, 10);
         Add(RateScope.Stream, "Routes:Stream", 10, 60);
         Add(RateScope.Connection, "Routes:Connection", 5, 60);
-        Add(RateScope.DomainConnection, "Routes:DomainConnection", 10, 60);
+        Add(RateScope.DomainConnection, "Routes:DomainConnection", 10, 60, get: 60);
         Add(RateScope.Attachment, "Routes:Attachment", 20, 10);
         Add(RateScope.InstanceInvite, "Routes:InstanceInvite", 10, 60, get: 60);
         Add(RateScope.Login, "Routes:Auth:Login", 5, 60);

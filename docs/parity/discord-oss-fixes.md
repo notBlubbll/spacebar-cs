@@ -6,7 +6,7 @@ Route surface reference: [`spacebarchat/server`](https://github.com/spacebarchat
 This is the closed half of [`unverified-register.md`](unverified-register.md): every item below is implemented and
 contract-covered. Per-area evidence lives in [`findings/`](findings/). Generated from the register table.
 
-Total closed: **247**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
+Total closed: **253**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
 
 ## auth
 
@@ -76,6 +76,8 @@ Total closed: **247**. Remaining: 0 open, 0 documented differences, 10 external/
 - **GW-15** — UDS selection had no documented fallback behavior. Upstream: `GatewayReplication.cs:50`. Evidence: verify-gateway.md Round 6 _(no silent fallback: explicit `unix` mode fails startup when AF_UNIX is unsupported; selection is local/native/native-legacy/unix only)_
 - **GW-16** — no complete inventory of upstream gateway event names vs native emitters. Upstream: discord-oss `src/util/interfaces/Event.ts EVENT`, `emitEvent` sites. Evidence: verify-gateway.md Round 6 event table _(117 EVENT-union names: 114 emitted upstream and all 114 referenced natively; 3 upstream-dead)_
 - **GW-17** — `AUTHENTICATOR_CREATE`/`AUTHENTICATOR_DELETE` user events (upstream `emitUserEvent`) are not emitted natively. Upstream: discord-oss `mfa.ts:422`, webauthn credential routes. Evidence: WebAuthn enrolment emits AUTHENTICATOR_CREATE and deletion emits AUTHENTICATOR_DELETE with upstream payloads; auth_remainder 87 asserts both over a real socket _(TOTP emits neither upstream; documented)_
+- **CLIENT-01** — WS-ping heartbeats were answered inside Kestrel and never reset the idle timer, so real clients were closed 4009 after 45s. Upstream: libdiscord/Phoenix + Gravecord heartbeat by ping. Evidence: `Gateway/RawWebSocket.cs` wire-activity + 90s grace; relay maps ping to op 1; `gateway_behavior_contract.py` PASS: 101; sessions hold >9 min _(found by the desktop-client probe)_
+- **CLIENT-02** — startup burst of user GETs hit 429 and bounced clients to the login/account chooser. Upstream: real client hydration burst. Evidence: `RatePolicy.cs` User GET 120/10s, UserProfile/DomainConnection GET 60; `rate_limit_contract.py` PASS: 11 _(modify budgets untouched)_
 - **GW-D01** — VOICE_STATE_UPDATE connected_at/member/request_to_speak_timestamp. Upstream: discord-oss VoiceState.ts:95-101; VoiceStateUpdate.ts:128-137. Evidence: `gateway_behavior_contract.py` PASS: 95
 - **GW-D02** — STREAM_CREATE rtc_channel_id. Upstream: discord-oss StreamCreate.ts. Evidence: `gateway_behavior_contract.py` PASS: 95 _(stream id - 1)_
 - **GW-D03** — embed avatar/group-avatar numeric ids. Upstream: discord-oss src/cdn/routes/embed.ts. Evidence: `cdn_contract.py` PASS: 181
@@ -182,6 +184,8 @@ Total closed: **247**. Remaining: 0 open, 0 documented differences, 10 external/
 - **MED-08** — CDN cache size, render queue and external-proxy admission. Upstream: discord-oss `imageVariants.ts`, `MediaProxy.ts`. Evidence: `cdn_contract.py` PASS: 163 _(cache store/serve + admission asserted; byte-level eviction sizing not measured)_
 - **MED-09** — badge-icon and standard-sticker remote fetch itself. Upstream: discord-oss CDN fetch. Evidence: `cdn_contract.py` PASS: 163 _(local stub fetch/miss/cache/serve)_
 - **MED-10** — scheduled-event image URL end to end through the events worker. Upstream: discord-oss events image. Evidence: `scheduled_events_contract.py` PASS: 226 _(scheduled-event image end to end)_
+- **CLIENT-03** — avatars for ids unknown to the DB and store 404ed instead of the bundled default. Upstream: discord-oss wumpus fallback. Evidence: default-avatar fallback for unknown ids; known-id wrong hash still 404; `cdn_contract.py` PASS: 210 _(stale cached account avatars now render)_
+- **MED-11** — clients address content assets at the canonical Discord path `/assets/content/{file}`; only `/content-assets/{file}` was mapped. Upstream: discord-oss content-assets.ts. Evidence: `CdnAssetRoutes.cs` alias route with the same storage key; `cdn_contract.py` PASS: 210 _(fetch/cache/serve asserted on both paths)_
 
 ## voice/Pion
 
@@ -223,6 +227,8 @@ Total closed: **247**. Remaining: 0 open, 0 documented differences, 10 external/
 - **INST-10** — native `limits.json` parity with the refreshed `/api/policies/instance/limits` fixture. Upstream: discord-oss instance limits. Evidence: verify-instance.md follow-up _(served limits endpoint matches the refreshed tree)_
 - **INST-11** — threads acknowledgement route. Upstream: discord-oss threads ack. Evidence: `Chat/ThreadsExtra.cs`; `latest_parity_routes_contract.py` _(thread ack 204 delete and no-op asserted)_
 - **INST-12** — `/.well-known/discord-oss` voice regions/captcha/registration fields. Upstream: discord-oss well-known metadata. Evidence: `well_known_contract.py` PASS: 1 _(well-known voice regions/captcha/registration fields asserted)_
+- **INST-13** — `/bad-hash-delta` update-delta check. Upstream: client updater (real discord.com delta). Evidence: `CdnAssetRoutes.cs` empty delta / 500 text / upstream relay; `cdn_contract.py` PASS: 210 _(client falls back to the whole list on 404)_
+- **INST-14** — `status.discord.com/api/v2/*` status aliases. Upstream: discord status page. Evidence: terminator rewrite + `/api/{summary,status,components,incidents,*.json}` aliases in `StubCosmetics.cs`, all 200 end-to-end _(status host served locally)_
 - **CLIENT-D01** — status page url omission, ISO timestamps, error code+request. Upstream: discord-oss status routes. Evidence: `internal_api_contract.py` PASS: 55
 - **CLIENT-D02** — safety-hub request-review error shapes. Upstream: discord-oss HTTPError. Evidence: `user_safety_contract.py` PASS: 106
 - **CLIENT-D03** — report intake application owner, message author global_name, DM former recipients. Upstream: discord-oss reports.ts. Evidence: `user_safety_contract.py` PASS: 106

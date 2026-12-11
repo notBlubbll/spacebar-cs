@@ -77,6 +77,11 @@ internal static class StubCosmetics
         app.MapGet("/api/incidents/unresolved.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.Incidents, ct));
         app.MapGet("/api/scheduled-maintenances/active.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.ActiveMaintenance, ct));
         app.MapGet("/api/scheduled-maintenances/upcoming.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.UpcomingMaintenance, ct));
+        // Statuspage-shaped aliases: tls-terminator.mjs rewrites status.discord.com/api/v2/* onto /api/*.
+        app.MapGet("/api/incidents.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.AllIncidents, ct));
+        app.MapGet("/api/components.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.Components, ct));
+        app.MapGet("/api/summary.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.Summary, ct));
+        app.MapGet("/api/status.json", (SpacebarDbContext db, InstanceSettings cfg, CancellationToken ct) => Status(db, cfg, StatusFeed.StatusOnly, ct));
         // routes_toplevel/error-reporting-proxy/web.ts: authentication never, empty 200. The IP bucket is ErrorProxy.
         app.MapPost("/error-reporting-proxy/web", () => Results.StatusCode(200));
     }
@@ -128,7 +133,7 @@ internal static class StubCosmetics
     // incidents/unresolved.json, scheduled-maintenances/{active,upcoming}.json all project the
     // status summary, each keeping one slice: open non-maintenance incidents, maintenance that has
     // started, and maintenance still scheduled.
-    private enum StatusFeed { Incidents, ActiveMaintenance, UpcomingMaintenance }
+    private enum StatusFeed { Incidents, AllIncidents, ActiveMaintenance, UpcomingMaintenance, Components, Summary, StatusOnly }
 
     private static async Task<IResult> Status(SpacebarDbContext db, InstanceSettings cfg, StatusFeed feed, CancellationToken ct)
     {
@@ -141,19 +146,33 @@ internal static class StubCosmetics
         // statusPage.ts page.url is general.frontPage; JSON.stringify drops the key when it is null.
         var page = new Dictionary<string, object?> { ["id"] = cfg.Id, ["name"] = cfg.Name, ["updated_at"] = Iso(updated) };
         if (cfg.Get("FrontPage") is string front) page["url"] = front;
-        var entries = open.Where(i => feed switch
-        {
-            StatusFeed.Incidents => i.Impact != "maintenance",
-            StatusFeed.ActiveMaintenance => i.Impact == "maintenance" && i.Status != "scheduled",
-            _ => i.Impact == "maintenance" && i.Status == "scheduled",
-        }).Select(i =>
+        var all = open.Select(i =>
         {
             var ids = JsonSerializer.Deserialize<HashSet<string>>(i.ComponentIds) ?? [];
             return new { id = i.Id, name = i.Name, status = i.Status, impact = i.Impact, created_at = Iso(i.CreatedAt), updated_at = Iso(i.UpdatedAt),
                 resolved_at = Iso(i.ResolvedAt), scheduled_for = Iso(i.ScheduledFor), scheduled_until = Iso(i.ScheduledUntil),
                 components = components.Where(c => ids.Contains(c.Id)).Select(c => new { id = c.Id, name = c.Name, description = c.Description, status = c.Status, position = c.Position, group_id = c.GroupId, updated_at = Iso(c.UpdatedAt) }),
                 incident_updates = (JsonSerializer.Deserialize<JsonElement[]>(i.Updates) ?? []).OrderByDescending(u => u.GetProperty("created_at").GetString(), StringComparer.Ordinal) };
-        });
-        return Results.Json(new Dictionary<string, object> { ["page"] = page, [feed == StatusFeed.Incidents ? "incidents" : "scheduled_maintenances"] = entries });
+        }).ToList();
+        var entries = feed switch
+        {
+            StatusFeed.Incidents or StatusFeed.Summary => all.Where(i => i.impact != "maintenance"),
+            StatusFeed.AllIncidents => all.AsEnumerable(),
+            StatusFeed.ActiveMaintenance => all.Where(i => i.impact == "maintenance" && i.status != "scheduled"),
+            _ => all.Where(i => i.impact == "maintenance" && i.status == "scheduled"),
+        };
+        var maintenances = all.Where(i => i.impact == "maintenance");
+        var indicator = all.Any(i => i.impact == "maintenance" && i.status != "scheduled") ? "maintenance"
+            : all.Any(i => i.impact != "maintenance") ? "minor" : "none";
+        var status = new { indicator, description = indicator switch { "maintenance" => "Service Under Maintenance", "minor" => "Partial System Outage", _ => "All Systems Operational" } };
+        var projectedComponents = components.Select(c => new { id = c.Id, name = c.Name, description = c.Description, status = c.Status, position = c.Position, group_id = c.GroupId, updated_at = Iso(c.UpdatedAt) });
+        return feed switch
+        {
+            StatusFeed.Components => Results.Json(new Dictionary<string, object> { ["page"] = page, ["components"] = projectedComponents }),
+            StatusFeed.Summary => Results.Json(new Dictionary<string, object> { ["page"] = page, ["components"] = projectedComponents, ["incidents"] = entries, ["scheduled_maintenances"] = maintenances, ["status"] = status }),
+            StatusFeed.StatusOnly => Results.Json(new Dictionary<string, object> { ["page"] = page, ["status"] = status }),
+            StatusFeed.Incidents or StatusFeed.AllIncidents => Results.Json(new Dictionary<string, object> { ["page"] = page, ["incidents"] = entries }),
+            _ => Results.Json(new Dictionary<string, object> { ["page"] = page, ["scheduled_maintenances"] = entries }),
+        };
     }
 }

@@ -72,7 +72,7 @@ public static class MediaEndpoints
             foreach (var kind in new[] { "static", "animated" })
             {
                 var route = "/media/v1/collectibles-shop/{id}/" + kind;
-                routes.MapMethods(route, ReadMethods, async (HttpContext ctx, string id) => await MediaContent.Serve(ctx, await store.OpenAsync($"collectibles-shop/{id}/{kind}",false,ctx.RequestAborted) ?? await store.OpenAsync($"collectibles-shop/{id}/{(kind == "static" ? "animated" : "static")}",false,ctx.RequestAborted)));
+                routes.MapMethods(route, ReadMethods, async (HttpContext ctx, string id) => await CollectibleKind(ctx, store, id, kind));
                 routes.MapPost(route, (HttpContext ctx, string id) => SaveImage(ctx, store, $"collectibles-shop/{id}/{kind}", false, "collectible", kind));
             }
             // Any other art slot under a SKU (nameplate videos, frame layers, admin-panel uploads): upstream /*path.
@@ -107,13 +107,24 @@ public static class MediaEndpoints
     private static bool ValidAssetPath(string path) => path.Split('/') is { Length: > 0 and <= 4 } segments &&
         segments.All(x => x.Length is > 0 and <= 64 && x.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
 
+    // GET /{id}/{kind}: the requested slot, then the other slot, then the upstream Discord object (the
+    // /*path wildcard below has always fallen back on upstream; the two-segment route must behave the same).
+    private static async Task<IResult> CollectibleKind(HttpContext ctx, MediaStore store, string id, string kind)
+    {
+        var file = await store.OpenAsync($"collectibles-shop/{id}/{kind}", false, ctx.RequestAborted)
+            ?? await store.OpenAsync($"collectibles-shop/{id}/{(kind == "static" ? "animated" : "static")}", false, ctx.RequestAborted);
+        if (file != null) return await MediaContent.Serve(ctx, file);
+        if (!ValidAssetPath($"{id}/{kind}")) return MediaContent.NotFound(ctx);
+        return await CdnAssetRoutes.UpstreamAsset(ctx, store, $"collectibles-shop-upstream/{id}/{kind}", $"{CdnAssetRoutes.DiscordCdn(ctx)}/media/v1/collectibles-shop/{id}/{kind}", $"{id}/{kind}");
+    }
+
     // GET /*path: storage first, otherwise the upstream Discord art cache (upstream sendUpstream).
     private static async Task<IResult> CollectibleAsset(HttpContext ctx, MediaStore store, string path)
     {
         if (!ValidAssetPath(path)) return MediaContent.NotFound(ctx);
         var file = await store.OpenAsync("collectibles-shop/" + path, false, ctx.RequestAborted);
         if (file != null) return await ServeAssetBytes(ctx, file, path);
-        return await CdnAssetRoutes.UpstreamAsset(ctx, store, "collectibles-shop-upstream/" + path, "https://cdn.discordapp.com/media/v1/collectibles-shop/" + path, path);
+        return await CdnAssetRoutes.UpstreamAsset(ctx, store, "collectibles-shop-upstream/" + path, CdnAssetRoutes.DiscordCdn(ctx) + "/media/v1/collectibles-shop/" + path, path);
     }
 
     private static async Task<IResult> ServeAssetBytes(HttpContext ctx, Stream file, string name)
@@ -212,13 +223,27 @@ public static class MediaEndpoints
         string id = Original((string)ctx.Request.RouteValues["id"]!);
         var file = await store.OpenAsync($"avatars/{id}/{Original(hash)}", false, ctx.RequestAborted);
         if (file != null) return await MediaContent.Serve(ctx, file);
-        if (id != WumpusUserId) return await MediaContent.Serve(ctx, null);
-        var stream = typeof(MediaEndpoints).Assembly.GetManifestResourceStream("Spacebar.Media." + Avatars[0] + ".png");
+        // Client-compat: an id unknown to both the user table and the avatar store (a
+        // stale cached account from another instance) gets its default avatar instead
+        // of a broken-image 404. A known user with a missing or wrong hash keeps the
+        // upstream 404. Wumpus always falls back to default 0.
+        int index = id == WumpusUserId ? 0 : await DefaultAvatarIndex(ctx, store, id);
+        if (index < 0) return await MediaContent.Serve(ctx, null);
+        var stream = typeof(MediaEndpoints).Assembly.GetManifestResourceStream("Spacebar.Media." + Avatars[index] + ".png");
         if (stream == null) return await MediaContent.Serve(ctx, null);
         ctx.Response.Headers.CacheControl = MediaContent.CacheControl;
         ctx.Response.Headers.XContentTypeOptions = "nosniff";
         ctx.Response.Headers.ContentSecurityPolicy = MediaContent.CdnContentSecurityPolicy;
         return Results.Stream(stream, "image/png");
+    }
+
+    private static async Task<int> DefaultAvatarIndex(HttpContext ctx, MediaStore store, string id)
+    {
+        if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out long userId) || userId <= 0) return -1;
+        if (await EfMediaReads.Context(ctx).Users.AnyAsync(u => u.Id == userId, ctx.RequestAborted)) return -1;
+        try { if (Directory.EnumerateFiles(store.PathFor($"avatars/{id}")).Any()) return -1; }
+        catch (DirectoryNotFoundException) { }
+        return (int)(((ulong)userId >> 22) % 6);
     }
 
     // discord-oss stickers.ts fetchStandardSticker: only a STANDARD sticker row is proxied, with the

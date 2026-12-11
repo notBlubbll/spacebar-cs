@@ -2,8 +2,8 @@
 
 ## Summary
 
-- Total unique items: **257** (from 214 raw mentions; SFU-S03b is the split residual of SFU-S03).
-- Status counts: **open 0**, **closed 247**, **stale 0**, **blocked 10**.
+- Total unique items: **263** (from 214 raw mentions plus the six desktop-client probe rows).
+- Status counts: **open 0**, **closed 253**, **stale 0**, **blocked 10**.
 
 ### Open items
 
@@ -189,6 +189,13 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | INST-12 | instance | `/.well-known/discord-oss` voice regions/captcha/registration fields | verify-instance.md:197 | discord-oss well-known metadata | closed | `well_known_contract.py` PASS: 1 | well-known voice regions/captcha/registration fields asserted |
 | VAL-01 | validation | member-verification `form_fields` and join-request `form_responses` were stored/echoed opaque with no per-field validation | verify-validation.md | discord-oss `GuildMemberVerificationFormField` (`src/schemas/api/guilds/GuildManagement.ts:197-225`), `validateFormResponses` (`src/api/util/utility/joinRequests.ts:95-126`) | closed | `join_requests_contract.py` PASS: 68; `ContractRoutes` binds PATCH member-verification; `JoinRequests.ValidateFormResponses` | definition binding + per-field required/choices/lengths/nesting and normalized responses |
 | VAL-02 | validation | schema-comparison fixture project does not build in the current layout, and no matching Spacebar checkout with npm deps is available for a fresh asset oracle | verify-validation.md | (native harness) | closed | Ajv comparison driven through the built server assembly: 3560/3560 across 86 schemas | legacy fixture csproj is stale; comparison itself is covered |
+
+| CLIENT-01 | gateway | WS-ping heartbeats were answered inside Kestrel and never reset the idle timer, so real clients were closed 4009 after 45s | desktop-client-routes.md; client-compat.md | libdiscord/Phoenix + Gravecord heartbeat by ping | closed | `Gateway/RawWebSocket.cs` wire-activity + 90s grace; relay maps ping to op 1; `gateway_behavior_contract.py` PASS: 101; sessions hold >9 min | found by the desktop-client probe |
+| CLIENT-02 | gateway | startup burst of user GETs hit 429 and bounced clients to the login/account chooser | route-probe.log 2026-12-11 | real client hydration burst | closed | `RatePolicy.cs` User GET 120/10s, UserProfile/DomainConnection GET 60; `rate_limit_contract.py` PASS: 11 | modify budgets untouched |
+| CLIENT-03 | media/CDN | avatars for ids unknown to the DB and store 404ed instead of the bundled default | route-probe.log 2026-12-11 | discord-oss wumpus fallback | closed | default-avatar fallback for unknown ids; known-id wrong hash still 404; `cdn_contract.py` PASS: 210 | stale cached account avatars now render |
+| MED-11 | media/CDN | clients address content assets at the canonical Discord path `/assets/content/{file}`; only `/content-assets/{file}` was mapped | route-probe.log 2026-12-11 | discord-oss content-assets.ts | closed | `CdnAssetRoutes.cs` alias route with the same storage key; `cdn_contract.py` PASS: 210 | fetch/cache/serve asserted on both paths |
+| INST-13 | instance | `/bad-hash-delta` update-delta check | route-probe.log 2026-12-11 | client updater (real discord.com delta) | closed | `CdnAssetRoutes.cs` empty delta / 500 text / upstream relay; `cdn_contract.py` PASS: 210 | client falls back to the whole list on 404 |
+| INST-14 | instance | `status.discord.com/api/v2/*` status aliases | tls-terminator.out.log 2026-12-11 | discord status page | closed | terminator rewrite + `/api/{summary,status,components,incidents,*.json}` aliases in `StubCosmetics.cs`, all 200 end-to-end | status host served locally |
 
 ## Spec, deep-audit and SFU wave (2026-12-10)
 

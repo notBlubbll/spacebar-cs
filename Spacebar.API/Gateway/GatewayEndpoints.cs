@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
@@ -68,14 +69,30 @@ public static class GatewayEndpoints
     private static async Task Accept(HttpContext http)
     {
         if (!http.WebSockets.IsWebSocketRequest) { http.Response.StatusCode = StatusCodes.Status400BadRequest; return; }
-        using var ws = await http.WebSockets.AcceptWebSocketAsync();
+        // Raw HTTP/1.1 upgrade when available: the built-in WebSocket hides ping/pong
+        // control frames, and ping-heartbeat clients (Phoenix/libdiscord, Gravecord)
+        // would otherwise look idle and be closed 4009. HTTP/2 keeps the built-in path.
+        WebSocket ws;
+        Func<TimeSpan>? wireActivity = null;
+        if (http.Request.Protocol == "HTTP/1.1" && http.Features.Get<IHttpUpgradeFeature>() is { IsUpgradableRequest: true } upgrade)
+        {
+            // Kestrel's UpgradeAsync writes the 101 status line plus the response
+            // headers accumulated so far; the websocket handshake headers go on first.
+            http.Response.Headers["Upgrade"] = "websocket";
+            http.Response.Headers["Sec-WebSocket-Accept"] = RawWebSocket.AcceptKey(http.Request.Headers["Sec-WebSocket-Key"].ToString());
+            var raw = new RawWebSocket(await upgrade.UpgradeAsync());
+            wireActivity = () => raw.LastFrameElapsed;
+            ws = raw;
+        }
+        else ws = await http.WebSockets.AcceptWebSocketAsync();
+        using var wsOwner = ws;
         int code = 1000;
         string reason = "";
         var logger = http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>();
         try
         {
             using var codec = new GatewayCodec(http.Request.Query);
-            var connection = new GatewayConnection(http, ws, codec);
+            var connection = new GatewayConnection(http, ws, codec, wireActivity);
             await connection.Run();
         }
         catch (GatewayError error) { code = error.Code; reason = error.Message; }
@@ -112,7 +129,7 @@ internal static class GatewayInput
         { ValueKind: JsonValueKind.String or JsonValueKind.Number } v when allowSingle => [Id(v.ToString())], _ => throw Invalid() };
 }
 
-internal sealed class GatewayConnection(HttpContext http, WebSocket socket, GatewayCodec codec)
+internal sealed class GatewayConnection(HttpContext http, WebSocket socket, GatewayCodec codec, Func<TimeSpan>? wireActivity = null)
 {
     private readonly SpacebarEvents events = http.RequestServices.GetRequiredService<SpacebarEvents>();
     private readonly SpacebarDatabase database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
@@ -132,6 +149,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
     private int threshold = 250;
     private long sequence;
     private TimeSpan lastHeartbeat;
+    private TimeSpan lastWireActivity;
     // gateway/events/Message.ts: 240 frames and 120 non-heartbeat commands per 60s, then close 4008.
     private const int FrameLimit = 240;
     private const int CommandLimit = 120;
@@ -293,7 +311,16 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             {
                 if (stopping.IsCancellationRequested || sub?.Resync == true || events.IsResumeResync(resumeState)) { terminalClose = true; await Send(new { op = 7, s = sequence++, d = Random.Shared.Next(5001) }); return; }
                 ct.ThrowIfCancellationRequested();
-                var remaining = me == null ? TimeSpan.FromSeconds(30) - elapsed.Elapsed : lastHeartbeat + TimeSpan.FromSeconds(45) - elapsed.Elapsed;
+                if (wireActivity != null)
+                {
+                    var wire = wireActivity();
+                    if (wire > lastWireActivity) lastWireActivity = wire;
+                }
+                // 90s grace (upstream discord-oss uses 30s pre-identify / 45s heartbeat):
+                // ping-heartbeat clients ping at the 30s HELLO interval, so post-identify
+                // liveness counts wire frames (ping/pong/data), not only decoded op 1s.
+                var lastActivity = lastHeartbeat > lastWireActivity ? lastHeartbeat : lastWireActivity;
+                var remaining = me == null ? TimeSpan.FromSeconds(90) - elapsed.Elapsed : lastActivity + TimeSpan.FromSeconds(90) - elapsed.Elapsed;
                 if (remaining <= TimeSpan.Zero) throw new GatewayError(4009, "Session timed out");
                 if (sub?.Overflow == true) throw new GatewayError(4008, "Too many pending events");
                 inbound ??= Receive();
@@ -411,6 +438,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         int op = GatewayInput.Int(message, "op", -1, 0, int.MaxValue);
         if (op < 0) throw GatewayInput.Invalid();
         ChargeInbound(op);
+        // Any decoded frame is liveness activity; wire-level ping/pong counts too,
+        // via wireActivity in Run(), because the built-in transport hides it.
+        lastHeartbeat = elapsed.Elapsed;
         var data = GatewayInput.Property(message, "d");
         if (op is 1 or 40)
         {
@@ -541,6 +571,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             await Dispatch("READY_SUPPLEMENTAL", snapshot.Supplemental);
             events.PublishExcept(me.UserId, "SESSIONS_REPLACE", snapshot.Sessions, sub);
             await new GatewayState(db, null, http, me, ct).DistributePresence(events, sub);
+            lastHeartbeat = elapsed.Elapsed;
         }
     }
 
@@ -701,6 +732,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 return;
             }
             await Dispatch("RESUMED", new { });
+            lastHeartbeat = elapsed.Elapsed;
         }
         finally
         {

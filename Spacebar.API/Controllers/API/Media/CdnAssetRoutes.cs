@@ -32,14 +32,20 @@ public static class CdnAssetRoutes
             return Results.Json(new { cachedBytes = CdnImageVariants.CacheBytesUsed, entries = CdnImageVariants.CacheEntryCount });
         });
         routes.MapGet("/bad-domains/{file}", (Func<HttpContext, Task<IResult>>)BadDomains);
+        routes.MapGet("/bad-hash-delta", (Func<HttpContext, Task<IResult>>)BadHashDelta);
         routes.MapGet("/changelogs/config_{platform}.json", (Func<HttpContext, Task<IResult>>)(ctx => ChangelogConfig(ctx)));
         // changelogs.ts registers /:locale.json. The bare locale stays so an extension-less URL still resolves.
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}.json", ChangelogDocument);
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}", ChangelogDocument);
-        routes.MapGet("/content-assets/{file}", async (HttpContext ctx, string file) => {
+        async Task<IResult> ContentAsset(HttpContext ctx, string file)
+        {
             if (!Regex.IsMatch(file, "^[0-9a-f]{32,64}(\\.[a-z0-9]{2,6})?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
             return await UpstreamAsset(ctx, store, $"content-assets/{file}", $"{DiscordCdn(ctx)}/assets/content/{file}", file);
-        });
+        }
+        routes.MapGet("/content-assets/{file}", ContentAsset);
+        // The canonical Discord CDN path (cdn.discordapp.com/assets/content/<file>): clients address content
+        // assets there, so this host must answer it too (same storage key, so the cache is shared).
+        routes.MapGet("/assets/content/{file}", ContentAsset);
         routes.MapGet("/detectables/games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "games-v1.json")));
         routes.MapGet("/detectables/non-games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "non-games-v1.json")));
         routes.MapGet("/krisp_browser_models/{version}/{file}", async (HttpContext ctx, string version, string file) => {
@@ -137,29 +143,60 @@ public static class CdnAssetRoutes
     {
         string file = ctx.Request.RouteValues["file"]?.ToString() ?? "";
         if (!BadDomainFiles.TryGetValue(file, out var known)) return MediaContent.NotFound(ctx);
-        byte[]? body = null;
-        if (ExternalRequestPolicy.Load(ctx).DiscordBadDomains)
-        {
-            lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var entry) && entry.Expires > DateTime.UtcNow) body = entry.Body;
-            if (body == null)
-            {
-                await BadDomainLock.WaitAsync(ctx.RequestAborted);
-                try
-                {
-                    lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var entry) && entry.Expires > DateTime.UtcNow) body = entry.Body;
-                    if (body == null)
-                    {
-                        var fetched = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/bad-domains/{file}", ctx.RequestAborted, "bad-domains/" + file);
-                        if (fetched.Length > 0) body = fetched;
-                    }
-                    if (body != null) lock (BadDomainCache) BadDomainCache[file] = (body, DateTime.UtcNow.Add(BadDomainTtl));
-                }
-                finally { BadDomainLock.Release(); }
-            }
-        }
+        var body = await BadDomainBody(ctx, file);
         ctx.Response.Headers.CacheControl = "public, max-age=3600";
         return Results.Bytes(body ?? Encoding.UTF8.GetBytes(known.Fallback), known.Type);
     }
+
+    // The upstream body for a bad-domains file (1h cache), or null when external requests are off or the fetch failed.
+    private static async Task<byte[]?> BadDomainBody(HttpContext ctx, string file)
+    {
+        if (!ExternalRequestPolicy.Load(ctx).DiscordBadDomains) return null;
+        lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var entry) && entry.Expires > DateTime.UtcNow) return entry.Body;
+        await BadDomainLock.WaitAsync(ctx.RequestAborted);
+        try
+        {
+            lock (BadDomainCache) if (BadDomainCache.TryGetValue(file, out var hit) && hit.Expires > DateTime.UtcNow) return hit.Body;
+            var fetched = await FetchUpstreamBytes($"{DiscordCdn(ctx)}/bad-domains/{file}", ctx.RequestAborted, "bad-domains/" + file);
+            if (fetched.Length == 0) return null;
+            lock (BadDomainCache) BadDomainCache[file] = (fetched, DateTime.UtcNow.Add(BadDomainTtl));
+            return fetched;
+        }
+        finally { BadDomainLock.Release(); }
+    }
+
+    // GET /bad-hash-delta?revision=<r>&targetRevision=<t>: real discord.com web shape, verified live -
+    // 200 {"ADDED":[...],"REMOVED":[...]} for a known pair, 500 text for missing/unknown revisions.
+    // The CDN app has no such route (discord-oss bad-domains.ts serves only the three files above).
+    // Clients treat any delta failure as "fetch the whole list" (updated_hashes.json), so an unknown
+    // pair is a 404 no-store here; the instance's own served revision answers the empty delta.
+    private static async Task<IResult> BadHashDelta(HttpContext ctx)
+    {
+        if (!long.TryParse(ctx.Request.Query["revision"], NumberStyles.None, CultureInfo.InvariantCulture, out long revision)
+            || !long.TryParse(ctx.Request.Query["targetRevision"], NumberStyles.None, CultureInfo.InvariantCulture, out long targetRevision))
+            return Results.Text("Missing revision parameter in URL", "text/plain;charset=UTF-8", statusCode: 500);
+        var served = await BadDomainBody(ctx, "current_revision.txt");
+        long servedRevision = served != null && long.TryParse(Encoding.UTF8.GetString(served).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) ? parsed : 0;
+        if (revision == targetRevision && targetRevision == servedRevision)
+        {
+            ctx.Response.Headers.CacheControl = "public, max-age=3600";
+            return Results.Bytes(Encoding.UTF8.GetBytes("{\"ADDED\":[],\"REMOVED\":[]}"), "application/json");
+        }
+        string configured = ctx.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Cdn:UpstreamBaseUrl"]?.TrimEnd('/') ?? "";
+        string url = $"{(configured.Length > 0 ? configured : "https://discord.com")}/bad-hash-delta?revision={revision}&targetRevision={targetRevision}";
+        if (await ExternalRequestPolicy.AllowsUpstreamAsync(ctx, url))
+        {
+            var delta = await FetchUpstreamBytes(url, ctx.RequestAborted, $"bad-hash-delta-{revision}-{targetRevision}");
+            if (delta.Length > 0)
+            {
+                ctx.Response.Headers.CacheControl = "public, max-age=3600";
+                return Results.Bytes(delta, "application/json");
+            }
+        }
+        return MediaContent.NotFound(ctx);
+    }
+
+
 
     // ---- changelogs --------------------------------------------------------------
 

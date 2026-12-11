@@ -367,6 +367,22 @@ def run_checks(origin, datasource, directory, media):
     check("GET /bad-domains/current_revision.txt", status == 200 and headers.get("content-type", "").startswith("text/plain"), (status, headers, payload))
     status, payload, headers = request(origin, "GET", "/bad-domains/unknown.txt")
     check("GET /bad-domains/{unknown} is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers))
+
+    # /bad-hash-delta: the client's bad-domain list update check (real discord.com shape, verified live:
+    # 200 {"ADDED":[...],"REMOVED":[...]} for a known pair, 500 text for a missing parameter). With no
+    # stub file the served revision is the "0" fallback, so 0->0 is the empty delta; unknown pairs 404
+    # (the client then fetches the whole updated_hashes.json list); a stubbed pair relays upstream bytes.
+    status, payload, headers = request(origin, "GET", "/bad-hash-delta?revision=0&targetRevision=0", raw=True)
+    check("GET /bad-hash-delta same served revision is the empty delta", status == 200 and payload == b'{"ADDED":[],"REMOVED":[]}' and headers.get("content-type", "").startswith("application/json"), (status, payload, headers.get("content-type")))
+    status, payload, _ = request(origin, "GET", "/bad-hash-delta", raw=True)
+    check("GET /bad-hash-delta without parameters is 500 text", status == 500 and payload == b"Missing revision parameter in URL", (status, payload))
+    status, _, headers = request(origin, "GET", "/bad-hash-delta?revision=3354&targetRevision=0")
+    check("GET /bad-hash-delta unknown pair is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    check("delta miss was attempted once on the stub", media.hits.get("/bad-hash-delta") == 1, media.hits)
+    media.files["/bad-hash-delta"] = b'{"ADDED":["abc"],"REMOVED":[]}'
+    status, payload, _ = request(origin, "GET", "/bad-hash-delta?revision=10&targetRevision=11", raw=True)
+    check("GET /bad-hash-delta relays a known upstream delta", status == 200 and payload == b'{"ADDED":["abc"],"REMOVED":[]}', (status, payload))
+
     for n in range(15):
         status, _, _ = request(origin, "POST", "/error-reporting-proxy/web", {})
         check(f"POST /error-reporting-proxy/web {n+1}", status == 200, status)
@@ -534,6 +550,38 @@ def run_checks(origin, datasource, directory, media):
     status, _, headers = request(origin, "GET", f"/stickers/{missing_sticker}")
     check("sticker upstream miss is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
 
+
+    # ---- canonical CDN asset path + collectibles two-segment upstream fallback ----------
+    # Clients address content assets at the real Discord CDN path /assets/content/<file> (and shop art at
+    # /media/v1/collectibles-shop/<sku>/static); both must fetch -> cache -> serve like their canonical routes.
+    remote_content = "5" * 64 + ".svg"
+    media.files["/assets/content/" + remote_content] = picture
+    status, payload, headers = request(origin, "GET", "/assets/content/" + remote_content, raw=True)
+    check("GET /assets/content/{file} fetches from the upstream CDN", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    check("content asset fetch hit the upstream once", media.hits.get("/assets/content/" + remote_content) == 1, media.hits)
+    check("content asset fetch wrote the shared content-assets cache object", (Path(directory) / "files" / "content-assets" / remote_content).read_bytes() == picture if (Path(directory) / "files" / "content-assets" / remote_content).exists() else False)
+    status, payload, _ = request(origin, "GET", "/content-assets/" + remote_content, raw=True)
+    check("GET /content-assets/{file} serves the alias cache without another fetch", status == 200 and payload == picture and media.hits.get("/assets/content/" + remote_content) == 1, (status, media.hits))
+    missing_content = "6" * 32 + ".png"
+    status, _, headers = request(origin, "GET", "/assets/content/" + missing_content)
+    check("GET /assets/content/{unknown} is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    check("content asset miss was attempted once", media.hits.get("/assets/content/" + missing_content) == 1, media.hits)
+    status, _, headers = request(origin, "GET", "/assets/content/not-a-hash")
+    check("GET /assets/content/{invalid} is 404", status == 404, status)
+
+    remote_sku = "9" * 19
+    media.files[f"/media/v1/collectibles-shop/{remote_sku}/static"] = picture
+    status, payload, headers = request(origin, "GET", f"/media/v1/collectibles-shop/{remote_sku}/static", raw=True)
+    check("GET /media/v1/collectibles-shop/{sku}/static fetches from the upstream CDN", status == 200 and payload == picture and headers.get("content-type", "").startswith("image/png"), (status, headers.get("content-type")))
+    check("collectible static fetch hit the upstream once", media.hits.get(f"/media/v1/collectibles-shop/{remote_sku}/static") == 1, media.hits)
+    check("collectible fetch wrote the upstream cache object", (Path(directory) / "files" / "collectibles-shop-upstream" / remote_sku / "static").read_bytes() == picture if (Path(directory) / "files" / "collectibles-shop-upstream" / remote_sku / "static").exists() else False)
+    status, payload, _ = request(origin, "GET", f"/media/v1/collectibles-shop/{remote_sku}/static", raw=True)
+    check("second collectible static GET is served from storage without another fetch", status == 200 and payload == picture and media.hits.get(f"/media/v1/collectibles-shop/{remote_sku}/static") == 1, (status, media.hits))
+    missing_sku = "8" * 19
+    status, _, headers = request(origin, "GET", f"/media/v1/collectibles-shop/{missing_sku}/static")
+    check("GET /media/v1/collectibles-shop/{unknown}/static is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
+    check("collectible miss was attempted once", media.hits.get(f"/media/v1/collectibles-shop/{missing_sku}/static") == 1, media.hits)
+
     # ---- bundled badge art, the nitro redirect and the wumpus avatar fallback ----------
     assets = Path(directory) / "assets"
     (assets / "badge-icons").mkdir(parents=True, exist_ok=True)
@@ -566,8 +614,8 @@ def run_checks(origin, datasource, directory, media):
     check("wumpus avatar falls back to the bundled default", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
     status, payload, _ = request(origin, "GET", "/avatars/47835198259242069/archived/1/abc123", raw=True)
     check("archived wumpus avatar falls back too", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
-    status, _, _ = request(origin, "GET", "/avatars/47835198259242070/abc123")
-    check("a non-wumpus missing avatar is 404", status == 404, status)
+    status, payload, _ = request(origin, "GET", "/avatars/47835198259242070/abc123", raw=True)
+    check("an unknown user's avatar falls back to a bundled default", status == 200 and payload.startswith(b"\x89PNG"), (status, payload[:4]))
     # embed.ts parses the id as a number, so a leading zero still addresses the same default.
     for index in ("0", "01", "1.png"):
         status, payload, _ = request(origin, "GET", f"/embed/avatars/{index}", raw=True)
@@ -683,6 +731,8 @@ def run_checks(origin, datasource, directory, media):
     check(f"GET {archived}", status == 200 and payload == picture, (status, len(payload)))
     status, _, _ = request(origin, "GET", f"/avatars/{user}/archived/{result['id']}/deadbeef")
     check("archived avatar with unknown hash is 404", status == 404, status)
+    status, _, _ = request(origin, "GET", f"/avatars/{user}/deadbeef.png")
+    check("stored avatar id with unknown hash is 404", status == 404, status)
 
     # ---- image variants ---------------------------------------------------------------
     big = png(600, 300, (200, 40, 40))
