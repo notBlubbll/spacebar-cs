@@ -128,3 +128,37 @@ records short (~1 s) bursts around 350 Hz instead of a continuous 440 Hz tone,
 and the client keeps logging `DAVE decrypt failures` for the publisher's ssrc.
 `PrepareEpoch`/`PrepareTransition` were tried with `protocol_version = 0`
 (passthrough) without changing the client's "version: 1" epoch handling.
+## Decoded audio proof (2026-12-12)
+
+The remote voice path is now proven end to end with two real desktop clients: the
+patched Phoenix (alice) receives and plays a 440 Hz tone transmitted by Gravecord
+(bob), both in the local voice channel.
+
+Capture: bob's capture device is `CABLE Output` (cable A), alice renders to
+`CABLE Output (2- ...)` (cable B), the tone is played to cable A with
+`SDL_AUDIO_DEVICE_NAME`, cable B is recorded with ffmpeg. Result: a continuous
+440.0 Hz peak for the full 15 s (band-440 magnitude equal to the peak, i.e. a pure
+tone) from `voice-capture24.wav`.
+
+What had to be fixed to get there:
+
+- **Gravecord patched for the local instance.** The `gravecord-local` build is now
+  compiled from source with `pin::API_BASE`/`GATEWAY_ENDPOINT` on
+  `http://127.0.0.1:3000`, `ALT_API_BASE` also local, `WEBAPP_ORIGIN` local,
+  `tls_cert_verification(false)` in `dc-http` (wreq ships a static Chromium root
+  store and ignores host roots), and no rory fallback left in the binary.
+- **Voice endpoint must be a `.discord.media` hostname.** `dc-voice` rejects IP
+  endpoints and hosts outside `*.discord.media`; the region endpoint is now
+  `local.discord.media:443` with a hosts entry to 127.0.0.1. The cert SAN already
+  covers `*.discord.media`.
+- **The READY address must look public.** `dc-voice` rejects loopback/private
+  addresses; the server advertises `198.18.0.1` (`WRTC_PUBLIC_IP`), a loopback
+  alias, and the relay binds the wildcard so media to that address arrives.
+- **DAVE key packages arrive before SELECT_PROTOCOL.** The op 26 handler now sets
+  `DaveVersion` from `max_dave_protocol_version` and creates the DAVE room before
+  dispatching, otherwise the facade silently dropped the key package and the
+  group never formed (clients close with "DAVE group negotiation timed out").
+  `Reset` keeps the sole member's key package for the same reason.
+- With the group formed, both clients report `ready=true`, Gravecord transmits
+  DAVE frames, and Phoenix decrypts and plays them. The server-side native relay
+  still only handles the SRTP transport; DAVE stays end to end.

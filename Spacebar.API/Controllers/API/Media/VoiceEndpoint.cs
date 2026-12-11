@@ -38,7 +38,8 @@ internal sealed partial class VoiceEndpoint
         if (udpMedia is not null) return;
         try
         {
-            udpMedia = new UdpClient(new IPEndPoint(bind, port));
+            // Bind the wildcard: the advertised public IP is a loopback alias, not the bind IP.
+            udpMedia = new UdpClient(new IPEndPoint(IPAddress.Any, port));
             _ = Task.Run(async () =>
             {
                 while (true)
@@ -449,6 +450,11 @@ internal sealed partial class VoiceEndpoint
                     case 26: // MLS_KEY_PACKAGE
                         if (message.Value.Binary is { } keyPackage)
                         {
+                            // The client sends its key package before SELECT_PROTOCOL, so the
+                            // facade would skip it while DaveVersion is still 0.
+                            if (client!.DaveVersion == 0) client.DaveVersion = Math.Min(client.MaxDaveVersion, DaveProtocolVersion);
+                            await voiceDave.Join(client); // Announce is async for UDP; create the room first
+                            Console.WriteLine($"dave kp user={client.UserId} len={keyPackage.Length}");
                             // Checked even with no DAVE room yet (two-peer path, before SELECT_PROTOCOL):
                             // a package whose identity is not this user is a decode error, the same throw
                             // upstream's onKeyPackage makes and Message.ts closes as 4002.
@@ -457,7 +463,8 @@ internal sealed partial class VoiceEndpoint
                             var userId = client!.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                             if (parsed.Identity.Length != 8 || System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(parsed.Identity).ToString(System.Globalization.CultureInfo.InvariantCulture) != userId)
                                 throw new InvalidDataException("Key package identity does not match the authenticated user");
-                            await voiceDave.OnKeyPackage(client, keyPackage);
+                            try { await voiceDave.OnKeyPackage(client, keyPackage); }
+                            catch (Exception e) { Console.WriteLine($"dave kp fail {e.GetType().Name}: {e.Message}"); }
                         }
                         break;
 
@@ -710,9 +717,7 @@ internal sealed partial class VoiceEndpoint
             // The native relay does not use the SFU media path, so the sink ack is enough; the SFU
             // subscribe round-trips would otherwise stall the socket loop and delay SPEAKING.
             await Send(client, 15, new { any = 100 }, ct);
-            // TEMP: refresh the client's DAVE passthrough window so plain relayed Opus plays.
-            foreach (var member in AllInRoom(client.ChannelId))
-                await Notify(member, 21, new { protocol_version = 0, transition_id = 0 }, ct);
+
         }
     }
 

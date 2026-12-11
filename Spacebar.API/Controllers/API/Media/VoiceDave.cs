@@ -336,9 +336,10 @@ internal sealed partial class VoiceEndpoint
             var sole = Members().FirstOrDefault();
             established = false; epoch = 0; leaves.Clear(); proposals.Clear();
             if (sole is null) return;
-            keyPackages.Remove(sole);
-            await SendJson(sole, 24, new { protocol_version = 0, epoch = 1 }); // TEMP: passthrough
-            await SendJson(sole, 21, new { protocol_version = 0, transition_id = 0 }); // TEMP: passthrough
+            // Keep the sole member's key package: the fresh epoch still needs it proposed, and the
+            // client only sends op 26 once per join.
+            await SendJson(sole, 24, new { protocol_version = DaveProtocolVersion, epoch = 1 });
+            await SendJson(sole, 21, new { protocol_version = DaveProtocolVersion, transition_id = 0 });
         }
 
         /// <summary>onKeyPackage: validate the structure the pinned gateway validates (ciphersuite,
@@ -357,6 +358,7 @@ internal sealed partial class VoiceEndpoint
                 throw new InvalidDataException("Key package identity does not match the authenticated user");
             sockets[userId] = socket;
             keyPackages[userId] = keyPackage.Raw;
+            Console.WriteLine($"[DAVE/{RoomId}] keypackage user={userId} kp={keyPackages.Count} established={established} epoch={epoch}");
             var stale = proposals.Where(p => p.IsAdd && p.UserId == userId).ToArray();
             foreach (var p in stale) proposals.Remove(p);
             await Revoke(stale);
@@ -381,6 +383,7 @@ internal sealed partial class VoiceEndpoint
                     var unsent = proposals.Where(p => p.UserId != recipient && !p.SentTo.Contains(recipient)).ToArray();
                     if (unsent.Length == 0) continue;
                     foreach (var p in unsent) p.SentTo.Add(recipient);
+                    Console.WriteLine($"[DAVE/{RoomId}] proposal to {recipient} n={unsent.Length}");
                     await Send(recipient, 27, EncodeAppend(unsent));
                 }
                 return;
