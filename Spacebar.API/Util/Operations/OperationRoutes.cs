@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
 
-internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Identify, Ping, Cap, Capacity, E2eeChannel, E2eeEmbeds, E2eeKeysQuery, E2eeSoundmoji, Anonymous }
+internal enum RateScope { Ip, Global, Error, Guild, GuildCreate, Webhook, Channel, User, UserProfile, Invite, Application, Expression, Interaction, Oauth2, Report, ReadState, Stream, Connection, DomainConnection, Attachment, InstanceInvite, Billing, Login, Register, Phone, AgeAppealStatus, AgeWallet, GamesDetectable, ErrorProxy, Identify, Ping, Cap, Capacity, E2eeChannel, E2eeEmbeds, E2eeKeysQuery, E2eeSoundmoji, Anonymous }
 
 internal sealed partial class OperationRoutes
 {
@@ -77,6 +77,7 @@ internal sealed partial class OperationRoutes
         if (path.StartsWithSegments("/api/auth/register")) return (RateScope.Register, 0, null);
         if (path.StartsWithSegments("/api/auth/logout") || path.StartsWithSegments("/api/auth/sessions")
             || path.StartsWithSegments("/api/messages")) return (RateScope.User, 0, null);
+        if (path.StartsWithSegments("/api/users/@me/billing")) return (RateScope.Billing, 0, null);
         if (path.StartsWithSegments("/api/users/@me/phone")) return (RateScope.Phone, 0, null);
         if (path.StartsWithSegments("/api/phone-verifications")) return (RateScope.Phone, 0, null);
         if (path.StartsWithSegments("/api/users/@me/connections")) return (RateScope.DomainConnection, 0, null);

@@ -257,7 +257,13 @@ def run_contract(origin, datasource):
         assert transferred["owner_id"] == member_id, transferred["owner_id"]
         # The previous owner still holds MANAGE_GUILD via the @everyone role; hand ownership back.
         call("PATCH", f"/guilds/{gid}", member, {"owner_id": owner_id})
-        assert call("GET", f"/guilds/{gid}", owner)["owner_id"] == owner_id
+        owned = call("GET", f"/guilds/{gid}", owner)
+        assert owned["owner_id"] == owner_id
+        # The guild projection carries the caller's computed permissions; clients gate the
+        # composer on it. Owner: SEND_MESSAGES + ADMINISTRATOR; plain member: no ADMINISTRATOR.
+        assert int(owned["permissions"]) & 2048 and int(owned["permissions"]) & 8, owned["permissions"]
+        member_view = call("GET", f"/guilds/{gid}", member)
+        assert int(member_view["permissions"]) & 2048 and not int(member_view["permissions"]) & 8, member_view["permissions"]
         checks += 1
 
         # ---- spec: PATCH /guilds/{id}/members/@me (update_my_guild_member) ---------------------------

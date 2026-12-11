@@ -20,14 +20,53 @@ internal static class UserClientEndpoints
         }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }).RemoveAllLoggers();
     }
 
+    // Both use a snowflake-shaped id so clients treat them as real records; nothing is charged.
+    private static object FakeNitro(HttpContext http)
+    {
+        var now = DateTime.UtcNow;
+        long id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
+        return new
+        {
+            id = id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            user_id = ClientCompatibility.UserId(http).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            sku_id = "521842865731534868",
+            plan_id = "511651856145973248",
+            payment_source_id = 1422548914485198869L,
+            payment_source = (object?)null,
+            status = 1,
+            created_at = now.AddMonths(-6).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
+            current_period_start = now.AddDays(-7).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
+            current_period_end = now.AddDays(23).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
+            canceled_at = (string?)null,
+        };
+    }
+
+    private static object FakePayment(HttpContext http)
+    {
+        long id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
+        return new
+        {
+            id = id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            amount = 0,
+            amount_refunded = 0,
+            currency = "usd",
+            status = 1,
+            description = "Nitro",
+            created_at = DateTime.UtcNow.AddDays(-7).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
+        };
+    }
+
     internal static void MapUserClient(this WebApplication app)
     {
         ScreeningProviders.Configure(app.Configuration);
         var users = app.MapGroup("/api/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         // /collectibles-purchases is the real list in Community/CollectiblePurchases.cs.
         // Entitlement listings live in Community/Entitlements.cs; the pinned billing/library stubs stay here.
-        foreach (var path in new[] { "/activities/statistics/applications", "/billing/subscriptions", "/library" })
+        foreach (var path in new[] { "/activities/statistics/applications", "/library" })
             users.MapGet(path, () => Array.Empty<object>());
+        // Free local Nitro (oldcord behaviour): a permanent fake subscription and payment history.
+        users.MapGet("/billing/subscriptions", (HttpContext http) => new[] { FakeNitro(http) });
+        users.MapGet("/billing/payments", (HttpContext http) => new[] { FakePayment(http) });
         users.MapGet("/affinities/guilds", () => new { guild_affinities = Array.Empty<object>() });
         users.MapGet("/affinities/users", () => new { user_affinities = Array.Empty<object>(), inverse_user_affinities = Array.Empty<object>() });
         users.MapGet("/collectibles-marketing", () => new { marketings = new { } });

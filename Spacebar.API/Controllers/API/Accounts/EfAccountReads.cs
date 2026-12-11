@@ -65,6 +65,9 @@ internal static class EfAccountReads
         return ctx;
     }
 
+    private static DateTime SnowflakeTime(long id) =>
+        DateTimeOffset.FromUnixTimeMilliseconds((id >> 22) + 1420070400000L).UtcDateTime;
+
     // EF twin of AccountEndpoints.ReadUser for the standalone GET paths: dbo.users
     // projected in the exact PublicColumns(+PrivateColumns) order. Returns null instead
     // of throwing so handlers keep their own Unknown User error mapping. Settings are
@@ -88,7 +91,9 @@ internal static class EfAccountReads
             ("id", (object?)row.Id), ("username", (object?)row.Username), ("discriminator", (object?)row.Discriminator),
             ("global_name", (object?)row.GlobalName), ("public_flags", (object?)row.PublicFlags), ("avatar", (object?)row.Avatar), ("accent_color", (object?)row.AccentColor),
             ("banner", (object?)row.Banner), ("bio", (object?)row.Bio), ("bot", (object?)row.Bot), ("system", (object?)row.System),
-            ("premium_since", (object?)row.PremiumSince), ("premium_type", (object?)row.PremiumType),
+            // Free local Nitro (oldcord behaviour): every account projects a permanent premium.
+            ("premium_since", (object?)(row.PremiumSince ?? SnowflakeTime(row.Id))),
+            ("premium_type", (object?)(row.PremiumType is 0 ? 2 : row.PremiumType)),
             ("theme_colors", (object?)row.ThemeColors), ("pronouns", (object?)row.Pronouns),
             ("badge_ids", (object?)row.BadgeIds), ("avatar_decoration_data", (object?)row.AvatarDecorationData),
             ("display_name_styles", (object?)row.DisplayNameStyles), ("typing_indicator_style", (object?)row.TypingIndicatorStyle),

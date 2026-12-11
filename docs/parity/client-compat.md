@@ -90,9 +90,13 @@ Phoenix relaunched against the new build (2026-12-11 09:47:20Z):
 - That connection stayed up until 09:56:51Z (**9m18s**, no `SessionTimeout`),
   then one `Other`/`ConnectionLost` reconnect that recovered via
   resume/re-identify to `Connected` at 09:57:14Z — no `AuthFailed`, no login bounce.
-- Relaunched again 09:58:47Z (pid 13968, window title `Friends - Zircord`) and
-  still connected at last check (~10:07Z). Route-probe slice since 09:47:20Z:
-  **0 `Session timed out`, 46 op 11 ACK frames, 0 HTTP 429, 0 avatar 404s.**
+- Relaunched again 09:58:47Z (pid 13968, window title `Friends - Zircord`); that
+  connection then held from 09:58:55Z to a 10:42:10Z reconnect (**~43 min**).
+  Full route-probe slice since the 09:47:20Z relaunch (to 10:53Z, 24 WS
+  upgrades): **0 `Session timed out`** and no `AuthFailed` in the client log;
+  the later `Other`/`ConnectionLost` reconnects (10:42Z, 10:46Z, 10:49Z) all
+  recovered to `Connected` (last at 10:49:42Z), and op 11 ACKs continue to be
+  returned for decoded heartbeats.
 
 ## 2. Startup bursts → 429 on `/users/@me` → login/account-chooser bounce
 
@@ -123,8 +127,11 @@ but reconnect storms (issue 1) re-burst inside the same window and clip again.
 
 ### After
 
-0 HTTP 429 in the route-probe slice since the 09:47:20Z relaunch, and none
-observed by the operator during the >6 min stable session.
+No GET-burst 429s on the named startup routes since the 09:47:20Z relaunch.
+The full slice to 10:53Z contains exactly one 429: a POST
+/users/@me/billing/user-offer at 10:39:20Z (client discord/1.0.9267) --
+that spends the User *modify* budget (10/10 s), not the GET budget, and did
+not bounce the session.
 
 ## 3. `GET /avatars/{unknown_user}/{hash}.webp` 404 for stale cached accounts
 

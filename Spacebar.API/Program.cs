@@ -81,6 +81,7 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
+app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
 app.MapUserClient();

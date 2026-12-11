@@ -141,6 +141,9 @@ public static partial class GuildEndpoints
                 ("widget_enabled", (object?)row.WidgetEnabled), ("welcome_screen", (object?)row.WelcomeScreen),
                 ("home_header", (object?)row.HomeHeader), ("joined_at", (object?)row.JoinedAt));
         }
+        // discord-oss GET guild / READY carry the caller's computed guild permissions; clients
+        // (Gravecord) gate the composer on it, so an absent field reads as no SEND_MESSAGES.
+        guild["permissions"] = ((await ChannelAccess.GuildAsync(r.Db, r.User, guildId))?.Bits ?? 0).ToString();
         if (related)
         {
             guild["roles"] = await RoleRows(r, guildId);

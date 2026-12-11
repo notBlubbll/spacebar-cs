@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_MOUNTED = HERE / "fixtures" / "upstream-routes.json"
 DEFAULT_DISCORD_OSS = HERE / "fixtures" / "discord-oss-routes.json"
 DEFAULT_DISCORD_API = HERE / "fixtures" / "discord-api-spec-routes.json"
+DEFAULT_OLDCORD = HERE / "fixtures" / "oldcord-routes.json"
 SPACEBAR_MOUNTED_REVISION = "fb69198aa297df1a01f4a6a50ff2d10e62523b85"
 
 # Native registrations that intentionally stand in for a parameterized upstream route.
@@ -74,6 +75,8 @@ def main():
                            help="Compare to the discord-oss route inventory; defaults to the checked-in fixture")
     reference.add_argument("--discord-api", nargs="?", const=DEFAULT_DISCORD_API, type=Path,
                            help="Compare to the official discord/discord-api-spec route inventory; defaults to the checked-in fixture")
+    reference.add_argument("--oldcord", nargs="?", const=DEFAULT_OLDCORD, type=Path,
+                           help="Compare to the oldcord 2015-2018 route inventory; defaults to the checked-in fixture")
     args = parser.parse_args()
 
     if args.discord_api is not None:
@@ -85,6 +88,10 @@ def main():
     elif args.discord_oss is not None:
         fixture, expected = load_inventory(args.discord_oss)
         source = "discord-oss"
+        revision = fixture.get("revision")
+    elif args.oldcord is not None:
+        fixture, expected = load_inventory(args.oldcord)
+        source = "oldcord"
         revision = fixture.get("revision")
     elif args.mounted is not None:
         fixture, expected = load_inventory(args.mounted)

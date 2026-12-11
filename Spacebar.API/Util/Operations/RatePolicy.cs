@@ -56,7 +56,7 @@ internal sealed class RatePolicy
         RateScope.Interaction => "interaction", RateScope.Oauth2 => "oauth2", RateScope.Report => "report",
         RateScope.ReadState => "readState", RateScope.Stream => "stream", RateScope.Connection => "connection",
         RateScope.DomainConnection => "domainConnection", RateScope.Attachment => "attachment",
-        RateScope.InstanceInvite => "instanceInvite", RateScope.Login => "login", RateScope.Register => "register",
+        RateScope.InstanceInvite => "instanceInvite", RateScope.Billing => "billing", RateScope.Login => "login", RateScope.Register => "register",
         RateScope.Identify => "identify",
         RateScope.Phone => "phone", RateScope.AgeAppealStatus => "age-appeal-status", RateScope.AgeWallet => "age-wallet",
         RateScope.GamesDetectable => "games/detectable/executables", RateScope.ErrorProxy => "error-reporting-proxy",
@@ -96,6 +96,7 @@ internal sealed class RatePolicy
         Add(RateScope.DomainConnection, "Routes:DomainConnection", 10, 60, get: 60);
         Add(RateScope.Attachment, "Routes:Attachment", 20, 10);
         Add(RateScope.InstanceInvite, "Routes:InstanceInvite", 10, 60, get: 60);
+        Add(RateScope.Billing, "Routes:Billing", 30, 10);
         Add(RateScope.Login, "Routes:Auth:Login", 5, 60);
         Add(RateScope.Register, "Routes:Auth:Register", 2, 43200);
         Add(RateScope.Phone, "Routes:Auth:Phone", 5, 600);
