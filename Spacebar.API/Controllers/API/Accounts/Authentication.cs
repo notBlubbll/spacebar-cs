@@ -363,14 +363,17 @@ public static partial class AccountEndpoints
         var policy = await Policy.Read(db,configuration,ct);
         await RequireCaptcha(policy, "login_requireCaptcha", false, body, http, ct);
         // User.loginWhere: phone, email, or a non-bot username with its discriminator ("0" for pomelo).
+        // login_allowUsername is a local mod switch (default on): off means email/phone only, while
+        // phone numbers stay stored and usable.
+        bool allowUsername = policy.Get("login_allowUsername", true);
         string name = login, discriminator = "0";
         int tagAt = login.LastIndexOf('#');
         if (tagAt > 0 && login.Length - tagAt == 5 && login.AsSpan(tagAt + 1).ToString().All(char.IsAsciiDigit))
         { name = login[..tagAt]; discriminator = login[(tagAt + 1)..]; }
-        await using var lookup = AccountSql.Command(db, """
-            SELECT TOP (1) id,JSON_VALUE(data,'$.hash') FROM dbo.users
-            WHERE email=@login OR phone=@login OR (bot=0 AND username=@name AND discriminator=@discriminator);
-            """,null,("login",login),("name",name),("discriminator",discriminator));
+        string lookupSql = "SELECT TOP (1) id,JSON_VALUE(data,'$.hash') FROM dbo.users WHERE email=@login OR phone=@login"
+            + (allowUsername ? " OR (bot=0 AND username=@name AND discriminator=@discriminator)" : "") + ";";
+        await using var lookup = AccountSql.Command(db, lookupSql, null,
+            ("login",login),("name",name),("discriminator",discriminator));
         long id = 0;
         string? hash = null;
         await using (var reader = await lookup.ExecuteReaderAsync(ct))

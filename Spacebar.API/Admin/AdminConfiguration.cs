@@ -13,7 +13,7 @@ internal static partial class AdminRoutes
         ["register_disabled"] = null, ["register_allowNewRegistration"] = null, ["register_allowMultipleAccounts"] = null,
         ["register_requireInvite"] = null, ["register_guestsRequireInvite"] = null, ["register_email_required"] = null,
         ["register_password_required"] = null, ["register_password_minLength"] = (1,72),
-        ["register_dateOfBirth_required"] = null, ["register_dateOfBirth_minimum"] = (0,125), ["login_requireVerification"] = null,
+        ["register_dateOfBirth_required"] = null, ["register_dateOfBirth_minimum"] = (0,125), ["login_requireVerification"] = null, ["login_allowUsername"] = null,
         ["limits_message_maxCharacters"] = (1,1048576), ["limits_message_maxAttachments"] = (0,100),
         ["limits_message_maxEmbeds"] = (0,100), ["limits_message_maxBulkDelete"] = (1,1000),
         ["limits_channel_maxPins"] = (0,10000), ["limits_channel_maxWebhooks"] = (0,1000),

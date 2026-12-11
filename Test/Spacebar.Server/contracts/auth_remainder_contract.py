@@ -386,6 +386,27 @@ def run_phase(origin, datasource):
     checks += 1
     print("PASS: POST /users/@me/pomelo claims a discriminator-less username; pomelo-attempt/claim both see the collision")
 
+    # login_allowUsername is a local mod switch (default on). Username login works; with the row
+    # set to false only email/phone resolve, and the phone column is untouched.
+    login_name = "AuthLogin" + uuid4().hex[:8]
+    login_password = "Check!9" + uuid4().hex
+    status, login_reg = http(origin, "POST", "/auth/register", body={
+        "username": login_name, "email": login_name.lower() + "@example.org",
+        "password": login_password, "date_of_birth": "1990-01-01", "consent": True,
+    })
+    assert status == 200, (status, login_reg)
+    status, by_name = http(origin, "POST", "/auth/login", body={"login": login_name, "password": login_password})
+    assert status == 200 and by_name["token"], (status, by_name)
+    sql(datasource, "INSERT INTO dbo.config ([key],[value]) VALUES (N'login_allowUsername', N'false');")
+    status, by_name_off = http(origin, "POST", "/auth/login", body={"login": login_name, "password": login_password})
+    assert status == 400 and by_name_off["errors"]["login"], (status, by_name_off)
+    status, by_email = http(origin, "POST", "/auth/login", body={"login": login_name.lower() + "@example.org", "password": login_password})
+    assert status == 200 and by_email["token"], (status, by_email)
+    assert sql_out(datasource, "SELECT COL_LENGTH('dbo.users','phone');").strip() != ''
+    sql(datasource, "DELETE FROM dbo.config WHERE [key]=N'login_allowUsername';")
+    checks += 1
+    print("PASS: login_allowUsername gates username login while email stays usable")
+
     # ---- register identity-name moderation (IdentityModeration.ts) --------------------------
     for blocked, field in (("nigger1", "username"), ("f4gg0t", "username")):
         status, blocked_body = http(origin, "POST", "/auth/register", body={

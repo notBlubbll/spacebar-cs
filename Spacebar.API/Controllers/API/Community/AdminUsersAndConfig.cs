@@ -1726,7 +1726,8 @@ public static class AdminUsersAndConfig
         login = new
         {
             requireCaptcha = GetSettingBool(rows, configuration, "login_requireCaptcha", false),
-            requireVerification = GetSettingBool(rows, configuration, "login_requireVerification", false)
+            requireVerification = GetSettingBool(rows, configuration, "login_requireVerification", false),
+            allowUsername = GetSettingBool(rows, configuration, "login_allowUsername", true)
         },
         defaults = new { user = new { verified = GetSettingBool(rows, configuration, "defaults_user_verified", true) } },
         passwordReset = new { requireCaptcha = GetSettingBool(rows, configuration, "passwordReset_requireCaptcha", false) },
@@ -1793,6 +1794,7 @@ public static class AdminUsersAndConfig
         NestedBool("register", "password", "required", "register_password_required");
         Bool("login", "requireCaptcha", "login_requireCaptcha");
         Bool("login", "requireVerification", "login_requireVerification");
+        Bool("login", "allowUsername", "login_allowUsername");
         NestedBool("defaults", "user", "verified", "defaults_user_verified");
         Bool("passwordReset", "requireCaptcha", "passwordReset_requireCaptcha");
         Bool("security", "statsWorldReadable", "security_statsWorldReadable");
