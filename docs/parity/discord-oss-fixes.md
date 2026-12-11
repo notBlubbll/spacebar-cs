@@ -6,7 +6,7 @@ Route surface reference: [`spacebarchat/server`](https://github.com/spacebarchat
 This is the closed half of [`unverified-register.md`](unverified-register.md): every item below is implemented and
 contract-covered. Per-area evidence lives in [`findings/`](findings/). Generated from the register table.
 
-Total closed: **253**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
+Total closed: **256**. Remaining: 0 open, 0 documented differences, 10 external/deployment.
 
 ## auth
 
@@ -243,6 +243,12 @@ Total closed: **253**. Remaining: 0 open, 0 documented differences, 10 external/
 
 - **VAL-01** — member-verification `form_fields` and join-request `form_responses` were stored/echoed opaque with no per-field validation. Upstream: discord-oss `GuildMemberVerificationFormField` (`src/schemas/api/guilds/GuildManagement.ts:197-225`), `validateFormResponses` (`src/api/util/utility/joinRequests.ts:95-126`). Evidence: `join_requests_contract.py` PASS: 68; `ContractRoutes` binds PATCH member-verification; `JoinRequests.ValidateFormResponses` _(definition binding + per-field required/choices/lengths/nesting and normalized responses)_
 - **VAL-02** — schema-comparison fixture project does not build in the current layout, and no matching Spacebar checkout with npm deps is available for a fresh asset oracle. Upstream: (native harness). Evidence: Ajv comparison driven through the built server assembly: 3560/3560 across 86 schemas _(legacy fixture csproj is stale; comparison itself is covered)_
+
+## compatibility
+
+- **CLIENT-04** — old-Discord (2015-2018) route surface missing (43 routes: embed, hypesquad, tutorial, feed, redeem-code, single-click auth, instance invites, gifs, voice ICE, gitea webhooks, oauth2 application aliases, legacy admin). Upstream: oldcord server routes. Evidence: `OldcordCompat.cs`; `oldcord_contract.py` PASS: 231; `route_coverage --oldcord` 186/186 _(alias or real per route in `docs/parity/oldcord-routes.md`)_
+- **CLIENT-05** — no Nitro/premium or billing data on a local instance. Upstream: oldcord fake billing. Evidence: user projection premium fallback; fake subscription/payment routes; visa payment-source fixture; `rate_limit_contract` PASS: 11 _(nothing is charged)_
+- **CLIENT-06** — `Zircord.Patcher` resolved a concrete `HostnamePatcher` that was never registered (every page 500). Upstream: n/a. Evidence: both registrations in `Program.cs`; real Discord mobile web client login/READY/channel/send PASS _(mobile web test path)_
 
 ## spec
 

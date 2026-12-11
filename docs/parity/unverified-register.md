@@ -2,8 +2,8 @@
 
 ## Summary
 
-- Total unique items: **263** (from 214 raw mentions plus the six desktop-client probe rows).
-- Status counts: **open 0**, **closed 253**, **stale 0**, **blocked 10**.
+- Total unique items: **266** (from 214 raw mentions plus the nine client-compatibility rows).
+- Status counts: **open 0**, **closed 256**, **stale 0**, **blocked 10**.
 
 ### Open items
 
@@ -196,6 +196,10 @@ Source files read: `COOKBOOK.md`, `harvest-registry.md`, `unverified-parity-roun
 | MED-11 | media/CDN | clients address content assets at the canonical Discord path `/assets/content/{file}`; only `/content-assets/{file}` was mapped | route-probe.log 2026-12-11 | discord-oss content-assets.ts | closed | `CdnAssetRoutes.cs` alias route with the same storage key; `cdn_contract.py` PASS: 210 | fetch/cache/serve asserted on both paths |
 | INST-13 | instance | `/bad-hash-delta` update-delta check | route-probe.log 2026-12-11 | client updater (real discord.com delta) | closed | `CdnAssetRoutes.cs` empty delta / 500 text / upstream relay; `cdn_contract.py` PASS: 210 | client falls back to the whole list on 404 |
 | INST-14 | instance | `status.discord.com/api/v2/*` status aliases | tls-terminator.out.log 2026-12-11 | discord status page | closed | terminator rewrite + `/api/{summary,status,components,incidents,*.json}` aliases in `StubCosmetics.cs`, all 200 end-to-end | status host served locally |
+
+| CLIENT-04 | compatibility | old-Discord (2015-2018) route surface missing (43 routes: embed, hypesquad, tutorial, feed, redeem-code, single-click auth, instance invites, gifs, voice ICE, gitea webhooks, oauth2 application aliases, legacy admin) | oldcord `bc70d77a` | oldcord server routes | closed | `OldcordCompat.cs`; `oldcord_contract.py` PASS: 231; `route_coverage --oldcord` 186/186 | alias or real per route in `docs/parity/oldcord-routes.md` |
+| CLIENT-05 | compatibility | no Nitro/premium or billing data on a local instance | oldcord behaviour | oldcord fake billing | closed | user projection premium fallback; fake subscription/payment routes; visa payment-source fixture; `rate_limit_contract` PASS: 11 | nothing is charged |
+| CLIENT-06 | compatibility | `Zircord.Patcher` resolved a concrete `HostnamePatcher` that was never registered (every page 500) | local patcher | n/a | closed | both registrations in `Program.cs`; real Discord mobile web client login/READY/channel/send PASS | mobile web test path |
 
 ## Spec, deep-audit and SFU wave (2026-12-10)
 
