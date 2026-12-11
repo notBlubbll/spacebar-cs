@@ -34,3 +34,29 @@ API child over the `sfu-ipc` pipe. Voice region config:
 - The mobile web client resets its gateway in `CONNECTION_OPEN_SUPPLEMENTAL` (see
   `client-compat.md`); client-state-v2 is forced off meanwhile.
 - No audio hardware on this host, so "decoded audio" needs a machine with an output device.
+
+## Follow-up measurements (subagent, 15:05-15:20Z)
+
+### Media port mismatch - test 4 is not substantiated
+- Every `voice READY (op 2)` advertises `"port":5000` (`probe-alice.log` 14:23Z, `probe-alice2.log` 14:30Z, `probe-newbuild.log` 14:53Z, `rx-ab2.log` 15:07Z), while `Spacebar.Sfu` binds `UDP 0.0.0.0:50000` (netstat, inside the configured 50000-50100 range).
+- Source: `Spacebar.API/Controllers/API/Media/VoiceEndpoint.cs:194` `ushort port = config.GetValue<ushort?>("WRTC_PORT_MIN") ?? 5000;` and READY `["port"] = transport.Port`. The SFU join reply carries no port.
+- Proof: with a socket bound to `127.0.0.1:5000`, a sender probe's 120 RTP frames (32 B, PT 120, SSRC 1204033683) were all received there; a second probe in the same room received zero RTP.
+- Verdict: the sender publishes RTP to a port nothing listens on. Test 4 is **FAIL / unproven** until READY carries the SFU port (50000).
+
+### Receiver heartbeat
+`READY` has no `heartbeat_interval` (same as Discord); clients must heartbeat from HELLO (op 8, 13750 ms). Without op 3 heartbeats the server closes `4009 Voice session timed out` after ~30 s (observed 15:04:59Z).
+
+### Clear RTP to 50000 is not forwarded
+Repeating the send with the target forced to `127.0.0.1:50000` still delivered 0 RTP to the second probe. Cause undetermined: the session negotiates `aead_aes256_gcm_rtpsize` and the probe sends clear RTP; the running SFU has no `--test-hooks`, so the `stats` IPC op was unavailable.
+
+### Real mobile web client cannot finish READY
+- `Guild data was missing from store, but hash was still available.` - READY `guilds` are legacy full objects without `properties` (GuildStore CONNECTION_OPEN).
+- With that check patched client-side: `Cannot destructure property 'muted' of 'e' as it is undefined` (`user_guild_settings`) and `Cannot read properties of undefined (reading 'flags')`.
+- Also `WebRTC is not supported on Chrome Mobile 152.0.0.0`: the Android UA disables voice in the web client.
+Verdict: FAIL (blocked by client/server READY interop).
+
+### TLS retries
+`tls-terminator.out.log` shows `tlsv1 alert unknown ca` roughly every 60 s (14:11-14:39Z): a desktop client keeps retrying `wss://127.0.0.1/voice` without trusting the local CA. Per-client attribution was not possible without stopping the clients.
+
+### Stale voice state
+`dbo.voice_states` keeps rows after the session is gone (bob `XKMZZVOAHH`, `connected_at` NULL, still present 35+ min after the socket closed).

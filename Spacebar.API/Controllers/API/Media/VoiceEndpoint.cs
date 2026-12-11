@@ -156,9 +156,12 @@ internal sealed partial class VoiceEndpoint
         return (op, null, d.ValueKind is JsonValueKind.Undefined ? d : d.Clone());
     }
 
+    private bool udpEnabled;
+
     private async Task Run(HttpContext ctx)
     {
         var config = ctx.RequestServices.GetRequiredService<IConfiguration>();
+        udpEnabled = UdpEnabled(config);
         if (!config.GetValue<bool>("Spacebar:Voice:Enabled")) { ctx.Response.StatusCode = 503; return; }
         if (!ctx.WebSockets.IsWebSocketRequest) { ctx.Response.StatusCode = 426; return; }
         var database = ctx.RequestServices.GetRequiredService<SpacebarDatabase>();
@@ -499,7 +502,7 @@ internal sealed partial class VoiceEndpoint
             ["ssrc"] = candidate.IncomingSsrc,
             ["ip"] = transport.PublicIp.ToString(),
             ["port"] = transport.Port,
-            ["modes"] = NativeVoiceModes,
+            ["modes"] = udpEnabled ? NativeVoiceModes : Array.Empty<string>(),
             ["experiments"] = Array.Empty<string>(),
         };
         if (streams is not null) readyPayload["streams"] = streams;
@@ -508,6 +511,13 @@ internal sealed partial class VoiceEndpoint
 
     // NativeVoice.ts NATIVE_VOICE_MODES
     private static readonly string[] NativeVoiceModes = ["aead_aes256_gcm_rtpsize", "aead_aes256_gcm", "xsalsa20_poly1305_lite_rtpsize", "xsalsa20_poly1305_lite", "xsalsa20_poly1305"];
+
+    // The sipsorcery SFU is WebRTC-only: its "native" IPC records the ssrc/mode but media still
+    // arrives over ICE/DTLS, so advertising UDP modes makes clients select a dead UDP path.
+    // Default: UDP only for the Go Pion provider, override with Spacebar:Voice:Sfu:Udp.
+    private static bool UdpEnabled(IConfiguration config) =>
+        config.GetValue("Spacebar:Voice:Sfu:Udp",
+            !string.Equals(config["Spacebar:Voice:Sfu:Provider"], "sipsorcery", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Identify.ts moderate(): <c>mute = mute || suppress</c>, <c>deaf = deaf</c>, and
     /// <c>video = (stage &amp;&amp; suppress) || !STREAM</c>, enforced through the media server (SFU
@@ -566,7 +576,8 @@ internal sealed partial class VoiceEndpoint
         {
             // selectUdp: only when the media server is a native-capable SFU; the two-peer
             // libdatachannel path has no UDP transport, so close exactly as upstream does.
-            if (pion is null || client.PionClient is not { } native) throw new Closed(4000,"udp voice is not enabled on this instance");
+            if (pion is null || client.PionClient is not { } native || !udpEnabled)
+            throw new Closed(4000,"udp voice is not enabled on this instance");
             string mode = d.TryGetProperty("data", out var inline) && inline.ValueKind == JsonValueKind.Object ? inline.GetProperty("mode").GetString() ?? "" : d.GetProperty("mode").GetString() ?? "";
             if (!NativeVoiceModes.Contains(mode)) throw new Closed(4016,"Unknown encryption mode");
             uint ssrc = native.IncomingSsrc;
