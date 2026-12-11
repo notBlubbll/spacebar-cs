@@ -545,7 +545,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
         long traceStart = Stopwatch.GetTimestamp();
+        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: hydrate start user={User}", me.UserId);
         var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url, gatewaySessionId);
+        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: hydrate done user={User}", me.UserId);
         await using (db)
         {
             if (snapshot.Ready is Dictionary<string, object?> ready)
