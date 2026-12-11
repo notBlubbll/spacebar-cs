@@ -74,6 +74,13 @@ internal sealed class VoiceSession
     internal VideoStreamState? VideoStream; // upstream PionClient.videoStream: the publisher's active stream descriptor
     /// <summary>The audio ssrc this client sends on (server-generated for UDP, the peer's own otherwise).</summary>
     internal uint IncomingSsrc;
+    // Native UDP voice: the client's advertised media endpoint, its SRTP key/mode and the
+    // per-receiver nonce counter used when the relay re-encrypts another speaker's RTP.
+    internal System.Net.IPEndPoint? UdpEndpoint;
+    internal byte[]? UdpKey;
+    internal string UdpMode = "";
+    internal uint UdpCounter;
+    internal long LastUdpPacket;
     internal const int ReplayBufferSize = 256;
 
     internal bool IsStream => Type == VoiceSessionType.Stream;

@@ -534,7 +534,10 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
 
         // In-memory only, and created exactly once before any SQL attempt below: an event another
         // connection commits during our hydration (or a retry of it) is queued, never lost or queued twice.
-        gatewaySessionId = Guid.NewGuid().ToString("N");
+        // The voice gateway identifies with READY's session_id, VoiceEndpoint validates it against
+        // dbo.voice_states.session_id (a dbo.sessions.session_id) and libdiscord drops the call with
+        // JoinedElsewhere when the voice state carries another id, so the session row's id is used.
+        gatewaySessionId = me.DeviceId;
         sub = events.Subscribe(me.UserId, me.DeviceId);
         sub.IsBot = isBot;
         sub.Intents = intents;
@@ -545,7 +548,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
         long traceStart = Stopwatch.GetTimestamp();
-        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: hydrate start user={User}", me.UserId);
+        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("ZZMARKER1 identify: hydrate start user={User}", me.UserId);
         var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url, gatewaySessionId);
         http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: hydrate done user={User}", me.UserId);
         await using (db)
@@ -567,7 +570,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 };
                 ready["_trace"] = new[] { JsonSerializer.Serialize(traceRoot) };
             }
+            http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: before resume create");
             resumeState = events.CreateResume(sub, gatewaySessionId!, me.DeviceId, deviceLease, CreateCleanup(DateTime.UtcNow, me, deviceLease), this);
+            http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: before READY dispatch");
             await Dispatch("READY", snapshot.Ready);
             foreach (var guild in snapshot.BotGuilds) await Dispatch("GUILD_CREATE", guild);
             await Dispatch("READY_SUPPLEMENTAL", snapshot.Supplemental);

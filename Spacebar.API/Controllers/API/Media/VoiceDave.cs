@@ -338,7 +338,7 @@ internal sealed partial class VoiceEndpoint
             if (sole is null) return;
             keyPackages.Remove(sole);
             await SendJson(sole, 24, new { protocol_version = DaveProtocolVersion, epoch = 1 });
-            await SendJson(sole, 21, new { protocol_version = DaveProtocolVersion, transition_id = 0 });
+            await SendJson(sole, 21, new { protocol_version = 0, transition_id = 0 }); // TEMP: passthrough
         }
 
         /// <summary>onKeyPackage: validate the structure the pinned gateway validates (ciphersuite,
@@ -583,8 +583,8 @@ internal sealed partial class VoiceEndpoint
             ? session.Serialize(() => session.Leave(s.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), s))
             : Task.CompletedTask;
         internal Task OnKeyPackage(VoiceSession s, byte[] data) => Find(s) is { } session
-            ? session.Serialize(() => session.OnKeyPackage(s, data))
-            : Task.CompletedTask;
+        ? session.Serialize(() => session.OnKeyPackage(s, data))
+        : Task.CompletedTask;
         internal Task OnCommitWelcome(VoiceSession s, byte[] data) => Find(s) is { } session
             ? session.Serialize(() => session.OnCommitWelcome(s, data))
             : Task.CompletedTask;

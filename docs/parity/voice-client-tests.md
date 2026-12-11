@@ -79,3 +79,45 @@ session is active (`tscon 1 /dest:console` if the RDP session shows `Disc`).
 
 The local stack (server 3002, proxy 3000, terminator 443) autostarts via the ONLOGON task
 "Zircord Local Stack" (`local-instance/start-stack.ps1`, idempotent, logs `logs/stack.log`).
+
+## Native UDP relay and desktop voice state (2026-12-11, later)
+
+Findings from wiring the real desktop client (patched Phoenix) end to end:
+
+- **READY session_id must equal the voice state's session_id.** The voice gateway
+  identifies with READY's `session_id` and VoiceEndpoint validates it against
+  `dbo.voice_states.session_id` (a `dbo.sessions.session_id`). libdiscord also
+  drops the call with `JoinedElsewhere` when the voice state carries another id.
+  The gateway now uses `me.DeviceId` (the session row id) as the gateway session
+  id, so READY, the voice state and the voice identify all agree.
+- **The desktop client requires a non-empty `modes` list.** With `modes: []` it
+  fails with "no transport encryption mode in common" and never sends
+  SELECT_PROTOCOL. `Spacebar:Voice:Sfu:Udp=true` makes it select native UDP.
+- **The advertised voice port must answer IP discovery.** Clients send a 0x0001
+  probe to READY's ip/port and mark UDP blocked after 12 unanswered attempts.
+  The API now answers discovery on that port and relays SRTP between native
+  sessions of the channel (AES-256-GCM `aead_aes256_gcm_rtpsize`: nonce is the
+  packet's trailing 4-byte counter + 8 zeros, tag is 16 bytes, AAD is the RTP
+  header). The relay re-encrypts per receiver with its own counter.
+- **SPEAKING must reach the receiver before its first RTP packet.** The client
+  drops packets for an unknown ssrc. The SFU announcement/subscribe round-trips
+  are skipped for UDP sessions so the SPEAKING relay is not delayed.
+- **DAVE is the remaining gap.** The desktop client sends
+  `max_dave_protocol_version: 1` and refuses a READY version of 0. The client
+  therefore DAVE-decrypts every sender. The SFU relays E2EE frames untouched,
+  but the aiortc publisher sends plain Opus, so the client logs
+  `DAVE decrypt failures`. A transition with `protocol_version = 0` (passthrough)
+  removes the decrypt errors but the tone is still not audible reliably.
+- **Gravecord never opens the voice socket.** Its build ignores
+  `SPACEBAR_API_BASE`/`SPACEBAR_GATEWAY`; it identifies on the local gateway but
+  the voice join falls back to the compiled public instance
+  (`admin.rory.server.spacebar.chat`, 51.210.113.110), where the local voice token
+  is invalid. `SSL_CERT_FILE` was added machine-wide; CDN TLS still fails.
+- The local region endpoint is now `127.0.0.1:443` (clients append `/voice`);
+  Phoenix connects and selects protocol, Gravecord does not.
+
+Capture rig for decoded audio: bob's capture device is `CABLE Output`
+(cable A), alice renders to `CABLE Output (2- ...)` (cable B), and the tone is
+played to cable A with `SDL_AUDIO_DEVICE_NAME` while cable B is recorded. The
+join chime and UI sounds are decoded on cable B; the remote tone is still
+missing because of the DAVE gap above.

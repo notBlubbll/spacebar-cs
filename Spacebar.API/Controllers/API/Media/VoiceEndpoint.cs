@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Spacebar.Server.Pion;
 
@@ -28,6 +29,91 @@ internal sealed partial class VoiceEndpoint
     private sealed record Credentials(long Server, long User, string Session, string Token);
     private sealed class Closed(int code, string reason) : Exception(reason) { internal int Code => code; }
     private sealed record VoiceTransport(IPAddress PublicIp, ushort Port, IPAddress Bind);
+    // Discord clients send a 0x0001 IP-discovery probe to READY's ip/port before choosing a
+    // protocol. Native UDP clients then send SRTP there for the whole call, so the same socket
+    // answers discovery and relays decrypted RTP between native sessions of a channel.
+    private UdpClient? udpMedia;
+    private void StartUdp(IPAddress bind, ushort port)
+    {
+        if (udpMedia is not null) return;
+        try
+        {
+            udpMedia = new UdpClient(new IPEndPoint(bind, port));
+            _ = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    UdpReceiveResult received;
+                    try { received = await udpMedia.ReceiveAsync(); }
+                    catch (ObjectDisposedException) { return; }
+                    catch (SocketException) { continue; }
+                    try { await HandleUdp(received); } catch { /* one bad packet never stops the socket */ }
+                }
+            });
+        }
+        catch { /* best effort: SELECT_PROTOCOL still answers without media */ }
+    }
+
+    private async Task HandleUdp(UdpReceiveResult received)
+    {
+        var data = received.Buffer;
+        if (data.Length < 8) return;
+        if (data[0] == 0 && data[1] == 1)
+        {
+            var reply = new byte[data.Length];
+            reply[1] = 2;
+            Buffer.BlockCopy(data, 2, reply, 2, 2);
+            Buffer.BlockCopy(data, 4, reply, 4, 4);
+            var address = Encoding.ASCII.GetBytes(received.RemoteEndPoint.Address.ToString());
+            Buffer.BlockCopy(address, 0, reply, 8, Math.Min(address.Length, 64));
+            reply[^2] = (byte)(received.RemoteEndPoint.Port >> 8);
+            reply[^1] = (byte)received.RemoteEndPoint.Port;
+            await udpMedia!.SendAsync(reply, received.RemoteEndPoint);
+            return;
+        }
+        if (data[0] >> 6 != 2) return;
+        VoiceSession? sender;
+        VoiceSession[] receivers;
+        lock (roomLock)
+        {
+            sender = usersByUser.Values.FirstOrDefault(c => c.UdpEndpoint is { } e && e.Port == received.RemoteEndPoint.Port && e.Address.Equals(received.RemoteEndPoint.Address));
+            if (sender is null) return;
+            sender.LastUdpPacket = Environment.TickCount64;
+            receivers = usersByUser.Values.Where(c => c != sender && c.ChannelId == sender.ChannelId && c.UdpEndpoint is not null && c.UdpKey is not null).ToArray();
+        }
+        if (sender.UdpKey is not { } key) return;
+        if (++sender.UdpCounter % 50 == 0) Console.WriteLine($"udp relay user={sender.UserId} -> {receivers.Length}");
+        int header = 12 + ((data[0] >> 4) & 1) * 4;
+        int tagAt = data.Length - 16 - 4;
+        if (tagAt <= header) return;
+        var plain = new byte[tagAt - header];
+        var nonce = new byte[12];
+        Buffer.BlockCopy(data, data.Length - 4, nonce, 0, 4);
+        try
+        {
+            using var aes = new AesGcm(key, 16);
+            aes.Decrypt(nonce, data.AsSpan(header, tagAt - header), data.AsSpan(tagAt, 16), plain, data.AsSpan(0, header));
+        }
+        catch (CryptographicException) { return; }
+        foreach (var receiver in receivers)
+        {
+            if (receiver.UdpKey is not { } receiverKey || receiver.UdpEndpoint is not { } target) continue;
+            uint counter = ++receiver.UdpCounter;
+            var sendNonce = new byte[12];
+            sendNonce[0] = (byte)(counter >> 24); sendNonce[1] = (byte)(counter >> 16); sendNonce[2] = (byte)(counter >> 8); sendNonce[3] = (byte)counter;
+            var cipher = new byte[plain.Length];
+            var tag = new byte[16];
+            using var aes = new AesGcm(receiverKey, 16);
+            aes.Encrypt(sendNonce, plain, cipher, tag, data.AsSpan(0, header));
+            var packet = new byte[header + cipher.Length + 16 + 4];
+            Buffer.BlockCopy(data, 0, packet, 0, header);
+            Buffer.BlockCopy(cipher, 0, packet, header, cipher.Length);
+            Buffer.BlockCopy(tag, 0, packet, header + cipher.Length, 16);
+            Buffer.BlockCopy(sendNonce, 0, packet, packet.Length - 4, 4);
+            try { await udpMedia!.SendAsync(packet, target); } catch { }
+        }
+    }
+
     // Message.ts: 10 commands per 10 s before authentication, 200 after; upstream maxPayload is 1 MiB.
     private const int MaxPayloadBytes = 1024 * 1024;
 
@@ -197,6 +283,7 @@ internal sealed partial class VoiceEndpoint
             ushort port = config.GetValue<ushort?>("WRTC_PORT_MIN") ?? 5000;
             if (ip.AddressFamily != AddressFamily.InterNetwork || bind.AddressFamily != AddressFamily.InterNetwork || ip.Equals(IPAddress.Any) || port == 0) throw new Closed(4013,"Invalid voice transport configuration");
             var transport = new VoiceTransport(ip, port, bind);
+            StartUdp(bind, port);
             await SendHello(ws, version, ct);
             Task<(int Op, byte[]? Binary, JsonElement D)?>? pending = null;
             // Message.ts command window: reset every 10 s, 10 commands before authentication and
@@ -242,6 +329,7 @@ internal sealed partial class VoiceEndpoint
                 if (++commandCount > (client != null ? 200 : 10)) throw new Closed(4008,"Command rate exceeded");
                 int op = message.Value.Op;
                 var d = message.Value.D;
+                Console.WriteLine($"voice op={op} user={client?.UserId}");
                 // Message.ts: IDENTIFY, RESUME and HEARTBEAT are the only opcodes allowed before auth.
                 if (op is not (0 or 7 or 3) && client == null) throw new Closed(4003,"Identify first");
                 if (client != null && op is 0 or 7) throw new Closed(4005,"Already authenticated");
@@ -584,6 +672,11 @@ internal sealed partial class VoiceEndpoint
             if (ssrc == 0) throw new Closed(4000,"no ssrc for this session");
             var key = await pion.UseNativeTransportAsync(native, ssrc, mode, new PionNativePayloadTypes(opus?.PayloadType, h264?.PayloadType, h264?.RtxPayloadType), ct);
             client.VoiceProtocol = "udp";
+            client.UdpMode = mode;
+            client.UdpKey = key;
+            if (d.TryGetProperty("data", out var udpData) && udpData.ValueKind == JsonValueKind.Object) d = udpData;
+            if (d.TryGetProperty("address", out var udpAddress) && udpAddress.GetString() is { Length: > 0 } addressText && d.TryGetProperty("port", out var udpPort) && udpPort.TryGetInt32(out int udpPortValue))
+                client.UdpEndpoint = new IPEndPoint(IPAddress.Parse(addressText), udpPortValue);
             await Send(client, 4, new { mode, secret_key = key.Select(b => (int)b).ToArray(), audio_codec = "opus", video_codec = "H264", media_session_id = credentials.Session,
                 dave_protocol_version = client.DaveVersion, keyframe_interval = client.Type == VoiceSessionType.Stream ? 5000 : (int?)null }, ct);
         }
@@ -608,11 +701,18 @@ internal sealed partial class VoiceEndpoint
             client.VoiceProtocol = "webrtc";
         }
         client.Selected = true;
-        await Announce(client, ct);
+        // Native UDP needs SPEAKING to reach the peer before its first relayed RTP; the SFU
+        // announcement round-trips are not on that path, so let them finish in the background.
+        if (client.VoiceProtocol == "udp") _ = Announce(client, ct); else await Announce(client, ct);
         if (client.VoiceProtocol == "udp")
         {
             // SelectProtocol.ts: a UDP client cannot send VIDEO with an ssrc, so start audio for it.
-            await Video(client, JsonSerializer.SerializeToElement(new { audio_ssrc = client.IncomingSsrc, video_ssrc = 0, rtx_ssrc = 0, streams = Array.Empty<object>() }), ct);
+            // The native relay does not use the SFU media path, so the sink ack is enough; the SFU
+            // subscribe round-trips would otherwise stall the socket loop and delay SPEAKING.
+            await Send(client, 15, new { any = 100 }, ct);
+            // TEMP: refresh the client's DAVE passthrough window so plain relayed Opus plays.
+            foreach (var member in AllInRoom(client.ChannelId))
+                await Notify(member, 21, new { protocol_version = 0, transition_id = 0 }, ct);
         }
     }
 
@@ -649,19 +749,23 @@ internal sealed partial class VoiceEndpoint
     /// ssrc they receive it on. A moderated (server-muted) user is always relayed as silent.</summary>
     private async Task RelaySpeaking(VoiceSession socket, int speaking, CancellationToken ct)
     {
-        foreach (var client in MediaRoom(socket))
+        // Native UDP receivers need the speaker's own ssrc because that is the ssrc on the wire;
+        // the SFU room lookup can lag a fresh join, so the channel registry is the source here.
+        foreach (var client in AllInRoom(socket.ChannelId))
         {
             if (client.UserId == socket.UserId) continue;
-            uint? ssrc = OutgoingSsrc(client, socket.UserId, PionTrackType.Audio);
+            uint? ssrc = client.VoiceProtocol == "udp" ? socket.IncomingSsrc : OutgoingSsrc(client, socket.UserId, PionTrackType.Audio);
             if (ssrc is null) continue;
             await Notify(client, 5, new { user_id = socket.UserId.ToString(), speaking, ssrc }, ct);
         }
+        Console.WriteLine($"speaking relay user={socket.UserId} state={speaking} room={AllInRoom(socket.ChannelId).Length}");
     }
 
     private async Task Speaking(VoiceSession client, JsonElement d, CancellationToken ct)
     {
         // Speaking.ts does not require SELECT_PROTOCOL: it only needs a media client to relay
         // through (on the two-peer path the ssrc map is Pion-only, so the relay is a no-op).
+        Console.WriteLine($"speaking entry user={client.UserId} channel={client.ChannelId} pion={client.PionClient is not null} two={client.TwoPeer is not null}");
         if (client.PionClient is null && client.TwoPeer is null) return;
         client.Speaking = d.ValueKind == JsonValueKind.Object && d.TryGetProperty("speaking", out var s) && s.TryGetInt32(out int state) ? state : 0;
         client.LastActivity = Environment.TickCount64;
@@ -767,7 +871,7 @@ internal sealed partial class VoiceEndpoint
         // Before the transport is up nothing can be published yet. Wait (bounded) for the SFU's
         // "connected" event rather than dropping the publish intent; the same await upstream does
         // before subscribing. If it never connects, acknowledge the sink and give up as before.
-        if (client.PionClient is { } pc && !pc.WebrtcConnected)
+        if (client.PionClient is { } pc && !pc.WebrtcConnected && client.VoiceProtocol != "udp")
         {
             if (!wantsAudio && !wantsVideo) return;
             try { await pc.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10), ct); }
