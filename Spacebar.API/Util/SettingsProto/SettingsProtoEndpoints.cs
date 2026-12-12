@@ -38,10 +38,6 @@ public static class SettingsProtoEndpoints
             group.MapPatch(route, (HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct) =>
                 !json && IsProto(http.Request) ? PatchProto(http, database, events, schema, ct) : Patch(http, database, events, schema, json, ct));
         }
-        // Type 3 is TEST_SETTINGS, whose payload the docs leave unknown. Discord answers it
-        // with an empty document and never stores it (discord-oss .../settings-proto/3.ts).
-        group.MapGet("/3", () => Results.Ok(new { settings = "" }));
-        group.MapPatch("/3", () => Results.Ok(new { settings = "", out_of_date = false }));
     }
 
     private static async Task<IResult> Get(HttpContext http, SpacebarDatabase database, SettingsMessage schema, bool json, CancellationToken ct)
