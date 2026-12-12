@@ -288,7 +288,15 @@ public static partial class ApplicationEndpoints
     private static async Task<IResult> CreateApp(Request r)
     {
         var body = await r.Body();
-        GuildInput.Only(body, "name", "team_id");
+        GuildInput.Only(body, "name", "team_id", "type");
+        // Application Type (discord-userdoccers#635): the docs only allow GUILD_ROLE_SUBSCRIPTIONS
+        // on creation; the value is stored as the JSON number the type column check expects.
+        int? type = null;
+        if (body.TryGetProperty("type", out var typeValue) && typeValue.ValueKind != JsonValueKind.Null)
+        {
+            type = GuildInput.Number(typeValue, "type", 1, 6);
+            if (!ApplicationTypes.CanCreate(type.Value)) throw GuildError.Invalid("type");
+        }
         long? teamId = null;
         if (body.TryGetProperty("team_id", out var team) && team.ValueKind != JsonValueKind.Null)
         {
@@ -307,6 +315,7 @@ public static partial class ApplicationEndpoints
             VerifyKey = "IMPLEMENTME", Flags = 0, RedirectUris = "[]", RpcApplicationState = 0, StoreApplicationState = 1,
             VerificationState = 1, IntegrationPublic = true, IntegrationRequireCodeGrant = false, DiscoverabilityState = 1,
             DiscoveryEligibilityFlags = 2240, OwnerId = r.User, TeamId = teamId,
+            Type = type?.ToString(CultureInfo.InvariantCulture),
         });
         await created.SaveChangesAsync(r.Ct);
         if (await r.Setting("general_autoCreateBotUsers", false)) await AddBotUser(r, id, name);

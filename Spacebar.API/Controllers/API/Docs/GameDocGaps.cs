@@ -109,9 +109,32 @@ public static class GameDocGapsEndpoints
             ["screenshot_urls"] = Array.Empty<string>(),
             ["trailers"] = Array.Empty<object>(),
             ["l30_rank"] = 0,
+            // Newer Game Object fields. The catalog has no review/OpenCritic/Steam provider, so
+            // those stay null; media values carry hashes (the documented "hash" value type)
+            // because this handler has no CDN URL context.
+            ["description"] = application.GetValueOrDefault("description"),
+            ["third_party_skus"] = application.GetValueOrDefault("third_party_skus") ?? Array.Empty<object>(),
+            ["first_release_date"] = null,
+            ["steam_release_status"] = null,
+            ["reviews"] = null,
+            ["opencritic_url"] = null,
+            ["game_flags"] = 0,
+            ["media"] = GameMedia(application),
         };
+        if (application.GetValueOrDefault("content_classification") is JsonElement classification) game["content_classification"] = classification;
         if (supplemental) game["supplemental_game_data"] = SupplementalGameData(application);
         return game;
+    }
+
+    // Game Media Structure / Game Media Value: icon and cover as {type:"hash", value:hash}.
+    private static Dictionary<string, object?> GameMedia(Dictionary<string, object?> application)
+    {
+        var media = new Dictionary<string, object?>();
+        if (application.GetValueOrDefault("icon") is string icon && icon.Length > 0)
+            media["icon"] = new Dictionary<string, object?> { ["type"] = "hash", ["value"] = icon };
+        if (application.GetValueOrDefault("cover_image") is string cover && cover.Length > 0)
+            media["cover"] = new Dictionary<string, object?> { ["type"] = "hash", ["value"] = cover };
+        return media;
     }
 
     // Application Executable Structure: os, name, is_launcher. The catalog stores the raw

@@ -32,6 +32,16 @@ public static class MediaEndpoints
                 try { return await next(call); }
                 finally { uploads.Release(); }
             });
+            // CDN `backend` query param (reference.mdx): only b1/b2 are valid. Anything else answers the
+            // CDN's "no longer available" 404, whatever the signature says.
+            routes.AddEndpointFilter(async (call, next) => {
+                if (call.HttpContext.Request.Query.TryGetValue("backend", out var backend) && (backend.Count != 1 || backend[0] is not ("b1" or "b2")))
+                {
+                    call.HttpContext.Response.Headers.CacheControl = MediaContent.NotFoundCacheControl;
+                    return Results.Text("This content is no longer available.", statusCode: StatusCodes.Status404NotFound);
+                }
+                return await next(call);
+            });
             routes.MapGet("/ping", () => Results.Text("pong"));
             foreach (var category in Images)
             {

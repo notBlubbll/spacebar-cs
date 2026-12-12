@@ -46,7 +46,8 @@ public static partial class CommunityEndpoints
            JSON_QUERY(g.features) features,g.vanity_url_code,g.premium_subscription_count,COALESCE(g.premium_tier,0) premium_tier,g.nsfw,COALESCE(g.nsfw_level,0) nsfw_level
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) guild,
           (SELECT CONVERT(varchar(20),g.id) id,g.name,g.icon icon_hash,g.member_count,g.presence_count online_count,COALESCE(g.description,'') description,
-           JSON_QUERY('[]') game_application_ids,JSON_QUERY('{}') game_activity,NULL tag,NULL badge,'' badge_color_primary,'' badge_color_secondary,'' badge_hash,
+           JSON_QUERY(COALESCE((SELECT p.game_application_ids FROM dbo.guild_misc_profiles p WHERE p.guild_id=g.id),'[]')) game_application_ids,
+           JSON_QUERY('{}') game_activity,NULL tag,NULL badge,'' badge_color_primary,'' badge_color_secondary,'' badge_hash,
            JSON_QUERY('[]') traits,JSON_QUERY(g.features) features,1 visibility,g.discovery_splash custom_banner_hash,g.premium_subscription_count,g.premium_tier,NULL banner_hash
            FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) profile,
         """ + "(" + PartialUserJson + " FROM dbo.users u WHERE u.id=i.inviter_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) inviter " +
@@ -65,7 +66,34 @@ public static partial class CommunityEndpoints
         // on create/join which still call PublicInvite.
         if (invite["guild_id"] != null && r.Query("with_activity") == "true")
             invite["activity"] = await InviteActivity(r, ParseId(invite["guild_id"] as string, "guild_id"), r.Param("code"));
+        // Get Invite with_games: the docs include the resolved games on the guild profile only
+        // when the query is exactly "true" (default false), like with_activity.
+        if (invite["guild_id"] != null && r.Query("with_games") == "true") await AttachGames(r, invite);
         return Results.Json(invite);
+    }
+
+    // discovery.mdx Guild Profile games: resolved from game_application_ids through the detectable
+    // catalog. The partial game only carries id, name, icon_hash and media (no activity fields).
+    private static async Task AttachGames(Request r, Dictionary<string, object?> invite)
+    {
+        if (invite.GetValueOrDefault("profile") is not JsonElement element || element.ValueKind != JsonValueKind.Object) return;
+        var profile = JsonSerializer.Deserialize<Dictionary<string, object?>>(element.GetRawText()) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+        string[] ids = profile.GetValueOrDefault("game_application_ids") is JsonElement list && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String).Select(item => item.GetString()!).ToArray()
+            : [];
+        var index = await GameCatalog.LoadAsync(r);
+        string cdn = r.Http.RequestServices.GetRequiredService<InstanceSettings>().Cdn.TrimEnd('/');
+        profile["games"] = ids.Where(index.ById.ContainsKey).Select(id => PartialGame(index.ById[id], cdn)).ToArray();
+        invite["profile"] = profile;
+    }
+
+    private static Dictionary<string, object?> PartialGame(GameCatalog.DetectableGame game, string cdn)
+    {
+        var full = GameCatalog.ToGame(game, cdn);
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = full["id"], ["name"] = full["name"], ["icon_hash"] = full["icon"], ["media"] = full["media"]
+        };
     }
 
     // discord-oss e9d908f3 src/api/util/utility/inviteActivity.ts. Counts DEFAULT (0) and REPLY (19)

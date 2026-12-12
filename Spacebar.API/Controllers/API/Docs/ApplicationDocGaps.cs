@@ -446,7 +446,8 @@ public static partial class ApplicationEndpoints
         var query = r.Http.Request.Query;
         int? type = null;
         if (query.TryGetValue("type", out var typeText) && typeText.ToString() is { Length: > 0 } rawType)
-            type = int.TryParse(rawType, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedType) && parsedType >= 0
+            // Application Type (discord-userdoccers#635): only documented values filter.
+            type = int.TryParse(rawType, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedType) && ApplicationTypes.IsKnown(parsedType)
                 ? parsedType : throw GuildError.Invalid("type");
         if (query.TryGetValue("channel_id", out var channelText) && channelText.ToString() is { Length: > 0 } rawChannel)
             GuildInput.Id(rawChannel, "channel_id");
