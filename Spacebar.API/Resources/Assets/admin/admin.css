@@ -1,43 +1,3 @@
-@font-face {
-  font-family: "gg sans";
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url(/assets/66d715454104d24e.woff2) format("woff2");
-}
-
-@font-face {
-  font-family: "gg sans";
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url(/assets/b272b33815319bae.woff2) format("woff2");
-}
-
-@font-face {
-  font-family: "gg sans";
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url(/assets/2df2c3ff74408972.woff2) format("woff2");
-}
-
-@font-face {
-  font-family: "gg sans";
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url(/assets/189422196a4f8b53.woff2) format("woff2");
-}
-
-@font-face {
-  font-family: "gg sans";
-  font-style: normal;
-  font-weight: 800;
-  font-display: swap;
-  src: url(/assets/b2fdbe507d6ce9ef.woff2) format("woff2");
-}
-
 :root {
   color-scheme: dark;
   --bg: #121214;
@@ -54,7 +14,7 @@
   --info: #5865f2;
   --radius: 8px;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-  font-family: "gg sans", "Noto Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font-family: "Segoe UI", "Noto Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
