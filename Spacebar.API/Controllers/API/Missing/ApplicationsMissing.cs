@@ -44,8 +44,6 @@ public static partial class MissingClientRoutes
         ApplicationsHandle("/api/content-inventory/users/@me/applications/{id}", ApplicationsContentInventoryApplication);
         ApplicationsHandle("/api/content-inventory/users/@me/outbox/entries/id/{id}/history", ApplicationsContentInventoryOutboxHistory);
         ApplicationsHandle("/api/content-inventory/users/@me/spotify", ApplicationsContentInventorySpotify);
-        ApplicationsHandle("/api/game-invite/@me", ApplicationsGameInvites);
-        ApplicationsHandle("/api/game-invite/@me/{id}", ApplicationsGameInvite);
         ApplicationsHandle("/api/game-organizations", ApplicationsGameOrganizations);
         ApplicationsHandle("/api/game-organizations/{id}", ApplicationsGameOrganization);
         ApplicationsHandle("/api/game-organizations/{id}/{id2}/invites", ApplicationsGameOrganizationInvites);
@@ -379,34 +377,6 @@ public static partial class MissingClientRoutes
             request_id = (object?)null, entries = Array.Empty<object>(), unranked_game_entries = Array.Empty<object>(),
             expired_at = (object?)null, refresh_stale_inbox_after_ms = 0,
         }));
-
-    // ---- game invites ---------------------------------------------------------------------------
-
-    private static async Task<IResult> ApplicationsGameInvites(GuildRequest r)
-    {
-        if (r.Http.Request.Method is "POST" or "PUT" or "PATCH")
-        {
-            var body = await ApplicationsOptionalBody(r);
-            return Results.Json(new
-            {
-                id = GuildInput.Snow(r.Next()), game_id = ApplicationsBodyString(body, "game_id"),
-                inviter_id = GuildInput.Snow(r.User), status = "pending", created_at = DateTime.UtcNow,
-            }, statusCode: 201);
-        }
-        return Results.Json(Array.Empty<object>());
-    }
-
-    private static async Task<IResult> ApplicationsGameInvite(GuildRequest r)
-    {
-        if (r.Http.Request.Method == "DELETE") return Results.NoContent();
-        var body = await ApplicationsOptionalBody(r);
-        var inviteId = ApplicationsRouteId(r, "id");
-        return Results.Json(new
-        {
-            id = inviteId, game_id = ApplicationsBodyString(body, "game_id"), inviter_id = (string?)null,
-            status = "pending", created_at = (object?)null,
-        });
-    }
 
     // ---- game organizations ---------------------------------------------------------------------
 

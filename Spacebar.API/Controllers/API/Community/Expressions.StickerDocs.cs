@@ -18,30 +18,25 @@
 // MANAGE_EXPRESSIONS callers), GET /stickers/{id} answered 200 null for an unknown id
 // instead of UNKNOWN_STICKER, and Get Sticker Guild returned neither the documented
 // sticker fields of the discoverable guild nor the expression-discoverability gate.
-// The handlers below re-map those reads with Order = -1 so the documented shape wins
-// without touching the shared controllers (concurrent work owns those files).
+// Consolidated into Expressions.StickerDocs.cs next to Expressions and registered from
+// MapExpressions: the four read routes below are the only registrations for their templates.
 using System.Globalization;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 
 namespace Spacebar.Server;
 
-public static class StickerDocGapsEndpoints
+internal static class StickerDocs
 {
-    public static void Map(WebApplication app)
+    public static void Map(RouteGroupBuilder api)
     {
-        Override(app, "GET", "/api/stickers/{sticker_id:long}", GetSticker);
-        Override(app, "GET", "/api/stickers/{sticker_id:long}/guild", StickerGuild);
-        Override(app, "GET", "/api/guilds/{guild_id:long}/stickers", ListGuildStickers);
-        Override(app, "GET", "/api/guilds/{guild_id:long}/stickers/{sticker_id:long}", GetGuildSticker);
+        Map(api, "GET", "/stickers/{sticker_id:long}", GetSticker);
+        Map(api, "GET", "/stickers/{sticker_id:long}/guild", StickerGuild);
+        Map(api, "GET", "/guilds/{guild_id:long}/stickers", ListGuildStickers);
+        Map(api, "GET", "/guilds/{guild_id:long}/stickers/{sticker_id:long}", GetGuildSticker);
     }
 
-    // Duplicate templates are otherwise an AmbiguousMatchException; the lowest Order wins.
-    private static void Override(WebApplication app, string method, string pattern, Func<HttpContext, Task<IResult>> handler) =>
-        app.MapMethods(pattern, [method], Guarded(handler)).Add(builder =>
-        {
-            if (builder is RouteEndpointBuilder endpoint) endpoint.Order = -1;
-        });
+    private static void Map(RouteGroupBuilder api, string method, string pattern, Func<HttpContext, Task<IResult>> handler) =>
+        api.MapMethods(pattern, [method], Guarded(handler));
 
     private static Func<HttpContext, Task<IResult>> Guarded(Func<HttpContext, Task<IResult>> handler) => async http =>
     {

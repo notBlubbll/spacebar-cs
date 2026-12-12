@@ -26,6 +26,16 @@ public static partial class CommunityEndpoints
         Route(api,"DELETE",rules + "/{rule_id:long}",r => ChangeRule(r,"delete"));
     }
 
+    // audit-log.mdx (docs.discord.food resources/audit-log; folded in from the former
+    // Docs/AuditLogDocGaps.cs, which mapped no routes). The page's only route,
+    // GET /guilds/{guild.id}/audit-logs, is this handler: it requires VIEW_AUDIT_LOG, supports
+    // before/after/limit (clamped 1-100, default 50), user_id, target_id and action_type, and
+    // returns every documented collection (audit_log_entries, users, integrations, webhooks,
+    // guild_scheduled_events, threads, application_commands, auto_moderation_rules) with the
+    // documented entry/change/partial-role/partial-integration shapes. Snowflakes are strings,
+    // changes/options are JSON, and written action_type values match the documented event table.
+    // The previously recorded gaps (GUILD-D07 limit clamp and related-target resolution,
+    // GUILD-D14 automod rule target shape) are closed and covered by guild_depth_contract.py.
     private static async Task<IResult> AuditLog(Request r)
     {
         await r.GuildPermission(r.Guild,ViewAudit);

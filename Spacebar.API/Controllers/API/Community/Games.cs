@@ -28,6 +28,8 @@ public static partial class CommunityEndpoints
         var admin = api.MapGroup("/admin/games").AddEndpointFilter(InstanceEndpoints.RequireSession).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
         admin.MapPost("/", (Delegate)CreateCustomGame);
         admin.MapPatch("/{gameId:long}", (Delegate)PatchCustomGame);
+        // docs.discord.food game.mdx routes and game claims (Docs/GameDocGaps.cs consolidated here).
+        GameDocs.Map(api);
     }
 
     private static async Task<IResult> ListGames(Request r)

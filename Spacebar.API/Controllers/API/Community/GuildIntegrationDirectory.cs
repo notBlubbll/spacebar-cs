@@ -30,6 +30,8 @@ public static partial class GuildEndpoints
         {
             Map(app, "GET", GuildPath + "/integrations", List);
             Map(app, "DELETE", GuildPath + "/integrations/{integrationId:long}", Delete);
+            // Documented create/modify/sync/list-channel routes (Docs/IntegrationDocGaps.cs consolidated here).
+            GuildIntegrationDocs.Map(app);
         }
 
         private static async Task<IResult> List(GuildRequest r)

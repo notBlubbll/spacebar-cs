@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Consolidated into ChatEndpoints from Docs/ChannelDocGaps.cs.
 // Gap fill for pages/resources/channel.mdx (https://docs.discord.food/resources/channel),
 // the 53 RouteHeader blocks of the channel resource page. Two of them had no real
 // implementation in the native server:
@@ -11,7 +12,6 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,23 +19,18 @@ using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
-public static class ChannelDocGapsEndpoints
-{
-    public static void Map(WebApplication app)
-    {
-        // Extras/MissingClientRoutes.cs already maps this template for every verb with a
-        // placeholder handler. A lower Order wins endpoint selection for the documented POST
-        // without touching the hub (same approach as Docs/AiDocGaps.cs).
-        app.MapMethods("/api/users/@me/channels/group-dm-shell", [HttpMethods.Post],
-                (Func<HttpContext, Task<IResult>>)ChatEndpoints.GroupDmShellEntry)
-            .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
-        app.MapGet("/api/channels/{channelId:long}/linked-accounts",
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.LinkedAccountsEntry);
-    }
-}
-
 public static partial class ChatEndpoints
 {
+    // Registered from MapChat (Chat/ChatEndpoints.cs).
+    internal static void MapChannelDocs(WebApplication app)
+    {
+        // MissingClientRoutes no longer maps this template: the documented POST is the only
+        // method the client uses, so there is exactly one registration.
+        app.MapPost("/api/users/@me/channels/group-dm-shell",
+            (Func<HttpContext, Task<IResult>>)GroupDmShellEntry);
+        app.MapGet("/api/channels/{channelId:long}/linked-accounts",
+            (Func<HttpContext, Task<IResult>>)LinkedAccountsEntry);
+    }
     // ---- POST /users/@me/channels/group-dm-shell ---------------------------------------------
     // channel.mdx: "Creates a group DM channel with one recipient. Returns a private channel
     // object. Fires a Channel Create Gateway event."

@@ -8,6 +8,20 @@ namespace Spacebar.Server;
 
 public static partial class CommunityEndpoints
 {
+    // auto-moderation.mdx (docs.discord.food resources/auto-moderation; folded in from the
+    // former Docs/AutoModerationDocGaps.cs, which mapped no routes). Every documented
+    // RouteHeader is already served:
+    //   GET/POST    /guilds/{guild.id}/auto-moderation/rules
+    //   GET/PATCH/DELETE /guilds/{guild.id}/auto-moderation/rules/{automod_rule.id}
+    //   POST        /guilds/{guild.id}/auto-moderation/rules/validate
+    //   POST        /guilds/{guild.id}/auto-moderation/alert-action
+    //   PUT         /guilds/{guild.id}/incident-actions
+    //   POST        /guilds/{guild.id}/auto-moderation/{false-alarm,report-raid,clear-mention-raid}
+    // Rule CRUD lives here (mapped from Moderation.cs MapModeration); validate/alert-action/
+    // false-alarm/report-raid/clear-mention-raid in Guilds/GuildMiscExtra.cs; incident-actions
+    // in Guilds/SpaceHome.cs. The rule object carries the documented fields
+    // (trigger_metadata/actions/exempt_* as JSON, snowflakes as strings) and unknown rules
+    // answer error code 10069.
     private const string RuleFields = "SELECT id,guild_id,creator_id,name,enabled,position,event_type,trigger_type,trigger_metadata,actions,exempt_roles,exempt_channels FROM dbo.automod_rules WHERE guild_id=@g";
     private static async Task<IResult> ReadRules(Request r,bool single)
     {

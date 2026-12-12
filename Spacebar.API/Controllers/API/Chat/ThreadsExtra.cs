@@ -43,6 +43,8 @@ public static partial class ChatEndpoints
         Map("PUT", ThreadRoute + "/thread-members/{userId}", r => ChangeThreadMember(r, join: true));
         Map("GET", "/api/guilds/{guildId:long}/threads/active", GuildActiveThreads);
         Map("DELETE", ThreadRoute + "/threads/ack", AckThreads);
+        // threads.mdx lifecycle guards (Docs/ThreadsDocGaps.cs consolidated into ThreadsExtra.Docs.cs).
+        app.Use(ThreadDocLifecycle);
     }
 
     // DELETE .../threads/ack: the AcknowledgeDeleteSchema route (openapi.json). It has the same

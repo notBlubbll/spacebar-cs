@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Consolidated into Missing/ApplicationsMissing.GameInvites.cs from Docs/GameInviteDocGaps.cs;
+// registered from MissingClientRoutes.MapMissingClientRoutes.
 // Doc gaps for pages/resources/game-invite.mdx
 // (https://docs.discord.food/resources/game-invite, discord-userdoccers master).
 //
@@ -31,11 +33,10 @@ using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 
 namespace Spacebar.Server;
 
-public static class GameInviteDocGapsEndpoints
+internal static class GameInviteDocs
 {
     private const int DefaultTtl = 900, MinTtl = 300, MaxTtl = 86400;
     private const int MaxLaunchParameters = 8192, MinApplicationName = 2, MaxApplicationName = 128;
@@ -54,14 +55,10 @@ public static class GameInviteDocGapsEndpoints
     public static void Map(WebApplication app)
     {
         var api = app.MapGroup("/api").AddEndpointFilter(RequireSessionOrOAuth2);
-        Override(api.MapPost("/game-invite/@me", CreateGameInvite));
-        Override(api.MapDelete("/game-invite/@me/{inviteId}", DeleteGameInvite));
-        Override(api.MapDelete("/game-invite/@me", DeleteGameInvites));
+        api.MapPost("/game-invite/@me", CreateGameInvite);
+        api.MapDelete("/game-invite/@me/{inviteId}", DeleteGameInvite);
+        api.MapDelete("/game-invite/@me", DeleteGameInvites);
     }
-
-    // 0 is the default order; -1 makes these endpoints win over the MissingClientRoutes stubs.
-    private static void Override(RouteHandlerBuilder endpoint) =>
-        endpoint.Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
 
     // Same contract as InstanceEndpoints.RequireSession, plus the OAuth2 access tokens the
     // RouteHeader's supportsOAuth2 marker promises: those are stored hashed in dbo.oauth2_tokens

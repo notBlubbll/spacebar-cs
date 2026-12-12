@@ -17,17 +17,15 @@ public static partial class CommunityEndpoints
         Route(api,"PATCH",emoji,r => Emojis(r,"update"));
         Route(api,"DELETE",emoji,r => Emojis(r,"delete"));
         const string stickers = "/guilds/{guild_id:long}/stickers", sticker = stickers + "/{sticker_id:long}";
-        Route(api,"GET",stickers,r => Stickers(r,"list"));
-        Route(api,"GET",sticker,r => Stickers(r,"get"));
         Route(api,"POST",stickers,r => Stickers(r,"create"));
         Route(api,"PATCH",sticker,r => Stickers(r,"update"));
         Route(api,"DELETE",sticker,r => Stickers(r,"delete"));
         Route(api,"GET","/emojis/{emoji_id:long}/source",EmojiSource);
-        Route(api,"GET","/stickers/{sticker_id:long}",async r => JsonValue((await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, id: r.Key("sticker_id"))).SingleOrDefault()));
-        Route(api,"GET","/stickers/{sticker_id:long}/guild",StickerGuild);
+        // GET sticker / sticker guild / guild sticker reads (docs.discord.food sticker.mdx) live in
+        // Expressions.StickerDocs.cs; they are the only registrations for those templates.
+        StickerDocs.Map(api);
         Route(api,"GET","/sticker-packs",StickerPacks, anonymous: true);
     }
-    private static IResult JsonValue(object? value) => value is null ? Results.Text("null","application/json") : Results.Json(value);
     private const string EmojiFields = "SELECT e.id,e.name,e.roles,e.groups,e.guild_id,e.application_id,e.user_id,e.animated,e.available,e.managed,e.require_colons,(" + PartialUserJson +
         " FROM dbo.users u WHERE u.id=e.user_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user] FROM dbo.emojis e ";
 
@@ -295,14 +293,6 @@ public static partial class CommunityEndpoints
         return Results.Json(new Dictionary<string, object?> { ["type"] = "APPLICATION", ["guild"] = null, ["application"] = app });
     }
 
-    private static async Task<IResult> StickerGuild(Request r)
-    {
-        // The guild projection joins dbo.categories (no DbSet) with FOR JSON subqueries: raw stays.
-        var guild = (await r.Rows(DiscoveryFields + " JOIN dbo.stickers s ON s.guild_id=g.id WHERE s.id=@id AND g.discovery_excluded=0 AND " + Discoverable,
-            ("id",r.Key("sticker_id")),("all",await r.Setting("guild_discovery_showAllGuilds",false)))).SingleOrDefault();
-        if (guild!=null) CompleteDiscovery(guild);
-        return JsonValue(guild);
-    }
     private static async Task<IResult> StickerPacks(Request r)
     {
         await EnsureStandardStickerPacks(r);

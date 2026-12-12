@@ -165,8 +165,6 @@ public static partial class MissingClientRoutes
         "/api/friend-finder/find-friends",
         "/api/friend-suggestions",
         "/api/friend-suggestions/{id}",
-        "/api/game-invite/@me",
-        "/api/game-invite/@me/{id}",
         "/api/game-organization-invites/{id}",
         "/api/game-organization-invites/{id}/characters",
         "/api/game-organization-invites/{id}/join",
@@ -213,7 +211,6 @@ public static partial class MissingClientRoutes
         "/api/guilds/{id}/game-servers/{id2}/wake",
         "/api/guilds/{id}/home-headers/{id2}.jpg",
         "/api/guilds/{id}/icons/{id2}.{ext}",
-        "/api/guilds/{id}/integrations/{id2}/sync",
         "/api/guilds/{id}/intelligence/search",
         "/api/guilds/{id}/intelligence/search/suggestions",
         "/api/guilds/{id}/messages/official",
@@ -406,7 +403,6 @@ public static partial class MissingClientRoutes
         "/api/users/@me/billing/user-trial-offer/{id}/ack",
         "/api/users/@me/billing/wallet/{id}/information",
         "/api/users/@me/captcha/verify",
-        "/api/users/@me/channels/group-dm-shell",
         "/api/users/@me/connections/{id}/{id2}/refresh",
         "/api/users/@me/connections/contacts/@me/external-friend-list-entries",
         "/api/users/@me/contextual-referral-upsell-dismissals",
@@ -498,6 +494,8 @@ public static partial class MissingClientRoutes
         RegisterPartnerMissing();
         RegisterMiscMissing();
         foreach (var pattern in Patterns) MapDefault(app, pattern);
+        // Game invite documentation routes (Docs/GameInviteDocGaps.cs consolidated here).
+        GameInviteDocs.Map(app);
         // Quests documentation controller (Docs/QuestsDocGaps.cs consolidated here).
         QuestDocs.Map(app);
         // UsersMissing.Subscriptions: the native controller maps only GET on this template.

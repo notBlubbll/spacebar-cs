@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Consolidated into Community/GuildIntegrationDirectory.Docs.cs from Docs/IntegrationDocGaps.cs;
+// registered from GuildIntegrationDirectory.MapIntegrations.
 // Doc gaps for pages/resources/integration.mdx
 // (https://docs.discord.food/resources/integration, discord-userdoccers master).
 //
@@ -26,7 +28,7 @@ using System.Text.Json;
 
 namespace Spacebar.Server;
 
-public static class IntegrationDocGapsEndpoints
+internal static class GuildIntegrationDocs
 {
     private const string GuildPath = "/api/guilds/{guildId:long}";
     private const string ChannelPath = "/api/channels/{channelId:long}";

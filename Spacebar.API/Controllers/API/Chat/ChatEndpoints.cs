@@ -78,6 +78,7 @@ public static partial class ChatEndpoints
         Map("POST", message + "/crosspost", Crosspost);
         Map("POST", channel + "/followers", FollowAnnouncements);
         Map("GET", channel + "/follower-stats", FollowerStats);
+        MapChannelDocs(app);
         StartPollExpiry(app);
         StartThreadArchiver(app);
         MessagePurgeWorkerRegistration.Register(app);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Consolidated into Community/Games.Docs.cs from Docs/GameDocGaps.cs; registered from MapGames.
 // Discord API docs: https://docs.discord.food/resources/game (discord-userdoccers pages/resources/game.mdx)
 //
 // RouteHeader blocks on that page and where they are served:
@@ -30,7 +31,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class GameDocGapsEndpoints
+internal static class GameDocs
 {
     private const string ClaimPrefix = "game_claim_";
 
@@ -45,10 +46,8 @@ public static class GameDocGapsEndpoints
         }
     };
 
-    public static void Map(WebApplication app)
+    public static void Map(RouteGroupBuilder api)
     {
-        var api = app.MapGroup("/api");
-
         // games.mdx Get Game. The literal catalog routes (/games/detectable, /games/search, ...)
         // keep precedence over this parameter route in ASP.NET routing.
         api.MapGet("/games/{gameId}", (Delegate)GetGame)

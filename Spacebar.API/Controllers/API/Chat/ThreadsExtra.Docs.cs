@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Consolidated into ChatEndpoints from Docs/ThreadsDocGaps.cs; the middleware is installed at
+// the end of MapThreadsExtra (Chat/ThreadsExtra.cs).
 // Doc gaps for pages/topics/threads.mdx
 // (https://docs.discord.food/topics/threads, discord-userdoccers master).
 //
@@ -40,11 +42,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Spacebar.Server;
-
-public static class ThreadsDocGapsEndpoints
-{
-    public static void Map(WebApplication app) => app.Use(ChatEndpoints.ThreadDocLifecycle);
-}
 
 public static partial class ChatEndpoints
 {
