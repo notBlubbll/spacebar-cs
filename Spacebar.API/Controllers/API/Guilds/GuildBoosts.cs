@@ -111,6 +111,8 @@ internal static class GuildBoosts
     internal static async Task<IResult> GuildSubscriptions(long guildId, long userId, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
+        await using (var exists = AccountSql.Command(db, "SELECT 1 FROM dbo.guilds WHERE id=@g;", null, ("g", guildId)))
+            if (await exists.ExecuteScalarAsync(ct) is null) return Error(404, 10004, "Unknown Guild");
         if (!await Member(db, guildId, userId, ct)) return Error(403, 50001, "Missing Access");
         return Results.Json(await Applied(db, "guild_id=@id", ("id", guildId), ct));
     }
@@ -139,17 +141,30 @@ internal static class GuildBoosts
         JsonElement body;
         try { using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct); body = doc.RootElement.Clone(); }
         catch (JsonException) { return Error(400, 50109, "The request body contains invalid JSON."); }
-        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("user_premium_guild_subscription_slot_ids", out var ids) || ids.ValueKind != JsonValueKind.Array)
-            return Error(400, 50035, "Invalid Form Body");
+        if (body.ValueKind != JsonValueKind.Object) return Error(400, 50035, "Invalid Form Body");
+        // The 2015-2018 endpoint took an empty body and answered one subscription object; the modern
+        // client sends slot ids and expects the applied list. Both shapes share this route.
+        bool legacy = !body.TryGetProperty("user_premium_guild_subscription_slot_ids", out var ids);
+        if (!legacy && ids.ValueKind != JsonValueKind.Array) return Error(400, 50035, "Invalid Form Body");
 
         await using var db = await database.OpenAsync(ct);
+        await using (var exists = AccountSql.Command(db, "SELECT 1 FROM dbo.guilds WHERE id=@g;", null, ("g", guildId)))
+            if (await exists.ExecuteScalarAsync(ct) is null) return Error(404, 10004, "Unknown Guild");
         if (!await Member(db, guildId, userId, ct)) return Error(403, 50001, "Missing Access");
-        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-
         var wanted = new List<long>();
-        foreach (var item in ids.EnumerateArray())
-            if (item.ValueKind == JsonValueKind.String && long.TryParse(item.GetString(), out var id) && !wanted.Contains(id)) wanted.Add(id);
+        if (legacy)
+        {
+            // Slots() runs its own commands; resolve them before the transaction is open.
+            wanted.AddRange((await Slots(db, snowflakes, userId, ct)).Where(s => s.SubscriptionId is null).Select(s => s.Id).Take(1));
+        }
+        else
+        {
+            foreach (var item in ids.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && long.TryParse(item.GetString(), out var id) && !wanted.Contains(id)) wanted.Add(id);
+        }
         if (wanted.Count == 0) return Error(400, 50035, "Invalid Form Body");
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        int baseline = await CountBaseline(db, tx, guildId, ct);
 
         var applied = new List<object>();
         foreach (long slotId in wanted)
@@ -169,9 +184,9 @@ internal static class GuildBoosts
             await update.ExecuteNonQueryAsync(ct);
             applied.Add(new { id = AccountSql.Id(subscription.Value), guild_id = AccountSql.Id(guildId), user_id = AccountSql.Id(userId), ended = false });
         }
-        await Recompute(db, tx, guildId, ct);
+        await Recompute(db, tx, guildId, ct, baseline);
         await tx.CommitAsync(ct);
-        return Results.Json(applied);
+        return legacy ? Results.Json(applied[0]) : Results.Json(applied);
     }
 
     /// <summary>DELETE /guilds/{id}/premium/subscriptions/{id}: removes one applied boost.</summary>
@@ -181,11 +196,12 @@ internal static class GuildBoosts
         tx ??= (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         try
         {
+        int baseline = await CountBaseline(db, tx, guildId, ct);
         await using (var cmd = AccountSql.Command(db,
             "UPDATE dbo.guild_boost_slots SET guild_id=NULL,subscription_id=NULL WHERE guild_id=@g AND subscription_id=@s;", tx,
             ("g", guildId), ("s", subscriptionId)))
             if (await cmd.ExecuteNonQueryAsync(ct) == 0) return Error(404, 10013, "Unknown Subscription");
-        await Recompute(db, tx, guildId, ct);
+        await Recompute(db, tx, guildId, ct, baseline);
         if (own) await tx.CommitAsync(ct);
         return Results.NoContent();
         }
@@ -210,11 +226,22 @@ internal static class GuildBoosts
     }
 
     /// <summary>Recomputes premium_subscription_count/tier/features from the applied slots (oldcord thresholds).</summary>
-    internal static async Task Recompute(SqlConnection db, SqlTransaction? tx, long guildId, CancellationToken ct)
+    /// <summary>Preserved pre-existing boost count that no slot row represents (guilds start with 33).</summary>
+    private static async Task<int> CountBaseline(SqlConnection db, SqlTransaction? tx, long guildId, CancellationToken ct)
+    {
+        int current, rows;
+        await using (var read = AccountSql.Command(db, "SELECT COALESCE(premium_subscription_count,0) FROM dbo.guilds WHERE id=@g;", tx, ("g", guildId)))
+            current = Convert.ToInt32(await read.ExecuteScalarAsync(ct) ?? 0);
+        await using (var read = AccountSql.Command(db, "SELECT COUNT(*) FROM dbo.guild_boost_slots WHERE guild_id=@g;", tx, ("g", guildId)))
+            rows = Convert.ToInt32(await read.ExecuteScalarAsync(ct));
+        return Math.Max(0, current - rows);
+    }
+
+    internal static async Task Recompute(SqlConnection db, SqlTransaction? tx, long guildId, CancellationToken ct, int baseline = 0)
     {
         int count;
         await using (var read = AccountSql.Command(db, "SELECT COUNT(*) FROM dbo.guild_boost_slots WHERE guild_id=@g;", tx, ("g", guildId)))
-            count = Convert.ToInt32(await read.ExecuteScalarAsync(ct));
+            count = baseline + Convert.ToInt32(await read.ExecuteScalarAsync(ct));
         int tier = count >= 20 ? 3 : count >= 10 ? 2 : count >= 2 ? 1 : 0;
         string[] grants = count >= 20 ? ["ANIMATED_ICON", "INVITE_SPLASH", "BANNER", "NEWS", "VANITY_URL"]
             : count >= 10 ? ["ANIMATED_ICON", "INVITE_SPLASH", "BANNER", "NEWS"]
