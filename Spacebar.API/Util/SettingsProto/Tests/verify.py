@@ -103,7 +103,8 @@ def verify(origin, cases, details):
                 error = api(method, path, 'invalid-token', b'{' if method == 'PATCH' else None, 400)
                 assert error['code'] == 40001
     api('GET', f'users/{uid}/settings-proto/1', stranger, status=404)
-    api('GET', prefix + '3', owner, status=404)
+    assert api('GET', prefix + '3', owner)['settings'] == ''
+    assert api('PATCH', prefix + '3', owner, {'settings': ''}) == {'settings': '', 'out_of_date': False}
     before = api('GET', prefix + '1', owner)
     for bad in ({'futureSetting': True}, {'privacy': {'restrictedGuildIds': ['18446744073709551616']}},
                 {'voiceAndVideo': {'blur': {}, 'presetOption': 0}}, {'localization': {'locale': 123}}):
