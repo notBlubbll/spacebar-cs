@@ -194,6 +194,7 @@ app.MapSlackWebhooks();
 app.MapStubCosmetics();
 StoreDocGapsEndpoints.Map(app);
 app.MapEmailPhoneVerification();
+PhoneVerificationDocGapsEndpoints.Map(app);
 EmailVerificationDocGapsEndpoints.Map(app);
 PhoneVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
@@ -228,6 +229,7 @@ StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 RelationshipsDocGapsEndpoints.Map(app);
 SoundboardDocGapsEndpoints.Map(app);
+AuthenticationDocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
