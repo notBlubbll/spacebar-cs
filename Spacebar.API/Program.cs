@@ -198,6 +198,7 @@ StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 
 RelationshipsDocGapsEndpoints.Map(app);
+CloudUploadsDocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
