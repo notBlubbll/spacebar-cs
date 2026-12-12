@@ -25,8 +25,12 @@ public static partial class AccountEndpoints
             catch (AccountError e) { return e.Result; }
             catch (SqlException e) when (e.Number == 1205) { return Error(409, 0, "Concurrent update. Retry the request."); }
         });
-        api.MapPost("/auth/register", Register);
-        api.MapPost("/auth/login", Login);
+        api.MapPost("/auth/register", RegisterOrCurrentSession);
+        api.MapPost("/auth/login", LoginOrCurrentSession);
+        // authentication.mdx: these three used to be served by the Missing hub catch-all.
+        api.MapPost("/auth/authorize-ip", AuthorizeIpGap);
+        api.MapPost("/auth/one-time-login", OneTimeLoginGap);
+        api.MapPost("/auth/register/phone", RegisterPhoneGap);
         api.MapPost("/auth/mfa/totp", CompleteTotp);
         api.MapPost("/auth/mfa/backup", CompleteBackup);
         api.MapPost("/auth/forgot", ForgotPassword);
@@ -53,7 +57,7 @@ public static partial class AccountEndpoints
             return Results.Json(new { id = AccountSql.Id(me.UserId), device_id = me.DeviceId, flags = me.Flags, rights = me.Rights,
                 logged_in_since = me.IssuedAt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture) });
         });
-        auth.MapGet("/auth/sessions", ListSessions);
+        auth.MapGet("/auth/sessions", ListSessionsCapped);
         auth.MapPost("/auth/logout", Logout);
         auth.MapPost("/auth/sessions/logout", RevokeSessions);
         auth.MapPost("/auth/verify/resend", ResendVerification);
