@@ -24,17 +24,26 @@ internal static class UserClientEndpoints
     private static object FakeNitro(HttpContext http)
     {
         var now = DateTime.UtcNow;
-        long id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next();
+        // Deterministic id: the client keys the subscription by it, so polling must not mint a
+        // new record (and a new identity) on every request.
+        long id = ClientCompatibility.UserId(http) * 2 + 1;
+        string created = now.AddMonths(-6).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
         return new
         {
             id = id.ToString(System.Globalization.CultureInfo.InvariantCulture),
             user_id = ClientCompatibility.UserId(http).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            // SubscriptionTypes.PREMIUM: the client only reads a record as Nitro when type is 1
+            // and it carries an items list with the premium plan.
+            type = 1,
+            items = new[] { new { plan_id = "511651856145973248", quantity = 1 } },
             sku_id = "521842865731534868",
             plan_id = "511651856145973248",
             payment_source_id = 1422548914485198869L,
             payment_source = (object?)null,
             status = 1,
-            created_at = now.AddMonths(-6).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
+            currency = "usd",
+            created_at = created,
+            streak_started_at = created,
             current_period_start = now.AddDays(-7).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
             current_period_end = now.AddDays(23).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture),
             canceled_at = (string?)null,

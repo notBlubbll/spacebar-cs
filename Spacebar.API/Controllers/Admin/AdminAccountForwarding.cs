@@ -100,7 +100,7 @@ public static partial class AccountEndpoints
         return Task.FromResult(new Forwarded<(string, string, byte[])>((field == "avatar" ? "avatars" : "banners", hash, bytes), null));
     }
 
-    internal static Task<Forwarded<string>> AdminDecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct) =>
+    internal static Task<Forwarded<string?>> AdminDecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct) =>
         Capture(() => DecorationData(db, tx, user, sku, ct));
 
     internal static Task<Forwarded<string>> AdminNameplate(SqlConnection db, SqlTransaction tx, long userId, string? sku, CancellationToken ct) =>

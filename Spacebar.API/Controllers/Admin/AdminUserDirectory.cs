@@ -756,14 +756,16 @@ public static class AdminUserDirectory
             await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
             if (decorationChanged)
             {
-                fields["avatar_decoration_id"] = decorationId;
+                string? decorationData = null;
                 if (decorationId is long decoration)
                 {
                     var data = await AccountEndpoints.AdminDecorationData(db, tx, userId, decoration, ct);
                     if (data.Error is not null) return data.Error;
-                    fields["avatar_decoration_data"] = data.Value;
+                    decorationData = data.Value;
                 }
-                else fields["avatar_decoration_data"] = null;
+                // avatar_decoration_id is a foreign key: an unknown SKU clears both columns.
+                fields["avatar_decoration_id"] = decorationData is null ? null : decorationId;
+                fields["avatar_decoration_data"] = decorationData;
             }
             if (nameplateSet)
             {

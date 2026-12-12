@@ -29,7 +29,7 @@ public static partial class AccountEndpoints
         catch (BadHttpRequestException) { throw invalid; }
     }
 
-    private static async Task<string> DecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct)
+    private static async Task<string?> DecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, """
             SELECT asset,CASE WHEN approved=1 AND (uploader_id=@u OR EXISTS (SELECT 1 FROM OPENJSON(allowed_user_ids) WHERE TRY_CONVERT(bigint,[value])=@u)
@@ -38,7 +38,9 @@ public static partial class AccountEndpoints
             FROM dbo.avatar_decorations WHERE id=@sku;
             """, tx, ("u", user), ("sku", sku));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) throw Field("avatar_decoration_sku_id", "50057", "Invalid SKU.");
+        // A SKU this instance does not know (e.g. one cached by the client from Discord) clears
+        // the decoration instead of failing the whole account update.
+        if (!await reader.ReadAsync(ct)) return null;
         if (reader.GetInt32(1) != 1) throw Field("avatar_decoration_sku_id", "40018", "You do not have access to this avatar decoration.");
         return JsonSerializer.Serialize(new { asset = reader.GetString(0), sku_id = AccountSql.Id(sku), expires_at = (string?)null });
     }

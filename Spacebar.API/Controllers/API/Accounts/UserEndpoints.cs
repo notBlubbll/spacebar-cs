@@ -48,8 +48,23 @@ public static partial class AccountEndpoints
             if (!await reader.ReadAsync(ct)) throw new AccountError(Error(404,10013,"Unknown User"));
             row = AccountSql.Row(reader,UserJson);
         }
-        if (self) row["settings"] = await ReadSettings(db,id,tx,ct);
+        if (self)
+        {
+            FreeNitro(row);
+            row["settings"] = await ReadSettings(db,id,tx,ct);
+        }
         return row;
+    }
+
+    // Free local Nitro (oldcord behaviour): the account projects a permanent Nitro tier whatever
+    // the stored purchase state is, so the client's premium checks agree with each other.
+    internal static void FreeNitro(Dictionary<string,object?> row)
+    {
+        row["premium"] = true;
+        row["premium_type"] = 2;
+        var purchased = row["purchased_flags"] is int flags ? flags : 0;
+        row["purchased_flags"] = purchased | 2; // PurchasedFlags.NITRO
+        row["premium_state"] = new { premium_source = 1, premium_subscription_type = 4 }; // SUBSCRIPTION, TIER_2
     }
 
     // Pinned SecurityKey.authenticatorTypes: 1 = security key, 2 = TOTP, 3 = SMS MFA.
@@ -96,7 +111,7 @@ public static partial class AccountEndpoints
         await using (var ef = EfAccountReads.Bound(db))
             widgetJson = await EfAccountReads.ProfileWidgets(ef, id, ct);
         var data = new Dictionary<string,object?> {
-            ["user"]=user, ["premium_type"]=user["premium_type"], ["premium_since"]=(long?)null, ["premium_guild_since"]=(long?)null,
+            ["user"]=user, ["premium_type"]=user["premium_type"], ["premium_since"]=user["premium_since"], ["premium_guild_since"]=(long?)null,
             ["profile_themes_experiment_bucket"]=4, ["user_profile"]=await ProfileMetadata(db,null,id,user,ct), ["guild_badges"]=Array.Empty<object>(),
             ["widgets"]=widgetJson is null ? Array.Empty<object>() : JsonSerializer.Deserialize<JsonElement>(widgetJson),
             ["legacy_username"]=(string?)null
@@ -323,7 +338,7 @@ public static partial class AccountEndpoints
                 case "nameplate_sku_id" when !profile:
                     nameplateSet=true;
                     nameplateSku = p.Value.ValueKind==JsonValueKind.Null ? null : Text(body,p.Name,64,true);
-                    if (nameplateSku is { Length: 0 }) nameplateSku=null;
+                    if (nameplateSku is { Length: 0 } or "0") nameplateSku=null;
                     break;
                 case "collectibles_sku_ids" when profile:
                     collectiblesSet=true; collectiblesValue=p.Value; break;
@@ -340,8 +355,8 @@ public static partial class AccountEndpoints
                     if(p.Value.ValueKind!=JsonValueKind.Null)
                     {
                         var value=Text(body,p.Name,20,true);
-                        if(!long.TryParse(value,NumberStyles.None,CultureInfo.InvariantCulture,out var sku) || sku<=0) throw Field(p.Name,"50057","Invalid SKU.");
-                        decorationId=sku;
+                        if(!long.TryParse(value,NumberStyles.None,CultureInfo.InvariantCulture,out var sku) || sku<0) throw Field(p.Name,"50057","Invalid SKU.");
+                        decorationId=sku==0 ? null : sku;
                     }
                     break;
                 case "display_name_font_id" or "display_name_effect_id" or "display_name_colors" when !profile:
@@ -353,7 +368,8 @@ public static partial class AccountEndpoints
                 case "discriminator" when !profile:
                     requestedDiscriminator=Text(body,p.Name,32); break;
                 case "bio": changes[p.Name]=Text(body,p.Name,policy.Get("limits_user_maxBio",190)) ?? ""; break;
-                case "pronouns" when profile: changes[p.Name]=Text(body,p.Name,policy.Get("limits_user_maxPronouns",40)); break;
+                // Discord's Modify Current User accepts pronouns as well as the profile route.
+                case "pronouns": changes[p.Name]=Text(body,p.Name,policy.Get("limits_user_maxPronouns",40)); break;
                 case "accent_color":
                     if (p.Value.ValueKind==JsonValueKind.Null) changes[p.Name]=null;
                     else if (Color(p.Value,out var color)) changes[p.Name]=color;
@@ -420,8 +436,11 @@ public static partial class AccountEndpoints
         var publicBefore = JsonSerializer.Serialize(await ReadUser(db, me.UserId, false, tx, ct));
         if (decorationChanged)
         {
-            changes["avatar_decoration_id"]=decorationId;
-            changes["avatar_decoration_data"]=decorationId is long sku ? await DecorationData(db,tx,me.UserId,sku,ct) : null;
+            // The decoration id is a foreign key into avatar_decorations: when the SKU is not
+            // known locally both columns clear together instead of failing the update.
+            var decoration = decorationId is long sku ? await DecorationData(db,tx,me.UserId,sku,ct) : null;
+            changes["avatar_decoration_id"]=decoration is null ? null : decorationId;
+            changes["avatar_decoration_data"]=decoration;
         }
         if (styleFields.Count>0) changes["display_name_styles"]=await DisplayStyle(db,tx,me.UserId,styleFields,ct);
         if (avatarId is { Length: > 0 })
@@ -737,15 +756,13 @@ public static partial class AccountEndpoints
         await using (var read = AccountSql.Command(db, "SELECT collectibles FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", userId)))
             current = await read.ExecuteScalarAsync(ct) as string;
         var node = current is not null && JsonNode.Parse(current) is JsonObject stored ? stored : new JsonObject();
-        if (sku is null) node["nameplate"] = null;
-        else
-        {
-            var item = await StoreItem(db, tx, sku, 2, ct) ?? throw Field("nameplate_sku_id", "50057", "Invalid SKU");
-            node["nameplate"] = new JsonObject {
-                ["asset"] = "nameplates/custom/" + AccountSql.Id(item.Id) + "/", ["sku_id"] = AccountSql.Id(item.Id),
-                ["label"] = item.Label, ["palette"] = item.Palette ?? "", ["expires_at"] = null
-            };
-        }
+        var item = sku is null ? null : await StoreItem(db, tx, sku, 2, ct);
+        // Unknown SKUs from the client's cache clear the nameplate instead of rejecting the update.
+        if (item is not { } plate) node["nameplate"] = null;
+        else node["nameplate"] = new JsonObject {
+            ["asset"] = "nameplates/custom/" + AccountSql.Id(plate.Id) + "/", ["sku_id"] = AccountSql.Id(plate.Id),
+            ["label"] = plate.Label, ["palette"] = plate.Palette ?? "", ["expires_at"] = null
+        };
         return node.ToJsonString();
     }
 
@@ -773,10 +790,11 @@ public static partial class AccountEndpoints
                 {
                     if (entry.ValueKind != JsonValueKind.String) throw Field("collectibles_sku_ids", "BASE_TYPE_INVALID", "Expected a list of SKU strings.");
                     var sku = entry.GetString()!;
-                    var item = await StoreItem(db, tx, sku, 1, ct) ?? await StoreItem(db, tx, sku, 3, ct)
-                        ?? throw Field("collectibles_sku_ids", "50057", "Invalid SKU");
-                    RemoveCollectibleType(items, item.Type);
-                    items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(item.Id), ["type"] = item.Type, ["expires_at"] = null });
+                    // Unknown SKUs from the client's cache are dropped, not fatal to the save.
+                    var item = await StoreItem(db, tx, sku, 1, ct) ?? await StoreItem(db, tx, sku, 3, ct);
+                    if (item is not { } owned) continue;
+                    RemoveCollectibleType(items, owned.Type);
+                    items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(owned.Id), ["type"] = owned.Type, ["expires_at"] = null });
                 }
             }
             else throw Field("collectibles_sku_ids", "BASE_TYPE_INVALID", "Expected a list of SKU strings.");
@@ -784,11 +802,8 @@ public static partial class AccountEndpoints
         if (effectChanged)
         {
             RemoveCollectibleType(items, 1);
-            if (effectId is not null)
-            {
-                var item = await StoreItem(db, tx, effectId, 1, ct) ?? throw Field("profile_effect_id", "50057", "Invalid SKU");
-                items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(item.Id), ["type"] = item.Type, ["expires_at"] = null });
-            }
+            if (effectId is not null && await StoreItem(db, tx, effectId, 1, ct) is { } effect)
+                items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(effect.Id), ["type"] = effect.Type, ["expires_at"] = null });
         }
         return items.ToJsonString();
     }

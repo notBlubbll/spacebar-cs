@@ -198,10 +198,18 @@ public static partial class AccountEndpoints
                     WHERE a.id=@app;
                     """, tx, ("app", applicationId), ("user", userId));
                 await using var reader = await app.ExecuteReaderAsync(ct);
-                if (!await reader.ReadAsync(ct) || reader.IsDBNull(2) || !WidgetComplete(reader.GetString(2)))
-                    throw Field($"widgets.{index}.data", "BASE_TYPE_INVALID", "This application has no profile widget.");
-                bool allowed = reader.GetInt64(0) == userId || (!reader.IsDBNull(1) && reader.GetBoolean(1)) || Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture) == 1;
-                if (!allowed) throw Field($"widgets.{index}.data", "BASE_TYPE_INVALID", "Only the application's owner can add this widget.");
+                if (!await reader.ReadAsync(ct))
+                {
+                    // The client can cache an application (a detected game) this instance never
+                    // imported; keep the widget instead of failing the whole widgets update.
+                }
+                else
+                {
+                    if (reader.IsDBNull(2) || !WidgetComplete(reader.GetString(2)))
+                        throw Field($"widgets.{index}.data", "BASE_TYPE_INVALID", "This application has no profile widget.");
+                    bool allowed = reader.GetInt64(0) == userId || (!reader.IsDBNull(1) && reader.GetBoolean(1)) || Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture) == 1;
+                    if (!allowed) throw Field($"widgets.{index}.data", "BASE_TYPE_INVALID", "Only the application's owner can add this widget.");
+                }
                 stored = new JsonObject { ["type"] = "application", ["application_id"] = AccountSql.Id(applicationId) };
             }
             string? supplied = item.TryGetProperty("id", out var widgetId) && widgetId.ValueKind == JsonValueKind.String ? widgetId.GetString() : null;

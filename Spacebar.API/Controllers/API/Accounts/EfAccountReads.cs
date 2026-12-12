@@ -106,7 +106,9 @@ internal static class EfAccountReads
             ("premium", (object?)row.Premium), ("purchased_flags", (object?)row.PurchasedFlags),
             ("premium_usage_flags", (object?)row.PremiumUsageFlags), ("disabled", (object?)row.Disabled)
         });
-        return Row(UserJsonFields, cells.ToArray());
+        var json = Row(UserJsonFields, cells.ToArray());
+        if (self) AccountEndpoints.FreeNitro(json);
+        return json;
     }
 
     // EF twin of the raw ListSessions SELECT: dbo.sessions rows for one user, admin

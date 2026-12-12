@@ -7372,6 +7372,13 @@
     "UserModifySchema": {
         "type": "object",
         "properties": {
+            "pronouns": {
+                "maxLength": 40,
+                "type": [
+                    "null",
+                    "string"
+                ]
+            },
             "username": {
                 "minLength": 2,
                 "maxLength": 32,
