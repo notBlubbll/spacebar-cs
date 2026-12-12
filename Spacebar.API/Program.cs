@@ -131,6 +131,7 @@ app.MapAvatarGallery();
 app.MapRelationshipsIgnore();
 app.MapDmHelpers();
 app.MapMedia();
+VoiceConnectionsDocGapsEndpoints.Map(app);
 app.MapApplications();
 app.MapPreviews();
 app.MapExternalMedia();
