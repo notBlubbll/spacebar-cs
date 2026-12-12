@@ -65,7 +65,8 @@ internal static class GifApi
         var (query, error) = Parse(request, requireQ: true, mediaChoices: true, withLimit: true);
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
-        if (selection is null) return Results.Json(new { message = NotConfiguredSearch }, statusCode: 503);
+        // No provider configured: an empty page keeps the picker usable instead of an error state.
+        if (selection is null) return Results.Json(Array.Empty<object>());
         try
         {
             return Results.Ok(await selection.Provider.SearchAsync(selection.Request, query.Q!, Floor(query.Limit), query.MediaFormat, query.Locale, ct));
@@ -81,7 +82,7 @@ internal static class GifApi
         var (query, error) = Parse(request, requireQ: false, mediaChoices: true, withLimit: true);
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
-        if (selection is null) return Results.Json(new { message = NotConfigured }, statusCode: 503);
+        if (selection is null) return Results.Json(Array.Empty<object>());
         try
         {
             // trending-gifs.ts validates limit but getTrendingGifs ignores it (the provider caps at 50).
@@ -100,7 +101,7 @@ internal static class GifApi
         var (query, error) = Parse(request, requireQ: false, mediaChoices: false, withLimit: false);
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
-        if (selection is null) return Results.Json(new { message = NotConfigured }, statusCode: 503);
+        if (selection is null) return Results.Ok(new { categories = Array.Empty<object>(), gifs = Array.Empty<object>() });
         var categories = CategoriesOrNullAsync(selection, query.Locale, ct);
         var gifs = GifsOrNullAsync(selection, query.MediaFormat, query.Locale, ct);
         var categoryList = await categories;
