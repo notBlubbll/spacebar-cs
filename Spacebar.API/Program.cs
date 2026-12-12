@@ -141,6 +141,7 @@ app.MapWebPushDevices();
 app.MapEmbeddedActivities();
 app.MapStreamPreviews();
 app.MapGuildMiscExtra();
+AutoModerationDocGapsEndpoints.Map(app);
 app.MapExtras();
 app.MapDiscordSpec();
 app.MapSlackWebhooks();
