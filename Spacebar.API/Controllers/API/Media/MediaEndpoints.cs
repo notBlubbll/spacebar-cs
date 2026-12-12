@@ -50,6 +50,8 @@ public static class MediaEndpoints
             }
             foreach (var kind in new[] { "avatars", "banners" })
                 MapImage(routes, store, "/guilds/{guild}/users/{id}/" + kind, kind, false, guild: true);
+            // There is no embed-splash object store: the guild embed splash is served from the splash objects.
+            MapImageRead(routes, store, "/embed-splashes/{id}", "splashes", flat: false, hashOnly: true);
             routes.MapMethods("/badge-icons/{id}", ReadMethods, async (HttpContext ctx, string id) => {
                 // badge-icons.ts: void-badge art from the public assets folder comes before the id pattern.
                 if (BadgeArt.Void(ctx, id) is { } voidArt) return ServeArt(ctx, voidArt.Data, voidArt.Mime);
@@ -107,6 +109,11 @@ public static class MediaEndpoints
             CdnAssetRoutes.Map(routes, store);
             CdnCatalogRoutes.Map(routes, store);
         }
+        // rigel-server src/routes/media.rs serves the same assets under /media/*; the owning files
+        // register thin read aliases so both prefixes answer identically.
+        var media = app.MapGroup("/media").AddEndpointFilter(ErrorResult);
+        MediaAttachments.MapMedia(media, store);
+        CdnAssetRoutes.MapMedia(media, store);
         MediaAttachments.MapApi(app.MapGroup("/api").AddEndpointFilter(ErrorResult), store);
         AttachmentIndex.Map(app);
         // Cloud upload reservations/refresh/global delete (topics/cloud-uploads.mdx).
@@ -190,33 +197,56 @@ public static class MediaEndpoints
 
     private static void MapImage(RouteGroupBuilder routes, MediaStore store, string route, string category, bool flat, bool guild = false)
     {
-        string Key(HttpContext ctx)
-        {
-            string id = Original((string)ctx.Request.RouteValues["id"]!);
-            string? guildId = ctx.Request.RouteValues["guild"] as string;
-            if (!MediaStore.Id(id) || guild && !MediaStore.Id(guildId)) throw new BadHttpRequestException("Invalid snowflake.");
-            return guild ? $"guilds/{guildId}/users/{id}/{category}" : $"{category}/{id}";
-        }
-        string ObjectKey(HttpContext ctx, string hash) => Key(ctx) + "/" + Original(hash) + (category == "role-icons" ? ".png" : "");
-        routes.MapPost(route, (Func<HttpContext,Task<IResult>>)(ctx => SaveImage(ctx, store, Key(ctx), !flat, category)));
-        routes.MapMethods(route, ReadMethods, (Func<HttpContext,Task<IResult>>)(async ctx => {
-            string key = Key(ctx);
-            var file = await store.OpenAsync(key, !flat, ctx.RequestAborted);
-            // Standard sticker art is not stored locally: upstream stickers.ts fetches it from Discord's CDN once.
-            if (file == null && category == "stickers" && !guild) return await StandardSticker(ctx, store, key);
-            return await MediaContent.Serve(ctx, file);
-        }));
-        if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, async (HttpContext ctx, string hash) =>
-            category == "avatars" && !guild
-                ? await Avatar(ctx, store, hash)
-                : await MediaContent.Serve(ctx, await store.OpenAsync(ObjectKey(ctx, hash),false,ctx.RequestAborted)));
+        var (read, readHash) = ImageReaders(store, category, flat, guild);
+        routes.MapPost(route, (Func<HttpContext,Task<IResult>>)(ctx => SaveImage(ctx, store, ImageKey(ctx, category, guild), !flat, category)));
+        routes.MapMethods(route, ReadMethods, read);
+        if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, readHash);
         // Upstream avatars.ts also serves /:user_id/archived/:avatar_id/:hash from the same objects.
         if (category == "avatars" && !guild) routes.MapMethods(route + "/archived/{avatarId}/{hash}", ReadMethods, async (HttpContext ctx, string avatarId, string hash) => await Avatar(ctx, store, hash));
         routes.MapDelete(flat ? route : route + "/{hash}", async (HttpContext ctx) => {
             if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);
-            await store.DeleteAsync(flat ? Key(ctx) : ObjectKey(ctx, (string)ctx.Request.RouteValues["hash"]!),ctx.RequestAborted);
+            await store.DeleteAsync(flat ? ImageKey(ctx, category, guild) : ImageObjectKey(ctx, category, guild, (string)ctx.Request.RouteValues["hash"]!),ctx.RequestAborted);
             return Results.Ok(new { success = true });
         });
+    }
+
+    /// <summary>
+    /// Registers the read side of one image family only. Used by the /media aliases in
+    /// <see cref="CdnAssetRoutes.MapMedia(RouteGroupBuilder, MediaStore)"/> so both prefixes share one handler.
+    /// <paramref name="hashOnly"/> mirrors routes that exist only in their hashed form (rigel's /media routes).
+    /// </summary>
+    internal static void MapImageRead(RouteGroupBuilder routes, MediaStore store, string route, string category, bool flat, bool guild = false, bool hashOnly = false)
+    {
+        var (read, readHash) = ImageReaders(store, category, flat, guild);
+        if (!hashOnly) routes.MapMethods(route, ReadMethods, read);
+        if (!flat) routes.MapMethods(route + "/{hash}", ReadMethods, readHash);
+    }
+
+    private static string ImageKey(HttpContext ctx, string category, bool guild)
+    {
+        string id = Original((string)ctx.Request.RouteValues["id"]!);
+        string? guildId = ctx.Request.RouteValues["guild"] as string;
+        if (!MediaStore.Id(id) || guild && !MediaStore.Id(guildId)) throw new BadHttpRequestException("Invalid snowflake.");
+        return guild ? $"guilds/{guildId}/users/{id}/{category}" : $"{category}/{id}";
+    }
+
+    private static string ImageObjectKey(HttpContext ctx, string category, bool guild, string hash) =>
+        ImageKey(ctx, category, guild) + "/" + Original(hash) + (category == "role-icons" ? ".png" : "");
+
+    private static (Func<HttpContext, Task<IResult>> Read, Func<HttpContext, string, Task<IResult>> ReadHash) ImageReaders(MediaStore store, string category, bool flat, bool guild)
+    {
+        Func<HttpContext, Task<IResult>> read = async ctx => {
+            string key = ImageKey(ctx, category, guild);
+            var file = await store.OpenAsync(key, !flat, ctx.RequestAborted);
+            // Standard sticker art is not stored locally: upstream stickers.ts fetches it from Discord's CDN once.
+            if (file == null && category == "stickers" && !guild) return await StandardSticker(ctx, store, key);
+            return await MediaContent.Serve(ctx, file);
+        };
+        Func<HttpContext, string, Task<IResult>> readHash = async (ctx, hash) =>
+            category == "avatars" && !guild
+                ? await Avatar(ctx, store, hash)
+                : await MediaContent.Serve(ctx, await store.OpenAsync(ImageObjectKey(ctx, category, guild, hash), false, ctx.RequestAborted));
+        return (read, readHash);
     }
 
     // The badge route's setCacheControl middleware applies to bundled/void art as well as stored files.

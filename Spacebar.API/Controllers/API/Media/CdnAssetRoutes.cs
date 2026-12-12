@@ -96,6 +96,23 @@ public static class CdnAssetRoutes
         });
     }
 
+    /// <summary>
+    /// rigel-server src/routes/media.rs aliases: /media serves the same assets as /cdn. The handlers come from
+    /// <see cref="MediaEndpoints.MapImageRead(RouteGroupBuilder, MediaStore, string, string, bool, bool, bool)"/>,
+    /// so the response, headers and caching are identical to the CDN routes.
+    /// </summary>
+    internal static void MapMedia(RouteGroupBuilder media, MediaStore store)
+    {
+        foreach (var category in new[] { "avatars", "banners", "icons", "role-icons", "splashes" })
+            MediaEndpoints.MapImageRead(media, store, "/" + category + "/{id}", category, flat: false, hashOnly: true);
+        foreach (var category in new[] { "emojis", "stickers" })
+            MediaEndpoints.MapImageRead(media, store, "/" + category + "/{id}", category, flat: true);
+        foreach (var kind in new[] { "avatars", "banners" })
+            MediaEndpoints.MapImageRead(media, store, "/guilds/{guild}/users/{id}/" + kind, kind, flat: false, guild: true, hashOnly: true);
+        // There is no embed-splash object store: the guild embed splash is served from the splash objects.
+        MediaEndpoints.MapImageRead(media, store, "/embed-splashes/{id}", "splashes", flat: false, hashOnly: true);
+    }
+
     // discord-oss src/cdn/routes/clan-badges.ts GET /:guild_id/:hash: the guild's stored badge profile
     // renders the server-tag badge. The hash must be the profile's badge hash; an unknown extension is SVG,
     // png/webp/jpg/jpeg rasterise (jpg/jpeg answer image/png, exactly like upstream's RASTER_FORMATS map).

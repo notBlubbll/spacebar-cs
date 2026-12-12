@@ -27,9 +27,11 @@ public static class ExternalMediaRoutes
         app.Lifetime.ApplicationStopped.Register(external.Dispose);
         app.Lifetime.ApplicationStopped.Register(klipy.Dispose);
         // Express answers HEAD for an app.get route; MapGet in ASP.NET does not, so both
-        // proxies are mapped explicitly for GET and HEAD.
-        app.MapMethods("/external/{hash}/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => external.Handle(http)));
-        app.MapMethods("/klipy/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => klipy.Handle(http)));
+        // proxies are mapped explicitly for GET and HEAD. /media/external is rigel-server's alias
+        // (src/routes/media.rs) for the same signed proxy; the signature prefix travels with the route.
+        foreach (var prefix in new[] { "/external/", "/media/external/" })
+            app.MapMethods(prefix + "{hash}/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => external.Handle(http, prefix)));
+        app.MapMethods("/klipy/{*path}", ["GET", "HEAD"], (Func<HttpContext, Task<IResult>>)(http => klipy.Handle(http, "/klipy/")));
     }
 }
 
@@ -99,13 +101,13 @@ internal sealed class ExternalMediaProxy : IDisposable
             PooledConnectionLifetime = TimeSpan.FromMinutes(1), ConnectCallback = Connect }) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
-    internal async Task<IResult> Handle(HttpContext http)
+    internal async Task<IResult> Handle(HttpContext http, string routePrefix)
     {
         http.Response.Headers.XContentTypeOptions = "nosniff";
         http.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'; frame-ancestors 'none'";
         // The signature covers the raw escaped bytes, exactly as the preview proxy does, not decoded route values.
         string? raw = http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestFeature>()?.RawTarget;
-        string prefix = http.Request.PathBase.ToUriComponent() + (external ? "/external/" : "/klipy/");
+        string prefix = http.Request.PathBase.ToUriComponent() + routePrefix;
         if (raw == null || raw.Length > PreviewPolicy.MaxUrlLength + 160 || !raw.StartsWith(prefix, StringComparison.Ordinal)) return Results.Text("Invalid signature", statusCode: 403);
         int query = raw.IndexOf('?');
         string rest = raw[prefix.Length..(query >= 0 ? query : raw.Length)];

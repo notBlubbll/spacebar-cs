@@ -29,20 +29,7 @@ internal static class MediaAttachments
             await store.Write(path, type.StripMetadata(bytes), ctx.RequestAborted);
             return Results.Ok(new { id, channel_id = channel.ToString(), message_id = message.ToString(), content_type = type.Mime, filename, size = bytes.Length, url = policy.Endpoint(ctx) + "/" + path, path, width = type.Width, height = type.Height });
         });
-        routes.MapMethods(Object, MediaEndpoints.ReadMethods, async (HttpContext ctx, long channel, long attachment, string filename, SpacebarDatabase database) => {
-            var policy = await CdnPolicy.Load(ctx);
-            if (!policy.CanReadAttachment(ctx)) return Results.NotFound();
-            var file = await store.OpenAsync($"attachments/{channel}/{attachment}/{filename}",false,ctx.RequestAborted);
-            if (file == null)
-            {
-                await using var db = await database.OpenAsync(ctx.RequestAborted);
-                await using var ef = EfMediaReads.Bound(db);
-                if (await EfMediaReads.AttachmentMessage(ef, ctx.RequestAborted, attachment, channel, filename) is long message) file = await store.OpenAsync($"attachments/{channel}/{message}/{filename}",false,ctx.RequestAborted);
-            }
-            // Signed reads keep the CDN's public cache policy (upstream setCacheControl runs before
-            // the attachment auth middleware); the signature only gates the origin fetch.
-            return await MediaContent.Serve(ctx, file, filename);
-        });
+        routes.MapMethods(Object, MediaEndpoints.ReadMethods, (HttpContext ctx, long channel, long attachment, string filename, SpacebarDatabase database) => ReadAttachment(ctx, store, channel, attachment, filename, database));
         routes.MapDelete(Object, async (HttpContext ctx, long channel, long attachment, string filename) => {
             if (!(await CdnPolicy.Load(ctx)).Internal(ctx.Request)) return Results.StatusCode(403);
             await store.DeleteAsync($"attachments/{channel}/{attachment}/{filename}",ctx.RequestAborted);
@@ -56,6 +43,28 @@ internal static class MediaAttachments
             long destination = long.TryParse(ctx.Request.Query["attachment_id"], out var requestedAttachment) && requestedAttachment > 0 ? requestedAttachment : message;
             return ChangeCloud(ctx, store, channel, $"{channel}/{batch}/{clientId}/{filename}", "clone", message: destination, target: target);
         });
+    }
+
+    /// <summary>Read-only aliases under /media (rigel-server src/routes/media.rs), sharing the CDN handler.</summary>
+    internal static void MapMedia(RouteGroupBuilder media, MediaStore store)
+    {
+        media.MapMethods("/attachments/{channel:long}/{attachment:long}/{filename}", MediaEndpoints.ReadMethods, (HttpContext ctx, long channel, long attachment, string filename, SpacebarDatabase database) => ReadAttachment(ctx, store, channel, attachment, filename, database));
+    }
+
+    internal static async Task<IResult> ReadAttachment(HttpContext ctx, MediaStore store, long channel, long attachment, string filename, SpacebarDatabase database)
+    {
+        var policy = await CdnPolicy.Load(ctx);
+        if (!policy.CanReadAttachment(ctx)) return Results.NotFound();
+        var file = await store.OpenAsync($"attachments/{channel}/{attachment}/{filename}",false,ctx.RequestAborted);
+        if (file == null)
+        {
+            await using var db = await database.OpenAsync(ctx.RequestAborted);
+            await using var ef = EfMediaReads.Bound(db);
+            if (await EfMediaReads.AttachmentMessage(ef, ctx.RequestAborted, attachment, channel, filename) is long message) file = await store.OpenAsync($"attachments/{channel}/{message}/{filename}",false,ctx.RequestAborted);
+        }
+        // Signed reads keep the CDN's public cache policy (upstream setCacheControl runs before
+        // the attachment auth middleware); the signature only gates the origin fetch.
+        return await MediaContent.Serve(ctx, file, filename);
     }
 
     internal static void MapApi(RouteGroupBuilder api, MediaStore store)
