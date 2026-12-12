@@ -193,6 +193,7 @@ EmojiDocGapsEndpoints.Map(app);
 ErrorsDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
+CaptchaDocGapsEndpoints.Map(app);
 QuestsDocGapsEndpoints.Map(app);
 OAuth2DocGapsEndpoints.Map(app);
 Pr621DocGapsEndpoints.Map(app);
