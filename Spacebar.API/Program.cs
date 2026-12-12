@@ -194,6 +194,7 @@ AuditLogDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
+StickerDocGapsEndpoints.Map(app);
 ErrorsDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
