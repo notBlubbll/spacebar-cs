@@ -86,6 +86,7 @@ ChannelDocGapsEndpoints.Map(app);
 AiDocGapsEndpoints.Map(app);
 DirectoryEntryDocGapsEndpoints.Map(app);
 BillingDocGapsEndpoints.Map(app);
+PremiumReferralDocGapsEndpoints.Map(app);
         PaymentDocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
