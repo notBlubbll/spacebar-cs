@@ -1,6 +1,6 @@
 """Billing, store, quests, entitlements and storefront contract.
 
-Boots a disposable ZircordCheck<random> LocalDB instance through disposable_host, registers a
+Boots a disposable SpacebarCheck<random> LocalDB instance through disposable_host, registers a
 user, seeds one local SKU and exercises every route in the billing batch. Every route must:
 
   * reject an unauthenticated request with 400/401,

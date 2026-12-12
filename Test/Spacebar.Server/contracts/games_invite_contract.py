@@ -1,6 +1,6 @@
 """Games routes and invite activity contract.
 
-Proves, against a disposable sqllocaldb instance named ZircordCheck<random> only:
+Proves, against a disposable sqllocaldb instance named SpacebarCheck<random> only:
   GET /api/games, /api/games/autocomplete, /api/games/detectable/executables
   match the e9d908f3 shapes (fixture-backed catalog, platform_availability filled),
   and GET /api/invites/:code includes activity only when with_activity=true.
@@ -220,7 +220,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-games-") as directory:
         run("sqllocaldb", "create", instance, "-s")

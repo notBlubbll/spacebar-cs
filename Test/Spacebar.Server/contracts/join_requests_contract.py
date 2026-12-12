@@ -3,7 +3,7 @@ contract, run end-to-end against a new, disposable SQL Server LocalDB instance a
 freshly-started native host, the same way smoke.py drives its own instance.
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb
-instance named ZircordCheck<random> is created, migrated and torn down by this script
+instance named SpacebarCheck<random> is created, migrated and torn down by this script
 alone, mirroring smoke.py's own lifecycle helpers. No sa password or connection string
 is ever written to a source file; the one used here lives only in this process's env.
 
@@ -301,7 +301,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-joinreq-") as directory:
         run("sqllocaldb", "create", instance, "-s")

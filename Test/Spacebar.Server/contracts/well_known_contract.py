@@ -1,6 +1,6 @@
-﻿"""Well-known instance metadata (/.well-known/discord-oss) contract.
+"""Well-known instance metadata (/.well-known/discord-oss) contract.
 
-Starts one disposable ZircordCheck<random> host with a deterministic regions/registration/Cap
+Starts one disposable SpacebarCheck<random> host with a deterministic regions/registration/Cap
 configuration and asserts the document against discord-oss e9d908f3
 src/api/util/utility/instanceDiscovery.ts buildInstanceDiscovery.
 

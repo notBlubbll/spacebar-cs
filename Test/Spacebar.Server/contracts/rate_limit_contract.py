@@ -32,7 +32,7 @@ def disposable_host(dll, *, prefix="spacebar-contract-"):
     dll = Path(dll).absolute()
     if not dll.is_file():
         raise FileNotFoundError(dll)
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)

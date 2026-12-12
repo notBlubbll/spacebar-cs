@@ -1,7 +1,7 @@
 """Store, application directory, GIF autocomplete and profile-badge contract.
 
 Proves the e9d908f3 catalog routes against a disposable sqllocaldb instance named
-ZircordCheck<random> only. The catalog name SpacebarTest is created on that instance
+SpacebarCheck<random> only. The catalog name SpacebarTest is created on that instance
 and dropped with it. It is not the shared Spacebar or SpacebarTest database.
 
 Usage (from repo root, after a build):
@@ -809,7 +809,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-store-") as directory:
         run("sqllocaldb", "create", instance, "-s")

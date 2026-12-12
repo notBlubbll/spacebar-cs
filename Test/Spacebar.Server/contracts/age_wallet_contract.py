@@ -5,7 +5,7 @@ process's temp directory and never written to the repo, back the mDL verifier. W
 Spacebar__GoogleWallet__LocalStub the verify route mints a credential and then runs the same
 issuer-signature, device-signature, digest, and age-claim checks a presented mdoc would.
 
-The catalog SpacebarTest is created on a disposable sqllocaldb instance ZircordCheck<random>
+The catalog SpacebarTest is created on a disposable sqllocaldb instance SpacebarCheck<random>
 and dropped with that instance. It is not the shared Spacebar or SpacebarTest database.
 
 Usage (from repo root, after a normal build):
@@ -336,9 +336,9 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    directory = Path(r"D:\Users\Administrator\AppData\Local\ZircordCheck") / ("age-" + instance)
+    directory = Path(r"D:\Users\Administrator\AppData\Local\SpacebarCheck") / ("age-" + instance)
     directory.mkdir(parents=True, exist_ok=True)
     try:
         run("sqllocaldb", "create", instance, "-s")

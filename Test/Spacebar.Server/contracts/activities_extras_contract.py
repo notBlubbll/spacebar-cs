@@ -1,7 +1,7 @@
 """Activities shelf + application directory + disclosures + entitlements contract.
 
 Depth-audit contract for the discord-oss e9d908f3 handlers behind routes that already exist
-natively (no route is registered twice). It runs against a disposable ZircordCheck<random>
+natively (no route is registered twice). It runs against a disposable SpacebarCheck<random>
 LocalDB instance and a freshly started host, and never touches a shared database.
 
 Covers:

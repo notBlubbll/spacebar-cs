@@ -7,7 +7,7 @@ Upstream discord-oss e9d908f3:
     result, modal create)
   - src/api/routes/oauth2/userinfo.ts (embed avatar index is (id >> 22) % 6)
 
-Uses a disposable ZircordCheck<random> LocalDB and a real gateway socket (reusing the
+Uses a disposable SpacebarCheck<random> LocalDB and a real gateway socket (reusing the
 helpers from gateway_behavior_contract) to observe INTERACTION_CREATE tokens.
 
     python Test/Spacebar.Server/contracts/interactions_contract.py --dll <Spacebar.Server.dll>

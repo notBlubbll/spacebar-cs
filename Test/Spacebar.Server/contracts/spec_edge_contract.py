@@ -11,7 +11,7 @@ guilds.member_count / guilds.presence_count counters:
 The contract deliberately corrupts the stored counters first, so a pass proves the
 response is recomputed from live rows (discord-oss Guild.countOnlineMembers).
 
-Runs against a disposable ZircordCheck<random> LocalDB host; never a real database.
+Runs against a disposable SpacebarCheck<random> LocalDB host; never a real database.
 
     python Test/Spacebar.Server/contracts/spec_edge_contract.py --dll <Spacebar.Server.dll>
 """

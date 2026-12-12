@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Exercises the SQL Server EF extensions against a disposable ZircordCheck* LocalDB catalog.
+// Exercises the SQL Server EF extensions against a disposable SpacebarCheck* LocalDB catalog.
 // No external test framework: failing checks print FAIL and the process exits non-zero.
 using System.Data;
 using System.Diagnostics;
@@ -17,9 +17,9 @@ void Check(bool condition, string what)
 }
 
 // --datasource / SQL_EXTENSIONS_DATASOURCE is either a LocalDB server such as
-// (localdb)\\ZircordCheck<random>, or a connection string for a catalog that server already has.
-// A bare server makes this process create and drop its own ZircordCheck* catalog there. A supplied
-// catalog (SpacebarTest, or another ZircordCheck* name) is used as-is and not dropped. With no
+// (localdb)\\SpacebarCheck<random>, or a connection string for a catalog that server already has.
+// A bare server makes this process create and drop its own SpacebarCheck* catalog there. A supplied
+// catalog (SpacebarTest, or another SpacebarCheck* name) is used as-is and not dropped. With no
 // argument the harness still creates a catalog on MSSQLLocalDB, and it refuses any other server.
 string? external = ArgumentValue("--datasource") ?? Environment.GetEnvironmentVariable("SQL_EXTENSIONS_DATASOURCE");
 bool ownsDatabase;
@@ -29,7 +29,7 @@ string cs;
 if (string.IsNullOrWhiteSpace(external))
 {
     ownsDatabase = true;
-    name = "ZircordCheck" + Guid.NewGuid().ToString("N");
+    name = "SpacebarCheck" + Guid.NewGuid().ToString("N");
     server = "(localdb)\\MSSQLLocalDB";
     SqlIdent.Require(name);
     cs = $"Server={server};Database={name};Integrated Security=true;TrustServerCertificate=true;Encrypt=False";
@@ -41,12 +41,12 @@ else
         : new SqlConnectionStringBuilder { DataSource = external.Trim() };
     server = supplied.DataSource;
     if (string.IsNullOrWhiteSpace(server) || server.Contains(';', StringComparison.Ordinal) ||
-        !server.Contains("ZircordCheck", StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("Refusing a datasource that is not a disposable ZircordCheck LocalDB instance.");
+        !server.Contains("SpacebarCheck", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Refusing a datasource that is not a disposable SpacebarCheck LocalDB instance.");
     if (string.IsNullOrWhiteSpace(supplied.InitialCatalog))
     {
         ownsDatabase = true;
-        name = "ZircordCheck" + Guid.NewGuid().ToString("N");
+        name = "SpacebarCheck" + Guid.NewGuid().ToString("N");
         SqlIdent.Require(name);
         cs = $"Server={server};Database={name};Integrated Security=true;TrustServerCertificate=true;Encrypt=False";
     }
@@ -54,10 +54,10 @@ else
     {
         name = supplied.InitialCatalog;
         var disposableCatalog = name.Equals("SpacebarTest", StringComparison.OrdinalIgnoreCase) ||
-            name.StartsWith("ZircordCheck", StringComparison.Ordinal);
+            name.StartsWith("SpacebarCheck", StringComparison.Ordinal);
         if (!disposableCatalog || name.Contains(';', StringComparison.Ordinal))
-            throw new InvalidOperationException("Refusing a catalog that is not SpacebarTest or ZircordCheck*.");
-        if (name.StartsWith("ZircordCheck", StringComparison.Ordinal))
+            throw new InvalidOperationException("Refusing a catalog that is not SpacebarTest or SpacebarCheck*.");
+        if (name.StartsWith("SpacebarCheck", StringComparison.Ordinal))
             SqlIdent.Require(name);
         ownsDatabase = false;
         supplied.TrustServerCertificate = true;

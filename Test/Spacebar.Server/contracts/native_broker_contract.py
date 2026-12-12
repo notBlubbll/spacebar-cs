@@ -1,7 +1,7 @@
 """Native broker contract: cross-host gateway fan-out without RabbitMQ.
 
 Starts the in-repo Spacebar.Broker on a random loopback port, two API hosts on one disposable
-ZircordCheck LocalDB catalog with EventTransmission__Mode=native, and asserts:
+SpacebarCheck LocalDB catalog with EventTransmission__Mode=native, and asserts:
 
   - a message created through host A reaches a gateway socket on host B (MESSAGE_CREATE)
   - broker auth: bad/missing token rejected when a token is configured; loopback works without one
@@ -10,7 +10,7 @@ ZircordCheck LocalDB catalog with EventTransmission__Mode=native, and asserts:
 
     python Test/Spacebar.Server/contracts/native_broker_contract.py --dll <Spacebar.Server.dll> --broker-dll <Spacebar.Broker.dll>
 
-Uses its own disposable "ZircordCheck<random>" LocalDB instance. Never touches a real database.
+Uses its own disposable "SpacebarCheck<random>" LocalDB instance. Never touches a real database.
 """
 import argparse
 import json
@@ -72,8 +72,8 @@ def call(origin, method, path, token=None, body=None, expected=200):
 
 @contextmanager
 def disposable_database():
-    """A fresh ZircordCheck<random> LocalDB instance with an empty SpacebarTest database."""
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    """A fresh SpacebarCheck<random> LocalDB instance with an empty SpacebarTest database."""
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-broker-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.

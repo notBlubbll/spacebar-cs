@@ -4,7 +4,7 @@ disconnected, then reconnects and RESUMEs. Asserts missed events replay with con
 numbers, a mid-disconnect access change (kicked from a guild) is NOT replayed, and an already-used
 or bogus session_id is rejected rather than silently misbehaving.
 
-Uses its own disposable "ZircordCheck<random>" LocalDB instance, matching Test/Spacebar.Server/smoke.py;
+Uses its own disposable "SpacebarCheck<random>" LocalDB instance, matching Test/Spacebar.Server/smoke.py;
 never touches the user's real database. Run after building:
   python Test/Spacebar.Server/gateway_resume_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
 Requires Windows sqlcmd/sqllocaldb, a SQL Server 2022+ MSSQLLocalDB instance, and Python's
@@ -37,8 +37,8 @@ def run(*args, **kwargs):
 
 @contextmanager
 def disposable_host(dll):
-    """A fresh ZircordCheck<random> LocalDB instance + a freshly built host, same shape as smoke.py."""
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    """A fresh SpacebarCheck<random> LocalDB instance + a freshly built host, same shape as smoke.py."""
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-resume-") as directory:
         run("icacls", directory, "/inheritance:e")

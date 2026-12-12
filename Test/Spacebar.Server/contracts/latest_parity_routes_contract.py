@@ -2,7 +2,7 @@
 - POST /api/guilds/{guild_id}/bulk/role
 - the six /api/guilds/{guild_id}/rooms/{room_id} living-room endpoints
 
-Uses a disposable ZircordCheck<random> LocalDB instance only. Run after a successful build:
+Uses a disposable SpacebarCheck<random> LocalDB instance only. Run after a successful build:
     python Test/Spacebar.Server/latest_parity_routes_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 """
 import argparse
@@ -32,7 +32,7 @@ def run(*args, **kwargs):
 
 @contextmanager
 def disposable_host(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-latest-parity-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.

@@ -12,7 +12,7 @@ It asserts the announcement row, the on-disk spool manifest and bytes, the deliv
 dbo.attachments rows, the CDN URL bytes, and the normal channel message endpoint.
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
-ZircordCheck<random> is created, migrated and torn down by this script alone.
+SpacebarCheck<random> is created, migrated and torn down by this script alone.
 
 Usage (from repo root, after a build):
   python Test/Spacebar.Server/contracts/announcements_contract.py --dll <Spacebar.Server.dll>
@@ -313,7 +313,7 @@ def run_contract(origin, datasource, directory):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-announcements-") as directory:
         grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"
@@ -330,7 +330,7 @@ def main(dll):
             origin = f"http://127.0.0.1:{port}"
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
-                        "Spacebar__General__InstanceName": "Zircord Check",
+                        "Spacebar__General__InstanceName": "Spacebar Check",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                         "Spacebar__guild__autoJoin__enabled": "false",
                         "Spacebar__Limits__Rate__Enabled": "false"})

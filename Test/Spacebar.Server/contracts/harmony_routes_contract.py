@@ -12,7 +12,7 @@ c5f02e7c2001dd8579ace5377bf7bba7cd1f6a0d plus the deprecated Discord voice-regio
 
     python Test/Spacebar.Server/contracts/harmony_routes_contract.py --dll <Spacebar.Server.dll>
 
-Uses a disposable ZircordCheck<random> LocalDB and never touches a real Spacebar database.
+Uses a disposable SpacebarCheck<random> LocalDB and never touches a real Spacebar database.
 """
 import argparse
 import base64

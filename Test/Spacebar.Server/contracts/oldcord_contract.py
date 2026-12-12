@@ -1,6 +1,6 @@
 """Oldcord (2015-2018) route compatibility contract.
 
-Boots a disposable ZircordCheck<random> LocalDB host (see disposable_host.py),
+Boots a disposable SpacebarCheck<random> LocalDB host (see disposable_host.py),
 seeds one operator account in SQL, and walks every route implemented by
 Controllers/API/Missing/OldcordCompat.cs at the pinned oldcord revision
 bc70d77a1453e003966d9fae0c19c239c40473fa: status code, response shape and the

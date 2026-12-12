@@ -1,6 +1,6 @@
 """Guild onboarding + member-verification behavior contract.
 
-By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts the
+By default this creates a disposable SpacebarCheck<random> LocalDB, migrates it and starts the
 already-built server DLL on a free loopback port. Pass --origin only to reuse a loopback host
 you already started and own.
 

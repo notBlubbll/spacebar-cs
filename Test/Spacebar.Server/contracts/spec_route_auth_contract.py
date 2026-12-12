@@ -148,7 +148,7 @@ def run_contract(origin):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-spec-auth-") as directory:
         run("icacls", directory, "/inheritance:e")

@@ -1,4 +1,4 @@
-"""Chat depth + thread auto-archive contract on a disposable ZircordCheck LocalDB host.
+"""Chat depth + thread auto-archive contract on a disposable SpacebarCheck LocalDB host.
 
 Covers the discord-oss thread archiver (src/api/util/handlers/Thread.ts) and the chat
 limits this slice closes: bulk-ack size and MESSAGE_ACK, pinned-list paging and the pin
@@ -33,7 +33,7 @@ def disposable_host(dll):
     The shared helper's 60s budget is tight while stdout is block-buffered, so this
     copy forces unbuffered logs and waits long enough for the first migration.
     """
-    instance = "ZircordCheck" + __import__("uuid").uuid4().hex[:12]
+    instance = "SpacebarCheck" + __import__("uuid").uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-depth-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service token.

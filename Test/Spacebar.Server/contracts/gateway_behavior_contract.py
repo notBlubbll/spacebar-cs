@@ -8,7 +8,7 @@ Upstream discord-oss e9d908f3:
 
     python Test/Spacebar.Server/contracts/gateway_behavior_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
 
-Uses a disposable ZircordCheck<random> LocalDB. Never touches a real Spacebar database.
+Uses a disposable SpacebarCheck<random> LocalDB. Never touches a real Spacebar database.
 """
 import argparse
 import base64
@@ -95,7 +95,7 @@ def unpack(data):
 
 @contextmanager
 def disposable_host(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     # LocalDB cannot create files under the user Temp ACL (os error 5). The opencode temp root can.
     directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("gwbeh-" + uuid4().hex[:8])

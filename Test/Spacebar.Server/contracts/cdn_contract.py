@@ -1,7 +1,7 @@
 """CDN parity contract for a disposable, self-hosted SQL Server LocalDB instance.
 
 Builds nothing and never touches an existing database: it creates a NEW LocalDB instance named
-ZircordCheck<random>, migrates it, starts one host from the already-built server DLL, runs the checks and
+SpacebarCheck<random>, migrates it, starts one host from the already-built server DLL, runs the checks and
 drops the instance again (the same disposable-instance technique smoke.py uses).
 
   python Test/Spacebar.Server/cdn_contract.py [--dll PATH]
@@ -1006,7 +1006,7 @@ def wait_ready(origin, process, log_path):
 def main(dll):
     global allow_private
     allow_private = True  # the local positive case needs a loopback listener; private/loopback refusal is asserted separately below
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-cdn-") as directory:
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)

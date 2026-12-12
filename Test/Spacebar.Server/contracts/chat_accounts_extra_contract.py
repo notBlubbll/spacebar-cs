@@ -1,4 +1,4 @@
-"""Exercise discord-oss 5ca66ac3 chat/accounts routes on a new ZircordCheck LocalDB instance."""
+"""Exercise discord-oss 5ca66ac3 chat/accounts routes on a new SpacebarCheck LocalDB instance."""
 import argparse
 import re
 import subprocess

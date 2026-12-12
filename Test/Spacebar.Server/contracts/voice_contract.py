@@ -35,7 +35,7 @@ disposable Go fixture and NDJSON harness); this script runs the two-peer (libdat
 asserts the video paths reachable on it (MEDIA_SINK_WANTS ack, video-codec negotiation, and
 4012 when no video transport or second peer can receive the publish).
 
-Uses its own disposable "ZircordCheck<random>" LocalDB instance; never touches a real/shared
+Uses its own disposable "SpacebarCheck<random>" LocalDB instance; never touches a real/shared
 database, and never writes a password or connection string anywhere but this ephemeral instance's
 own env var. Run after building:
   python Test/Spacebar.Server/voice_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
@@ -76,8 +76,8 @@ def run(*args, **kwargs):
 
 @contextmanager
 def disposable_host(dll):
-    """A fresh ZircordCheck<random> LocalDB instance + a freshly built host (same shape as smoke.py)."""
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    """A fresh SpacebarCheck<random> LocalDB instance + a freshly built host (same shape as smoke.py)."""
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     # LocalDB returns os error 5 for a Python TemporaryDirectory. A plain directory works.
     directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("voice-" + uuid4().hex[:8])

@@ -10,7 +10,7 @@ Ports discord-oss e9d908f3 src/api/routes/channels/#channel_id/threads.ts:
     most_recent_messages, total_results, has_more} and clamps limit/offset,
   * the active-thread listings (channel + guild) only show non-archived threads.
 
-Runs on a disposable ZircordCheck<random> LocalDB host, never a shared database:
+Runs on a disposable SpacebarCheck<random> LocalDB host, never a shared database:
   python Test/Spacebar.Server/contracts/forum_threads_contract.py --dll <Spacebar.Server.dll>
 """
 import argparse

@@ -16,7 +16,7 @@ test is driven over real HTTP.
 
 Run against an explicitly disposable, already-running host:
   python Test/Spacebar.Server/e2ee_rest_contract.py --origin http://127.0.0.1:PORT \
-      --disposable-host --datasource "(localdb)\\ZircordCheckXXXXXXXXXXXX"
+      --disposable-host --datasource "(localdb)\\SpacebarCheckXXXXXXXXXXXX"
 Or end-to-end, standalone (builds nothing; spins its own disposable LocalDB instance,
 runs migrations, starts/stops a host from an already-built --dll):
   python Test/Spacebar.Server/e2ee_rest_contract.py --dll path\\to\\Spacebar.Server.dll
@@ -865,7 +865,7 @@ def _bootstrap_and_run():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--origin")
     parser.add_argument("--disposable-host", action="store_true")
-    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\ZircordCheckXXXXXXXXXXXX")
+    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\SpacebarCheckXXXXXXXXXXXX")
     parser.add_argument("--dll", type=Path, default=PROJECT / "bin/Debug/net11.0/Spacebar.Server.dll",
                         help="Only used in standalone mode (no --origin given)")
     args = parser.parse_args()
@@ -879,7 +879,7 @@ def _bootstrap_and_run():
         return
 
     dll = args.dll.resolve(strict=True)
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-e2ee-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.

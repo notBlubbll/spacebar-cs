@@ -107,7 +107,7 @@ python Test/Spacebar.Server/route_coverage.py --dll Spacebar.API/bin/Debug/net11
 python Test/Spacebar.Server/contracts/<name>_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
 ```
 
-Contracts create disposable `ZircordCheck*` LocalDB instances; they never touch a real database.
+Contracts create disposable `SpacebarCheck*` LocalDB instances; they never touch a real database.
 
 ## License
 

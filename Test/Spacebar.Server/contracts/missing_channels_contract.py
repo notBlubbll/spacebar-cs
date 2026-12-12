@@ -2,7 +2,7 @@
 
 The hub registers every path in missing-batches/channels.json for all verbs with auth and a
 default shape; Spacebar.API/Controllers/API/Missing/ChannelsMissing.cs narrows the routes whose
-behavior is known. This contract boots a disposable ZircordCheck server, creates a guild and a
+behavior is known. This contract boots a disposable SpacebarCheck server, creates a guild and a
 channel, seeds the few rows that have no REST path (lobby link, store SKU, voice state, report),
 and checks every HTTP route in the batch:
 
@@ -261,7 +261,7 @@ if __name__ == "__main__":
                         help="Already-built server DLL used when this script starts its own host")
     parser.add_argument("--origin", help="Loopback origin of an already-running disposable host")
     parser.add_argument("--disposable-host", action="store_true", help="Confirm a supplied --origin host/database is new and disposable")
-    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\ZircordCheckXXXXXXXXXXXX")
+    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\SpacebarCheckXXXXXXXXXXXX")
     args = parser.parse_args()
     if args.origin:
         if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):

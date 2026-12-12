@@ -1,6 +1,6 @@
-"""Disposable ZircordCheck LocalDB plus a loopback host for contract scripts.
+"""Disposable SpacebarCheck LocalDB plus a loopback host for contract scripts.
 
-Creates a fresh instance named ZircordCheck<random>, migrates an empty SpacebarTest database,
+Creates a fresh instance named SpacebarCheck<random>, migrates an empty SpacebarTest database,
 starts the already-built server DLL on a free loopback port, and deletes the instance on the
 way out. Never accepts a caller-supplied database name and never touches a real database.
 
@@ -51,14 +51,14 @@ def _sqlcmd(args, attempts=4):
 
 @contextmanager
 def disposable_host(dll, *, prefix="spacebar-contract-", extra_env=None):
-    """Yield (origin, datasource) for a migrated ZircordCheck<random> instance and a live host.
+    """Yield (origin, datasource) for a migrated SpacebarCheck<random> instance and a live host.
 
     extra_env adds or overrides environment entries for this host only, e.g. a rate-limit
     configuration a contract needs without changing the shared defaults."""
     dll = Path(dll).absolute()
     if not dll.is_file():
         raise FileNotFoundError(dll)
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.

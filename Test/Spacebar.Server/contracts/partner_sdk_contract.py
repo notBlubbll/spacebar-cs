@@ -1,6 +1,6 @@
 """Partner SDK contract: token issue/validation, provisional unmerge and DM moderation metadata.
 
-Runs against a disposable SQL Server LocalDB instance named ZircordCheck<random> and a freshly
+Runs against a disposable SQL Server LocalDB instance named SpacebarCheck<random> and a freshly
 started native host. Never points at a real Spacebar or SpacebarTest database: the catalog name
 SpacebarTest exists only inside that throwaway instance. No connection string, password, or
 secret is written to a source file.
@@ -240,7 +240,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-partner-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service token.

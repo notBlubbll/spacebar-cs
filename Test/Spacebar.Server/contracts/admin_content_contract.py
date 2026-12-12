@@ -24,7 +24,7 @@ It creates content through the admin routes and reads it back through the public
   plus the rights gate (every admin family refuses a non-operator with 403).
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
-ZircordCheck<random> is created, migrated and torn down by this script alone. No sa password or
+SpacebarCheck<random> is created, migrated and torn down by this script alone. No sa password or
 connection string is ever written to a source file.
 
 Usage (from repo root, after a normal build):
@@ -349,7 +349,7 @@ def run_contract(origin, datasource):
     welcome_html = page("GET", "/blog/welcome-everyone")[0].decode()
     assert "<strong>bold</strong>" in welcome_html and "&#60;script&#62;alert(1)&#60;/script&#62;" in welcome_html, welcome_html
     assert "https://example.org/a" in welcome_html and 'rel="nofollow noopener noreferrer"' in welcome_html, welcome_html
-    assert "Zircord Check" in welcome_html, "{instance} is replaced by the instance name"
+    assert "Spacebar Check" in welcome_html, "{instance} is replaced by the instance name"
     page("GET", "/blog/does-not-exist", expected=404)
     page("GET", "/blog/Not%20A%20Slug", expected=404)
 
@@ -505,7 +505,7 @@ def run_contract(origin, datasource):
     assert 'href="/support/articles/resetting-your-password"' in search_page and "1 result for" in search_page, search_page
     # highlight() marks the query in the article body, not the title. "password" matches the title only,
     # so the snippet is the plain body (with {instance} filled in) and has no <mark>.
-    assert "Sign in with your Zircord Check username. If you forgot" in search_page and "<mark>" not in search_page, search_page
+    assert "Sign in with your Spacebar Check username. If you forgot" in search_page and "<mark>" not in search_page, search_page
     assert "<mark>forgot</mark>" in page("GET", "/support/search?q=forgot")[0].decode()
     assert "No articles match" in page("GET", "/support/search?q=zzzznope")[0].decode()
     assert "Type a word" in page("GET", "/support/search")[0].decode()
@@ -734,7 +734,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-admincontent-") as directory:
         # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.
@@ -757,7 +757,7 @@ def main(dll):
             origin = f"http://127.0.0.1:{port}"
             env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("spacebar__", "connectionstrings__", "storage_", "event_transmission"))}
             env.update({"Spacebar__PublicOrigin": origin, "Spacebar__General__ServerName": "localhost",
-                        "Spacebar__General__InstanceName": "Zircord Check",
+                        "Spacebar__General__InstanceName": "Spacebar Check",
                         "ConnectionStrings__Spacebar": f"Server={datasource};Initial Catalog=SpacebarTest;Integrated Security=true;TrustServerCertificate=true",
                         "Spacebar__guild__autoJoin__enabled": "false",
                         # This contract is not the rate-limit test; keep its fixture writes unthrottled.

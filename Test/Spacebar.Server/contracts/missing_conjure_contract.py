@@ -1,6 +1,6 @@
 """Conjure / AI / ads / apex / gravity / orbs-arcade / tutorial / survey missing-route contract.
 
-Boots a disposable ZircordCheck<random> LocalDB instance, registers a user and exercises every
+Boots a disposable SpacebarCheck<random> LocalDB instance, registers a user and exercises every
 route in the canary-client batch:
 
   conjure.json (35 routes)

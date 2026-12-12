@@ -9,7 +9,7 @@ Upstream (discord-oss e9d908f3):
 
     python Test/Spacebar.Server/gateway_room_disconnect_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
 
-Uses a disposable ZircordCheck<random> LocalDB. Never touches a real Spacebar database.
+Uses a disposable SpacebarCheck<random> LocalDB. Never touches a real Spacebar database.
 """
 import argparse
 import json
@@ -40,7 +40,7 @@ def run(*args, **kwargs):
 
 @contextmanager
 def disposable_host(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-room-") as directory:
         run("sqllocaldb", "create", instance, "-s")

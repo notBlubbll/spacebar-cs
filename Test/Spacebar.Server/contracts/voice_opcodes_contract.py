@@ -1,6 +1,6 @@
 """Voice WebSocket opcode-matrix contract (audit).
 
-Boots a disposable ZircordCheck<random> LocalDB host, authenticates users over the real
+Boots a disposable SpacebarCheck<random> LocalDB host, authenticates users over the real
 gateway, opens the real /voice WebSocket and walks the full discord-oss opcode surface:
 pre-auth gating, decode errors, IDENTIFY/READY payloads, HEARTBEAT, SELECT_PROTOCOL,
 SPEAKING, VIDEO, VERSION, RESUME/replay, ignored opcodes, unknown opcodes, DAVE 21-31

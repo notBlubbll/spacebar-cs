@@ -1,7 +1,7 @@
 """Invite target-users contract (discord/discord-api-spec 6542300).
 
 Exercises the official invite target-users surface end-to-end against a disposable
-ZircordCheck LocalDB host:
+SpacebarCheck LocalDB host:
 
   GET    /invites/{code}/target-users
   PUT    /invites/{code}/target-users
@@ -16,7 +16,7 @@ CSV replacement plus job-status transitions (UNSPECIFIED -> COMPLETED / FAILED),
 the documented CSV error body, and the inviter / MANAGE_GUILD / VIEW_AUDIT_LOG gate.
 
 Never points at a real database: disposable_host creates and tears down its own
-ZircordCheck<random> instance and starts the already-built server DLL.
+SpacebarCheck<random> instance and starts the already-built server DLL.
 
 Usage (from the snapshot root, after a normal build):
   python Test/Spacebar.Server/contracts/invite_target_users_contract.py

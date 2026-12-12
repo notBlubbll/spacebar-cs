@@ -1,5 +1,5 @@
 """Canary-client missing routes for age-verification, family-center, consoles, google-play
-and phone, exercised end to end against a disposable ZircordCheck LocalDB instance and a
+and phone, exercised end to end against a disposable SpacebarCheck LocalDB instance and a
 freshly started native host.
 
 Every route in the age batch is probed twice: unauthenticated (must be 400/401, never 404)
@@ -7,7 +7,7 @@ and authenticated (must not be 404). Routes with a local implementation addition
 the shape they return. Provider-backed handlers persist a pending row and answer with an
 "unverified" marker instead of calling Google, Incode, Xbox, Google Play or an SMS gateway.
 
-The catalog SpacebarTest lives on a brand-new sqllocaldb instance ZircordCheck<random> that
+The catalog SpacebarTest lives on a brand-new sqllocaldb instance SpacebarCheck<random> that
 this script creates and deletes itself; it is never the shared Spacebar database.
 
 Usage (from the repo root, after a normal build):

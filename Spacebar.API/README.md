@@ -4,7 +4,7 @@
 
 ## Run on this PC
 
-From the Zircord repository root:
+From the Spacebar repository root:
 
 ```powershell
 .\Spacebar.API\Start-Dev.ps1
@@ -14,7 +14,7 @@ The dev profile uses SQL Server **`dev`**, database **`Spacebar`**, SQL login **
 
 For another installation, create a dedicated database on SQL Server **2022 or later**, set `ConnectionStrings__Spacebar`, and run `dotnet run --project Spacebar.API`. `Spacebar__PublicOrigin`, `Spacebar__ApiUrl`, `Spacebar__CdnUrl`, and `Spacebar__GatewayUrl` control advertised URLs. Browser clients on different origins can be listed with `Spacebar__AllowedOrigins__0`, etc. Distinct concurrently running writers must have distinct `Spacebar__SnowflakeNode` values (0–1023). Keep the server's private signing key and CDN storage across restarts; see the media and account module notes. For a restart with the same SQL database, reuse the same signing key.
 
-The dev launcher stores uploaded media under `%LOCALAPPDATA%\Zircord\Spacebar\files` unless `STORAGE_LOCATION` is set. `Spacebar__ConfigFile` (or an explicitly supplied `CONFIG_PATH`) can point at a Spacebar-format JSON configuration. Native configuration and environment overrides take precedence. No file from the old deployment is selected automatically. Public discovery, policy limits and the instance ID also recognize the upstream configuration rows in an imported `dbo.config`.
+The dev launcher stores uploaded media under `%LOCALAPPDATA%\Spacebar\files` unless `STORAGE_LOCATION` is set. `Spacebar__ConfigFile` (or an explicitly supplied `CONFIG_PATH`) can point at a Spacebar-format JSON configuration. Native configuration and environment overrides take precedence. No file from the old deployment is selected automatically. Public discovery, policy limits and the instance ID also recognize the upstream configuration rows in an imported `dbo.config`.
 
 ## Database and local changes
 

@@ -2,7 +2,7 @@
 
 Proves GET /api/apex/experiments returns the e9d908f3 user and guild default keys
 at the upstream murmurhash3_gc positions, including rollout/global/user overrides.
-Runs against a disposable sqllocaldb instance named ZircordCheck<random> only.
+Runs against a disposable sqllocaldb instance named SpacebarCheck<random> only.
 
 Usage (from repo root, after a normal build):
   python Test/Spacebar.Server/apex_plugins_contract.py
@@ -275,7 +275,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-apex-") as directory:
         run("sqllocaldb", "create", instance, "-s")

@@ -4,7 +4,7 @@ instance plus real WebSocket clients and the real unix event transport.
 
     python Test/Spacebar.Server/gateway_delivery_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
 
-Uses its own disposable "ZircordCheck<random>" LocalDB instance (same shape as
+Uses its own disposable "SpacebarCheck<random>" LocalDB instance (same shape as
 Test/Spacebar.Server/smoke.py); never touches the user's real database. Requires Windows
 sqlcmd/sqllocaldb, a SQL Server 2022+ MSSQLLocalDB instance, and Python's `websockets`
 and `cryptography` packages. Unix frames are published with pwsh when it is on PATH;
@@ -80,8 +80,8 @@ def free_port():
 
 @contextlib.contextmanager
 def disposable_database():
-    """A fresh ZircordCheck<random> LocalDB instance with an empty SpacebarTest database (no host)."""
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    """A fresh SpacebarCheck<random> LocalDB instance with an empty SpacebarTest database (no host)."""
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-delivery-") as directory:
         run("icacls", directory, "/inheritance:e")
@@ -145,7 +145,7 @@ def serve(dll, env, directory, origin):
 
 
 def sqlcmd(instance, statement):
-    # Callers pass the bare ZircordCheck* instance name. sqlcmd only resolves LocalDB with the
+    # Callers pass the bare SpacebarCheck* instance name. sqlcmd only resolves LocalDB with the
     # (localdb)\ prefix; a bare name waits out the login timeout and reports "Server is not found".
     server = instance if instance.lower().startswith("(localdb)") else "(localdb)\\" + instance
     run("sqlcmd", "-S", server, "-d", "SpacebarTest", "-E", "-C", "-I", "-b", "-l", "30", "-Q", statement)

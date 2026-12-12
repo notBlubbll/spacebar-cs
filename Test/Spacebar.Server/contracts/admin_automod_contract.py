@@ -21,7 +21,7 @@ Covers the whole "Admin API -- HIGH in aggregate" automod slice, by name:
 and the rights gate (VIEW_USERS / MODERATE_USERS / VIEW_MODERATION / MANAGE_USERS / OPERATOR).
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance
-named ZircordCheck<random> is created, migrated and torn down by this script alone. No sa
+named SpacebarCheck<random> is created, migrated and torn down by this script alone. No sa
 password or connection string is ever written to a source file.
 
 Usage (from repo root, after a normal build):
@@ -607,7 +607,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminautomod-") as directory:
         # mkdtemp grants only SYSTEM/Administrators; the LocalDB service needs the interactive user too.

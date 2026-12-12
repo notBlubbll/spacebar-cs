@@ -1,4 +1,4 @@
-"""GIF provider surface contract for a disposable ZircordCheck LocalDB host.
+"""GIF provider surface contract for a disposable SpacebarCheck LocalDB host.
 
 Starts a loopback stand-in for api.klipy.com and api.tenor.com, points the host at it
 through Spacebar:Integrations:Gifs:{Klipy,Tenor}:baseUrl, and exercises every GIF route,

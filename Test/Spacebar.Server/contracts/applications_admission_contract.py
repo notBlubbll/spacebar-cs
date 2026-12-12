@@ -1,6 +1,6 @@
 """Application command permissions, bot provisioning, and join-request admission contract.
 
-Runs against a disposable SQL Server LocalDB instance named ZircordCheck<random> and a
+Runs against a disposable SQL Server LocalDB instance named SpacebarCheck<random> and a
 freshly started native host. Never points at a real Spacebar or SpacebarTest database:
 the catalog name SpacebarTest exists only inside that throwaway instance. No connection
 string, password, or secret is written to a source file.
@@ -56,7 +56,7 @@ def token_hash(value):
 
 
 def multipart(origin, path, token, filename, data):
-    boundary = "----ZircordCheck" + uuid4().hex
+    boundary = "----SpacebarCheck" + uuid4().hex
     head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
             "Content-Type: application/octet-stream\r\n\r\n").encode()
     tail = f"\r\n--{boundary}--\r\n".encode()
@@ -575,7 +575,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-app-adm-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service token.

@@ -1,7 +1,7 @@
 """Guild misc, launch/preview lifecycles, Slack adapter and literal discord-oss 5ca66ac3 fixtures.
 
 Run from R: after building a host with the slice mapped. disposable_host owns and deletes a
-fresh ZircordCheck<random> LocalDB instance. No caller-supplied database or origin is accepted.
+fresh SpacebarCheck<random> LocalDB instance. No caller-supplied database or origin is accepted.
 """
 import argparse
 import json

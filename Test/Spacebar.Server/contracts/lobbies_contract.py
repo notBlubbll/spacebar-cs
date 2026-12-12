@@ -2,7 +2,7 @@
 add/remove/bulk, guild invites, messages (full SDKMessageRequest echo), moderation metadata,
 idle-timeout expiry, BotToken vs OAuth2 gating, and rate-limit headers/429.
 
-Runs against disposable ZircordCheck<random> LocalDB instances and freshly started hosts,
+Runs against disposable SpacebarCheck<random> LocalDB instances and freshly started hosts,
 so it never touches a shared database.
 
 Usage (from repo root, after a normal build):

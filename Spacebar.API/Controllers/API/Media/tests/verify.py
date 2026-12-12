@@ -61,8 +61,8 @@ def test(root, options):
     dll = Path(options.dll).absolute() if options.dll else server / 'bin' / 'Debug' / 'net11.0' / 'Spacebar.Server.dll'
     if not dll.is_file():
         raise RuntimeError(f'Host assembly not found: {dll}. Build the project first.')
-    # Disposable database only: a unique ZircordCheck* name, dropped in the finally block.
-    db = 'ZircordCheckMedia_' + uuid.uuid4().hex
+    # Disposable database only: a unique SpacebarCheck* name, dropped in the finally block.
+    db = 'SpacebarCheckMedia_' + uuid.uuid4().hex
     base = 'http://127.0.0.1:' + str(port(socket.SOCK_STREAM))
     key = base64.b64encode(os.urandom(32)).decode()
     env = dict(os.environ, ConnectionStrings__Spacebar=f'Server=(localdb)\\MSSQLLocalDB;Database={db};Integrated Security=true;Encrypt=false',

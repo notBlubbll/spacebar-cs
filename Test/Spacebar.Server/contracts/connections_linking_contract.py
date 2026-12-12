@@ -6,7 +6,7 @@ upstream auth URL from configuration only. The callback refuses a token that is 
 without calling ws.audioscrobbler.com. A linked row is then read by now-playing; the live track
 fetch itself is unverified because this process has no Last.fm API key.
 
-The catalog SpacebarTest is created on a disposable sqllocaldb instance ZircordCheck<random>
+The catalog SpacebarTest is created on a disposable sqllocaldb instance SpacebarCheck<random>
 and dropped with that instance.
 
 Usage (from repo root, after a normal build):
@@ -495,7 +495,7 @@ def run_contract(origin, datasource, stub):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     root = Path(r"D:\Users\Administrator\AppData\Local\Temp\opencode")
     root.mkdir(parents=True, exist_ok=True)

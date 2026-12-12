@@ -1,6 +1,6 @@
 """Soundboard playback behavior contract.
 
-By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts the
+By default this creates a disposable SpacebarCheck<random> LocalDB, migrates it and starts the
 already-built server DLL on a free loopback port. Pass --origin and --datasource only to reuse a
 loopback host you already started and own.
 
@@ -217,7 +217,7 @@ if __name__ == "__main__":
                         help="Already-built server DLL used when this script starts its own host")
     parser.add_argument("--origin", help="Loopback origin of an already-running disposable host")
     parser.add_argument("--disposable-host", action="store_true", help="Confirm a supplied --origin host/database is new and disposable")
-    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\ZircordCheckXXXXXXXXXXXX")
+    parser.add_argument("--datasource", help=r"SQL Server LocalDB datasource, e.g. (localdb)\SpacebarCheckXXXXXXXXXXXX")
     args = parser.parse_args()
     if args.origin:
         if not args.disposable_host or urlparse(args.origin).hostname not in ("127.0.0.1", "localhost", "::1"):

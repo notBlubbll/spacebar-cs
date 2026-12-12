@@ -1,6 +1,6 @@
 """Voice-channel effects and guild powerups contract.
 
-Disposable ZircordCheck<random> LocalDB only. Builds nothing; run after
+Disposable SpacebarCheck<random> LocalDB only. Builds nothing; run after
 `dotnet build` of Server/Spacebar.Server. Never touches Spacebar or SpacebarTest
 on a shared instance — this script creates and deletes its own LocalDB.
 
@@ -147,7 +147,7 @@ def run(*args, **kwargs):
 
 @contextmanager
 def disposable_host(dll, sfu=False):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     # A plain directory: LocalDB's service account cannot open a Python TemporaryDirectory
     # (same note as voice_contract.py), and the named-pipe log lives here too.
@@ -646,6 +646,6 @@ if __name__ == "__main__":
     if not dll.is_file():
         parser.error(f"missing built host: {dll}")
     with disposable_host(dll, sfu=True) as (origin, datasource, ipc_log):
-        if not datasource.startswith("(localdb)\\ZircordCheck"):
+        if not datasource.startswith("(localdb)\\SpacebarCheck"):
             raise SystemExit("refusing to run against a non-disposable datasource")
         contract(origin, datasource, ipc_log)

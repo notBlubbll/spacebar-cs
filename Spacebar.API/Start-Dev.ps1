@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$credentialFile = Join-Path $env:LOCALAPPDATA 'Zircord\Spacebar\dev-sa.credential.xml'
+$credentialFile = Join-Path $env:LOCALAPPDATA 'Spacebar\dev-sa.credential.xml'
 if (-not $Credential) {
     if (Test-Path -LiteralPath $credentialFile) {
         $Credential = Import-Clixml -LiteralPath $credentialFile
@@ -29,7 +29,7 @@ $previous = $env:ConnectionStrings__Spacebar
 $previousStorage = $env:STORAGE_LOCATION
 try {
     $env:ConnectionStrings__Spacebar = $connection.ConnectionString
-    if (-not $previousStorage) { $env:STORAGE_LOCATION = Join-Path $env:LOCALAPPDATA 'Zircord\Spacebar\files' }
+    if (-not $previousStorage) { $env:STORAGE_LOCATION = Join-Path $env:LOCALAPPDATA 'Spacebar\files' }
     $project = Join-Path $PSScriptRoot 'Spacebar.API.csproj'
     if ($MigrateOnly) { & dotnet run --project $project --no-launch-profile -- --migrate }
     else { & dotnet run --project $project --no-launch-profile }

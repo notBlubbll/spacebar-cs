@@ -14,7 +14,7 @@ Chat/SearchTabs.cs, and the opcode 13/22 cases added to Gateway/GatewayEndpoints
   - Gateway opcode 22 (STREAM_SET_PAUSED) round-trip over a real Go Live stream (opcodes 4/18 already
     implemented elsewhere; a streaming-capable region is seeded into dbo.config for this run only).
 
-Uses its own disposable "ZircordCheck<random>" LocalDB instance, matching smoke.py and
+Uses its own disposable "SpacebarCheck<random>" LocalDB instance, matching smoke.py and
 gateway_resume_contract.py; never touches a real/shared database, and never writes a password or
 connection string anywhere but this ephemeral instance's own env var. Run after building:
   python Test/Spacebar.Server/calls_search_contract.py --dll bin/Debug/net11.0/Spacebar.Server.dll
@@ -56,12 +56,12 @@ DATABASE = "SpacebarTest"
 
 @contextmanager
 def disposable_host(dll):
-    """A fresh ZircordCheck<random> LocalDB instance + a freshly built host, same shape as smoke.py."""
+    """A fresh SpacebarCheck<random> LocalDB instance + a freshly built host, same shape as smoke.py."""
     global DATABASE
     # LocalDB stores files in a shared default directory, so a crashed earlier run can leave
     # SpacebarTest.mdf behind; a per-run name keeps concurrent and aborted runs independent.
     DATABASE = "SpacebarTest" + uuid4().hex[:8]
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-calls-") as directory:
         run("sqllocaldb", "create", instance, "-s")

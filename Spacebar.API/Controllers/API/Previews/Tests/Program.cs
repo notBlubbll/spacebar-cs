@@ -288,7 +288,7 @@ static HttpResponseMessage Redirect(string location)
 async Task RealDatabaseWorkerTest()
 {
     string instance = @"(localdb)\MSSQLLocalDB";
-    string database = "ZircordCheck_" + Guid.NewGuid().ToString("N");
+    string database = "SpacebarCheck_" + Guid.NewGuid().ToString("N");
     void Sql(string db, string text)
     {
         string script = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".sql");

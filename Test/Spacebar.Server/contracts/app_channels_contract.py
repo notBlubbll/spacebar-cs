@@ -9,7 +9,7 @@ GET /guilds/:id/embedded-applications:
   - surface=1 lists installed published activities; every other surface is an empty list
   - the picker and channel create both require MANAGE_CHANNELS
 
-Spins up its own ZircordCheck<random> instance and never touches a shared database.
+Spins up its own SpacebarCheck<random> instance and never touches a shared database.
 Run from the repo root after building:
 
   python Test/Spacebar.Server/app_channels_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
@@ -348,10 +348,10 @@ def contract(origin, datasource):
 
 @contextmanager
 def disposable_host(dll):
-    """Same ZircordCheck<random> host as calls_search_contract.disposable_host, with a longer ready
+    """Same SpacebarCheck<random> host as calls_search_contract.disposable_host, with a longer ready
     wait. The shared helper gives up at 60s; EF model warmup from this mapped drive can outlive that
     and the child has not flushed a single log line yet, so the failure looks empty."""
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-app-channels-") as directory:
         # Python's private DACL hides the directory from LocalDB's service account.

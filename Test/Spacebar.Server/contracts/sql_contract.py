@@ -1,6 +1,6 @@
 # SQL Server migration and query contract against a disposable LocalDB instance.
 #
-# Creates a fresh sqllocaldb instance named ZircordCheck<random> and a SpacebarTest catalog,
+# Creates a fresh sqllocaldb instance named SpacebarCheck<random> and a SpacebarTest catalog,
 # applies the embedded migrations through dotnet Spacebar.Server.dll --migrate, then checks
 # that dbo.spacebar_schema_migrations records exactly the ordered Sql/*.sql scripts, that the
 # expected tables exist, that Sql/tests/referential_actions.sql succeeds, that representative
@@ -110,12 +110,12 @@ def main():
     if len({name[:4] for name in scripts}) != len(scripts):
         raise AssertionError("duplicate migration numbers: %s" % (scripts,))
 
-    instance = "ZircordCheck" + uuid4().hex[:12]
-    if not instance.startswith("ZircordCheck") or ";" in instance:
+    instance = "SpacebarCheck" + uuid4().hex[:12]
+    if not instance.startswith("SpacebarCheck") or ";" in instance:
         raise AssertionError(instance)
     datasource = "(localdb)\\" + instance
     # SpacebarTest is the catalog every other contract migrates. The harness is given only the
-    # instance name and creates its own ZircordCheck* catalog beside it.
+    # instance name and creates its own SpacebarCheck* catalog beside it.
     catalog = "SpacebarTest"
     connection = (
         "Server=%s;Initial Catalog=%s;Integrated Security=true;TrustServerCertificate=true" % (datasource, catalog)

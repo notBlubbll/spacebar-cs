@@ -5,7 +5,7 @@ never a bearer session. Google Wallet start/verify follows the origin and appeal
 refuses to attest age: mDL/CBOR verification is not implemented, so start is 503 and verify is 400
 without writing the violation. Login and existing session tokens follow isSignInBlocked.
 
-The catalog name SpacebarTest is created on a brand-new sqllocaldb instance ZircordCheck<random>
+The catalog name SpacebarTest is created on a brand-new sqllocaldb instance SpacebarCheck<random>
 and dropped with that instance. It is not the shared Spacebar or SpacebarTest database.
 
 Usage (from repo root, after a normal build):
@@ -272,7 +272,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-age-") as directory:
         run("sqllocaldb", "create", instance, "-s")

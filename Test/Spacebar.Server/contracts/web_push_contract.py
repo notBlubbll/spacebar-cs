@@ -4,7 +4,7 @@ freshly-started native host, the same way smoke.py/join_requests_contract.py dri
 instance.
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
-ZircordCheck<random> is created, migrated and torn down by this script alone. No sa password or
+SpacebarCheck<random> is created, migrated and torn down by this script alone. No sa password or
 connection string is ever written to a source file; the one used here lives only in this
 process's env. A throwaway VAPID keypair is generated per run with the `cryptography` package and
 never printed; only pass/fail summaries are emitted.
@@ -329,7 +329,7 @@ def phase_enabled(origin, public_point, public_b64, token, user_id, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-webpush-") as directory:
         # The SQL Server service account needs write access to the data/log files.

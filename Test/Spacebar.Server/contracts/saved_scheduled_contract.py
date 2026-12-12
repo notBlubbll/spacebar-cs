@@ -9,7 +9,7 @@ per-user isolation, scheduled create/list/edit/delete/send-now, DM cross-user pr
 the fact that another user cannot read, edit or delete a job. A reminder has no server-side
 delivery worker upstream either: its due_at is returned to the client, which fires it.
 
-Runs on a disposable ZircordCheck<random> LocalDB host, never a shared database:
+Runs on a disposable SpacebarCheck<random> LocalDB host, never a shared database:
   python Test/Spacebar.Server/contracts/saved_scheduled_contract.py --dll <Spacebar.Server.dll>
 """
 import argparse

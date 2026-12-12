@@ -8,7 +8,7 @@ existing native modules:
   recipients/@me/batch-reject, and e2ee/{channel,embeds,keys/query,soundmoji}.
 
 Every method/path here also exists in discord-oss e9d908f3; nothing is
-meowcord-only. Spins up its own ZircordCheck<random> instance and never
+meowcord-only. Spins up its own SpacebarCheck<random> instance and never
 touches a shared database. Run from the repo root after building:
 
   python Test/Spacebar.Server/contracts/channel_extras_contract.py --dll <Spacebar.Server.dll>

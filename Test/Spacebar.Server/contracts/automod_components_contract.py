@@ -1,6 +1,6 @@
 """Automod APPLICATION trigger (8) and components-v2 overflow-menu contract.
 
-Runs against a brand-new sqllocaldb instance named ZircordCheck<random> and a local HTTP
+Runs against a brand-new sqllocaldb instance named SpacebarCheck<random> and a local HTTP
 stub. The stub is the only moderation endpoint: no external host is contacted, and no
 signing key, secret, or connection string is written into source.
 
@@ -458,7 +458,7 @@ def run_contract(origin):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with moderation_stub() as endpoint, tempfile.TemporaryDirectory(prefix="spacebar-automod-components-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.

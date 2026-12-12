@@ -403,9 +403,9 @@ def main(dll):
     import socket
     from pathlib import Path
     from urllib.error import URLError
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
-    root = Path(r"D:\Users\Administrator\AppData\Local\ZircordCheck")
+    root = Path(r"D:\Users\Administrator\AppData\Local\SpacebarCheck")
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="spacebar-oauth2-", dir=root) as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service token.

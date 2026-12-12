@@ -1,6 +1,6 @@
 """Contract for the canary-client "misc" route batch.
 
-Boots a disposable ZircordCheck<random> LocalDB host, registers one user, and walks every route
+Boots a disposable SpacebarCheck<random> LocalDB host, registers one user, and walks every route
 in AppData missing-batches/misc.json. For each route it asserts that an unauthenticated request
 is rejected (400/401), that an authenticated request is not a routing 404, and that the handlers
 implemented in Spacebar.API/Controllers/API/Missing/MiscMissing.cs answer their expected shape.

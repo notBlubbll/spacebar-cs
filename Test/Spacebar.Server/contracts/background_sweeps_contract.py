@@ -4,7 +4,7 @@ Covers the workers ported from workers/api/src/jobs.ts at e9d908f3:
   message-purge, rate-limit-prune, attachment-files, image-files,
   temporary-sessions, cloud-uploads and discovery-index.
 
-Uses a disposable ZircordCheck<random> LocalDB instance only. Rows and MediaStore files are seeded
+Uses a disposable SpacebarCheck<random> LocalDB instance only. Rows and MediaStore files are seeded
 after --migrate and before the host starts, so the workers' first tick sees them without racing the
 five-to-fifteen-second initial delay. Run after a successful build:
     python Test/Spacebar.Server/background_sweeps_contract.py --dll Spacebar.API/bin/Debug/net11.0/Spacebar.Server.dll
@@ -176,7 +176,7 @@ class _ScamList(BaseHTTPRequestHandler):
 
 @contextmanager
 def disposable_host(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     stub = ThreadingHTTPServer(("127.0.0.1", 0), _ScamList)
     threading.Thread(target=stub.serve_forever, daemon=True).start()

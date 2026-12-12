@@ -3,7 +3,7 @@ new, disposable SQL Server LocalDB instance and a freshly-started native host, t
 smoke.py/gateway_resume_contract.py/web_push_contract.py drive their own instance.
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
-ZircordCheck<random> is created, migrated and torn down by this script alone. No sa password or
+SpacebarCheck<random> is created, migrated and torn down by this script alone. No sa password or
 connection string is ever written to a source file; the one used here lives only in this process's
 env. SMS "delivery" uses this port's explicit opt-in Spacebar__Sms__DevMode flag (the code comes
 back in the HTTP response instead of being sent anywhere) rather than standing up a webhook
@@ -933,7 +933,7 @@ def run_phase(origin, datasource):
         # A failure after the claim releases the use (register.ts try/catch around user creation).
         release_code = "Inv" + uuid4().hex[:10]
         sql(datasource, f"INSERT dbo.instance_invites(code,max_uses,uses) VALUES(N'{release_code}',1,0);")
-        sql(datasource, "CREATE OR ALTER TRIGGER dbo.ZircordCheckFailUserInsert ON dbo.users AFTER INSERT AS BEGIN IF EXISTS(SELECT 1 FROM inserted WHERE username LIKE N'AuthRelease%') THROW 51000, N'forced insert failure', 1; END;")
+        sql(datasource, "CREATE OR ALTER TRIGGER dbo.SpacebarCheckFailUserInsert ON dbo.users AFTER INSERT AS BEGIN IF EXISTS(SELECT 1 FROM inserted WHERE username LIKE N'AuthRelease%') THROW 51000, N'forced insert failure', 1; END;")
         try:
             rel_name = "AuthRelease" + uuid4().hex[:8]
             status, _failed = http(origin, "POST", "/auth/register", body={
@@ -941,7 +941,7 @@ def run_phase(origin, datasource):
                 "date_of_birth": "1990-01-01", "consent": True, "instance_invite": release_code})
             assert status >= 500, (status, _failed)
         finally:
-            sql(datasource, "DROP TRIGGER IF EXISTS dbo.ZircordCheckFailUserInsert;")
+            sql(datasource, "DROP TRIGGER IF EXISTS dbo.SpacebarCheckFailUserInsert;")
         released_state = sql_out(datasource, f"SELECT CONCAT(uses,'|',(SELECT COUNT(*) FROM dbo.instance_invite_users WHERE invite_code=N'{release_code}')) FROM dbo.instance_invites WHERE code=N'{release_code}';")
         assert released_state == "0|0", released_state
     finally:
@@ -1166,7 +1166,7 @@ def run_phase(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-authremainder-") as directory:
         run("sqllocaldb", "create", instance, "-s")

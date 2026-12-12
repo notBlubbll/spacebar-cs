@@ -1,6 +1,6 @@
 """Canary-client reporting/safety/checkpoint/debug/mod-report batch contract.
 
-Boots a disposable ZircordCheck<random> LocalDB instance and a fresh host, registers a user
+Boots a disposable SpacebarCheck<random> LocalDB instance and a fresh host, registers a user
 (temporarily made an instance operator for the debug routes), creates a guild/channel/message
 and walks every route in missing-batches/safety.json:
   - an authenticated request must not be a route-miss 404,

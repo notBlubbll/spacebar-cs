@@ -23,7 +23,7 @@ It also pins the spec-edge behaviour of the same route:
 
     python Test/Spacebar.Server/contracts/webhook_original_contract.py --dll <Spacebar.Server.dll>
 
-Uses a disposable ZircordCheck<random> LocalDB and never touches a real Spacebar database.
+Uses a disposable SpacebarCheck<random> LocalDB and never touches a real Spacebar database.
 """
 import argparse
 import json

@@ -1,6 +1,6 @@
 """Canary-client applications/activities/games/clips/streams batch contract.
 
-Boots a disposable ZircordCheck<random> LocalDB instance and a fresh host, registers a user,
+Boots a disposable SpacebarCheck<random> LocalDB instance and a fresh host, registers a user,
 then walks every route in the applications batch (missing-batches/applications.json):
   - an authenticated request must not be a route-miss 404,
   - an unauthenticated request must be the shared 400/401 auth answer,

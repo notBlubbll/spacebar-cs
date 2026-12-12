@@ -11,7 +11,7 @@ POST /auth/verify/view-backup-codes-challenge, and POST /auth/appeal intake.
 /auth/cap and /auth/captcha are the instance's own captcha provider and are intentionally not
 deepened here (see .opencode-findings/verify-auth-extras.md).
 
-A brand-new sqllocaldb instance named ZircordCheck<random> is created, migrated and torn down by
+A brand-new sqllocaldb instance named SpacebarCheck<random> is created, migrated and torn down by
 this script alone. Email delivery for the backup-codes challenge is pointed at a loopback HTTP
 sink through the documented email_sendgrid_url override; SMS uses the explicit
 Spacebar__Sms__DevMode echo.
@@ -344,7 +344,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-authextras-") as directory:
         grant = os.environ.get("USERDOMAIN", "") + chr(92) + os.environ.get("USERNAME", "") + ":(OI)(CI)F"

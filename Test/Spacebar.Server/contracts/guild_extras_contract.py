@@ -5,7 +5,7 @@ variants, resource channels, role subscriptions, role member-ids/members/member-
 top-games, theme, config-gates, discovery-requirements, incident-actions,
 admin-server-eligibility, entitlements and shield.svg.
 
-By default this creates a disposable ZircordCheck<random> LocalDB, migrates it and starts
+By default this creates a disposable SpacebarCheck<random> LocalDB, migrates it and starts
 the already-built server DLL on a free loopback port. Pass --origin only to reuse a
 loopback host you already started and own.
 

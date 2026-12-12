@@ -3,7 +3,7 @@ discord-oss guild routes, run end-to-end against a new, disposable SQL Server Lo
 freshly-started native host (same lifecycle as smoke.py / join_requests_contract.py).
 
 Never points at the real Spacebar/SpacebarTest databases: a brand-new sqllocaldb instance named
-ZircordCheck<random> is created, migrated and torn down by this script alone. No sa password or
+SpacebarCheck<random> is created, migrated and torn down by this script alone. No sa password or
 connection string is ever written to a source file; the one used here lives only in this process's env.
 
 Usage (from repo root, after a normal build):
@@ -908,7 +908,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-guilddepth-") as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service token.

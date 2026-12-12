@@ -7,7 +7,7 @@ register, login and an existing session. GET/PUT /users/@me/widgets and suggeste
 the upstream widget routes. Billing country (ACC-S05) answers 200 {} when the ipdata provider
 fails and the provider country_code when it works, against a local stub.
 
-The catalog name SpacebarTest is created on a brand-new sqllocaldb instance ZircordCheck<random>
+The catalog name SpacebarTest is created on a brand-new sqllocaldb instance SpacebarCheck<random>
 and dropped with that instance. It is not the shared Spacebar or SpacebarTest database.
 
 Usage (from repo root, after a normal build):
@@ -471,7 +471,7 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock, ipdat
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     secret = secrets.token_urlsafe(32)
     screen_port, screen_received, screen_lock, screen_stop, _screen_state = make_stub()

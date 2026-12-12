@@ -18,7 +18,7 @@ routes in Integrations/UserConnectionEndpoints.cs:
   GET  /users/@me/connections/{name}/{id}/now-playing
   GET  /connections/{name}/client-metadata.json
 
-A brand-new sqllocaldb instance named ZircordCheck<random> is created, migrated and torn
+A brand-new sqllocaldb instance named SpacebarCheck<random> is created, migrated and torn
 down by this script. It never opens the Spacebar or SpacebarTest databases.
 """
 
@@ -86,7 +86,7 @@ def check_limits_fixture():
 
 def main(dll):
     check_limits_fixture()
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-adminstaff-") as directory:
         # mkdtemp grants only SYSTEM/Administrators. A non-elevated LocalDB token cannot

@@ -1,7 +1,7 @@
 """Canary-client partner batch contract: partner SDK storefront, conference mode,
 game-organization invites, networking tokens and layouts.
 
-Boots a disposable ZircordCheck<random> LocalDB instance and a freshly started native host,
+Boots a disposable SpacebarCheck<random> LocalDB instance and a freshly started native host,
 registers a user, creates an application and a guild, then walks every route in the batch:
 an authenticated request must not 404, an unauthenticated one must be 400/401, and each
 implemented handler must return its documented shape.

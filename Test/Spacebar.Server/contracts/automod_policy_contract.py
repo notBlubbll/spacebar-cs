@@ -1,6 +1,6 @@
 """Guild automod rule catalogue and admin policy/report contract.
 
-Drives a disposable LocalDB instance (ZircordCheck<random> only) and the native host.
+Drives a disposable LocalDB instance (SpacebarCheck<random> only) and the native host.
 Covers rule CRUD and the limits the live validate route already enforces, the admin
 20-key policy catalogue, keyword preset lists, and report queue transitions.
 
@@ -425,7 +425,7 @@ def run_contract(origin, datasource):
 
 
 def main(dll):
-    instance = "ZircordCheck" + uuid4().hex[:12]
+    instance = "SpacebarCheck" + uuid4().hex[:12]
     datasource = "(localdb)\\" + instance
     # LocalDB returns os error 5 for a Python TemporaryDirectory. A plain directory works.
     directory = Path(os.environ.get("TEMP", r"D:\Users\Administrator\AppData\Local\Temp")) / "opencode" / ("automod-" + uuid4().hex[:8])

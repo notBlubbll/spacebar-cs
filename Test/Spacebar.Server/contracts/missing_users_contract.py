@@ -1,7 +1,7 @@
 """Users-batch contract for the canary-client routes in Test/Spacebar.Server/fixtures.
 
 Every route from the users batch is registered by Spacebar.API/Extras/MissingClientRoutes.cs.
-This contract boots a disposable ZircordCheck<random> LocalDB instance, registers one user and
+This contract boots a disposable SpacebarCheck<random> LocalDB instance, registers one user and
 checks for every route that an authenticated request is not 404, that an unauthenticated one is
 400/401, and that the routes with a specific handler answer with the expected method and shape.
 Provider surfaces (billing/payment, AI gravity, age/phone/captcha/MFA) are marked unverified:
