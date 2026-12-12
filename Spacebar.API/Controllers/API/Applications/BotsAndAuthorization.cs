@@ -41,9 +41,11 @@ public static partial class ApplicationEndpoints
         r.CreatedBot = id;
     }
 
+    private static async Task<string> IssueBotToken(Request r, long id) =>
+        await r.Http.RequestServices.GetRequiredService<SpacebarSessions>().IssueAsync(r.Connection, r.Transaction, id, r.Http.Connection.RemoteIpAddress?.ToString(), r.Ct);
     private static async Task<IResult> BotToken(Request r, long id)
     {
-        string token = await r.Http.RequestServices.GetRequiredService<SpacebarSessions>().IssueAsync(r.Connection, r.Transaction, id, r.Http.Connection.RemoteIpAddress?.ToString(), r.Ct);
+        string token = await IssueBotToken(r, id);
         r.Http.Response.Headers.CacheControl = "no-store";
         return Results.Json(new { token });
     }
@@ -64,7 +66,10 @@ public static partial class ApplicationEndpoints
             DELETE FROM dbo.sessions WHERE user_id=@bot;
             UPDATE dbo.users SET data=JSON_MODIFY(JSON_MODIFY(data,'$.legacy_disabled',CAST(1 AS bit)),'$.valid_tokens_since',CONVERT(varchar(33),SYSUTCDATETIME(),126)+'Z') WHERE bot=1 AND id=@bot;
             """, ("bot", bot));
-        return await BotToken(r, bot);
+        // rigel BotTokenResetResponse: the fresh token plus the bot summary it belongs to.
+        string token = await IssueBotToken(r, bot);
+        r.Http.Response.Headers.CacheControl = "no-store";
+        return Results.Json(new { token, bot = await PublicUser(r, bot) });
     }
     private static async Task<IResult> EditBot(Request r)
     {
@@ -72,21 +77,37 @@ public static partial class ApplicationEndpoints
         if (app["bot_user_id"] == null) throw BotAbsent();
         var bot = app.Id("bot_user_id");
         var body = await r.Body();
-        GuildInput.Only(body, "username", "avatar", "banner");
+        GuildInput.Only(body, "username", "discriminator", "avatar", "banner", "bio", "bot_flags");
         var fields = new Dictionary<string, object?>();
+        GuildRow? identity = body.TryGetProperty("username", out _) || body.TryGetProperty("discriminator", out _)
+            ? await EfApplicationReads.BotIdentityRow(r.Http, bot, r.Ct) : null;
         if (body.TryGetProperty("username", out _))
         {
             var name = Name(body, "username", await r.Setting("limits_user_maxUsername", 32));
-            var current = await EfApplicationReads.BotIdentityRow(r.Http, bot, r.Ct);
-            if (await EfApplicationReads.IdentityTaken(r.Http, bot, name, (string)current["discriminator"]!, r.Ct))
+            if (await EfApplicationReads.IdentityTaken(r.Http, bot, name, (string)identity!["discriminator"]!, r.Ct))
                 fields["discriminator"] = await Discriminator(r, name, bot);
             fields["username"] = name;
         }
+        if (body.TryGetProperty("discriminator", out var discriminator) && discriminator.ValueKind != JsonValueKind.Null)
+        {
+            // rigel normalize_bot_discriminator_input: 1-4 digits, padded; changing it is refused.
+            string requested = GuildInput.String(discriminator, "discriminator", 1, 4);
+            if (!requested.All(char.IsAsciiDigit)) throw GuildError.Invalid("discriminator");
+            if ((requested.PadLeft(4, '0')) != (string)identity!["discriminator"]!)
+                throw new GuildError(400, 50035, "Bot discriminator cannot be changed");
+        }
         if (body.TryGetProperty("avatar", out var avatar)) fields["avatar"] = await Image(r, "avatars", bot, avatar);
         if (body.TryGetProperty("banner", out var banner)) fields["banner"] = await Image(r, "banners", bot, banner);
+        if (body.TryGetProperty("bio", out var bio)) fields["bio"] = bio.ValueKind == JsonValueKind.Null ? "" : GuildInput.String(bio, "bio", 0, 4000);
+        if (body.TryGetProperty("bot_flags", out var botFlags)) fields["public_flags"] = (long)GuildInput.Bits(botFlags, "bot_flags");
         await r.Db.Update("users", fields, "bot=1 AND id=@id", ("id", bot));
-        // bot/index.ts responds with the bot's PublicUser, not the application.
-        return Results.Json(await PublicUser(r, bot));
+        // bot/index.ts responds with the bot's PublicUser, not the application; rigel's
+        // BotProfileResponse also carries the profile bio and the (public) flags.
+        var profile = await PublicUser(r, bot) ?? throw BotAbsent();
+        var extras = (await r.Db.Rows("SELECT bio,public_flags FROM dbo.users WHERE id=@id", ("id", bot))).Single();
+        profile["bio"] = extras["bio"];
+        profile["flags"] = extras["public_flags"];
+        return Results.Json(profile);
     }
 
     // Gateway snapshot of an application for OAUTH2_TOKEN_CREATE, same visible-field subset this
@@ -132,15 +153,23 @@ public static partial class ApplicationEndpoints
         return guilds;
     }
 
-    private static async Task<IResult> Authorize(Request r)
+    private static Task<IResult> Authorize(Request r) =>
+        AuthorizeCore(r, r.Http.Request.Query, null, impliedConsent: false);
+
+    // Shared by GET/POST /oauth2/authorize (query-shaped) and POST /oauth2/authorize/consent
+    // (body-shaped, rigel AuthorizeConsentRequest). impliedConsent means the request itself is
+    // the consent action, so the body need not repeat authorize=true.
+    private static async Task<IResult> AuthorizeCore(Request r, IQueryCollection q, JsonElement? preloadedBody, bool impliedConsent)
     {
-        var q = r.Http.Request.Query;
+        IResult Redirect(string location) => impliedConsent
+            ? Results.Json(new { redirect_to = location })
+            : Results.Json(new { location });
         foreach (var (key, limit) in new[] { ("client_id",20), ("scope",1024), ("redirect_uri",2048), ("state",1024), ("response_type",32), ("code_challenge",128), ("code_challenge_method",16), ("integration_type",8) })
             if (q[key].ToString().Length > limit) throw GuildError.Invalid(key);
         long id = GuildInput.Id(q["client_id"].ToString(), "client_id");
         var app = await FindApp(r, id);
         // Read the body once: integration_type may come from it, and both branches below reuse it.
-        JsonElement? requestBody = r.Method == "POST" ? await r.Body() : null;
+        JsonElement? requestBody = preloadedBody ?? (r.Method == "POST" ? await r.Body() : null);
         int integrationType = IntegrationTypeOf(app, q, requestBody);
         string[] scopes = q["scope"].ToString().Split([' ', '+'], StringSplitOptions.RemoveEmptyEntries);
         if (scopes.Length == 0) scopes = integrationType == 1 ? ["applications.commands"] : ["bot"];
@@ -167,10 +196,10 @@ public static partial class ApplicationEndpoints
         {
             var installBody = requestBody!.Value;
             GuildInput.Only(installBody, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
-            if (!installBody.TryGetProperty("authorize", out var installConsent) || !GuildInput.Bool(installConsent, "authorize"))
+            if (!impliedConsent && (!installBody.TryGetProperty("authorize", out var installConsent) || !GuildInput.Bool(installConsent, "authorize")))
                 throw new GuildError(403, 50001, "OAuth2 authorization was not granted");
             await SaveAuthorization(r, app, scopes, integrationType: 1);
-            return Results.Json(new { location = "/oauth2/authorized" });
+            return Redirect("/oauth2/authorized");
         }
         if (!scopes.Contains("bot"))
         {
@@ -199,7 +228,7 @@ public static partial class ApplicationEndpoints
             }
             var grantBody = requestBody!.Value;
             GuildInput.Only(grantBody, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
-            if (!grantBody.TryGetProperty("authorize", out var grantConsent) || !GuildInput.Bool(grantConsent, "authorize"))
+            if (!impliedConsent && (!grantBody.TryGetProperty("authorize", out var grantConsent) || !GuildInput.Bool(grantConsent, "authorize")))
                 throw new GuildError(403, 50001, "OAuth2 authorization was not granted");
             long authorizationId;
             var grantScopes = scopes.Distinct(StringComparer.Ordinal).ToArray();
@@ -229,18 +258,18 @@ public static partial class ApplicationEndpoints
                     : new Dictionary<string, string>();
                 if (q["state"].ToString() is { Length: > 0 } tokenState) fragment["state"] = tokenState;
                 string encoded = string.Join("&", fragment.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
-                return Results.Json(new { location = (redirect ?? "/oauth2/authorized") + "#" + encoded });
+                return Redirect((redirect ?? "/oauth2/authorized") + "#" + encoded);
             }
             string code = OAuth2Routes.RandomToken(32);
             await r.Db.Write("DELETE dbo.oauth2_authorization_codes WHERE expires_at<SYSUTCDATETIME(); INSERT dbo.oauth2_authorization_codes(code_hash,user_id,application_id,authorization_id,scopes,redirect_uri,code_challenge,expires_at) VALUES(@hash,@u,@a,@auth,@scopes,@redirect,@challenge,DATEADD(second,600,SYSUTCDATETIME()))",
                 ("hash",OAuth2Routes.Hash(code)),("u",r.User),("a",id),("auth",authorizationId),("scopes",JsonSerializer.Serialize(scopes)),("redirect",redirect ?? ""),("challenge",challenge));
-            if (redirect is null) return Results.Json(new { location = "/oauth2/authorized" });
+            if (redirect is null) return Redirect("/oauth2/authorized");
             var location = new UriBuilder(redirect);
             var callback = System.Web.HttpUtility.ParseQueryString(location.Query);
             callback["code"] = code;
             if (q["state"].ToString().Length > 0) callback["state"] = q["state"].ToString();
             location.Query = callback.ToString();
-            return Results.Json(new { location = location.Uri.AbsoluteUri });
+            return Redirect(location.Uri.AbsoluteUri);
         }
         if (app["bot_user_id"] == null) throw BotAbsent();
         long botId = app.Id("bot_user_id");
@@ -257,7 +286,7 @@ public static partial class ApplicationEndpoints
         }
         var body = requestBody!.Value;
         GuildInput.Only(body, "authorize", "guild_id", "permissions", "code", "captcha_key", "integration_type");
-        if (!body.TryGetProperty("authorize", out var consent) || !GuildInput.Bool(consent, "authorize")) throw new GuildError(403, 50001, "Bot installation was not authorized");
+        if (!impliedConsent && (!body.TryGetProperty("authorize", out var consent) || !GuildInput.Bool(consent, "authorize"))) throw new GuildError(403, 50001, "Bot installation was not authorized");
         long guildId = GuildInput.Id(RequiredText(body, "guild_id", 1, 20), "guild_id");
         var authority = await r.Guild.Authority(guildId, GuildPerm.Guild);
         ulong requested = body.TryGetProperty("permissions", out var perms) ? GuildInput.Bits(perms, "permissions") : 0;
@@ -269,7 +298,7 @@ public static partial class ApplicationEndpoints
         if (await EfApplicationReads.BotInGuild(r.Http, botId, guildId, r.Ct))
         {
             if (botRedirect is not null)
-                return await SaveBotAuthorization(r, app, scopes, botRedirect, botChallenge, guildId, requested);
+                return await SaveBotAuthorization(r, q, impliedConsent, app, scopes, botRedirect, botChallenge, guildId, requested);
             throw new GuildError(400, 0, "Bot is already a member");
         }
         if (await EfApplicationReads.ApproximateGuildCount(r.Http, botId, r.Ct) >= await r.Setting("limits_user_maxGuilds", 1048576)) throw new GuildError(403, 30001, "Maximum number of guilds reached");
@@ -312,9 +341,9 @@ public static partial class ApplicationEndpoints
         joined["members"] = new[] { membership };
         r.Guild.Emit([botId], "GUILD_CREATE", joined);
         if (botRedirect is not null)
-            return await SaveBotAuthorization(r, app, scopes, botRedirect, botChallenge, guildId, requested);
+            return await SaveBotAuthorization(r, q, impliedConsent, app, scopes, botRedirect, botChallenge, guildId, requested);
         await SaveAuthorization(r, app, scopes);
-        return Results.Json(new { location = "/oauth2/authorized" });
+        return Redirect("/oauth2/authorized");
     }
 
     private static async Task<(long Id, string[] Scopes)> SaveAuthorization(Request r, GuildRow app, string[] requested, int integrationType = 0)
@@ -345,7 +374,7 @@ public static partial class ApplicationEndpoints
         return (authorizationId, scopes);
     }
 
-    private static async Task<IResult> SaveBotAuthorization(Request r, GuildRow app, string[] scopes, string redirect,
+    private static async Task<IResult> SaveBotAuthorization(Request r, IQueryCollection q, bool consent, GuildRow app, string[] scopes, string redirect,
         string? challenge, long guildId, ulong permissions)
     {
         var (authorizationId, _) = await SaveAuthorization(r, app, scopes);
@@ -359,8 +388,10 @@ public static partial class ApplicationEndpoints
         callback["code"] = code;
         callback["guild_id"] = Snow(guildId);
         callback["permissions"] = permissions.ToString(CultureInfo.InvariantCulture);
-        if (r.Http.Request.Query["state"].ToString() is { Length: > 0 } state) callback["state"] = state;
+        if (q["state"].ToString() is { Length: > 0 } state) callback["state"] = state;
         location.Query = callback.ToString();
-        return Results.Json(new { location = location.Uri.AbsoluteUri });
+        return consent
+            ? Results.Json(new { redirect_to = location.Uri.AbsoluteUri })
+            : Results.Json(new { location = location.Uri.AbsoluteUri });
     }
 }

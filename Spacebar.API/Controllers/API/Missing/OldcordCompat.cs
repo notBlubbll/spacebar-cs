@@ -57,12 +57,11 @@ public static class OldcordCompat
         session.MapGet("/integrations/tenor/search", TenorSearch);
 
         // ---- oauth2 applications (server/api/oauth2/applications.ts) ----------------------------
+        // The application CRUD paths are owned by ApplicationEndpoints / OAuth2Routes now
+        // (POST create, GET/PATCH/DELETE by id); only the legacy list, bot-create and
+        // POST .../delete aliases that have no modern twin stay here.
         var apps = app.MapGroup("/api/oauth2/applications").AddEndpointFilter(InstanceEndpoints.RequireSession);
         apps.MapGet("", AppList);
-        apps.MapPost("", AppCreate);
-        apps.MapGet("/{applicationId:long}", AppGet);
-        apps.MapPatch("/{applicationId:long}", AppPatch);
-        apps.MapDelete("/{applicationId:long}", AppDelete);
         apps.MapPost("/{applicationId:long}/bot", AppCreateBot);
         apps.MapPost("/{applicationId:long}/delete", AppDelete);
 
@@ -662,77 +661,6 @@ public static class OldcordCompat
             if (app is not null) apps.Add(await ProjectApp(db, app, ct));
         }
         return Results.Json(apps);
-    }
-
-    private static async Task<IResult> AppCreate(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
-    {
-        var body = await Body(http);
-        var name = Text(body, "name", 30)?.Trim();
-        if (string.IsNullOrEmpty(name) || name.Length < 2 || name.Length > 30)
-            return Results.Json(new { code = 400, name = "Must be between 2 and 30 characters." }, statusCode: 400);
-        var caller = CallerId(http);
-        var id = snowflakes.Next();
-        await using var db = await database.OpenAsync(ct);
-        await Exec(db, """
-            INSERT INTO dbo.applications (id,name,description,summary,hook,bot_public,bot_require_code_grant,verify_key,flags,redirect_uris,
-              rpc_application_state,store_application_state,verification_state,integration_public,integration_require_code_grant,
-              discoverability_state,discovery_eligibility_flags,owner_id)
-            VALUES (@id,@name,N'',N'',1,1,0,N'IMPLEMENTME',0,N'[]',0,1,1,1,0,1,2240,@owner);
-            """, ct, ("id", id), ("name", name), ("owner", caller));
-        var app = await AppRow(db, id, ct);
-        return Results.Json(app is null ? null : await ProjectApp(db, app, ct));
-    }
-
-    private static async Task<IResult> AppGet(HttpContext http, SpacebarDatabase database, CancellationToken ct)
-    {
-        if (!TryId(http, "applicationId", out var appId)) return Error(404, 10002, "Unknown Application");
-        await using var db = await database.OpenAsync(ct);
-        var (owned, app) = await AppOwned(db, appId, CallerId(http), ct);
-        if (!owned) return Error(404, 10002, "Unknown Application");
-        return Results.Json(await ProjectApp(db, app!, ct));
-    }
-
-    private static async Task<IResult> AppPatch(HttpContext http, SpacebarDatabase database, CancellationToken ct)
-    {
-        if (!TryId(http, "applicationId", out var appId)) return Error(404, 10002, "Unknown Application");
-        var caller = CallerId(http);
-        await using var db = await database.OpenAsync(ct);
-        var (owned, _) = await AppOwned(db, appId, caller, ct);
-        if (!owned) return Error(404, 10002, "Unknown Application");
-        var body = await Body(http);
-        if (body.ValueKind != JsonValueKind.Object) return Error(400, 50035, "Invalid Form Body");
-        if (body.TryGetProperty("name", out var nameProp))
-        {
-            var name = nameProp.ValueKind == JsonValueKind.String ? nameProp.GetString()?.Trim() : null;
-            if (string.IsNullOrEmpty(name) || name.Length < 2 || name.Length > 30)
-                return Results.Json(new { code = 400, name = "Must be between 2 and 30 characters." }, statusCode: 400);
-            await Exec(db, "UPDATE dbo.applications SET name=@v WHERE id=@id;", ct, ("v", name), ("id", appId));
-        }
-        if (body.TryGetProperty("description", out var descProp))
-        {
-            if (descProp.ValueKind != JsonValueKind.String || descProp.GetString()!.Length > 400)
-                return Results.Json(new { code = 400, description = "Must be under 400 characters." }, statusCode: 400);
-            await Exec(db, "UPDATE dbo.applications SET description=@v WHERE id=@id;", ct, ("v", descProp.GetString()), ("id", appId));
-        }
-        if (body.TryGetProperty("bot_public", out var pub) && pub.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            await Exec(db, "UPDATE dbo.applications SET bot_public=@v WHERE id=@id;", ct, ("v", pub.GetBoolean()), ("id", appId));
-        if (body.TryGetProperty("bot_require_code_grant", out var grant) && grant.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            await Exec(db, "UPDATE dbo.applications SET bot_require_code_grant=@v WHERE id=@id;", ct, ("v", grant.GetBoolean()), ("id", appId));
-        if (body.TryGetProperty("icon", out var icon))
-        {
-            string? stored = null;
-            if (icon.ValueKind == JsonValueKind.Null || (icon.ValueKind == JsonValueKind.String && icon.GetString() == "")) stored = null;
-            else if (icon.ValueKind == JsonValueKind.String && icon.GetString()!.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
-            {
-                try { stored = await AccountEndpoints.SaveGuildImage(http, "app-icons", appId, icon, ct); }
-                catch (Exception) { return Error(400, 50035, "Invalid Form Body"); }
-            }
-            else if (icon.ValueKind == JsonValueKind.String) stored = icon.GetString();
-            else return Error(400, 50035, "Invalid Form Body");
-            await Exec(db, "UPDATE dbo.applications SET icon=@v WHERE id=@id;", ct, ("v", (object?)stored ?? DBNull.Value), ("id", appId));
-        }
-        var app = await AppRow(db, appId, ct);
-        return Results.Json(app is null ? null : await ProjectApp(db, app, ct));
     }
 
     private static async Task<IResult> AppDelete(HttpContext http, SpacebarDatabase database, CancellationToken ct)

@@ -44,6 +44,8 @@ public static partial class AccountEndpoints
         auth.MapPost("/users/@me/pomelo", ClaimPomeloUsername);
         auth.MapPost("/users/@me/pomelo-attempt", AttemptPomeloUsername);
         auth.MapGet("/users/@me/pomelo-suggestions", SuggestPomeloUsername);
+        // rigel src/routes/api/users/mod.rs:21 / src/services/user/profile.rs check_tag.
+        auth.MapGet("/users/check-tag", CheckTag);
     }
 
     [GeneratedRegex("^[A-Za-z0-9_.]{2,32}$")]
@@ -153,6 +155,41 @@ public static partial class AccountEndpoints
         await tx.CommitAsync(ct);
         http.RequestServices.GetRequiredService<SpacebarEvents>().PublishToUser(me.UserId, "USER_UPDATE", new Dictionary<string, object?>(result));
         return Results.Json(result);
+    }
+
+    // GET /users/check-tag?username=&discriminator=: whether that username#tag pair already
+    // exists. Reuses the pomelo username shape, the register blacklist policy and the EF reader;
+    // the caller's own row and deleted accounts do not count. An omitted discriminator checks
+    // the caller's own tag (rigel's random tag style).
+    private static async Task<IResult> CheckTag(HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
+    {
+        var me = Me(http);
+        string username = http.Request.Query["username"].ToString().Trim();
+        if (!IsValidPomeloUsername(username))
+            throw Field("username", "USERNAME_INVALID_CHARACTERS", "Usernames can only contain letters, numbers, underscores and periods.");
+        await using var db = await database.OpenAsync(ct);
+        AssertUsernameAllowed(username, await Policy.Read(db, config, ct));
+        string raw = http.Request.Query["discriminator"].ToString().Trim();
+        // This schema stores pomelo humans as "0" but older/bot rows use four digits, so a
+        // supplied tag matches every equivalent spelling (raw, zero-padded, zero-trimmed).
+        var tags = new HashSet<string>(StringComparer.Ordinal);
+        if (raw.Length > 0)
+        {
+            if (raw.Length > 4 || raw.Any(c => !char.IsAsciiDigit(c)))
+                throw Field("discriminator", "BASE_TYPE_BAD_LENGTH", "Expected a 1-4 digit discriminator.");
+            tags.Add(raw);
+            tags.Add(raw.PadLeft(4, '0'));
+            string trimmed = raw.TrimStart('0');
+            tags.Add(trimmed.Length == 0 ? "0" : trimmed);
+        }
+        else
+        {
+            await using var own = EfAccountReads.Bound(db);
+            tags.Add(await own.Users.Where(u => u.Id == me.UserId).Select(u => u.Discriminator).FirstOrDefaultAsync(ct) ?? "0");
+        }
+        await using var ef = EfAccountReads.Bound(db);
+        bool taken = await ef.Users.AnyAsync(u => u.Username == username && tags.Contains(u.Discriminator) && u.Id != me.UserId && !u.Deleted, ct);
+        return Results.Json(new { taken });
     }
 
     private static async Task<IResult> SuggestPomeloUsername(HttpContext http, SpacebarDatabase database, CancellationToken ct)

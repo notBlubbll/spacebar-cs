@@ -83,6 +83,7 @@ public static partial class ApplicationEndpoints
         Map("POST", App + "/reset", ResetClientSecret);
         MapApplicationsStoreAndRoleConnections(app);
         MapApplicationManagement(app);
+        MapOAuth2ApplicationManagement(app);
         MapEntitlementDocGaps(app);
         // pages/resources/widgets.mdx (ApplicationEndpoints.Widgets.cs).
         MapWidgetDocGaps(app);
@@ -110,8 +111,10 @@ public static partial class ApplicationEndpoints
         internal bool CommitStarted { get; set; }
         internal long? CreatedBot { get; set; }
         internal Task<JsonElement> Body() => Guild.Body();
-        internal async Task<JsonElement> OptionalBody() => http.Request.ContentLength == 0 ||
-            (http.Request.ContentLength == null && !http.Request.Headers.ContainsKey("Transfer-Encoding") && http.Request.ContentType == null)
+        // An absent body is empty even when the client still sends Content-Type: application/json
+        // (DELETE and reset calls regularly do); only a framed body is parsed.
+        internal async Task<JsonElement> OptionalBody() => http.Request.ContentLength is null or 0 &&
+            !http.Request.Headers.ContainsKey("Transfer-Encoding")
             ? JsonSerializer.SerializeToElement(new { }) : await Body();
 
         internal async Task<T> Setting<T>(string key, T fallback)
@@ -148,9 +151,11 @@ public static partial class ApplicationEndpoints
         {
             await using var db = await services.GetRequiredService<SpacebarDatabase>().OpenAsync(ct);
             OAuthGrant? oauth = null;
-            if (credential && user == 0)
+            // oauthScopes is null on session-only and AllowAnonymous routes; there is no scope
+            // set to check an opaque bearer against, so only session identity applies there.
+            if (credential && user == 0 && oauthScopes != null)
             {
-                var (grant, error) = await AuthenticateOAuth(http, db, oauthScopes!, ct);
+                var (grant, error) = await AuthenticateOAuth(http, db, oauthScopes, ct);
                 if (error != null) return error;
                 oauth = grant;
                 user = grant!.UserId;
@@ -209,6 +214,13 @@ public static partial class ApplicationEndpoints
     {
         string name = RequiredText(obj, field, 1, max).Trim();
         return name.Length == 0 || name.Any(char.IsControl) ? throw GuildError.Invalid(field) : name;
+    }
+    // Application names are 2..max (oldcord's application schema and the developer docs agree
+    // on a two-character floor); bot names and asset keys keep Name's one-character floor.
+    private static string ApplicationName(JsonElement obj, string field, int max)
+    {
+        string name = Name(obj, field, max);
+        return name.Length < 2 ? throw GuildError.Invalid(field) : name;
     }
     private static void ParseColumns(GuildRow row, params string[] fields)
     {
@@ -311,7 +323,7 @@ public static partial class ApplicationEndpoints
             await using var teams = EfApplicationReads.Bound(r.Connection, r.Transaction);
             if (!await teams.Teams.AsNoTracking().AnyAsync(t => t.Id == teamId && t.OwnerUserId == r.User, r.Ct)) throw AppDenied();
         }
-        var name = Name(body, "name", await r.Setting("limits_user_maxUsername", 32));
+        var name = ApplicationName(body, "name", await r.Setting("limits_user_maxUsername", 32));
         var id = r.Next();
         // Pinned upstream TODO: no outgoing interaction signer; keep its literal key marker.
         // EF twin of the applications INSERT. Columns the statement omits stay null, matching the table defaults.
@@ -364,7 +376,7 @@ public static partial class ApplicationEndpoints
             switch (key)
             {
                 case "code": break;
-                case "name": fields[key] = Name(body, key, await r.Setting("limits_user_maxUsername", 32)); break;
+                case "name": fields[key] = ApplicationName(body, key, await r.Setting("limits_user_maxUsername", 32)); break;
                 case "description": fields[key] = GuildInput.String(value, key, 0, 4000); break;
                 case "bot_public": case "bot_require_code_grant": fields[key] = GuildInput.Bool(value, key); break;
                 case "flags":
@@ -487,6 +499,14 @@ public static partial class ApplicationEndpoints
 
     private static async Task<IResult> DeleteApp(Request r)
     {
+        await DeleteApplication(r);
+        return Results.Ok();
+    }
+
+    // Shared by DELETE /oauth2/applications/{id} (204) and POST /applications/{id}/delete (200,
+    // the legacy shape the oldcord/smoke clients expect).
+    private static async Task DeleteApplication(Request r)
+    {
         var app = await AuthorizedApp(r, true);
         await CheckMfa(r, await r.OptionalBody());
         var events = r.Http.RequestServices.GetRequiredService<SpacebarEvents>();
@@ -516,7 +536,6 @@ public static partial class ApplicationEndpoints
             await r.Db.Write("UPDATE dbo.users SET deleted=1, username=N'Deleted User', discriminator=N'0000', avatar=NULL, banner=NULL, bio=N'' WHERE id=@bot", ("bot", bot));
         }
         await r.Db.Write("DELETE dbo.oauth2_tokens WHERE application_id=@id; DELETE dbo.oauth2_authorization_codes WHERE application_id=@id; DELETE dbo.application_authorizations WHERE application_id=@id; DELETE FROM dbo.application_commands WHERE application_id=@id; DELETE FROM dbo.messages WHERE webhook_id IN (SELECT id FROM dbo.webhooks WHERE application_id=@id); UPDATE dbo.messages SET application_id=NULL WHERE application_id=@id; DELETE FROM dbo.applications WHERE id=@id", ("id", app.Id()));
-        return Results.Ok();
     }
 /// <summary>Application Type (pages/resources/application.mdx#application-type, discord-userdoccers#635).</summary>
 internal enum ApplicationType
