@@ -121,6 +121,8 @@ public static partial class CommunityEndpoints
                     await AttachScheduledEvent(r, invite, guild, eventId);
                 // Same activity contract as GetInvite: only for "true" on a guild invite.
                 if (r.Query("with_activity") == "true") invite["activity"] = await InviteActivity(r, guild, code);
+                // with_games: the guild profile carries the resolved games only when asked for.
+                if (r.Query("with_games") == "true") await AttachGames(r, invite);
                 return Results.Json(invite);
             }
             var group = await GroupInviteDocument(r, code, raw, withRecipients: r.Query("with_counts") == "true");

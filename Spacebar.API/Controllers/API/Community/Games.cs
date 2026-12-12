@@ -451,6 +451,8 @@ public static partial class CommunityEndpoints
                 // icon/cover are omitted when the hash is absent: JSON.stringify drops undefined.
                 ["media"] = media,
                 ["game_flags"] = 0,
+                // No review/OpenCritic/Steam provider is configured on this instance.
+                ["first_release_date"] = null, ["steam_release_status"] = null, ["reviews"] = null, ["opencritic_url"] = null,
             };
             if (game.Classification is JsonElement classification) row["content_classification"] = classification;
             return row;
