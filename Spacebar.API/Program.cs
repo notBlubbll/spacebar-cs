@@ -112,6 +112,7 @@ app.MapSettingsProto();
 app.MapGateway();
 app.MapGuilds();
 GuildTemplateDocGapsEndpoints.Map(app);
+GuildTemplateDocGapsEndpoints.Map(app);
 GuildBoosts.Map(app);
 app.MapGuildClientRemainder();
 app.MapChat();
