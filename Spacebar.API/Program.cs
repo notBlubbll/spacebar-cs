@@ -163,6 +163,7 @@ AutoModerationDocGapsEndpoints.Map(app);
 app.MapExtras();
 app.MapDiscordSpec();
 app.MapSlackWebhooks();
+app.MapWebhookDocGaps();
 app.MapStubCosmetics();
 app.MapEmailPhoneVerification();
 app.MapNotificationPrefs();
