@@ -111,7 +111,8 @@ public static partial class ChatEndpoints
     // user.mdx#scheduled-message-structure. dbo.scheduled_messages already carries payload/state
     // (Sql/0073_schema_gap_closure.sql, ScheduledMessage.Payload/State), so the documented create
     // data and state round-trip without a migration.
-    private sealed record Pr643Scheduled(Job Job, JsonObject Payload, short State);
+    private sealed record Pr643Message(long Id, long Channel, long User, string Content, DateTime SendAt);
+    private sealed record Pr643Scheduled(Pr643Message Message, JsonObject Payload, short State);
 
     private static async Task<List<Pr643Scheduled>> Pr643ScheduledRows(Request r, long? id)
     {
@@ -122,7 +123,7 @@ public static partial class ChatEndpoints
             .Select(s => new { s.Id, s.ChannelId, s.UserId, s.Content, s.SendAt, s.Payload, s.State })
             .ToListAsync(r.Ct);
         return rows.Select(s => new Pr643Scheduled(
-            new Job(s.Id, s.ChannelId, s.UserId, s.Content, s.SendAt, s.State), Pr643ParsePayload(s.Payload), s.State)).ToList();
+            new Pr643Message(s.Id, s.ChannelId, s.UserId, s.Content, s.SendAt), Pr643ParsePayload(s.Payload), s.State)).ToList();
     }
 
     private static JsonObject Pr643ParsePayload(string? payload)
@@ -132,10 +133,10 @@ public static partial class ChatEndpoints
         catch (JsonException) { return new JsonObject(); }
     }
 
-    private static JsonObject Pr643CreateArgs(Job job, JsonObject payload) => new()
+    private static JsonObject Pr643CreateArgs(Pr643Message message, JsonObject payload) => new()
     {
-        ["channel_id"] = Id(job.Channel),
-        ["content"] = job.Content,
+        ["channel_id"] = Id(message.Channel),
+        ["content"] = message.Content,
         ["type"] = payload["type"]?.DeepClone() ?? JsonValue.Create(0),
         ["flags"] = payload["flags"]?.DeepClone() ?? JsonValue.Create(0),
         ["message_reference"] = payload["message_reference"]?.DeepClone(),
@@ -147,19 +148,19 @@ public static partial class ChatEndpoints
 
     private static async Task<JsonObject> Pr643ScheduledDoc(Request r, Pr643Scheduled entry)
     {
-        var job = entry.Job;
-        var args = Pr643CreateArgs(job, entry.Payload);
+        var message = entry.Message;
+        var args = Pr643CreateArgs(message, entry.Payload);
         return new JsonObject
         {
-            ["id"] = Id(job.Id),
-            ["user_id"] = Id(job.User),
-            ["scheduled_message_id"] = Id(job.Id),
-            ["send_at_timestamp"] = UtcIso(job.SendAt),
+            ["id"] = Id(message.Id),
+            ["user_id"] = Id(message.User),
+            ["scheduled_message_id"] = Id(message.Id),
+            ["send_at_timestamp"] = UtcIso(message.SendAt),
             ["create_args"] = args.DeepClone(),
             // ScheduledMessageState.STATE_SCHEDULED (the client's module 551640) is 0.
             ["state"] = (int)entry.State,
             ["attachment_uploads"] = Pr643Uploads(entry.Payload["attachments"]),
-            ["message_preview"] = await Pr643MessagePreview(r, job, args),
+            ["message_preview"] = await Pr643MessagePreview(r, message, args),
             ["scheduled_message"] = args
         };
     }
@@ -174,13 +175,13 @@ public static partial class ChatEndpoints
             ["title"] = a["title"]?.DeepClone()
         }).ToArray());
 
-    private static async Task<JsonObject> Pr643MessagePreview(Request r, Job job, JsonObject args) => new()
+    private static async Task<JsonObject> Pr643MessagePreview(Request r, Pr643Message message, JsonObject args) => new()
     {
-        ["id"] = Id(job.Id),
-        ["channel_id"] = Id(job.Channel),
+        ["id"] = Id(message.Id),
+        ["channel_id"] = Id(message.Channel),
         ["author"] = await r.Pr643Author(),
-        ["content"] = job.Content,
-        ["timestamp"] = UtcIso(job.SendAt),
+        ["content"] = message.Content,
+        ["timestamp"] = UtcIso(message.SendAt),
         ["edited_timestamp"] = null,
         ["tts"] = false,
         ["mention_everyone"] = false,
@@ -240,7 +241,7 @@ public static partial class ChatEndpoints
             await ef.SaveChangesAsync(r.Ct);
         }
         return Results.Json(await Pr643ScheduledDoc(r, new Pr643Scheduled(
-            new Job(id, channel.Id, r.User, content, due.UtcDateTime, (short)ScheduledMessageState.Scheduled), payload, (short)ScheduledMessageState.Scheduled)), statusCode: 201);
+            new Pr643Message(id, channel.Id, r.User, content, due.UtcDateTime), payload, (short)ScheduledMessageState.Scheduled)), statusCode: 201);
     }
 
     // user.mdx#json-params-13: channel_id, scheduled_timestamp, content?, flags?, message_reference?,
@@ -287,11 +288,11 @@ public static partial class ChatEndpoints
         long id = r.RouteId("jobId");
         var entry = (await Pr643ScheduledRows(r, id)).SingleOrDefault()
             ?? throw new ChatError(404, 0, "Unknown scheduled message");
-        var job = entry.Job;
+        var message = entry.Message;
         var body = await r.Body();
         var payload = entry.Payload;
-        string content = job.Content;
-        DateTime due = job.SendAt;
+        string content = message.Content;
+        DateTime due = message.SendAt;
         if (body.ContainsKey("content"))
         {
             content = (Text(body, "content") ?? "").Trim();
@@ -317,7 +318,7 @@ public static partial class ChatEndpoints
                     .SetProperty(j => j.SendAt, due)
                     .SetProperty(j => j.Payload, payload.Count == 0 ? null : payload.ToJsonString()), r.Ct);
         return Results.Json(await Pr643ScheduledDoc(r, new Pr643Scheduled(
-            new Job(id, job.Channel, r.User, content, due, entry.State), payload, entry.State)));
+            new Pr643Message(id, message.Channel, r.User, content, due), payload, entry.State)));
     }
 
     // ---- POST /users/@me/scheduled-messages/{scheduled_message.id}/send --------------------------
