@@ -41,6 +41,14 @@ internal sealed class SettingsMessage(int type, MessageDescriptor descriptor, st
         return new(json, message);
     }
 
+    // Raw wire form used by the application/x-protobuf endpoints. Generated parsers keep
+    // unknown fields, so a field added by a newer client survives a merge and a GET.
+    internal Value FromWire(byte[] bytes)
+    {
+        var message = descriptor.Parser.ParseFrom(bytes);
+        return new(Format(message), message);
+    }
+
     internal Value FromJson(JsonObject input)
     {
         var source = Translate(input, descriptor, fromWire: false);

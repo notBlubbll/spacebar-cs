@@ -13,6 +13,7 @@ namespace Spacebar.Server;
 public static class SettingsProtoEndpoints
 {
     private const int MaxBytes = 10 * 1024 * 1024; // upstream BodyParser limit
+    private const string ProtoContentType = "application/x-protobuf";
 
     /// <summary>Encode the existing user_settings column for READY. Identify omits both fields for SQL NULL.</summary>
     public static (string Base64, JsonObject Json) PreloadedFromStorage(string json)
@@ -27,11 +28,13 @@ public static class SettingsProtoEndpoints
         foreach (var schema in new[] { SettingsMessage.Preloaded, SettingsMessage.Frecency })
         foreach (var json in new[] { false, true })
         {
-            var path = $"/{schema.Type}" + (json ? "/json" : "");
-            group.MapGet(path, (HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
-                Get(http, database, schema, json, ct));
-            group.MapPatch(path, (HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct) =>
-                Patch(http, database, events, schema, json, ct));
+            var route = $"/{schema.Type}" + (json ? "/json" : "");
+            // /json always speaks JSON. The bare route keeps the JSON contract for existing
+            // clients and serves raw protobuf when the caller explicitly asks for it.
+            group.MapGet(route, (HttpContext http, SpacebarDatabase database, CancellationToken ct) =>
+                !json && WantsProto(http.Request) ? GetProto(http, database, schema, ct) : Get(http, database, schema, json, ct));
+            group.MapPatch(route, (HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct) =>
+                !json && IsProto(http.Request) ? PatchProto(http, database, events, schema, ct) : Patch(http, database, events, schema, json, ct));
         }
     }
 
@@ -50,6 +53,119 @@ public static class SettingsProtoEndpoints
         var hint = tx is null ? "" : " WITH (UPDLOCK, HOLDLOCK)";
         await using var select = AccountSql.Command(db, $"SELECT {schema.Column} FROM dbo.user_settings_protos{hint} WHERE user_id=@u", tx, ("u", owner));
         return schema.FromStorage(await select.ExecuteScalarAsync(ct) as string);
+    }
+
+    // Raw wire form, mirroring dbo.user_settings_protos for /users/@me/settings-proto/{1,2}
+    // when the caller sends or accepts application/x-protobuf. The message definitions are
+    // discord-protos discord_users/v1/PreloadedUserSettings.proto (1) and
+    // FrecencyUserSettings.proto (2); see 0084_user_settings_proto.sql for the pin.
+    private static bool WantsProto(HttpRequest request) =>
+        request.Headers.Accept.Any(value => value?.Contains(ProtoContentType, StringComparison.OrdinalIgnoreCase) == true);
+
+    private static bool IsProto(HttpRequest request) =>
+        request.ContentType?.StartsWith(ProtoContentType, StringComparison.OrdinalIgnoreCase) == true;
+
+    private static async Task<IResult> GetProto(HttpContext http, SpacebarDatabase database, SettingsMessage schema, CancellationToken ct)
+    {
+        http.Response.Headers.CacheControl = "private, no-store";
+        await using var db = await database.OpenAsync(ct);
+        var owner = ClientCompatibility.UserId(http);
+        var stored = await ReadProto(db, null, owner, schema, ct);
+        if (stored is not null) return Results.Bytes(stored, ProtoContentType);
+        // No raw row yet: expose the JSON document as wire bytes without creating a row.
+        var current = await Read(db, null, owner, schema, ct);
+        return Results.Bytes(current.Message.ToByteArray(), ProtoContentType);
+    }
+
+    private static async Task<byte[]?> ReadProto(SqlConnection db, SqlTransaction? tx, long owner, SettingsMessage schema, CancellationToken ct)
+    {
+        // Same serializable update lock as Read, so a first raw write cannot race another instance.
+        var hint = tx is null ? "" : " WITH (UPDLOCK, HOLDLOCK)";
+        await using var select = AccountSql.Command(db, $"SELECT data FROM dbo.user_settings_proto{hint} WHERE user_id=@u AND version=@v", tx, ("u", owner), ("v", schema.Type));
+        return await select.ExecuteScalarAsync(ct) as byte[];
+    }
+
+    private static async Task WriteProto(SqlConnection db, SqlTransaction tx, long owner, SettingsMessage schema, byte[] data, CancellationToken ct)
+    {
+        await using var write = AccountSql.Command(db, """
+            UPDATE dbo.user_settings_proto SET data=@data WHERE user_id=@u AND version=@v;
+            IF @@ROWCOUNT=0 INSERT dbo.user_settings_proto (user_id,version,data) VALUES (@u,@v,@data);
+            """, tx, ("u", owner), ("v", schema.Type), ("data", data));
+        await write.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<IResult> PatchProto(HttpContext http, SpacebarDatabase database, SpacebarEvents events, SettingsMessage schema, CancellationToken ct)
+    {
+        http.Response.Headers.CacheControl = "private, no-store";
+        var request = http.Request;
+        var owner = ClientCompatibility.UserId(http);
+        byte[] incoming;
+        try { incoming = await ReadProtoBody(request, ct); }
+        catch (BadHttpRequestException e) { return Results.Json(new { code = e.StatusCode, message = e.Message }, statusCode: e.StatusCode); }
+        try { schema.FromWire(incoming); }
+        catch (Exception e) when (InvalidInput(e)) { return Invalid(request); }
+
+        await using var db = await database.OpenAsync(ct);
+        await using var tx = db.BeginTransaction();
+        var current = await Read(db, tx, owner, schema, ct);
+        var stored = await ReadProto(db, tx, owner, schema, ct) ?? current.Message.ToByteArray();
+        // Protobuf merge semantics: concatenating two serialized messages parses as the
+        // second message merged over the first, keeping fields only the first one has.
+        var merged = new byte[stored.Length + incoming.Length];
+        stored.CopyTo(merged, 0);
+        incoming.CopyTo(merged, stored.Length);
+        SettingsMessage.Value value;
+        string storage;
+        try
+        {
+            value = schema.FromWire(merged);
+            storage = schema.ToStorage(value);
+        }
+        catch (Exception e) when (InvalidInput(e)) { return Invalid(request); }
+        if (Encoding.UTF8.GetByteCount(storage) > MaxBytes) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+        await WriteProto(db, tx, owner, schema, merged, ct);
+        await WriteSettings(db, tx, owner, schema, storage, ct);
+        await tx.CommitAsync(ct);
+        var binary = Convert.ToBase64String(merged);
+        events.PublishToUser(owner, "USER_SETTINGS_PROTO_UPDATE", new
+        {
+            settings = new { proto = binary, type = schema.Type },
+            json_settings = new { proto = value.Json, type = schema.Column },
+            partial = false
+        });
+        return Results.Bytes(merged, ProtoContentType);
+    }
+
+    private static async Task<byte[]> ReadProtoBody(HttpRequest request, CancellationToken ct)
+    {
+        if (request.ContentLength > MaxBytes) throw new BadHttpRequestException("Request body too large", 413);
+        var feature = request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (feature is { IsReadOnly: false } && (feature.MaxRequestBodySize is null || feature.MaxRequestBodySize > MaxBytes)) feature.MaxRequestBodySize = MaxBytes;
+        using var bytes = new MemoryStream();
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await request.Body.ReadAsync(buffer, ct)) != 0)
+        {
+            if (bytes.Length + count > MaxBytes) throw new BadHttpRequestException("Request body too large", 413);
+            bytes.Write(buffer, 0, count);
+        }
+        return bytes.ToArray();
+    }
+
+    // Upstream getOrDefault initializes BOTH columns on first save. Initialize an existing
+    // SQL NULL too, but never round-trip/rewrite the other settings document.
+    private static async Task WriteSettings(SqlConnection db, SqlTransaction tx, long owner, SettingsMessage schema, string stored, CancellationToken ct)
+    {
+        var preloaded = schema.Type == 1 ? stored : SettingsMessage.DefaultJson;
+        var frecency = schema.Type == 2 ? stored : SettingsMessage.DefaultFrecencyStorage;
+        await using var write = AccountSql.Command(db, """
+            UPDATE dbo.user_settings_protos SET
+                user_settings=CASE WHEN @type=1 THEN @preloaded ELSE COALESCE(user_settings,@preloaded) END,
+                frecency_settings=CASE WHEN @type=2 THEN @frecency ELSE COALESCE(frecency_settings,@frecency) END
+            WHERE user_id=@u;
+            IF @@ROWCOUNT=0 INSERT dbo.user_settings_protos (user_id,user_settings,frecency_settings) VALUES (@u,@preloaded,@frecency);
+            """, tx, ("u", owner), ("type", schema.Type), ("preloaded", preloaded), ("frecency", frecency));
+        await write.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<IResult> Patch(HttpContext http, SpacebarDatabase database, SpacebarEvents events, SettingsMessage schema, bool json, CancellationToken ct)
@@ -83,18 +199,9 @@ public static class SettingsProtoEndpoints
             catch (Exception e) when (InvalidInput(e)) { return Invalid(request); }
             var stored = schema.ToStorage(current);
             if (Encoding.UTF8.GetByteCount(stored) > MaxBytes) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-            // Upstream getOrDefault initializes BOTH columns on first save. Initialize an
-            // existing SQL NULL too, but never round-trip/rewrite the other settings document.
-            var preloaded = schema.Type == 1 ? stored : SettingsMessage.DefaultJson;
-            var frecency = schema.Type == 2 ? stored : SettingsMessage.DefaultFrecencyStorage;
-            await using var write = AccountSql.Command(db, """
-                UPDATE dbo.user_settings_protos SET
-                    user_settings=CASE WHEN @type=1 THEN @preloaded ELSE COALESCE(user_settings,@preloaded) END,
-                    frecency_settings=CASE WHEN @type=2 THEN @frecency ELSE COALESCE(frecency_settings,@frecency) END
-                WHERE user_id=@u;
-                IF @@ROWCOUNT=0 INSERT dbo.user_settings_protos (user_id,user_settings,frecency_settings) VALUES (@u,@preloaded,@frecency);
-                """, tx, ("u", owner), ("type", schema.Type), ("preloaded", preloaded), ("frecency", frecency));
-            await write.ExecuteNonQueryAsync(ct);
+            await WriteSettings(db, tx, owner, schema, stored, ct);
+            // Keep the raw wire document in step with the canonical JSON one.
+            await WriteProto(db, tx, owner, schema, current.Message.ToByteArray(), ct);
         }
         var binary = current.Base64;
         await tx.CommitAsync(ct);
