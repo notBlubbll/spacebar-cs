@@ -198,6 +198,7 @@ CaptchaDocGapsEndpoints.Map(app);
 QuestsDocGapsEndpoints.Map(app);
 OAuth2DocGapsEndpoints.Map(app);
 Pr621DocGapsEndpoints.Map(app);
+Pr628DocGapsEndpoints.Map(app);
 StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 
