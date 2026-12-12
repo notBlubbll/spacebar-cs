@@ -76,6 +76,11 @@ public static partial class AccountEndpoints
         MapRelationships(auth);
         MapLifecycle(auth);
         MapWebAuthn(api, auth);
+        // Documented routes consolidated from Docs/ staging files into their owning partials.
+        UserDocs.Map(app);
+        UserSettingsDocs.Map(app);
+        PresenceDocs.Map(app);
+        RelationshipsDocs.Map(app);
     }
 
     private sealed class AccountError(IResult result) : Exception { internal IResult Result => result; }

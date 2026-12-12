@@ -85,12 +85,6 @@ public static partial class MissingClientRoutes
         UsersJson("/api/users/@me/affinities/v2/channels", System.Array.Empty<object>());
         UsersJson("/api/users/@me/affinities/v2/users", System.Array.Empty<object>());
 
-        // ---- notification center --------------------------------------------------------------
-        UsersByMethod("/api/users/@me/notification-center/items/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersNoContent("/api/users/@me/notification-center/items/{id}/ack");
-        UsersNoContent("/api/users/@me/notification-center/items/bulk-ack");
-
         // ---- notification settings ------------------------------------------------------------
         UsersJson("/api/users/@me/notification-settings/declarative", new { });
         UsersJson("/api/users/@me/notification-settings/muted-games", System.Array.Empty<object>());
@@ -141,7 +135,6 @@ public static partial class MissingClientRoutes
 
         // ---- perks, activities and badges -----------------------------------------------------
         UsersNoContent("/api/users/@me/activate-perk-demo/{id}");
-        UsersNoContent("/api/users/@me/activities/subscribe");
         UsersNoContent("/api/users/@me/badges/{id}/acknowledge");
         UsersJson("/api/users/@me/perks-demos", System.Array.Empty<object>());
 
@@ -151,10 +144,6 @@ public static partial class MissingClientRoutes
         UsersNoContent("/api/users/@me/embedded-survey/action");
         UsersNoContent("/api/users/@me/embedded-surveys/{id}/responses");
         UsersNoContent("/api/users/@me/survey/{id}/seen");
-
-        // ---- game relationships ---------------------------------------------------------------
-        UsersByMethod("/api/users/@me/game-relationships/{id}/{id2}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
 
         // ---- rewards, games and wishlists -----------------------------------------------------
         UsersNoContent("/api/users/@me/tenure-reward/sync");
@@ -181,8 +170,6 @@ public static partial class MissingClientRoutes
         UsersJson("/api/user-offer-ids", System.Array.Empty<object>());
 
         // ---- friend discovery ----------------------------------------------------------------
-        UsersJson("/api/friend-suggestions", System.Array.Empty<object>());
-        UsersJson("/api/friend-suggestions/{id}", new { });
         UsersJson("/api/friend-finder/find-friends", System.Array.Empty<object>());
         UsersJson("/api/users/@me/connections/contacts/@me/external-friend-list-entries", System.Array.Empty<object>());
 
@@ -205,24 +192,5 @@ public static partial class MissingClientRoutes
         UsersOn("/api/users/@me/billing/stripe/payment-intents/payments/{id}", "GET", () => Results.Json(new { }));
         UsersOn("/api/users/@me/billing/eligible-application-subscription-guilds", "GET", () => Results.Json(System.Array.Empty<object>()));
 
-        // ---- literal route shadowed by the native /relationships/{id} route -------------------
-        // docs.discord.food: POST {user_ids, token} -> {failed_requests, successful_requests}.
-        Extra("/api/users/@me/relationships/bulk", async http =>
-        {
-            if (await User(http) is null) return SpacebarHttp.Unauthenticated(http.Request);
-            var ids = new List<string>();
-            try
-            {
-                var body = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body, cancellationToken: http.RequestAborted);
-                if (body.ValueKind == JsonValueKind.Object)
-                    foreach (var name in new[] { "user_ids", "add", "remove", "block" })
-                        if (body.TryGetProperty(name, out var values) && values.ValueKind == JsonValueKind.Array)
-                            foreach (var value in values.EnumerateArray())
-                                if (value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } id)
-                                    ids.Add(id);
-            }
-            catch (JsonException) { }
-            return Results.Json(new { failed_requests = System.Array.Empty<string>(), successful_requests = ids.ToArray() });
-        });
     }
 }

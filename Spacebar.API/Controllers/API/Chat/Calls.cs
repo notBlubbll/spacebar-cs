@@ -50,7 +50,6 @@ public static partial class ChatEndpoints
         Map("POST", channel + "/call/ring", PostRing);
         Map("POST", channel + "/call/stop-ringing", PostStopRinging);
         Map("PUT", channel + "/voice-status", PutVoiceStatus);
-        Map("POST", channel + "/pins/ack", PostPinsAck);
         Map("GET", "/api/guilds/{guildId}/voice-states/{userId}", GetGuildVoiceState);
     }
 

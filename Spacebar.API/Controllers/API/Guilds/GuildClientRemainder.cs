@@ -35,7 +35,6 @@ public static partial class GuildEndpoints
         Map(app, "POST", GuildPath + "/mfa", GuildMfa);
         Map(app, "PATCH", "/api/users/@me/guilds/settings", BulkMemberSettings);
         Map(app, "PUT", "/api/users/@me/clan", Clan);
-        Map(app, "POST", GuildPath + "/ack/{type}/{entity}", Ack);
         Map(app, "POST", GuildPath + "/migrate-command-scope", MigrateCommandScope);
         Map(app, "GET", RolePath + "/connections/configuration", RoleConnectionConfiguration);
         Map(app, "PUT", RolePath + "/connections/configuration", RoleConnectionConfiguration);

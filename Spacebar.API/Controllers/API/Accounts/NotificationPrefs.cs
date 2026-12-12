@@ -43,7 +43,9 @@ public static partial class AccountEndpoints
 
         auth.MapGet("/users/@me/notification-settings", GetNotificationSettings);
         auth.MapPatch("/users/@me/notification-settings", PatchNotificationSettings);
-        auth.MapGet("/users/@me/notification-center/items", GetNotificationCenterItems);
+        // Documented notification-center routes (the list, delete, item ack and bulk ack) are
+        // owned by AccountEndpoints.NotificationCenterDocs.cs.
+        NotificationCenterDocs.Map(app);
     }
 
     private static async Task<long> ReadNotificationFlags(SqlConnection db, long userId, CancellationToken ct)
