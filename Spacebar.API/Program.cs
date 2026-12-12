@@ -204,7 +204,6 @@ PresenceDocGapsEndpoints.Map(app);
 StickerDocGapsEndpoints.Map(app);
 QuestsDocGapsEndpoints.Map(app);
 Pr621DocGapsEndpoints.Map(app);
-CloudUploadsDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
 OAuth2DocGapsEndpoints.Map(app);

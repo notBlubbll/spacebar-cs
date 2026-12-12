@@ -444,7 +444,6 @@ public static partial class MissingClientRoutes
         "/api/users/@me/gift-code-deliveries",
         "/api/users/@me/gift-intent-dismissals",
         "/api/users/@me/gift-intents/dismiss",
-        "/api/users/@me/gravity-attachments",
         "/api/users/@me/gravity-attachments-upload",
         "/api/users/@me/gravity-icymi",
         "/api/users/@me/gravity-icymi-legacy",
