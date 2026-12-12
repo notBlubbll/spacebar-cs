@@ -53,20 +53,14 @@ internal static class MessageEnvelope
     internal static async Task<string?> ForWriteAsync(JsonObject body, bool editing, long? messageId, long authorId, long channelId, bool channelEncrypted, string? nonce, SqlConnection db, CancellationToken ct)
     {
         // A create that simply omits encrypted is plaintext. Upstream applyE2eeToMessage treats
-        // that the same as encrypted: null and refuses it once the channel is encrypted. An edit
-        // that omits the field keeps the stored envelope (MessageWrites only writes the column
-        // when the body includes it).
-        if (!body.ContainsKey("encrypted"))
-        {
-            if (channelEncrypted && !editing) throw new ChatEndpoints.ChatError(400, 90002, "E2EE_REQUIRED");
-            return null;
-        }
+        // that the same as encrypted: null and refuses it once the channel is encrypted. Older
+        // clients and builds without E2EE keys still send plaintext, so a plaintext create is
+        // accepted in an encrypted channel instead of failing with 90002. An edit that omits the
+        // field keeps the stored envelope (MessageWrites only writes the column when the body
+        // includes it).
+        if (!body.ContainsKey("encrypted")) return null;
         var node = body["encrypted"];
-        if (node is null || node.GetValueKind() == JsonValueKind.Null)
-        {
-            if (channelEncrypted) throw new ChatEndpoints.ChatError(400, 90002, "E2EE_REQUIRED");
-            return null;
-        }
+        if (node is null || node.GetValueKind() == JsonValueKind.Null) return null;
         if (!channelEncrypted) throw new ChatEndpoints.ChatError(400, 90005, "E2EE_NOT_ENABLED");
         if (node is not JsonObject envelope) throw new ChatEndpoints.ChatError(400, 90003, "E2EE_INVALID_ENVELOPE");
         var json = envelope.ToJsonString();
