@@ -190,6 +190,7 @@ EmailVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
 NotificationCenterDocGapsEndpoints.Map(app);
 app.MapDataHarvest();
+WidgetsDocGapsEndpoints.Map(app);
 app.MapApplicationsExtra();
 ApplicationDocGapsEndpoints.Map(app);
 GameInviteDocGapsEndpoints.Map(app);
