@@ -11,7 +11,7 @@ namespace Spacebar.Server;
 /// <c>Controllers/API/Applications/ApplicationEndpoints.cs</c> except the service
 /// validation route:
 /// <list type="bullet">
-/// <item><c>POST/GET/DELETE /webhooks/{id}</c>, <c>GET/PATCH/DELETE /webhooks/{id}/{token}</c>,
+/// <item><c>GET/PATCH/DELETE /webhooks/{id}</c>, <c>GET/PATCH/DELETE /webhooks/{id}/{token}</c>,
 /// <c>POST /webhooks/{id}/{token}</c>, <c>GET/PATCH/DELETE /webhooks/{id}/{token}/messages/{id}</c>,
 /// <c>GET/POST /channels/{id}/webhooks</c> and <c>GET /guilds/{id}/webhooks</c> are mapped there;</item>
 /// <item><c>POST /webhooks/{id}/{token}/github</c> is <c>GithubMessage</c>
