@@ -463,8 +463,7 @@ internal sealed partial class VoiceEndpoint
                             var userId = client!.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                             if (parsed.Identity.Length != 8 || System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(parsed.Identity).ToString(System.Globalization.CultureInfo.InvariantCulture) != userId)
                                 throw new InvalidDataException("Key package identity does not match the authenticated user");
-                            try { await voiceDave.OnKeyPackage(client, keyPackage); }
-                            catch (Exception e) { Console.WriteLine($"dave kp fail {e.GetType().Name}: {e.Message}"); }
+                            await voiceDave.OnKeyPackage(client, keyPackage);
                         }
                         break;
 

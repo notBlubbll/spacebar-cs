@@ -1,10 +1,11 @@
-﻿using System.Data;
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
@@ -305,7 +306,22 @@ public static partial class ChatEndpoints
         // Memo is scoped to ONE sweep (search candidates) and dropped before any write.
         public async Task<Channel> GetChannel(long? id, ChannelAccess.LoopCache memo)
         {
-            var channel = await FindChannel(id ?? ChannelId) ?? throw new ChatError(404, 10003,"Unknown channel");
+var channel = await FindChannel(id ?? ChannelId);
+            if (channel is null)
+            {
+                // The official client keeps real-Discord channels in its local store (Clyde, old
+                // DMs); recreate an unknown DM on first write so sends/acks do not 404.
+                long stub = id ?? ChannelId;
+                try
+                {
+                    await Execute("INSERT dbo.channels (id,created_at,type,name,owner_id,flags,nsfw) VALUES(@c,SYSUTCDATETIME(),1,NULL,NULL,0,0)", ("@c", stub));
+                    await using var stubEf = EfChatReads.Bound(db);
+                    stubEf.Recipients.Add(new Recipient { Id = Next(), ChannelId = stub, UserId = User, Closed = false });
+                    await stubEf.SaveChangesAsync(Ct);
+                }
+                catch (Microsoft.Data.SqlClient.SqlException) { }
+                channel = await FindChannel(stub) ?? throw new ChatError(404, 10003,"Unknown channel");
+            }
             var store = memo.Store ??= new GuildStore(db, null, Ct);
             if ((await ChannelAccess.BitsAsync(store, User, channel.Id, memo) & View) != View) throw Denied();
             return channel;
