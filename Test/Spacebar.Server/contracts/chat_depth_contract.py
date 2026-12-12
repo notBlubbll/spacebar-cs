@@ -389,7 +389,9 @@ def contract(origin, datasource):
         patched = call("PATCH", f"/users/@me/scheduled-messages/{job['id']}", owner, {"content": "sooner", "scheduled_timestamp": later})
         assert patched["content"] == "sooner" and patched["channel_id"] == channel
         checks += 1
-        call("POST", f"/users/@me/scheduled-messages/{job['id']}/send", owner, expected=204)
+        sent = call("POST", f"/users/@me/scheduled-messages/{job['id']}/send", owner, expected=200)
+        assert sent["content"] == "sooner" and sent["channel_id"] == channel
+        checks += 1
         assert sql_scalar(datasource, f"SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.scheduled_messages WHERE id={job['id']}") == "0"
         checks += 1
 

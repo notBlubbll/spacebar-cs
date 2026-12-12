@@ -144,7 +144,8 @@ def contract(origin, datasource):
     status, error = http(origin, "POST", "" + jobs, alice, {"channel_id": channel, "content": "   ", "send_at": iso(3600)})
     assert status == 400 and error["code"] == 50006, (status, error)
 
-    call("POST", f"{jobs}/{job['id']}/send", alice, expected=204)
+    sent = call("POST", f"{jobs}/{job['id']}/send", alice, expected=200)
+    assert sent["content"] == "sooner", sent
     assert call("GET", jobs, alice) == []
     delivered = [m for m in call("GET", f"/channels/{channel}/messages", alice) if m["content"] == "sooner"]
     assert len(delivered) == 1, delivered

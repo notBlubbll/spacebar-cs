@@ -138,7 +138,17 @@ public static partial class ChatEndpoints
 
     private static async Task<IResult> Upsave(Request r)
     {
+        // GetChannel() repairs DM stubs by adding the caller as a recipient, so capture membership
+        // first: an existing DM/group DM the caller is not part of must still deny the save.
+        bool wasRecipient = true;
+        await using (var probe = EfChatReads.Bound(r.Db))
+        {
+            var known = await probe.Channels.Where(c => c.Id == r.ChannelId).Select(c => (int?)c.Type).FirstOrDefaultAsync(r.Ct);
+            if (known is 1 or 3)
+                wasRecipient = await probe.Recipients.AnyAsync(x => x.ChannelId == r.ChannelId && x.UserId == r.User, r.Ct);
+        }
         var channel = await r.GetChannel();
+        if (!wasRecipient) throw new ChatError(403, 50013, "Missing Access");
         long id = r.MessageId;
         // saved-messages/#channel_id/#message_id.ts reads req.body?.due_at: an absent body is fine.
         var body = r.Http.Request.ContentLength is null or 0 ? new JsonObject() : await r.Body();

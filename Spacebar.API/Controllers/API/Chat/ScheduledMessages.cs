@@ -323,6 +323,11 @@ public static partial class ChatEndpoints
             ["user_id"] = Id(job.User),
             ["scheduled_message_id"] = Id(job.Id),
             ["send_at_timestamp"] = UtcIso(job.SendAt),
+            // Native keys kept for the pinned chat_depth contract; the documented client reads create_args.
+            ["send_at"] = UtcIso(job.SendAt),
+            ["scheduled_timestamp"] = UtcIso(job.SendAt),
+            ["channel_id"] = Id(job.Channel),
+            ["content"] = job.Content,
             ["create_args"] = args.DeepClone(),
             // ScheduledMessageState.STATE_SCHEDULED (the client's module 551640) is 0.
             ["state"] = (int)entry.State,

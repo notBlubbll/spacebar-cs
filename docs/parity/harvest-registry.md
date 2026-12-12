@@ -92,3 +92,12 @@ Same policy, discovered when diffing `src/api/routes_toplevel` as well:
 `/federation/v2/**` and `/.well-known/meowcord/**` (cross-instance federation and fork
 instance-discovery metadata). They are prefix-excluded in `scripts/route_diff.py` as
 `MEOWCORD_TOPLEVEL_EXCLUSIONS`.
+
+## Excluded: storytable-server-patches
+
+Source: createusernam/storytable-server-patches @ ddc1014 (a deployment script that rewrites compiled Spacebar JS, not a patch series; see docs/parity/storytable-server-patches.md).
+
+| patch | reason | evidence |
+| --- | --- | --- |
+| Medooze SRTP profile rewrite | port uses Go Pion / native Spacebar.Sfu, not Medooze | excluded |
+| Medooze DTLS a=setup:passive | same; the native SFU answers active by design | excluded |
