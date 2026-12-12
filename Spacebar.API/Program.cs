@@ -86,6 +86,7 @@ ChannelDocGapsEndpoints.Map(app);
 AiDocGapsEndpoints.Map(app);
 DirectoryEntryDocGapsEndpoints.Map(app);
 BillingDocGapsEndpoints.Map(app);
+Pr595DocGapsEndpoints.Map(app);
 PremiumReferralDocGapsEndpoints.Map(app);
 SubscriptionDocGapsEndpoints.Map(app);
         PaymentDocGapsEndpoints.Map(app);
