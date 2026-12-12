@@ -1,78 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Docs-gap hook for pages/reference.mdx
-// (https://docs.discord.food/reference, discord-userdoccers master).
-//
-// The page has no RouteHeader blocks: it documents the API's cross-cutting primitives
-// (snowflakes, ISO8601 datetimes, message formatting, CDN formatting and parameters,
-// locales, file types, HTTP conventions), not endpoints. This file therefore maps no
-// routes. What follows is the audit of the server's helpers against the page, and the
-// canonical implementation of every primitive whose existing helper deviates.
-//
-// Audit (existing helper -> finding):
-//
-// Snowflakes
-//   Spacebar.Util/SpacebarSnowflake.cs is correct: epoch 1420070400000, 42-bit timestamp,
-//   10-bit node (the documented 5-bit worker + 5-bit process) and 12-bit increment.
-//   The many ad hoc "(now - 1420070400000) << 22" generators and "(id >> 22) +
-//   1420070400000" readers in Chat/, Community/, Guilds/, Admin/ use the documented
-//   formula but are duplicated. The worker/process/increment accessors exist nowhere;
-//   DiscordSnowflake adds them. Ids are mostly serialized as strings (AccountSql.Id,
-//   CONVERT(varchar(20), ...)), but raw long ids still reach JSON in places; there is no
-//   single converter to fix that from this file.
-//
-// Magic snowflakes
-//   No constants exist anywhere in the server; DiscordMagicSnowflakes records the table.
-//
-// ISO8601
-//   There is no shared formatter. Call sites mix "yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
-//   "O" (seven fractional digits), "o", "yyyy-MM-ddTHH:mm:ss.ffffff+00:00",
-//   "yyyy-MM-ddTHH:mm:ss.000000+00:00" and "yyyy-MM-ddTHH:mm:ss.fffZ".
-//   DiscordIso8601 is the canonical wire formatter (UTC, microsecond precision, offset).
-//
-// Message formatting
-//   Mentions are parsed where the server needs them (notifications, allowed_mentions),
-//   but nothing renders the documented <t:TIMESTAMP:STYLE> timestamp styles or the
-//   <id:TYPE> guild navigation types. DiscordTimestampStyle implements the styles.
-//
-// CDN formatting
-//   Media/CdnImageVariants.cs clamps ?size= to 16..4096 instead of accepting only the
-//   documented powers of two plus 20, 22, 24, 28, 40, 44, 48, 56, 60, 80, 96, 100, 160,
-//   240, 300, 320, 480, 600, 640, 1280, 1536 and 3072; it parses "animated" loosely for
-//   GIF/WebP; quality only distinguishes "lossless"; keep_aspect_ratio and passthrough are
-//   not implemented. Media/MediaEndpoints.cs implements the migrated default-avatar
-//   formula ((id >> 22) % 6) but has no helper for the non-migrated (discriminator % 5) or
-//   team (team_id % 5) formulas. DiscordCdn provides all of the documented helpers.
-//
-// HTTP conventions
-//   Boolean query strings are read ad hoc ("== \"true\"", bool.TryParse), so the
-//   documented True/1 and False/0 spellings fail on most routes (DiscordQueryBoolean).
-//   X-Debug-Options, X-Discord-Features, X-Client-Trace-ID and X-Super-Properties are not
-//   read anywhere; they belong to shared middleware and are reported, not changed here.
-//
-// Locales
-//   There is no locale registry and no X-Discord-Locale / Accept-Language resolution: the
-//   locale is stored raw (only "en" -> "en-US" in Accounts/UserSettings.cs) and
-//   GatewayState derives country_code from its region. DiscordLocales records the
-//   documented table and resolution order.
-//
-// File types
-//   There is no validation of the documented ^(image|video|audio|\.[\w\-.]+)$ file-group
-//   values; DiscordFileType provides it.
 using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace Spacebar.Server;
-
-/// <summary>Docs-gap hook for pages/reference.mdx; see the file header for the audit.</summary>
-public static class ReferenceDocGapsEndpoints
-{
-    public static void Map(WebApplication app)
-    {
-        // No routes: pages/reference.mdx documents primitives, not endpoints, and every HTTP
-        // behaviour it describes belongs to shared middleware/controllers this file must not
-        // edit. The helpers below are the corrected implementations for the deviations found.
-    }
-}
 
 /// <summary>
 /// Snowflake layout from pages/reference.mdx#snowflake-format: a 42-bit millisecond
@@ -405,4 +335,21 @@ internal static class DiscordFileType
             : KeywordExtensions.TryGetValue(filter, out var extensions) &&
               extensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
     }
+}
+
+/// <summary>The API base URLs documented at pages/reference.mdx#base-url.</summary>
+internal static class DiscordApiBaseUrls
+{
+    internal const string Stable = "https://discord.com/api";
+    internal const string Ptb = "https://ptb.discord.com/api";
+    internal const string Canary = "https://canary.discord.com/api";
+
+    /// <summary>The documented host for a client release channel, or null when it has none.</summary>
+    internal static string? For(string? releaseChannel) => releaseChannel switch
+    {
+        "stable" => Stable,
+        "ptb" => Ptb,
+        "canary" => Canary,
+        _ => null,
+    };
 }

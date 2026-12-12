@@ -1062,3 +1062,111 @@ internal sealed partial class VoiceEndpoint
         Results.Json(new { code = status, message, request = SpacebarHttp.RequestLine(ctx.Request) }, statusCode: status);
 }
 
+
+/// <summary>Voice opcodes from pages/gateway/opcodes-and-close-codes.mdx.</summary>
+public static class VoiceOpcodes
+{
+    public static string? Name(int opcode) => opcode switch
+    {
+        0 => "Identify",
+        1 => "Select Protocol",
+        2 => "Ready",
+        3 => "Heartbeat",
+        4 => "Session Description",
+        5 => "Speaking",
+        6 => "Heartbeat ACK",
+        7 => "Resume",
+        8 => "Hello",
+        9 => "Resumed",
+        10 => "Signal",
+        11 => "Clients Connect",
+        12 => "Video",
+        13 => "Client Disconnect",
+        14 => "Session Update",
+        15 => "Media Sink Wants",
+        16 => "Voice Backend Version",
+        17 => "Channel Options Update",
+        18 => "Client Flags",
+        19 => "Speed Test",
+        20 => "Client Platform",
+        21 => "DAVE Protocol Prepare Transition",
+        22 => "DAVE Protocol Execute Transition",
+        23 => "DAVE Protocol Transition Ready",
+        24 => "DAVE Protocol Prepare Epoch",
+        25 => "MLS External Sender Package",
+        26 => "MLS Key Package",
+        27 => "MLS Proposals",
+        28 => "MLS Commit Welcome",
+        29 => "MLS Announce Commit Transition",
+        30 => "MLS Welcome",
+        31 => "MLS Invalid Commit Welcome",
+        32 => "No Route",
+        _ => null
+    };
+}
+
+/// <summary>Voice close event codes from pages/gateway/opcodes-and-close-codes.mdx.</summary>
+public static class VoiceCloseCodes
+{
+    public const int UnknownOpcode = 4001;
+    public const int FailedToDecodePayload = 4002;
+    public const int NotAuthenticated = 4003;
+    public const int AuthenticationFailed = 4004;
+    public const int AlreadyAuthenticated = 4005;
+    public const int SessionNoLongerValid = 4006;
+    public const int SessionTimeout = 4009;
+    public const int ServerNotFound = 4011;
+    public const int UnknownProtocol = 4012;
+    public const int WebRtcCrashed = 4013;
+    public const int Disconnected = 4014;
+    public const int VoiceServerCrashed = 4015;
+    public const int UnknownEncryptionMode = 4016;
+    public const int E2eeRequired = 4017;
+    public const int BadRequest = 4020;
+    public const int RateLimited = 4021;
+    public const int AllClientsDisconnected = 4022;
+
+    public static string? Name(int code) => code switch
+    {
+        UnknownOpcode => "Unknown opcode",
+        FailedToDecodePayload => "Failed to decode payload",
+        NotAuthenticated => "Not authenticated",
+        AuthenticationFailed => "Authentication failed",
+        AlreadyAuthenticated => "Already authenticated",
+        SessionNoLongerValid => "Session no longer valid",
+        SessionTimeout => "Session timeout",
+        ServerNotFound => "Server not found",
+        UnknownProtocol => "Unknown protocol",
+        WebRtcCrashed => "WebRTC crashed",
+        Disconnected => "Disconnected",
+        VoiceServerCrashed => "Voice server crashed",
+        UnknownEncryptionMode => "Unknown encryption mode",
+        E2eeRequired => "E2EE required",
+        BadRequest => "Bad request",
+        RateLimited => "Rate limited",
+        AllClientsDisconnected => "Disconnected",
+        _ => null
+    };
+
+    public static string? Explain(int code) => code switch
+    {
+        UnknownOpcode => "You sent an invalid opcode.",
+        FailedToDecodePayload => "You sent an invalid payload in your identifying to the Gateway.",
+        NotAuthenticated => "You sent a payload before identifying with the Gateway.",
+        AuthenticationFailed => "The token you sent in your identify payload is incorrect.",
+        AlreadyAuthenticated => "You sent more than one identify payload. Stahp.",
+        SessionNoLongerValid => "Your session is no longer valid.",
+        SessionTimeout => "Your session has timed out.",
+        ServerNotFound => "We can't find the server you're trying to connect to.",
+        UnknownProtocol => "We didn't recognize the protocol you sent.",
+        WebRtcCrashed => "The WebRTC connection crashed. Our bad! Try resuming.",
+        Disconnected => "Disconnect individual client (you were kicked, the main Gateway session was dropped, etc.). Should not reconnect.",
+        VoiceServerCrashed => "The server crashed. Our bad! Try resuming.",
+        UnknownEncryptionMode => "We didn't recognize your encryption.",
+        E2eeRequired => "This channel requires a client supporting E2EE via the DAVE Protocol.",
+        BadRequest => "You sent a malformed request.",
+        RateLimited => "Rate limit exceeded. Should not reconnect.",
+        AllClientsDisconnected => "Disconnect all clients (channel deleted, voice server changed, call ended, etc.). Should not reconnect.",
+        _ => null
+    };
+}
