@@ -165,6 +165,7 @@ app.MapOnboarding();
 app.MapJoinRequests();
 app.MapWebPushDevices();
 app.MapEmbeddedActivities();
+Pr626DocGapsEndpoints.Map(app);
 app.MapStreamPreviews();
 VoiceDocGapsEndpoints.Map(app);
 app.MapGuildMiscExtra();
