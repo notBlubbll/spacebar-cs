@@ -324,7 +324,11 @@ public static partial class GuildEndpoints
             if (dmType is not (1 or 3)) throw GuildError.Denied();
             Only(body, "name", "icon", "owner");
             var dmFields = new Dictionary<string, object?>();
-            if (body.TryGetProperty("name", out var n)) dmFields["name"] = String(n, "name", 1, 100);
+            // A group DM's custom name can be cleared; the type-4 system message then carries empty
+            // content, which clients render as "removed the custom group name" (docs #506/#507).
+            if (body.TryGetProperty("name", out var n))
+                dmFields["name"] = dmType == 3 && (n.ValueKind == JsonValueKind.Null || n.ValueKind == JsonValueKind.String && n.GetString()!.Length == 0)
+                    ? null : String(n, "name", 1, 100);
             // discord-oss #channel_id/index.ts:385 handleFile('/channel-icons/:id', icon).
             if (body.TryGetProperty("icon", out var icon)) dmFields["icon"] = icon.ValueKind == JsonValueKind.Null ? null
                 : await AccountEndpoints.SaveGuildImage(r.Http, "channel-icons", id, icon, r.Http.RequestAborted);
