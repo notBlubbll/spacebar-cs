@@ -196,8 +196,8 @@ PhoneVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
 UserSettingsDocGapsEndpoints.Map(app);
 app.MapDataHarvest();
-app.MapApplicationsExtra();
 WidgetsDocGapsEndpoints.Map(app);
+app.MapApplicationsExtra();
 ApplicationDocGapsEndpoints.Map(app);
 Pr635DocGapsEndpoints.Map(app);
 GameInviteDocGapsEndpoints.Map(app);
@@ -233,7 +233,7 @@ if (listRoutes)
 // EF Core builds its full model (now ~85+ mapped entities) lazily on first DbContext use;
 // observed cold-build cost is ~16s, which previously landed on whichever request happened to
 // be first (looked like a hang against clients/tests with ordinary timeouts). Pay that cost
-// once here during startup instead ΓÇö .Model access alone triggers the build with no DB round trip.
+// once here during startup instead — .Model access alone triggers the build with no DB round trip.
 using (var warmup = app.Services.CreateScope())
     _ = warmup.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>().Model;
 
