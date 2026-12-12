@@ -55,6 +55,8 @@ if (migrateOnly || !listRoutes)
 app.Use(ApiVersionPath.Normalize);
 app.UseWebSockets();
 app.UseRouting();
+// Before the operations middleware: it writes the 429 itself (Docs/RateLimitsDocGaps.cs).
+RateLimitsDocGapsEndpoints.Map(app);
 app.UseSpacebarOperations();
 app.UseCors();
 app.Use(async (context, next) =>
