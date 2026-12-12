@@ -100,6 +100,7 @@ app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
 app.MapUserClient();
+UserDocGapsEndpoints.Map(app);
 app.MapAvatarDecorations();
 app.MapPrideFlags();
 app.MapBadges();
