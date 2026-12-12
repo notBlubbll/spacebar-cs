@@ -82,6 +82,7 @@ app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
 ChannelDocGapsEndpoints.Map(app);
+ChannelDocGapsEndpoints.Map(app);
 AiDocGapsEndpoints.Map(app);
 DirectoryEntryDocGapsEndpoints.Map(app);
 BillingDocGapsEndpoints.Map(app);
