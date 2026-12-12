@@ -1515,6 +1515,14 @@ public static class AdminUsersAndConfig
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
+
+    // Apex Experiment Surface (docs: topics/experiments#apex-experiment-surface).
+    internal enum ApexExperimentSurface { Api = 1, App = 2, DeveloperPortal = 3, AdminPanel = 4, AdsBudgetAb = 5, AvWorker = 6, Seo = 7, Marketing = 8 }
+    // GET /apex/experiments only serves the client-facing surfaces; API, ADMIN_PANEL,
+    // ADS_BUDGET_AB and AV_WORKER are internal.
+    private static readonly ApexExperimentSurface[] ApexExperimentQuerySurfaces =
+        [ApexExperimentSurface.App, ApexExperimentSurface.DeveloperPortal, ApexExperimentSurface.Seo, ApexExperimentSurface.Marketing];
+
     private static object?[] Assign(string name, int variant, int flags, string? config) =>
         [ExperimentHash(name), variant, flags, 1, variant, config];
 
@@ -1630,6 +1638,12 @@ public static class AdminUsersAndConfig
 
     private static async Task<IResult> GetApexExperiments(HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
+        // The documented surface query is optional (older callers omit it); when sent it must
+        // name a client-facing surface.
+        if (http.Request.Query.TryGetValue("surface", out var surfaceValue)
+            && (!int.TryParse(surfaceValue.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var surface)
+                || !ApexExperimentQuerySurfaces.Contains((ApexExperimentSurface)surface)))
+            return BadRequestError(50035, "Invalid Form Body");
         var user = await http.RequestServices.GetRequiredService<SpacebarSessions>()
             .FindUserAsync(http.Request.Headers.Authorization.ToString(), ct);
         await using var db = await database.OpenAsync(ct);
