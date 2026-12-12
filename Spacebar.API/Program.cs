@@ -162,6 +162,7 @@ app.MapJoinRequests();
 app.MapWebPushDevices();
 app.MapEmbeddedActivities();
 app.MapStreamPreviews();
+VoiceDocGapsEndpoints.Map(app);
 app.MapGuildMiscExtra();
 AutoModerationDocGapsEndpoints.Map(app);
 app.MapExtras();
