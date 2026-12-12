@@ -271,6 +271,17 @@ def contract(origin, datasource):
         assert acked["channel_id"] == channel and acked["message_id"] == mid and isinstance(acked["version"], int)
         checks += 1
 
+        # POST /read-states/ack: the single-entry twin of ack-bulk (Rigel). The bare entry and
+        # the ack-bulk envelope are both accepted, and both fire MESSAGE_ACK.
+        call("POST", "/read-states/ack", owner, {"channel_id": channel, "message_id": mid, "read_state_type": 0}, expected=204)
+        acked = wait_for(ws, "MESSAGE_ACK")
+        assert acked["channel_id"] == channel and acked["message_id"] == mid and isinstance(acked["version"], int)
+        checks += 1
+        call("POST", "/read-states/ack", owner, {"read_states": [{"channel_id": channel, "message_id": mid}]}, expected=204)
+        acked = wait_for(ws, "MESSAGE_ACK")
+        assert acked["channel_id"] == channel and acked["message_id"] == mid
+        checks += 1
+
         # DELETE .../threads/ack clears the caller's unread state for every thread under the parent.
         thread = call("POST", f"/channels/{channel}/threads", owner, {"name": "ack-thread", "type": 11})["id"]
         call("POST", f"/channels/{thread}/messages", owner, {"content": "thread-unread"})

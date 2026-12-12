@@ -78,14 +78,22 @@ public static partial class ChatEndpoints
             var added = (await r.Rows(ThreadMemberSelect + " WHERE t.id=@c AND t.member_idx=@idx", ReadThreadMember, ("@c", thread.Id), ("@idx", memberIndex))).Single();
             var members = await GuildEndpoints.ThreadMemberRows(r.ThreadGuild, thread.Guild!.Value, [target]);
             added["member"] = System.Text.Json.JsonSerializer.SerializeToNode(members[target]);
-            r.Notify(thread, "THREAD_MEMBERS_UPDATE", new { guild_id = Id(thread.Guild!.Value), id = Id(thread.Id), member_count = count, added_members = new[] { added } });
+            var addedUpdate = new { guild_id = Id(thread.Guild!.Value), id = Id(thread.Id), member_count = count, added_members = new[] { added } };
+            // discord-oss ThreadMember.join emits THREAD_MEMBERS_UPDATE to the thread's channel
+            // audience and to the joining user (who may not be subscribed yet).
+            r.Notify(thread, "THREAD_MEMBERS_UPDATE", addedUpdate);
+            r.NotifyUser(target, "THREAD_MEMBERS_UPDATE", addedUpdate);
             channel["member_count"] = count;
             channel["newly_created"] = false;
             r.NotifyUser(target, "THREAD_CREATE", channel, thread);
         }
         else
         {
-            r.Notify(thread, "THREAD_MEMBERS_UPDATE", new { guild_id = Id(thread.Guild!.Value), id = Id(thread.Id), member_count = count, removed_member_ids = new[] { Id(target) } });
+            var removedUpdate = new { guild_id = Id(thread.Guild!.Value), id = Id(thread.Id), member_count = count, removed_member_ids = new[] { Id(target) } };
+            // discord-oss ThreadMember.leave emits the same update to the channel audience and to
+            // the leaving user (a private-thread leaver may no longer be able to view the thread).
+            r.Notify(thread, "THREAD_MEMBERS_UPDATE", removedUpdate);
+            r.NotifyUser(target, "THREAD_MEMBERS_UPDATE", removedUpdate);
             if (thread.Type == 12) r.NotifyUser(target, "THREAD_DELETE", new { id = Id(thread.Id), guild_id = Id(thread.Guild!.Value), parent_id = Id(parent.Id), type = thread.Type });
         }
         return Results.NoContent();

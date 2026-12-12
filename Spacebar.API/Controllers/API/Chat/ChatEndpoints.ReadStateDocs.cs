@@ -10,6 +10,7 @@
 //   POST   /guilds/{guild.id}/ack/{read_state.type}/{entity.id}   Guilds/GuildClientRemainder.cs (204 no-op)
 //   POST   /users/@me/{read_state.type}/{entity.id}/ack           missing
 //   POST   /read-states/ack-bulk                                 CHANNEL (type 0) only
+//   POST   /read-states/ack                                      single-entry twin of ack-bulk (Rigel)
 //   DELETE /channels/{read_state.id}/messages/ack                 CHANNEL (type 0) only
 //
 // Consolidated from Docs/ReadStateDocGaps.cs into ChatEndpoints: the missing user-feature ack is
@@ -55,6 +56,7 @@ public static partial class ChatEndpoints
             Map(HttpMethods.Post, "/api/guilds/{guildId:long}/ack/{readStateType:int}/{entityId:long}", AckGuildFeature);
             Map(HttpMethods.Post, "/api/channels/{channelId:long}/pins/ack", PinsAckEvent);
             Map(HttpMethods.Post, "/api/read-states/ack-bulk", BulkAckAllTypes);
+            Map(HttpMethods.Post, "/api/read-states/ack", SingleAckAllTypes);
             Map(HttpMethods.Delete, "/api/channels/{channelId:long}/messages/ack", DeleteAnyReadState);
         }
 
@@ -128,6 +130,28 @@ public static partial class ChatEndpoints
             if (body["read_states"] is not JsonArray states) throw Invalid("read_states must be an array");
             // AckBulkSchema maxItems is 100 (discord-oss schemas/uncategorised/MessageAcknowledgeSchema.ts).
             if (states.Count > 100) throw Invalid("Must be 100 or fewer in length.");
+            await ApplyAcks(r, AckEntries(states));
+            return Results.NoContent();
+        }
+
+        // ---- POST /read-states/ack ----------------------------------------------------------------
+        // Rigel extension (rigel-server src/routes/api/read_states.rs:13): the single-entry twin of
+        // ack-bulk. Same semantics as ack-bulk with one entry -- read_state_type defaults to CHANNEL,
+        // channel_id names the resource, message_id must be greater than 0 or the update is ignored,
+        // and the matching Message Ack / Guild Feature Ack / User Non Channel Ack event is fired.
+        // Both the ack-bulk envelope and a bare entry are accepted so existing Rigel clients
+        // ({ read_states: [entry] }) and single-entry callers ({ channel_id, message_id }) agree.
+        private static async Task<IResult> SingleAckAllTypes(Request r)
+        {
+            var body = await r.Body();
+            JsonArray states = body["read_states"] is JsonArray listed ? listed : new JsonArray(body.DeepClone());
+            if (states.Count > 100) throw Invalid("Must be 100 or fewer in length.");
+            await ApplyAcks(r, AckEntries(states));
+            return Results.NoContent();
+        }
+
+        private static List<(int Type, long Resource, long Entity)> AckEntries(JsonArray states)
+        {
             var updates = new List<(int Type, long Resource, long Entity)>();
             foreach (var entry in states)
             {
@@ -137,7 +161,12 @@ public static partial class ChatEndpoints
                 long entity = Snowflake(Text(obj, "message_id"), "message_id", allowZero: true);
                 if (entity > 0) updates.Add((type, resource, entity));
             }
-            // Same lock order for every request that acknowledges overlapping resources.
+            return updates;
+        }
+
+        // Same lock order for every request that acknowledges overlapping resources.
+        private static async Task ApplyAcks(Request r, List<(int Type, long Resource, long Entity)> updates)
+        {
             foreach (var (type, resource, entity) in updates.OrderBy(x => x.Resource))
             {
                 if (type == 0)
@@ -155,7 +184,6 @@ public static partial class ChatEndpoints
                 r.NotifyUser(r.User, guildFeature ? "GUILD_FEATURE_ACK" : "USER_NON_CHANNEL_ACK",
                     FeatureAck(type, resource, entity));
             }
-            return Results.NoContent();
         }
 
         // ---- DELETE /channels/{read_state.id}/messages/ack ----------------------------------------
