@@ -505,8 +505,16 @@ public static partial class MissingClientRoutes
 
     private static async Task<IResult> PremiumSubscription(GuildRequest r)
     {
-        await r.Authority(GuildsGuildId(r));
+        long guildId = GuildsGuildId(r);
+        await r.Authority(guildId);
         long id = r.Id("id2");
+        // A Boost subscription is a slot application; the store-subscription table is a different feature.
+        if (await r.Db.Scalar("SELECT TOP 1 user_id FROM dbo.guild_boost_slots WHERE guild_id=@g AND subscription_id=@id;", ("g", guildId), ("id", id)) is long booster)
+        {
+            if (HttpMethods.IsDelete(r.Http.Request.Method))
+                return await GuildBoosts.Remove(r.Db.Connection, r.Db.Transaction, guildId, id, r.Db.Token);
+            return Results.Json(new { id = GuildInput.Snow(id), guild_id = GuildInput.Snow(guildId), user_id = GuildInput.Snow(booster), ended = false });
+        }
         var rows = await r.Db.Rows("""
             SELECT id,user_id,sku_ids,entitlement_ids,current_period_start,current_period_end,status,canceled_at,country,created_at
             FROM dbo.store_subscriptions WHERE id=@id

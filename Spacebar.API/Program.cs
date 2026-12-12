@@ -110,6 +110,7 @@ app.MapUsernameAvailability();
 app.MapSettingsProto();
 app.MapGateway();
 app.MapGuilds();
+GuildBoosts.Map(app);
 app.MapGuildClientRemainder();
 app.MapChat();
 app.MapCalls();

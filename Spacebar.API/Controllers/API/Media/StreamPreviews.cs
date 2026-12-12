@@ -14,11 +14,14 @@ internal static class StreamPreviewEndpoints
     internal static void MapStreamPreviews(this WebApplication app)
     {
         var cache = new PreviewCache();
-        var routes = app.MapGroup("/api/streams/{stream_key}");
-        routes.AddEndpointFilter(InstanceEndpoints.RequireSession);
-        routes.MapPost("/notify", () => Results.NoContent());
-        routes.MapGet("/preview", (HttpContext http, string stream_key) => Get(http, stream_key, cache));
-        routes.MapPost("/preview", (HttpContext http, string stream_key) => Upload(http, stream_key, cache));
+        foreach (var prefix in new[] { "/api/streams/{stream_key}", "/api/v9/streams/{stream_key}" })
+        {
+            var routes = app.MapGroup(prefix);
+            routes.AddEndpointFilter(InstanceEndpoints.RequireSession);
+            routes.MapPost("/notify", () => Results.NoContent());
+            routes.MapGet("/preview", (HttpContext http, string stream_key) => Get(http, stream_key, cache));
+            routes.MapPost("/preview", (HttpContext http, string stream_key) => Upload(http, stream_key, cache));
+        }
         _ = cache.Sweep(app.Services, app.Lifetime.ApplicationStopping);
     }
 

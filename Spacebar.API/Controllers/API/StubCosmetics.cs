@@ -29,7 +29,6 @@ internal static class StubCosmetics
         Fixture("/users/@me/outbound-promotions/codes", "[]");
         // /users/@me/entitlements and /guilds/{guild_id}/entitlements read the native
         // dbo.entitlements table in Community/Entitlements.cs.
-        Fixture("/users/@me/guilds/premium/subscriptions", "[]");
         Fixture("/users/@me/program-rewards", """{"rewards":[]}""");
         Fixture("/users/@me/survey", """{"survey":null}""");
         Fixture("/users/@me/custom-themes", """{"custom_themes":[]}""");

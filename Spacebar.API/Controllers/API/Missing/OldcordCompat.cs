@@ -234,40 +234,7 @@ public static class OldcordCompat
     private static async Task<IResult> GuildBoostCreate(HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
     {
         if (!TryId(http, "guildId", out var gid)) return Error(404, 10004, "Unknown Guild");
-        await Body(http);
-        await using var db = await database.OpenAsync(ct);
-        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        int count;
-        int tier;
-        string featuresJson;
-        await using (var cmd = AccountSql.Command(db,
-            "SELECT premium_subscription_count,premium_tier,features FROM dbo.guilds WITH (UPDLOCK,HOLDLOCK) WHERE id=@g;", tx, ("g", gid)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) return Error(404, 10004, "Unknown Guild");
-            count = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
-            tier = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
-            featuresJson = reader.IsDBNull(2) ? "[]" : reader.GetString(2);
-        }
-        count++;
-        // Oldcord GuildService.createGuildSubscription thresholds and feature grants.
-        var computed = count >= 20 ? 3 : count >= 10 ? 2 : count >= 2 ? 1 : 0;
-        tier = Math.Max(tier, computed);
-        var features = new HashSet<string>();
-        try { foreach (var f in JsonSerializer.Deserialize<string[]>(featuresJson) ?? []) features.Add(f); } catch (JsonException) { }
-        string[] grants = count >= 20 ? ["ANIMATED_ICON", "INVITE_SPLASH", "BANNER", "NEWS", "VANITY_URL"]
-            : count >= 10 ? ["ANIMATED_ICON", "INVITE_SPLASH", "BANNER", "NEWS"]
-            : count >= 2 ? ["ANIMATED_ICON", "INVITE_SPLASH"] : [];
-        foreach (var f in grants) features.Add(f);
-        await using (var cmd = AccountSql.Command(db,
-            "UPDATE dbo.guilds SET premium_subscription_count=@c,premium_tier=@t,features=@f WHERE id=@g;", tx,
-            ("c", count), ("t", tier), ("f", JsonSerializer.Serialize(features)), ("g", gid)))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-        var subscriptionId = snowflakes.Next();
-        // Limitation: this snapshot has no dbo.guild_subscriptions table, so the subscription id is
-        // issued for this response only and is not stored (see docs/parity/oldcord-routes.md).
-        return Results.Json(new { id = AccountSql.Id(subscriptionId), guild_id = AccountSql.Id(gid), user_id = Caller(http), ended = false });
+        return await GuildBoosts.Apply(http, gid, database, snowflakes, ct);
     }
 
     private static async Task<IResult> LegacyNick(HttpContext http, SpacebarDatabase database, CancellationToken ct)

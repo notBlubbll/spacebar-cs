@@ -106,8 +106,8 @@ public static partial class MissingClientRoutes
 
         // ---- premium --------------------------------------------------------------------------
         // Gravecord boost_cancel.rs / boost_uncancel.rs: POST with no body.
-        UsersNoContent("/api/users/@me/guilds/premium/subscription-slots/{id}/cancel");
-        UsersNoContent("/api/users/@me/guilds/premium/subscription-slots/{id}/uncancel");
+        Handle("/api/users/@me/guilds/premium/subscription-slots/{id}/cancel", UsersAuth(http => GuildBoosts.SetCanceled(http, true)));
+        Handle("/api/users/@me/guilds/premium/subscription-slots/{id}/uncancel", UsersAuth(http => GuildBoosts.SetCanceled(http, false)));
         UsersJson("/api/users/@me/guilds/premium/subscriptions/cooldown", new { });
         UsersJson("/api/users/@me/premium-group/invites", System.Array.Empty<object>());
         UsersByMethod("/api/users/@me/premium-group/invites/{id}", method =>

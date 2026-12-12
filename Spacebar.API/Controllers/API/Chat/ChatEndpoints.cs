@@ -322,6 +322,17 @@ var channel = await FindChannel(id ?? ChannelId);
                 catch (Microsoft.Data.SqlClient.SqlException) { }
                 channel = await FindChannel(stub) ?? throw new ChatError(404, 10003,"Unknown channel");
             }
+            // A DM stubbed by one participant has only that recipient. Repair the list on access so the
+            // other party's client can ack/type/send instead of getting a bare 403.
+            if (channel.Type == 1)
+            {
+                await using var dmEf = EfChatReads.Bound(db);
+                if (!await dmEf.Recipients.AnyAsync(x => x.ChannelId == channel.Id && x.UserId == User, Ct))
+                {
+                    dmEf.Recipients.Add(new Recipient { Id = Next(), ChannelId = channel.Id, UserId = User, Closed = false });
+                    await dmEf.SaveChangesAsync(Ct);
+                }
+            }
             var store = memo.Store ??= new GuildStore(db, null, Ct);
             if ((await ChannelAccess.BitsAsync(store, User, channel.Id, memo) & View) != View) throw Denied();
             return channel;

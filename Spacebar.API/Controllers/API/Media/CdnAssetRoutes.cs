@@ -32,10 +32,14 @@ public static class CdnAssetRoutes
             return Results.Json(new { cachedBytes = CdnImageVariants.CacheBytesUsed, entries = CdnImageVariants.CacheEntryCount });
         });
         routes.MapGet("/bad-domains/{file}", (Func<HttpContext, Task<IResult>>)BadDomains);
+        // The client addresses the CDN through the API origin as well (/api/bad-domains, /api/changelogs).
+        routes.MapGet("/api/bad-domains/{file}", (Func<HttpContext, Task<IResult>>)BadDomains);
         routes.MapGet("/bad-hash-delta", (Func<HttpContext, Task<IResult>>)BadHashDelta);
         routes.MapGet("/changelogs/config_{platform}.json", (Func<HttpContext, Task<IResult>>)(ctx => ChangelogConfig(ctx)));
+        routes.MapGet("/api/changelogs/config_{platform}.json", (Func<HttpContext, Task<IResult>>)(ctx => ChangelogConfig(ctx)));
         // changelogs.ts registers /:locale.json. The bare locale stays so an extension-less URL still resolves.
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}.json", ChangelogDocument);
+        routes.MapGet("/api/changelogs/{platform}/{changelogId}/{locale}.json", ChangelogDocument);
         routes.MapGet("/changelogs/{platform}/{changelogId}/{locale}", ChangelogDocument);
         async Task<IResult> ContentAsset(HttpContext ctx, string file)
         {

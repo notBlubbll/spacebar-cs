@@ -29,8 +29,7 @@ public static partial class GuildEndpoints
         Map(app, "GET", GuildPath + "/shield.svg", Shield, anonymous: true);
         Map(app, "GET", GuildPath + "/profile", GuildEndpoints.ReadMiscProfile);
         // These routes deliberately return fixed/unsupported responses in the pinned upstream handlers.
-        Map(app, "GET", GuildPath + "/premium/subscriptions", EmptyGuildList);
-        Map(app, "GET", "/api/users/@me/guilds/premium/subscription-slots", EmptyGuildList);
+        Map(app, "GET", GuildPath + "/premium/subscriptions", GuildSubscriptions);
         Map(app, "GET", ChannelPath + "/directory-entries", EmptyGuildList);
         // Integrations list/removal live in Community/GuildIntegrationDirectory.cs (same partial).
         GuildIntegrationDirectory.MapIntegrations(app);
@@ -42,6 +41,9 @@ public static partial class GuildEndpoints
     }
 
     private static Task<IResult> EmptyGuildList(GuildRequest _) => Task.FromResult(Results.Json(Array.Empty<object>()));
+
+    private static Task<IResult> GuildSubscriptions(GuildRequest r) =>
+        GuildBoosts.GuildSubscriptions(r.Id("guildId"), r.User, r.Http.RequestServices.GetRequiredService<SpacebarDatabase>(), r.Http.RequestAborted);
 
     // Surgical addition (documented in .opencode-findings/onboarding-implementation.md, part of the
     // guild-onboarding parity slice): GET already existed here, hardcoded to always 404 (no storage
