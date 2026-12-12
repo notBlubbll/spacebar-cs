@@ -16,6 +16,10 @@ public static partial class AccountEndpoints
     public static void MapAccounts(this WebApplication app)
     {
         TemporarySessionsWorkerRegistration.Register(app);
+        // topics/captcha-handling.mdx: solution headers and the documented challenge fields.
+        CaptchaChallenge.Map(app);
+        // topics/email-verification.mdx: echo the caller's token on an authorized /auth/verify.
+        AuthorizedVerifyTokenEcho.Map(app);
         app.Use(SpacebarSessions.CaptureOrigin);
         app.MapGet("/reset-password", PasswordResetForm);
         var api = app.MapGroup("/api");
