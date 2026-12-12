@@ -196,6 +196,7 @@ SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
 StickerDocGapsEndpoints.Map(app);
 ErrorsDocGapsEndpoints.Map(app);
+PresenceDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
 CaptchaDocGapsEndpoints.Map(app);
