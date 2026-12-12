@@ -181,6 +181,7 @@ AuditLogDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
+Pr621DocGapsEndpoints.Map(app);
 StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 
