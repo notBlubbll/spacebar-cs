@@ -189,6 +189,7 @@ CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
+MessageDocGapsEndpoints.Map(app);
 QuestsDocGapsEndpoints.Map(app);
 OAuth2DocGapsEndpoints.Map(app);
 Pr621DocGapsEndpoints.Map(app);
