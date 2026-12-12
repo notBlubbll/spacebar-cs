@@ -25904,7 +25904,7 @@
                     "nsfw_properties": {
                         "anyOf": [
                             {
-                                "$ref": "#/definitions/DiscoveryNsfwProperties"
+                                "$ref": "#/definitions/DiscoveryNSFWProperties"
                             },
                             {
                                 "type": "null"
@@ -25969,7 +25969,7 @@
                     "reason"
                 ]
             },
-            "DiscoveryNsfwProperties": {
+            "DiscoveryNSFWProperties": {
                 "type": "object",
                 "properties": {
                     "channels": {

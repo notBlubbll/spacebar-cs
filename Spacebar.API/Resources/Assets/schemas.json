@@ -26461,7 +26461,7 @@
             "nsfw_properties": {
                 "anyOf": [
                     {
-                        "$ref": "#/definitions/DiscoveryNsfwProperties"
+                        "$ref": "#/definitions/DiscoveryNSFWProperties"
                     },
                     {
                         "type": "null"
@@ -26532,7 +26532,7 @@
         ],
         "$schema": "http://json-schema.org/draft-07/schema#"
     },
-    "DiscoveryNsfwProperties": {
+    "DiscoveryNSFWProperties": {
         "type": "object",
         "properties": {
             "channels": {
