@@ -172,6 +172,7 @@ app.MapStubCosmetics();
 app.MapEmailPhoneVerification();
 EmailVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
+NotificationCenterDocGapsEndpoints.Map(app);
 app.MapDataHarvest();
 app.MapApplicationsExtra();
 ApplicationDocGapsEndpoints.Map(app);

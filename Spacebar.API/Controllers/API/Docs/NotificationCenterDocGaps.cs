@@ -17,6 +17,7 @@
 // touching the shared files (concurrent work owns them). Acknowledgement is persisted in the
 // acked_at column added by Sql/0085_notification_center_acked_at.sql; dismissal reuses
 // dismissed_at, so acknowledged items stay in the feed while deleted ones disappear.
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Routing;
