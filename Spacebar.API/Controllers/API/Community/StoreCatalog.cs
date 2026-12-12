@@ -48,10 +48,63 @@ public static partial class CommunityEndpoints
         Route(api, "GET", "/shop/search", ShopSearch);
         Route(api, "GET", "/storefront/collections", StorefrontCollections);
         Route(api, "GET", "/storefront/collections/applications", StorefrontApplications);
+        Route(api, "GET", "/storefront/recommended-items", StorefrontRecommendedItems);
         Route(api, "GET", "/store/published-listings/skus", PublishedListingSkus);
-        Route(api, "GET", "/sticker-packs/{pack_id}", StickerPack);
+        Route(api, "GET", "/sticker-packs/{pack_id}", StickerPack, anonymous: true);
         MapApplicationDirectory(api);
         MapGifsAndBadges(api);
+    }
+
+    // storefront/recommended-items.ts (native client Shop Gifts): the recommendation rail for the
+    // collectibles application. The client deserializes StorefrontRecommendationsResponse; each
+    // entry is a single-field StorefrontRecommendedItem whose field is not pinned in the mirror,
+    // so the entry carries every candidate key (sku_id/store_listing_id/product/products) - serde
+    // ignores fields it does not expect - with the product taken from the embedded catalogue.
+    private static async Task<IResult> StorefrontRecommendedItems(Request r)
+    {
+        var catalog = await PublicCatalog(r);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var items = new List<Dictionary<string, object?>>();
+        foreach (var product in catalog.Products)
+        {
+            if (product.GetValueOrDefault("sku_id") is not string sku || !seen.Add(sku)) continue;
+            if (product.GetValueOrDefault("type") is not int type || type is not (0 or 1 or 2 or 3)) continue;
+            var shaped = RecommendedProduct(product);
+            items.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["sku_id"] = sku,
+                ["store_listing_id"] = product.GetValueOrDefault("store_listing_id") ?? sku,
+                ["product"] = shaped,
+                ["products"] = new[] { shaped },
+            });
+            if (items.Count == 12) break;
+        }
+        return Results.Json(new Dictionary<string, object?> { ["recommended_items"] = items });
+    }
+
+    // Superset of StorefrontProduct's fields: the catalogue product plus the identifiers and
+    // nested shapes the native type may require.
+    private static Dictionary<string, object?> RecommendedProduct(Dictionary<string, object?> product)
+    {
+        var sku = product.GetValueOrDefault("sku_id") as string ?? "";
+        var shaped = new Dictionary<string, object?>(product, StringComparer.Ordinal)
+        {
+            ["id"] = sku,
+            ["application_id"] = CollectiblesApplication,
+            ["sku_ids"] = new[] { sku },
+            ["summary"] = product.GetValueOrDefault("summary") ?? " ",
+            ["skus"] = Array.Empty<object>(),
+            ["tenant_metadata"] = new Dictionary<string, object?>(),
+            ["collectibles"] = new Dictionary<string, object?>
+            {
+                ["primary_collection_id"] = null,
+                ["primary_collection_styles"] = null,
+                ["primary_collection_will_unpublish_at"] = null,
+                ["badge_override"] = null,
+                ["hide_badge"] = false,
+            },
+        };
+        return shaped;
     }
 
     // collectibles-categories/index.ts: the category array alone.
