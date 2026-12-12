@@ -114,6 +114,7 @@ app.MapPublicBlog();
 app.MapPublicSupport();
 app.MapTeams();
 app.MapReports();
+ReportsDocGapsEndpoints.Map(app);
 app.MapAccounts();
 app.MapRemoteAuth();
 app.MapRemoteAuthGateway();
