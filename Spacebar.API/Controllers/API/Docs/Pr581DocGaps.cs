@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Discord API docs PR 581 "document user badges" (discord-userdoccers pages/resources/user.mdx):
+//   GET /users/{user.id}/badges  Get User Badges
+//
+// Documented structures implemented here:
+//   User Badge Structure, User Badge Rarity, User Badge Tier Structure,
+//   User Badge Tier Requirement Structure, User Badge Progress Structure.
+//
+// The legacy badge directory (BadgeEndpoints.cs, discord-oss port) already owns
+// /api/users/{userId}/badges and answers { badges: [...] } with the discord-oss shape. A
+// constrained route parameter outranks an unconstrained one in ASP.NET endpoint routing, so
+// this file maps /api/users/{userId:long}/badges and wins for numeric (snowflake) user ids
+// while @me and non-numeric ids keep the legacy handler. Nothing else is touched.
+//
+// Data mapping (the local schema has no Discord badge catalog):
+//   badge_id             the dbo.badges id as a number; non-numeric legacy keys get a stable
+//                        FNV-1a derived id because the documented field is an integer
+//   name                 dbo.badges.description (the display name in this port)
+//   description          dbo.badges.details when set, otherwise the name
+//   rarity               dbo.badges.rarity, overridden by users.badge_overrides
+//                        ({ "levels": {id: rarity}, "rarity": {id: rarity} }), clamped to 1-5
+//   simple_icon_url      <cdn>/badge-icons/<icon>.png (same URL as GifsAndBadges.cs)
+//   is_earnable          false: every dbo.badges row is admin-granted in this port
+//   owned                whether the id is in users.badge_ids
+//   tiers / progress     empty arrays: no tier or progress rows exist locally
+//   obtained_at, info_label, complex_icon_*, current_tier, tier_obtained_at
+//                        not persisted anywhere in this schema, so omitted (all optional)
+//
+// A user's own request returns the whole dbo.badges catalog with owned flags, as documented
+// ("when fetching your own badges, this returns all badges, including ones you don't own").
+// Another user's request returns only the badges they own; hidden badges
+// (account_preferences.badge_settings.hidden_badges) are omitted from other viewers.
+using System.Globalization;
+using System.Text.Json;
+
+namespace Spacebar.Server;
+
+public static class Pr581DocGapsEndpoints
+{
+    public static void Map(WebApplication app)
+    {
+        app.MapGet("/api/users/{userId:long}/badges", GetUserBadges)
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
+    }
+
+    private static async Task<IResult> GetUserBadges(long userId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
+    {
+        long viewer = ClientCompatibility.UserId(http);
+        bool self = viewer == userId;
+        await using var db = await database.OpenAsync(ct);
+
+        string? badgeIdsJson = null, overridesJson = null, preferencesJson = null;
+        await using (var userCmd = AccountSql.Command(db,
+            "SELECT badge_ids, badge_overrides, account_preferences FROM dbo.users WHERE id=@id;", null, ("id", userId)))
+        await using (var reader = await userCmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return UnknownUser();
+            badgeIdsJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+            overridesJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+            preferencesJson = reader.IsDBNull(2) ? null : reader.GetString(2);
+        }
+
+        var ownedIds = StringArray(badgeIdsJson);
+        var hidden = HiddenBadges(preferencesJson);
+        var rarityOverrides = RarityOverrides(overridesJson);
+        var catalog = await Catalog(db, ct);
+        var byId = catalog.ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
+
+        // Owned badges keep the user's badge_ids order; a self directory then appends every
+        // other catalog row as not owned.
+        var ordered = new List<Dictionary<string, object?>>();
+        foreach (string id in ownedIds)
+            if (byId.TryGetValue(id, out var row)) ordered.Add(row);
+        if (self)
+            foreach (var row in catalog)
+                if (!ownedIds.Contains((string)row["id"]!)) ordered.Add(row);
+
+        var badges = new List<Dictionary<string, object?>>();
+        foreach (var row in ordered)
+        {
+            string id = (string)row["id"]!;
+            bool owned = ownedIds.Contains(id);
+            if (!self && (!owned || hidden.Contains(id))) continue;
+            int rarity = rarityOverrides.TryGetValue(id, out int overridden) ? overridden
+                : row["rarity"] is int stored ? stored : 1;
+            var badge = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["badge_id"] = BadgeId(id),
+                ["name"] = row["description"],
+                ["rarity"] = Math.Clamp(rarity, 1, 5),
+                ["simple_icon_url"] = settings.Cdn.TrimEnd('/') + "/badge-icons/" + row["icon"] + ".png",
+                ["is_earnable"] = false,
+                ["owned"] = owned,
+                ["tiers"] = Array.Empty<object>(),
+                ["progress"] = Array.Empty<object>(),
+            };
+            if (row["details"] is string details) badge["description"] = details;
+            badges.Add(badge);
+        }
+        return Results.Json(badges);
+    }
+
+    private static IResult UnknownUser() => Results.Json(new { code = 10013, message = "Unknown User" }, statusCode: 404);
+
+    private static async Task<List<Dictionary<string, object?>>> Catalog(Microsoft.Data.SqlClient.SqlConnection db, CancellationToken ct)
+    {
+        var rows = new List<Dictionary<string, object?>>();
+        await using var cmd = AccountSql.Command(db,
+            "SELECT id, description, icon, rarity, details FROM dbo.badges ORDER BY description, id;");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            rows.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["id"] = reader.GetString(0),
+                ["description"] = reader.GetString(1),
+                ["icon"] = reader.GetString(2),
+                ["rarity"] = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                ["details"] = reader.IsDBNull(4) ? null : reader.GetString(4),
+            });
+        return rows;
+    }
+
+    // The documented badge_id is an integer. dbo.badges.id is nvarchar: snowflakes and legacy
+    // numeric ids parse directly, while non-numeric keys get a deterministic positive id.
+    private static long BadgeId(string id)
+    {
+        if (long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out long numeric)) return numeric;
+        uint hash = 2166136261;
+        foreach (char c in id) { hash ^= c; hash *= 16777619; }
+        return hash & 0x7FFFFFFF;
+    }
+
+    private static List<string> StringArray(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return [];
+        try { return JsonSerializer.Deserialize<List<string>>(json) ?? []; }
+        catch (JsonException) { return []; }
+    }
+
+    private static HashSet<string> HiddenBadges(string? json)
+    {
+        var hidden = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(json)) return hidden;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return hidden;
+            if (!doc.RootElement.TryGetProperty("badge_settings", out var settings) || settings.ValueKind != JsonValueKind.Object) return hidden;
+            if (!settings.TryGetProperty("hidden_badges", out var list) || list.ValueKind != JsonValueKind.Array) return hidden;
+            foreach (var item in list.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String) hidden.Add(item.GetString()!);
+        }
+        catch (JsonException) { }
+        return hidden;
+    }
+
+    // AdminUsersAndConfig.cs writes { "levels": { id: rarity }, "rarity": { id: rarity } }.
+    private static Dictionary<string, int> RarityOverrides(string? json)
+    {
+        var overrides = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(json)) return overrides;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return overrides;
+            foreach (string section in new[] { "levels", "rarity" })
+            {
+                if (!doc.RootElement.TryGetProperty(section, out var map) || map.ValueKind != JsonValueKind.Object) continue;
+                foreach (var entry in map.EnumerateObject())
+                    if (entry.Value.ValueKind == JsonValueKind.Number && entry.Value.TryGetInt32(out int rarity))
+                        overrides[entry.Name] = rarity;
+            }
+        }
+        catch (JsonException) { }
+        return overrides;
+    }
+}

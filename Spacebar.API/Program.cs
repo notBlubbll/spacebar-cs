@@ -94,6 +94,7 @@ app.MapUserClient();
 app.MapAvatarDecorations();
 app.MapPrideFlags();
 app.MapBadges();
+Pr581DocGapsEndpoints.Map(app);
 app.MapStaff();
 app.MapStatus();
 app.MapAdminAutomod();
