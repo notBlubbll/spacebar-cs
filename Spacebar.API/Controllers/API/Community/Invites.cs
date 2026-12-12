@@ -798,9 +798,9 @@ public static partial class GuildEndpoints
 {
     // Invite use and membership are one transaction, with exactly the same roles, settings and
     // gateway projection as discovery joins. The caller publishes the queued events after commit.
-    internal static async Task JoinByInvite(GuildRequest request, long guild, string? inviteCode = null, long? inviter = null)
+    internal static async Task JoinByInvite(GuildRequest request, long guild, string? inviteCode = null, long? inviter = null, int joinSource = 5)
     {
-        await AddMember(request, guild, inviteCode, 5, inviter);
+        await AddMember(request, guild, inviteCode, joinSource, inviter);
         await JoinedGuild(request, guild);
     }
 }

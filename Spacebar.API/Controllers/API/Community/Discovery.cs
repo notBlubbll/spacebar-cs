@@ -19,6 +19,11 @@ public static partial class CommunityEndpoints
         // so search/valid-term never hit the slug route.
         Route(api,"GET","/discovery/search",SearchPublished,anonymous:true);
         Route(api,"GET","/discovery/valid-term",ValidTerm);
+        // Rigel discovery.rs browse/join/preview routes; /discovery/guilds shares the
+        // /discoverable-guilds document and filters (category is an alias of categories).
+        Route(api,"GET","/discovery/guilds",r => Discover(r,false));
+        Route(api,"GET","/discovery/guilds/{guild_id:long}/channels/{channel_id:long}",DiscoveryChannel);
+        Route(api,"POST","/discovery/guilds/{guild_id:long}/join",JoinDiscoveryGuild);
         Route(api,"GET","/discovery/{guild_id:long}",DiscoverySlug,anonymous:true);
     }
     private const string Discoverable = "(@all=1 OR EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE'))";
@@ -62,7 +67,8 @@ public static partial class CommunityEndpoints
         bool hideJoined = !recommendations && await r.Setting("guild_discovery_hideJoinedGuilds",true);
         // discoveryCategories(): split on commas, keep every non-negative integer id (duplicates collapse).
         var categories = new List<int>();
-        foreach (var part in (r.Query("categories") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        // /discovery/guilds (rigel) names the filter "category"; /discoverable-guilds uses "categories".
+        foreach (var part in string.Join(',', new[] { r.Query("categories"), r.Query("category") }.Where(value => !string.IsNullOrEmpty(value))).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             if (int.TryParse(part, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var category) && category >= 0 && !categories.Contains(category)) categories.Add(category);
         string categoryIds = System.Text.Json.JsonSerializer.Serialize(categories);
         var rows = await r.Rows(DiscoveryFields + " WHERE g.discovery_excluded=0 AND " + Discoverable + """
@@ -79,6 +85,47 @@ public static partial class CommunityEndpoints
             """,("all",showAll),("hide",hideJoined),("categories",categories.Count),("ids",categoryIds),("u",r.User)));
         if (recommendations) return Results.Json(new { recommended_guilds=rows,load_id="server_recs/"+Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)) });
         return Results.Json(new { total,guilds=rows,offset,limit });
+    }
+
+    // ---- /discovery/guilds/{guild_id}/channels/{channel_id}: preview a discovery channel ------
+    private static async Task<IResult> DiscoveryChannel(Request r)
+    {
+        long guild = r.Guild, channel = r.Key("channel_id");
+        // Only listed guilds are previewable: not excluded and carrying DISCOVERABLE.
+        if (await r.Scalar("SELECT 1 FROM dbo.guilds g WHERE g.id=@g AND g.discovery_excluded=0 AND " + Discoverable,
+                ("g", guild), ("all", false)) is null) throw GuildError.Guild();
+        // The channel must belong to that guild; the shared channel projection keeps the document identical.
+        var row = (await r.Rows(GuildEndpoints.ChannelSelect + " WHERE c.id=@c AND c.guild_id=@g", ("c", channel), ("g", guild))).FirstOrDefault()
+            ?? throw GuildError.Channel();
+        return Results.Json(row);
+    }
+
+    // ---- POST /discovery/guilds/{guild_id}/join: join from the discovery browser ---------------
+    private static async Task<IResult> JoinDiscoveryGuild(Request r)
+    {
+        long guild = r.Guild;
+        await r.Begin();
+        if (await r.Scalar("SELECT 1 FROM dbo.guilds g WHERE g.id=@g AND g.discovery_excluded=0 AND " + Discoverable,
+                ("g", guild), ("all", false)) is null) throw GuildError.Guild();
+        // Idempotent: an existing membership is not an error and emits nothing.
+        if (await r.Scalar("SELECT 1 FROM dbo.members WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND id=@u", ("g", guild), ("u", r.User)) != null)
+        {
+            await r.Commit();
+            return Results.NoContent();
+        }
+        if (await r.Scalar("SELECT 1 FROM dbo.bans WHERE guild_id=@g AND user_id=@u", ("g", guild), ("u", r.User)) != null)
+            throw new Failure(403, 40007, "The user is banned from this guild");
+        if (Convert.ToInt64(await r.Scalar("SELECT COUNT(*) FROM dbo.members WHERE id=@u", ("u", r.User))) >= await r.Setting("limits_user_maxGuilds", 1048576))
+            throw new Failure(403, 30001, "Maximum number of guilds reached");
+        if (await r.Scalar("SELECT 1 FROM dbo.guilds WITH (UPDLOCK) WHERE id=@g AND member_count>=max_members", ("g", guild)) != null)
+            throw new Failure(403, 30019, "Maximum number of guild members reached");
+        var join = new GuildRequest(r.Http, new GuildStore(r.Db, r.Tx, r.Ct), r.User, r.Http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+        // join_source_type 3 is discovery (GuildInsightsReports.JoinSources). This inserts the member
+        // row and queues GUILD_MEMBER_ADD/GUILD_CREATE exactly like the invite join path.
+        await GuildEndpoints.JoinByInvite(join, guild, null, null, 3);
+        await r.Commit();
+        foreach (var (recipient, name, data) in join.Events) r.Events.PublishToUser(recipient, name, data);
+        return Results.NoContent();
     }
 
     private static async Task<IResult> DiscoveryRequirements(Request r)
