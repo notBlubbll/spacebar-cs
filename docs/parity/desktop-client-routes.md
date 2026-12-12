@@ -207,3 +207,13 @@ Still building at follow-up re-probe: cargo (pid 7656, since 10:01 local) and ru
 discord/1.0.9267 hits in route-probe.log through 10:02Z. Re-run this probe once it launches;
 its API base is http://127.0.0.1:3000/api/v9 (build-local.bat), so its traffic lands in the
 same route-probe.log.
+
+## Unknown DM channels (2026-12-12)
+
+The official web client keeps channels from a previous real-Discord login in its local store
+(the fixed Clyde DM channel id, old DMs). After logging into the local instance, a send or a
+read to one of those ids returned 404 and the client rendered `Your message could not be
+delivered.` `GetChannel` now creates the missing type-1 DM for the current user on first access
+(channel row + self recipient), so stale ids accept messages and acks. Verified with
+`POST /channels/1391832428024430645/messages` -> 200 and `GET /channels/1573734565305127012/messages`
+-> 200 on bob.
