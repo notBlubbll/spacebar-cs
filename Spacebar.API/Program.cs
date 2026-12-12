@@ -81,6 +81,7 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
+BillingDocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
@@ -110,6 +111,7 @@ app.MapUsernameAvailability();
 app.MapSettingsProto();
 app.MapGateway();
 app.MapGuilds();
+GuildTemplateDocGapsEndpoints.Map(app);
 GuildBoosts.Map(app);
 app.MapGuildClientRemainder();
 app.MapChat();
@@ -127,8 +129,12 @@ app.MapExternalMedia();
 app.MapCdnAvatarMaintenance();
 app.MapUApiDisclosures();
 app.MapCommunity();
+ApplicationDirectoryDocGapsEndpoints.Map(app);
+DiscoveryDocGapsEndpoints.Map(app);
 app.MapCollectiblePurchases();
+CollectiblesDocGapsEndpoints.Map(app);
 app.MapIntegrations();
+IntegrationDocGapsEndpoints.Map(app);
 app.MapE2ee();
 app.MapSavedMessages();
 app.MapScheduledMessages();
@@ -151,6 +157,9 @@ app.MapEmailPhoneVerification();
 app.MapNotificationPrefs();
 app.MapDataHarvest();
 app.MapApplicationsExtra();
+FamilyCenterDocGapsEndpoints.Map(app);
+EntitlementDocGapsEndpoints.Map(app);
+AuditLogDocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
