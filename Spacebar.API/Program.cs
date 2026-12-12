@@ -205,6 +205,7 @@ RpcDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
+CaptchaDocGapsEndpoints.Map(app);
 ApplicationCommandsDocGapsEndpoints.Map(app);
 PresenceDocGapsEndpoints.Map(app);
 StickerDocGapsEndpoints.Map(app);
