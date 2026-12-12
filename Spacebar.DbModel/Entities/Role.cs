@@ -49,6 +49,10 @@ public class Role
     [Column("colors")]
     public string Colors { get; set; } = string.Empty;
 
+    // Sql/0087_role_hoist_position.sql. Rigel's independent hoist ordering.
+    [Column("hoist_position")]
+    public int? HoistPosition { get; set; }
+
     // Sql/0073_schema_gap_closure.sql. discord-oss Role.ts:62.
     [Column("version")]
     public long Version { get; set; }

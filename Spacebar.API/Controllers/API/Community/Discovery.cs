@@ -15,6 +15,13 @@ public static partial class CommunityEndpoints
         Route(api,"GET","/discoverable-guilds",r => Discover(r,false));
         Route(api,"GET","/guild-recommendations",r => Discover(r,true));
         Route(api,"GET","/guilds/{guild_id:long}/discovery-requirements",DiscoveryRequirements);
+        // rigel guilds/mod.rs {guild_id}/discovery application lifecycle; the application itself
+        // is stored in the same guild_misc_profiles.discovery_metadata document as
+        // /guilds/{guild_id}/discovery-metadata (Guilds/GuildMiscExtra.cs).
+        Route(api,"GET","/guilds/{guild_id:long}/discovery",GetDiscoveryApplication);
+        Route(api,"POST","/guilds/{guild_id:long}/discovery",ApplyDiscovery);
+        Route(api,"PATCH","/guilds/{guild_id:long}/discovery",EditDiscoveryApplication);
+        Route(api,"DELETE","/guilds/{guild_id:long}/discovery",WithdrawDiscoveryApplication);
         // Doc-gap routes for pages/resources/discovery.mdx. Literal segments outrank {guild_id:long},
         // so search/valid-term never hit the slug route.
         Route(api,"GET","/discovery/search",SearchPublished,anonymous:true);
@@ -357,6 +364,225 @@ public static partial class CommunityEndpoints
         if (data["reasons_to_join"] is JsonArray reasons) guild["reasons_to_join"] = reasons.DeepClone();
         if (data.TryGetPropertyValue("social_links", out var socialLinks)) guild["social_links"] = socialLinks?.DeepClone();
         if (data.TryGetPropertyValue("about", out var about)) guild["about"] = about?.DeepClone();
+    }
+
+    // ---- guild discovery application (rigel discovery_service.rs) ---------------------------
+    // Native has no discovery_applications table: the application lives in the same
+    // guild_misc_profiles.discovery_metadata JSON document as the Discord-shaped
+    // /guilds/{id}/discovery-metadata fields, under "application". Publishing is the
+    // DISCOVERABLE guild feature, exactly what the discovery listing reads.
+
+    private const string DiscoveryApplicationKey = "application";
+
+    private static async Task<(Dictionary<string, object?> Guild, JsonObject Metadata)> DiscoveryProfile(Request r)
+    {
+        var guild = (await r.Rows("""
+            SELECT g.id,g.name,g.icon,g.nsfw,g.features,g.verification_level,p.discovery_metadata metadata
+            FROM dbo.guilds g LEFT JOIN dbo.guild_misc_profiles p ON p.guild_id=g.id WHERE g.id=@g
+            """, ("g", r.Guild))).SingleOrDefault() ?? throw Missing(10004, "Guild");
+        JsonObject metadata;
+        try { metadata = JsonNode.Parse((string?)guild["metadata"] ?? "{}") as JsonObject ?? new JsonObject(); }
+        catch (JsonException) { metadata = new JsonObject(); }
+        return (guild, metadata);
+    }
+
+    private static JsonObject? DiscoveryApplication(JsonObject metadata) =>
+        metadata[DiscoveryApplicationKey] as JsonObject;
+
+    private static string Iso(long millis) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(millis).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+
+    private static long NowMillis() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    private static JsonObject DiscoveryApplicationResponse(long guild, JsonObject app) => new()
+    {
+        ["guild_id"] = Id(guild),
+        ["status"] = app["status"]?.GetValue<string>() ?? "pending",
+        ["description"] = app["description"]?.GetValue<string>() ?? "",
+        ["category_type"] = app["category_type"]?.GetValue<int>() ?? 0,
+        ["primary_language"] = app["primary_language"]?.GetValue<string>() ?? "en-US",
+        ["custom_tags"] = app["custom_tags"]?.DeepClone() ?? new JsonArray(),
+        ["applied_at"] = app["applied_at"]?.GetValue<string>(),
+        ["reviewed_at"] = app["reviewed_at"]?.GetValue<string>(),
+        ["review_reason"] = app["review_reason"]?.GetValue<string>(),
+        ["removed_at"] = app["removed_at"]?.GetValue<string>(),
+        ["removal_reason"] = app["removal_reason"]?.GetValue<string>(),
+    };
+
+    private static Task SaveDiscoveryMetadata(Request r, JsonObject metadata) => r.Execute("""
+        IF NOT EXISTS(SELECT 1 FROM dbo.guild_misc_profiles WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g)
+          INSERT dbo.guild_misc_profiles(guild_id) VALUES(@g);
+        UPDATE dbo.guild_misc_profiles SET discovery_metadata=@data WHERE guild_id=@g;
+        """, ("g", r.Guild), ("data", metadata.ToJsonString()));
+
+    private static async Task<bool> DiscoveryEnabled(Request r) => await r.Setting("guild_discovery_enabled", true);
+
+    // The published flag is the DISCOVERABLE feature the listing queries read; applying also
+    // raises the verification level to Low like rigel's apply handler.
+    private static async Task<bool> SetDiscoverable(Request r, bool enabled)
+    {
+        var row = (await r.Rows("SELECT features,verification_level FROM dbo.guilds WITH (UPDLOCK,HOLDLOCK) WHERE id=@g", ("g", r.Guild))).Single();
+        var features = row["features"] is JsonElement list && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(x => x.GetString()!).ToList() : [];
+        bool changed = enabled ? !features.Contains("DISCOVERABLE") : features.Remove("DISCOVERABLE");
+        if (!changed) return false;
+        if (enabled) features.Add("DISCOVERABLE");
+        int level = Math.Max(Convert.ToInt32(row["verification_level"], CultureInfo.InvariantCulture), enabled ? 1 : 0);
+        await r.Execute("UPDATE dbo.guilds SET features=@f, verification_level=@v WHERE id=@g",
+            ("f", JsonSerializer.Serialize(features)), ("v", level), ("g", r.Guild));
+        return true;
+    }
+
+    private static async Task PublishGuildUpdate(Request r)
+    {
+        var row = (await r.Rows("SELECT features,verification_level FROM dbo.guilds WHERE id=@g", ("g", r.Guild))).Single();
+        r.Events.PublishToGuild(r.Guild, "GUILD_UPDATE", new { id = Id(r.Guild), features = row["features"], verification_level = row["verification_level"] });
+    }
+
+    private static string DiscoveryDescription(JsonElement body)
+    {
+        string description = Text(body, "description", 300, 10, true)!.Trim();
+        if (description.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) throw Invalid("description");
+        return description;
+    }
+
+    private static int DiscoveryCategory(JsonElement body)
+    {
+        if (!body.TryGetProperty("category_type", out var value) || value.ValueKind == JsonValueKind.Null) throw Invalid("category_type");
+        return Number(body, "category_type", 0, 0, 8);
+    }
+
+    private static string DiscoveryLanguage(JsonElement body)
+    {
+        if (!body.TryGetProperty("primary_language", out var value) || value.ValueKind == JsonValueKind.Null) return "en-US";
+        string text = GuildInput.String(value, "primary_language", 0, 16).Trim();
+        if (text.Length == 0) return "en-US";
+        var parts = text.Replace('_', '-').Split('-', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length is < 1 or > 3 || parts[0].Length != 2 || !parts[0].All(char.IsAsciiLetter) ||
+            parts.Skip(1).Any(part => part.Length is < 2 or > 8 || !part.All(char.IsAsciiLetterOrDigit))) throw Invalid("primary_language");
+        return parts[0].ToLowerInvariant() + (parts.Length > 1 ? "-" + string.Join('-', parts.Skip(1).Select(part => part.Length == 2 ? part.ToUpperInvariant() : part)) : "");
+    }
+
+    private static JsonArray DiscoveryTags(JsonElement body)
+    {
+        var tags = new JsonArray();
+        if (!body.TryGetProperty("custom_tags", out var value) || value.ValueKind == JsonValueKind.Null) return tags;
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 10) throw Invalid("custom_tags");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) throw Invalid("custom_tags");
+            string tag = item.GetString()!.Trim().ToLowerInvariant();
+            if (tag.Length is < 2 or > 30 || !char.IsLetterOrDigit(tag[0]) ||
+                !tag.All(c => char.IsLetterOrDigit(c) || c is ' ' or '-' or '_' or '+' or '&')) throw Invalid("custom_tags");
+            if (seen.Add(tag)) tags.Add(tag);
+        }
+        return tags;
+    }
+
+    private static Failure DiscoveryAlreadyApplied() => new(400, 50035, "This community already has an active discovery application.");
+    private static Failure DiscoveryAlreadyReviewed() => new(400, 50035, "This discovery application has already been reviewed and cannot be edited.");
+
+    // GET /guilds/{id}/discovery: DiscoveryStatusResponse. MANAGE_GUILD.
+    private static async Task<IResult> GetDiscoveryApplication(Request r)
+    {
+        var (_, metadata) = await DiscoveryProfile(r);
+        await r.GuildPermission(r.Guild, ManageGuild);
+        var app = DiscoveryApplication(metadata);
+        int min = await r.Setting("guild_discovery_minMemberCount", 1);
+        long members = Convert.ToInt64(await r.Scalar("SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ("g", r.Guild)), CultureInfo.InvariantCulture);
+        return Results.Json(new
+        {
+            application = app == null ? null : DiscoveryApplicationResponse(r.Guild, app),
+            eligible = await DiscoveryEnabled(r) && members >= min,
+            min_member_count = min
+        });
+    }
+
+    // POST /guilds/{id}/discovery: apply (or re-apply after a rejection when auto-approval is off).
+    private static async Task<IResult> ApplyDiscovery(Request r)
+    {
+        if (!await DiscoveryEnabled(r)) throw Invalid("Discovery is disabled on this instance");
+        var body = await r.Body();
+        GuildInput.Only(body, "description", "category_type", "primary_language", "custom_tags");
+        string description = DiscoveryDescription(body);
+        int category = DiscoveryCategory(body);
+        string language = DiscoveryLanguage(body);
+        var tags = DiscoveryTags(body);
+        await r.Begin();
+        var (guild, metadata) = await DiscoveryProfile(r);
+        await r.GuildPermission(r.Guild, ManageGuild);
+        if (guild["nsfw"] is true) throw Invalid("NSFW communities cannot apply for discovery");
+        int min = await r.Setting("guild_discovery_minMemberCount", 1);
+        long members = Convert.ToInt64(await r.Scalar("SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ("g", r.Guild)), CultureInfo.InvariantCulture);
+        if (members < min) throw Invalid($"This community needs at least {min} members to apply for discovery.");
+        bool autoApprove = await r.Setting("guild_discovery_autoApprove", true);
+        var existing = DiscoveryApplication(metadata);
+        switch ((string?)existing?["status"])
+        {
+            case "approved": throw DiscoveryAlreadyApplied();
+            case "pending" when !autoApprove: throw DiscoveryAlreadyApplied();
+            case "removed": throw Forbidden();
+            case "rejected": autoApprove = false; break;
+        }
+        long now = NowMillis();
+        var app = new JsonObject
+        {
+            ["status"] = autoApprove ? "approved" : "pending",
+            ["description"] = description,
+            ["category_type"] = category,
+            ["primary_language"] = language,
+            ["custom_tags"] = tags,
+            ["applied_at"] = Iso(now),
+            ["reviewed_at"] = autoApprove ? Iso(now) : null,
+            ["review_reason"] = null,
+            ["removed_at"] = null,
+            ["removal_reason"] = null,
+        };
+        metadata[DiscoveryApplicationKey] = app;
+        await SaveDiscoveryMetadata(r, metadata);
+        bool published = autoApprove && await SetDiscoverable(r, true);
+        await r.Commit();
+        if (published) await PublishGuildUpdate(r);
+        return Results.Json(DiscoveryApplicationResponse(r.Guild, app));
+    }
+
+    // PATCH /guilds/{id}/discovery: edit a pending/approved application.
+    private static async Task<IResult> EditDiscoveryApplication(Request r)
+    {
+        if (!await DiscoveryEnabled(r)) throw Invalid("Discovery is disabled on this instance");
+        await r.Begin();
+        var (_, metadata) = await DiscoveryProfile(r);
+        await r.GuildPermission(r.Guild, ManageGuild);
+        var body = await r.Body();
+        GuildInput.Only(body, "description", "category_type", "primary_language", "custom_tags");
+        var app = DiscoveryApplication(metadata) ?? throw new Failure(404, 0, "Discovery application not found.");
+        if ((string?)app["status"] is "rejected" or "removed") throw DiscoveryAlreadyReviewed();
+        if (body.TryGetProperty("description", out _)) app["description"] = DiscoveryDescription(body);
+        if (body.TryGetProperty("category_type", out _)) app["category_type"] = DiscoveryCategory(body);
+        if (body.TryGetProperty("primary_language", out _)) app["primary_language"] = DiscoveryLanguage(body);
+        if (body.TryGetProperty("custom_tags", out _)) app["custom_tags"] = DiscoveryTags(body);
+        metadata[DiscoveryApplicationKey] = app;
+        await SaveDiscoveryMetadata(r, metadata);
+        await r.Commit();
+        return Results.Json(DiscoveryApplicationResponse(r.Guild, app));
+    }
+
+    // DELETE /guilds/{id}/discovery: withdraw; also unpublishes the guild.
+    private static async Task<IResult> WithdrawDiscoveryApplication(Request r)
+    {
+        if (!await DiscoveryEnabled(r)) throw Invalid("Discovery is disabled on this instance");
+        await r.Begin();
+        var (_, metadata) = await DiscoveryProfile(r);
+        await r.GuildPermission(r.Guild, ManageGuild);
+        var app = DiscoveryApplication(metadata) ?? throw new Failure(404, 0, "Discovery application not found.");
+        if ((string?)app["status"] is "rejected" or "removed") throw DiscoveryAlreadyReviewed();
+        metadata.Remove(DiscoveryApplicationKey);
+        await SaveDiscoveryMetadata(r, metadata);
+        bool changed = await SetDiscoverable(r, false);
+        await r.Commit();
+        if (changed) await PublishGuildUpdate(r);
+        return Results.NoContent();
     }
 
 }

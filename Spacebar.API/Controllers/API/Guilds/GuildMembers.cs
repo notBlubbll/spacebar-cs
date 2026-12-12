@@ -22,7 +22,11 @@ public static partial class GuildEndpoints
             row["roles"] = MemberRoleIds(row, r.Guild);
             return Results.Json(row);
         });
+        // rigel members.rs /@me: the literal self record (the {memberId} template also accepts
+        // "@me", but the documented route is its own registration).
+        Map(app, "GET", GuildPath + "/members/@me", GetSelfMember);
         Map(app, "PATCH", GuildPath + "/members/@me", EditMember);
+        Map(app, "POST", GuildPath + "/transfer-ownership", TransferOwnership);
         Map(app, "PATCH", MemberPath, EditMember);
         Map(app, "PATCH", MemberPath + "/nick", EditMember);
         Map(app, "PATCH", GuildPath + "/profile/{memberId}", EditMember);
@@ -640,5 +644,54 @@ public static partial class GuildEndpoints
         var store = new MediaStore(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<IWebHostEnvironment>().ContentRootPath);
         await store.Write($"guilds/{gid}/users/{member}/{(field == "avatar" ? "avatars" : "banners")}/{hash}", info.StripMetadata(bytes), r.Http.RequestAborted);
         return hash;
+    }
+
+    // rigel members.rs GET /@me: the caller's own member record (the response omits the implicit
+    // @everyone role, same as the member-id route).
+    private static async Task<IResult> GetSelfMember(GuildRequest r)
+    {
+        await r.Authority(r.Guild);
+        var row = await MemberRow(r, r.Guild, r.User);
+        row["roles"] = MemberRoleIds(row, r.Guild);
+        return Results.Json(row);
+    }
+
+    // rigel guilds/mod.rs POST /{guild_id}/transfer-ownership + services/guild/crud.rs
+    // transfer_ownership: only the current owner may transfer, the target must be a live human
+    // member, and a password-protected account must confirm its password (auth_service
+    // verify_sudo_password). Answers the updated guild and dispatches GUILD_UPDATE.
+    private static async Task<IResult> TransferOwnership(GuildRequest r)
+    {
+        long gid = r.Guild;
+        await r.Authority(gid);
+        long owner = Convert.ToInt64(await r.Db.Scalar("SELECT owner_id FROM dbo.guilds WHERE id=@g", ("g", gid)) ?? throw GuildError.Guild(), CultureInfo.InvariantCulture);
+        if (owner != r.User) throw GuildError.Denied();
+        var body = await r.Body();
+        Only(body, "new_owner_id", "password");
+        if (!body.TryGetProperty("new_owner_id", out var newOwner)) throw GuildError.Invalid("new_owner_id");
+        long target = Id(newOwner, "new_owner_id");
+        if (target == r.User) throw GuildError.Invalid("new_owner_id");
+        var targetRow = (await r.Db.Rows("SELECT u.bot,u.deleted FROM dbo.members m JOIN dbo.users u ON u.id=m.id WHERE m.guild_id=@g AND m.id=@t", ("g", gid), ("t", target)))
+            .SingleOrDefault() ?? throw GuildError.Member();
+        if (targetRow["deleted"] is true) throw GuildError.Member();
+        if (targetRow["bot"] is true) throw new GuildError(400, 50035, "Cannot transfer guild ownership to a bot account");
+        string? hash = await r.Db.Scalar("SELECT JSON_VALUE(data,'$.hash') FROM dbo.users WHERE id=@u", ("u", r.User)) as string;
+        if (!string.IsNullOrEmpty(hash))
+        {
+            string? password = body.TryGetProperty("password", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            if (string.IsNullOrEmpty(password)) throw new GuildError(400, 50018, "Password is required");
+            if (password.Length > 1024 || !BCrypt.Net.BCrypt.Verify(password, hash)) throw new GuildError(400, 50018, "Password does not match");
+        }
+        await r.Db.Write("UPDATE dbo.guilds SET owner_id=@t WHERE id=@g AND owner_id=@u", ("t", target), ("g", gid), ("u", r.User));
+        await r.Db.Write("""
+            INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason)
+            VALUES(@id,@g,@u,NULL,1,@changes,@options,@reason)
+            """, ("id", r.Next()), ("g", gid), ("u", r.User),
+            ("changes", JsonSerializer.Serialize(new[] { new { key = "owner_id", old_value = Snow(r.User), new_value = Snow(target) } })),
+            ("options", JsonSerializer.Serialize(new { _target = Snow(gid) })), ("reason", Reason(r)));
+        var guild = await LoadGuild(r, gid, true);
+        guild.Remove("joined_at");
+        r.Emit(await r.Audience(gid), "GUILD_UPDATE", guild);
+        return Results.Json(guild);
     }
 }

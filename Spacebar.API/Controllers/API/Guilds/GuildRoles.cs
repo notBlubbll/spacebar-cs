@@ -19,6 +19,9 @@ public static partial class GuildEndpoints
         Map(app, "PATCH", RolePath, EditRole);
         Map(app, "DELETE", RolePath, DeleteRole);
         Map(app, "GET", GuildPath + "/roles/member-counts", RoleCounts);
+        // rigel roles.rs: separate hoist ordering, independent of the permission position.
+        Map(app, "PATCH", GuildPath + "/roles/hoist-positions", ModifyHoistPositions);
+        Map(app, "DELETE", GuildPath + "/roles/hoist-positions", ResetHoistPositions);
         Map(app, "GET", RolePath + "/member-ids", RoleMemberIds);
         Map(app, "PATCH", RolePath + "/members", BulkRoleMembers);
         Map(app, "POST", GuildPath + "/bulk/role", BulkRole);
@@ -444,4 +447,77 @@ public static partial class GuildEndpoints
             ("changes", JsonSerializer.Serialize(changes)), ("target", Snow(member)),
             ("reason", string.IsNullOrWhiteSpace(reason) ? null : reason));
     }
+
+    // rigel services/role/positions.rs modify_role_hoist_positions: MANAGE_ROLES, a JSON array of
+    // {id, hoist_position}, @everyone/unknown ids are a 400 and a role at/above the actor's highest
+    // position is MISSING_PERMISSIONS. 204, one GUILD_ROLE_UPDATE per changed role.
+    private static async Task<IResult> ModifyHoistPositions(GuildRequest r)
+    {
+        long gid = r.Guild;
+        var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
+        var body = await r.Body(JsonValueKind.Array);
+        var updates = new List<(long Id, int Hoist)>();
+        foreach (var item in body.EnumerateArray())
+        {
+            Only(item, "id", "hoist_position");
+            if (!item.TryGetProperty("id", out var idValue) || !item.TryGetProperty("hoist_position", out var hoistValue))
+                throw GuildError.Invalid(item.TryGetProperty("id", out _) ? "hoist_position" : "id");
+            long id = Id(idValue, "id");
+            int hoist = Number(hoistValue, "hoist_position", int.MinValue, int.MaxValue);
+            if (id == gid || updates.Any(x => x.Id == id)) throw GuildError.Invalid("id");
+            updates.Add((id, hoist));
+        }
+        if (updates.Count > await Setting(r, "limits_guild_maxRoles", 1000)) throw GuildError.Invalid("roles");
+        var changed = new List<(long Id, int? Old, int New)>();
+        foreach (var (id, hoist) in updates)
+        {
+            var row = (await r.Db.Rows("SELECT id,position,hoist_position FROM dbo.roles WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND guild_id=@g", ("id", id), ("g", gid)))
+                .SingleOrDefault() ?? throw GuildError.Invalid("id");
+            if (!auth.Owner && row.Int("position") >= auth.Highest) throw GuildError.Denied();
+            int? old = row["hoist_position"] is null ? null : Convert.ToInt32(row["hoist_position"], CultureInfo.InvariantCulture);
+            if (old == hoist) continue;
+            await r.Db.Write("UPDATE dbo.roles SET hoist_position=@h WHERE id=@id AND guild_id=@g", ("h", hoist), ("id", id), ("g", gid));
+            changed.Add((id, old, hoist));
+        }
+        if (changed.Count == 0) return Results.NoContent();
+        var audience = await r.Audience(gid);
+        foreach (var (id, old, hoist) in changed)
+        {
+            var role = await RoleRow(r, gid, id);
+            r.Emit(audience, "GUILD_ROLE_UPDATE", new { guild_id = Snow(gid), role });
+            await AuditHoistPosition(r, gid, id, old, hoist);
+        }
+        return Results.NoContent();
+    }
+
+    // rigel reset_role_hoist_positions: clear every stored hoist position; a non-owner must
+    // outrank all of the affected roles. 204 with GUILD_ROLE_UPDATE for each cleared role.
+    private static async Task<IResult> ResetHoistPositions(GuildRequest r)
+    {
+        long gid = r.Guild;
+        var auth = await r.Authority(gid, GuildPerm.Roles);
+        await r.RequireMfa(gid, GuildPerm.Roles);
+        var rows = await r.Db.Rows("SELECT id,position,hoist_position FROM dbo.roles WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g AND hoist_position IS NOT NULL ORDER BY position", ("g", gid));
+        if (rows.Count == 0) return Results.NoContent();
+        if (!auth.Owner && rows.Any(row => row.Int("position") >= auth.Highest)) throw GuildError.Denied();
+        await r.Db.Write("UPDATE dbo.roles SET hoist_position=NULL WHERE guild_id=@g AND hoist_position IS NOT NULL", ("g", gid));
+        var audience = await r.Audience(gid);
+        foreach (var row in rows)
+        {
+            long id = row.Id();
+            var role = await RoleRow(r, gid, id);
+            r.Emit(audience, "GUILD_ROLE_UPDATE", new { guild_id = Snow(gid), role });
+            await AuditHoistPosition(r, gid, id, row["hoist_position"] is null ? null : Convert.ToInt32(row["hoist_position"], CultureInfo.InvariantCulture), null);
+        }
+        return Results.NoContent();
+    }
+
+    private static Task AuditHoistPosition(GuildRequest r, long gid, long roleId, int? oldValue, int? newValue) =>
+        r.Db.Write("""
+            INSERT dbo.audit_logs(id,guild_id,user_id,target_id,action_type,changes,options,reason)
+            VALUES(@id,@g,@u,@target,31,@changes,NULL,@reason)
+            """, ("id", r.Next()), ("g", gid), ("u", r.User), ("target", roleId),
+            ("changes", JsonSerializer.Serialize(new[] { new { key = "hoist_position", old_value = oldValue, new_value = newValue } })),
+            ("reason", Reason(r)));
 }

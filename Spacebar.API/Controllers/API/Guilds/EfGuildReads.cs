@@ -113,7 +113,7 @@ internal static class EfGuildReads
             .Select(role => new
             {
                 role.Id, role.GuildId, role.Name, role.Permissions, role.Color, role.Colors,
-                role.Position, role.Hoist, role.Managed, role.Mentionable, role.Icon,
+                role.Position, role.Hoist, role.HoistPosition, role.Managed, role.Mentionable, role.Icon,
                 role.UnicodeEmoji, role.Flags, role.Tags, Description = (string?)null
             })
             .ToListAsync(Ct(r));
@@ -121,7 +121,8 @@ internal static class EfGuildReads
             ("id", (object?)role.Id), ("guild_id", (object?)role.GuildId), ("name", (object?)role.Name),
             ("permissions", (object?)role.Permissions), ("color", (object?)role.Color),
             ("colors", (object?)role.Colors), ("position", (object?)role.Position),
-            ("hoist", (object?)role.Hoist), ("managed", (object?)role.Managed),
+            ("hoist", (object?)role.Hoist), ("hoist_position", (object?)role.HoistPosition),
+            ("managed", (object?)role.Managed),
             ("mentionable", (object?)role.Mentionable), ("icon", (object?)role.Icon),
             ("unicode_emoji", (object?)role.UnicodeEmoji), ("flags", (object?)role.Flags),
             ("tags", (object?)role.Tags), ("description", role.Description))).ToList();
@@ -133,7 +134,7 @@ internal static class EfGuildReads
             .Select(role => new
             {
                 role.Id, role.GuildId, role.Name, role.Permissions, role.Color, role.Colors,
-                role.Position, role.Hoist, role.Managed, role.Mentionable, role.Icon,
+                role.Position, role.Hoist, role.HoistPosition, role.Managed, role.Mentionable, role.Icon,
                 role.UnicodeEmoji, role.Flags, role.Tags, Description = (string?)null
             })
             .ToListAsync(Ct(r)) is [var row, ..]
@@ -141,7 +142,8 @@ internal static class EfGuildReads
                 ("id", (object?)row.Id), ("guild_id", (object?)row.GuildId), ("name", (object?)row.Name),
                 ("permissions", (object?)row.Permissions), ("color", (object?)row.Color),
                 ("colors", (object?)row.Colors), ("position", (object?)row.Position),
-                ("hoist", (object?)row.Hoist), ("managed", (object?)row.Managed),
+                ("hoist", (object?)row.Hoist), ("hoist_position", (object?)row.HoistPosition),
+                ("managed", (object?)row.Managed),
                 ("mentionable", (object?)row.Mentionable), ("icon", (object?)row.Icon),
                 ("unicode_emoji", (object?)row.UnicodeEmoji), ("flags", (object?)row.Flags),
                 ("tags", (object?)row.Tags), ("description", row.Description))

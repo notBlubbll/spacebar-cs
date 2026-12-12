@@ -16,10 +16,18 @@ public static partial class CommunityEndpoints
         Route(api,"POST",emojis,r => Emojis(r,"create"));
         Route(api,"PATCH",emoji,r => Emojis(r,"update"));
         Route(api,"DELETE",emoji,r => Emojis(r,"delete"));
+        // rigel emojis.rs bulk/clone create the same rows as POST /guilds/{id}/emojis.
+        Route(api,"POST",emojis+"/bulk",BulkEmojis);
+        Route(api,"POST",emojis+"/clone",CloneEmoji);
+        Route(api,"GET","/emojis/{emoji_id:long}/metadata",EmojiMetadata);
         const string stickers = "/guilds/{guild_id:long}/stickers", sticker = stickers + "/{sticker_id:long}";
         Route(api,"POST",stickers,r => Stickers(r,"create"));
         Route(api,"PATCH",sticker,r => Stickers(r,"update"));
         Route(api,"DELETE",sticker,r => Stickers(r,"delete"));
+        Route(api,"POST",stickers+"/bulk",BulkStickers);
+        Route(api,"POST",stickers+"/clone",CloneSticker);
+        Route(api,"GET","/stickers/{sticker_id:long}/metadata",StickerMetadata);
+        Route(api,"GET","/stickers/{sticker_id:long}/source",StickerSource);
         Route(api,"GET","/emojis/{emoji_id:long}/source",EmojiSource);
         // GET sticker / sticker guild / guild sticker reads (docs.discord.food sticker.mdx) live in
         // Expressions.StickerDocs.cs; they are the only registrations for those templates.
@@ -390,5 +398,258 @@ public static partial class CommunityEndpoints
             // Upstream logs and keeps serving whatever packs exist; the request itself must not fail.
         }
         finally { StickerPackGate.Release(); }
+    }
+
+    // ---- rigel emoji/sticker bulk create, clone and expression metadata ---------------------
+
+    // rigel's expression metadata/source routes only resolve an expression when its guild is
+    // discoverable or the viewer is a member; otherwise the expression reads as unknown.
+    private static async Task RequireExpressionAccess(Request r, long guild, int code = 10014, string resource = "Emoji")
+    {
+        if (await GuildDiscoverable(r, guild)) return;
+        if (await r.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", guild), ("u", r.User)) is null) throw Missing(code, resource);
+    }
+
+    // A base64 data URI: the payload may be any media kind, the caller validates it.
+    private static (string Mime, byte[] Bytes) DecodeDataUri(string data, int max)
+    {
+        int comma = data.IndexOf(',');
+        if (comma < 0 || comma > 128 || !data.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || !data[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+            throw Invalid("image must be a base64 data URI");
+        string mime = data[5..(comma - 7)];
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(data[(comma + 1)..]); } catch (FormatException) { throw Invalid("Invalid base64 image"); }
+        if (bytes.Length > max) throw new Failure(413, 40005, "Image too large");
+        return (mime, bytes);
+    }
+
+    // rigel guild sticker uploads are data URIs; Lottie (application/json) is stored verbatim and
+    // image uploads share the single-create format mapping.
+    private static (byte[] Bytes, int Format) DecodeSticker(string data, int max)
+    {
+        var (mime, bytes) = DecodeDataUri(data, max);
+        if (mime.Equals("application/json", StringComparison.OrdinalIgnoreCase)) return (bytes, 3);
+        var media = MediaContent.Detect(bytes);
+        int format = media.Mime switch { "image/png" => 1, "image/apng" => 2, "image/gif" => 4, _ => 0 };
+        if (format == 0) throw Invalid("Invalid sticker image format");
+        return (media.StripMetadata(bytes), format);
+    }
+
+    private static string? StickerTags(JsonElement item)
+    {
+        if (!item.TryGetProperty("tags", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        string joined = value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString()!,
+            JsonValueKind.Array => string.Join(", ", value.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString()! : throw Invalid("tags"))),
+            _ => throw Invalid("tags")
+        };
+        if (joined.Length > 200) throw Invalid("tags");
+        return joined.Length == 0 ? null : joined;
+    }
+
+    private static async Task<Dictionary<string, object?>> EmojiRow(Request r, long id) =>
+        (await r.Rows(EmojiFields + " WHERE e.guild_id=@g AND e.id=@id", ("id", id), ("g", r.Guild))).Single();
+
+    // POST /guilds/{id}/emojis/bulk (rigel emoji_service::bulk_create_emojis): 1-50
+    // {name,image} objects, each validated exactly like the single create; per-item failures are
+    // reported in "failed" instead of failing the whole request.
+    private static async Task<IResult> BulkEmojis(Request r)
+    {
+        await r.Begin();
+        await r.GuildPermission(r.Guild, ManageExpressions);
+        await RequireGuildMfa(r, r.Guild, ManageExpressions);
+        var body = await r.Body();
+        GuildInput.Only(body, "emojis");
+        if (!body.TryGetProperty("emojis", out var list) || list.ValueKind != JsonValueKind.Array) throw Invalid("Invalid emojis");
+        if (list.GetArrayLength() is < 1 or > 50) throw Invalid("Bulk create accepts between 1 and 50 emojis.");
+        int maxBytes = (await CdnPolicy.Load(r.Http)).Max;
+        MediaStore.Limit(r.Http.Request, 40L * 1024 * 1024);
+        var store = ExpressionStore(r);
+        var success = new List<Dictionary<string, object?>>();
+        var failed = new List<object>();
+        foreach (var item in list.EnumerateArray())
+        {
+            string itemName = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out var rawName) && rawName.ValueKind == JsonValueKind.String ? rawName.GetString()! : "";
+            try
+            {
+                GuildInput.Only(item, "name", "image", "roles", "require_colons");
+                int maximum = await r.Setting("limits_guild_maxEmojis", 2000);
+                if ((int)(await r.Scalar("SELECT COUNT(*) FROM dbo.emojis WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g", ("g", r.Guild)))! >= maximum)
+                    throw new Failure(400, 30008, "Maximum number of emojis reached");
+                string name = NormalizeEmojiName(Text(item, "name", 32)!);
+                string[]? roles = item.TryGetProperty("roles", out _) ? IdArray(item, "roles", 1000) : null;
+                bool colons = !item.TryGetProperty("require_colons", out var flag) || flag.ValueKind == JsonValueKind.Null || Bool(item, "require_colons", true);
+                byte[] image = DecodeEmoji(Text(item, "image", (maxBytes * 4 / 3) + 64, 1, true)!, maxBytes, out bool animated);
+                long id = r.Next();
+                await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
+                {
+                    ins.Emojis.Add(new Data.Entities.Emoji { Id = id, GuildId = r.Guild, UserId = r.User, Name = name, Managed = false, Available = true, RequireColons = colons, Animated = animated, Roles = roles == null ? "[]" : JsonSerializer.Serialize(roles) });
+                    await ins.SaveChangesAsync(r.Ct);
+                }
+                await store.Write("emojis/" + Id(id), image, r.Ct);
+                await r.Audit(r.Guild, id, 60);
+                success.Add(await EmojiRow(r, id));
+            }
+            catch (Failure e) { failed.Add(new { name = itemName, error = e.Message }); }
+            catch (GuildError e) { failed.Add(new { name = itemName, error = e.Message }); }
+        }
+        await r.Commit();
+        if (success.Count > 0)
+        {
+            var emojis = await r.Rows(EmojiFields + " WHERE e.guild_id=@g ORDER BY e.id", ("g", r.Guild));
+            await r.Publish(r.Guild, "GUILD_EMOJIS_UPDATE", new { guild_id = Id(r.Guild), emojis });
+        }
+        return Results.Json(new { success, failed });
+    }
+
+    // POST /guilds/{id}/emojis/clone (rigel emoji_service::clone_emoji): copies the stored image
+    // of an accessible source emoji into this guild, reusing the create quota and audit action.
+    private static async Task<IResult> CloneEmoji(Request r)
+    {
+        await r.Begin();
+        await r.GuildPermission(r.Guild, ManageExpressions);
+        await RequireGuildMfa(r, r.Guild, ManageExpressions);
+        var body = await r.Body();
+        GuildInput.Only(body, "source_emoji_id");
+        long source = ParseId(body.TryGetProperty("source_emoji_id", out var raw)
+            ? raw.ValueKind == JsonValueKind.String ? raw.GetString() : raw.ValueKind == JsonValueKind.Number ? raw.ToString() : null : null, "source_emoji_id");
+        var src = (await r.Rows("SELECT id,guild_id,name,animated FROM dbo.emojis WHERE id=@id", ("id", source))).SingleOrDefault() ?? throw Missing(10014, "Emoji");
+        if (src["guild_id"] is not string guildText) throw Missing(10014, "Emoji");
+        await RequireExpressionAccess(r, long.Parse(guildText, CultureInfo.InvariantCulture));
+        int maximum = await r.Setting("limits_guild_maxEmojis", 2000);
+        if ((int)(await r.Scalar("SELECT COUNT(*) FROM dbo.emojis WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g", ("g", r.Guild)))! >= maximum)
+            throw new Failure(400, 30008, "Maximum number of emojis reached");
+        long id = r.Next();
+        if (!await ExpressionStore(r).CloneAsync("emojis/" + Id(source), "emojis/" + Id(id), r.Ct)) throw Missing(10014, "Emoji");
+        await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
+        {
+            ins.Emojis.Add(new Data.Entities.Emoji { Id = id, GuildId = r.Guild, UserId = r.User, Name = (string)src["name"]!, Managed = false, Available = true, RequireColons = true, Animated = (bool)src["animated"]!, Roles = "[]" });
+            await ins.SaveChangesAsync(r.Ct);
+        }
+        await r.Audit(r.Guild, id, 60);
+        await r.Commit();
+        var emojis = await r.Rows(EmojiFields + " WHERE e.guild_id=@g ORDER BY e.id", ("g", r.Guild));
+        await r.Publish(r.Guild, "GUILD_EMOJIS_UPDATE", new { guild_id = Id(r.Guild), emojis });
+        return Results.Json(emojis.Single(e => Equals(e["id"], Id(id))));
+    }
+
+    // GET /emojis/{id}/metadata (rigel emoji_service::get_emoji_metadata).
+    private static async Task<IResult> EmojiMetadata(Request r)
+    {
+        long emoji = r.Key("emoji_id");
+        var row = (await r.Rows("SELECT id,guild_id,name,animated FROM dbo.emojis WHERE id=@id", ("id", emoji))).SingleOrDefault() ?? throw Missing(10014, "Emoji");
+        if (row["guild_id"] is not string guildText) throw Missing(10014, "Emoji");
+        long guild = long.Parse(guildText, CultureInfo.InvariantCulture);
+        await RequireExpressionAccess(r, guild);
+        return Results.Json(new { id = Id(emoji), guild_id = Id(guild), name = row["name"], animated = row["animated"], allow_cloning = true });
+    }
+
+    // POST /guilds/{id}/stickers/bulk (rigel sticker_service::bulk_create_stickers).
+    private static async Task<IResult> BulkStickers(Request r)
+    {
+        await r.Begin();
+        await r.GuildPermission(r.Guild, ManageExpressions);
+        await RequireGuildMfa(r, r.Guild, ManageExpressions);
+        var body = await r.Body();
+        GuildInput.Only(body, "stickers");
+        if (!body.TryGetProperty("stickers", out var list) || list.ValueKind != JsonValueKind.Array) throw Invalid("Invalid stickers");
+        if (list.GetArrayLength() is < 1 or > 50) throw Invalid("Bulk create accepts between 1 and 50 stickers.");
+        int maxBytes = (await CdnPolicy.Load(r.Http)).Max;
+        MediaStore.Limit(r.Http.Request, 40L * 1024 * 1024);
+        var store = ExpressionStore(r);
+        var success = new List<Dictionary<string, object?>>();
+        var failed = new List<object>();
+        foreach (var item in list.EnumerateArray())
+        {
+            string itemName = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out var rawName) && rawName.ValueKind == JsonValueKind.String ? rawName.GetString()! : "";
+            try
+            {
+                GuildInput.Only(item, "name", "description", "tags", "image");
+                string name = Text(item, "name", 30, 2)!;
+                string? description = Text(item, "description", 100);
+                string? tags = StickerTags(item);
+                var (bytes, format) = DecodeSticker(Text(item, "image", (maxBytes * 4 / 3) + 64, 1, true)!, maxBytes);
+                int maximum = await r.Setting("limits_guild_maxStickers", 500);
+                if ((int)(await r.Scalar("SELECT COUNT(*) FROM dbo.stickers WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g", ("g", r.Guild)))! >= maximum)
+                    throw new Failure(400, 30039, "Maximum number of stickers reached");
+                long id = r.Next();
+                await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
+                {
+                    ins.Stickers.Add(new Data.Entities.Sticker { Id = id, GuildId = r.Guild, UserId = r.User, Name = name, Description = description, Tags = tags, Type = 2, FormatType = format });
+                    await ins.SaveChangesAsync(r.Ct);
+                }
+                await store.Write("stickers/" + Id(id), bytes, r.Ct);
+                await r.Audit(r.Guild, id, 90);
+                success.Add((await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, guild: r.Guild, id: id)).Single());
+            }
+            catch (Failure e) { failed.Add(new { name = itemName, error = e.Message }); }
+            catch (GuildError e) { failed.Add(new { name = itemName, error = e.Message }); }
+        }
+        await r.Commit();
+        if (success.Count > 0)
+        {
+            var stickers = await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, guild: r.Guild);
+            await r.Publish(r.Guild, "GUILD_STICKERS_UPDATE", new { guild_id = Id(r.Guild), stickers });
+        }
+        return Results.Json(new { success, failed });
+    }
+
+    // POST /guilds/{id}/stickers/clone (rigel sticker_service::clone_sticker).
+    private static async Task<IResult> CloneSticker(Request r)
+    {
+        await r.Begin();
+        await r.GuildPermission(r.Guild, ManageExpressions);
+        await RequireGuildMfa(r, r.Guild, ManageExpressions);
+        var body = await r.Body();
+        GuildInput.Only(body, "source_sticker_id");
+        long source = ParseId(body.TryGetProperty("source_sticker_id", out var raw)
+            ? raw.ValueKind == JsonValueKind.String ? raw.GetString() : raw.ValueKind == JsonValueKind.Number ? raw.ToString() : null : null, "source_sticker_id");
+        var src = (await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, id: source)).SingleOrDefault() ?? throw Missing(10060, "Sticker");
+        if (src["guild_id"] is not string guildText) throw Missing(10060, "Sticker");
+        await RequireExpressionAccess(r, long.Parse(guildText, CultureInfo.InvariantCulture), 10060, "Sticker");
+        int maximum = await r.Setting("limits_guild_maxStickers", 500);
+        if ((int)(await r.Scalar("SELECT COUNT(*) FROM dbo.stickers WITH (UPDLOCK,HOLDLOCK) WHERE guild_id=@g", ("g", r.Guild)))! >= maximum)
+            throw new Failure(400, 30039, "Maximum number of stickers reached");
+        long id = r.Next();
+        if (!await ExpressionStore(r).CloneAsync("stickers/" + Id(source), "stickers/" + Id(id), r.Ct)) throw Missing(10060, "Sticker");
+        await using (var ins = EfCommunityReads.Bound(r.Db, r.Tx))
+        {
+            ins.Stickers.Add(new Data.Entities.Sticker { Id = id, GuildId = r.Guild, UserId = r.User, Name = (string)src["name"]!, Description = src["description"] as string, Tags = src["tags"] as string, Type = 2, FormatType = Convert.ToInt32(src["format_type"], CultureInfo.InvariantCulture) });
+            await ins.SaveChangesAsync(r.Ct);
+        }
+        await r.Audit(r.Guild, id, 90);
+        await r.Commit();
+        var stickers = await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, guild: r.Guild);
+        await r.Publish(r.Guild, "GUILD_STICKERS_UPDATE", new { guild_id = Id(r.Guild), stickers });
+        return Results.Json(stickers.Single(s => Equals(s["id"], Id(id))));
+    }
+
+    // GET /stickers/{id}/metadata (rigel sticker_service::get_sticker_metadata). The native
+    // sticker object keeps "tags" as the documented comma-separated string.
+    private static async Task<IResult> StickerMetadata(Request r)
+    {
+        long sticker = r.Key("sticker_id");
+        var row = (await r.Rows("SELECT id,guild_id,name,description,tags,format_type FROM dbo.stickers WHERE id=@id", ("id", sticker))).SingleOrDefault() ?? throw Missing(10060, "Sticker");
+        if (row["guild_id"] is not string guildText) throw Missing(10060, "Sticker");
+        long guild = long.Parse(guildText, CultureInfo.InvariantCulture);
+        await RequireExpressionAccess(r, guild, 10060, "Sticker");
+        return Results.Json(new { id = Id(sticker), guild_id = Id(guild), name = row["name"], description = row["description"], tags = row["tags"],
+            animated = Convert.ToInt32(row["format_type"], CultureInfo.InvariantCulture) is 2 or 4, allow_cloning = true });
+    }
+
+    // GET /stickers/{id}/source (rigel sticker_service::get_sticker_source): the owning guild
+    // with its DISCOVERABLE feature when listed.
+    private static async Task<IResult> StickerSource(Request r)
+    {
+        long sticker = r.Key("sticker_id");
+        var row = (await r.Rows("""
+            SELECT s.id,s.guild_id,g.name,g.icon,g.features FROM dbo.stickers s JOIN dbo.guilds g ON g.id=s.guild_id WHERE s.id=@id
+            """, ("id", sticker))).SingleOrDefault() ?? throw Missing(10060, "Sticker");
+        long guild = ParseId(row["guild_id"] as string, "guild_id");
+        await RequireExpressionAccess(r, guild, 10060, "Sticker");
+        var features = row["features"] is JsonElement list && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(x => x.GetString()!).Where(x => x == "DISCOVERABLE").ToArray() : [];
+        return Results.Json(new { id = Id(guild), name = row["name"], icon = row["icon"], features });
     }
 }
