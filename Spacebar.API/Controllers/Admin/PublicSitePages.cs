@@ -32,15 +32,32 @@ public static class PublicSitePages
         // Static shells. Upstream fills these from public/*.html (admin.ts, appeal.ts, developers.ts,
         // status.ts). Those assets are not in this repo, so the documents below are the route plus
         // the headers the route sets. unverified: page body.
-        // The admin UI is the ZNWapp Blazor app (Components/Pages/AdminGames.razor). Operators open it
-        // there; ?shell=1 keeps the bare placeholder for a quick check.
+        // discord-oss routes_toplevel/admin.ts serves public/admin/index.html and its own scripts, so the
+        // dashboard works outside the client bundle. Those assets are vendored in Resources/Assets/admin.
+        // Spacebar:AdminUiUrl still redirects to an external admin page when an operator sets one.
         app.MapGet("/admin", (HttpContext http, InstanceSettings settings, IConfiguration configuration) =>
         {
             if (http.Request.Query.ContainsKey("shell")) return Shell(http, settings, "Admin");
             var target = configuration["Spacebar:AdminUiUrl"];
-            if (string.IsNullOrWhiteSpace(target)) target = "http://127.0.0.1:5199/admin";
-            return Results.Redirect(target);
+            if (!string.IsNullOrWhiteSpace(target)) return Results.Redirect(target);
+            http.Response.Headers.CacheControl = "no-cache";
+            var html = AssetText("admin.index.html")
+                .Replace("__INSTANCE_NAME__", AdminPublishing.EscapeMarkup(settings.Name), StringComparison.Ordinal)
+                .Replace("__INSTANCE_ICON__", "<img class=\"brand-icon\" src=\"/static/logo.png\" alt=\"\" />", StringComparison.Ordinal);
+            return Results.Content(html, "text/html; charset=utf-8");
         });
+        app.MapGet("/admin/admin.css", (HttpContext http) => AdminAsset(http, "admin.css", "text/css; charset=utf-8"));
+        app.MapGet("/admin/admin.js", (HttpContext http) => AdminAsset(http, "admin.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/automod.js", (HttpContext http) => AdminAsset(http, "automod.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/guild-admin.js", (HttpContext http) => AdminAsset(http, "guild-admin.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/overview.js", (HttpContext http) => AdminAsset(http, "overview.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/site-content.js", (HttpContext http) => AdminAsset(http, "site-content.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/staff.js", (HttpContext http) => AdminAsset(http, "staff.js", "text/javascript; charset=utf-8"));
+        app.MapGet("/admin/user-customization.js", (HttpContext http) => AdminAsset(http, "user-customization.js", "text/javascript; charset=utf-8"));
+        // The dashboard links /favicon.svg; the instance logo is a PNG, so answer with a brand tile.
+        app.MapGet("/favicon.svg", () => Results.Content(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><circle cx=\"32\" cy=\"32\" r=\"32\" fill=\"#3BA3E8\"/><text x=\"32\" y=\"44\" font-family=\"sans-serif\" font-size=\"36\" font-weight=\"700\" fill=\"#fff\" text-anchor=\"middle\">Z</text></svg>",
+            "image/svg+xml"));
         app.MapGet("/appeal", (HttpContext http, InstanceSettings settings) =>
         {
             http.Response.Headers["Referrer-Policy"] = "no-referrer";
@@ -94,6 +111,14 @@ public static class PublicSitePages
             .Replace("&", "", StringComparison.Ordinal).Replace("\"", "", StringComparison.Ordinal) + " Developer Portal";
         var html = AssetText("developers.index.html").Replace("{{CONFIG}}", config, StringComparison.Ordinal).Replace("{{TITLE}}", title, StringComparison.Ordinal);
         return Results.Content(html, "text/html; charset=utf-8");
+    }
+
+    private static IResult AdminAsset(HttpContext http, string file, string type)
+    {
+        http.Response.Headers.CacheControl = "no-cache";
+        var stream = typeof(PublicSitePages).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.admin." + file)
+            ?? throw new InvalidDataException("Missing embedded asset admin." + file);
+        return Results.Stream(stream, type);
     }
 
     private static IResult DeveloperAsset(HttpContext http, string file, string type)

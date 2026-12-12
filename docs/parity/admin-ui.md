@@ -1,49 +1,51 @@
-# Game admin UI
+# Admin dashboard
 
-`/admin` on the API redirects to the ZNWapp Blazor admin page. The API route keeps a bare
-placeholder for quick checks: `GET /admin?shell=1`.
+`/admin` serves the dashboard from discord-oss `routes_toplevel/admin.ts` and
+`assets/public/admin/`. The page and its scripts are vendored in
+`Spacebar.API/Resources/Assets/admin/` as embedded resources, the same way the developer portal
+assets are shipped.
 
-## Where it lives
+Upstream pin: `wypiek/discord-oss` `e9d908f3d373fe4b18621e6862300739814c600c`.
 
-The page is outside this repository, in the workspace app at
-`Zircord\Zircord\.old\ZNWapp\Components\Pages\AdminGames.razor` (routes `/admin` and
-`/admin/games`). The app calls the API server-side over `Zircord:ApiBase` (default
-`http://127.0.0.1:3000`), so no CORS applies and the bearer token never reaches page scripts
-except through the sign-in form's own request.
+## Branding
 
-## Sign-in
+`index.html` carries `__INSTANCE_NAME__` and `__INSTANCE_ICON__` placeholders. The route
+substitutes the configured instance name (markup-escaped) and the embedded `/static/logo.png`
+icon. `/favicon.svg` answers with a small brand tile because the page links it.
 
-The page signs in through `POST /api/v9/auth/login` with an operator account and keeps the token
-in `localStorage` (`znw_admin_token`). A pasted bearer token works too. The operator right is the
-raw `users.rights` bit 0; the API gates every call with `AdminAccess.Gate(AdminAccess.Operator)`
-and the page shows the 403 message when the account lacks it.
+## Auth
 
-## Operations
+The page signs in through `POST /api/v9/auth/login` on the same origin and stores the token in
+`localStorage.admin_token` (it also reuses the web client's `localStorage.token`). API calls carry
+`Authorization` from that token. Operator rights come from `users.rights` bit 0; the dashboard's
+own sections are gated by the `access` map in `GET /api/admin/overview`.
 
-| Action | API |
+## Assets
+
+| Path | File |
 | --- | --- |
-| List | `GET /api/v9/admin/games` |
-| Create | `POST /api/v9/admin/games` with `name`, optional `aliases`, `icon_data`, `cover_data` |
-| Rename / re-alias / replace or clear art | `PATCH /api/v9/admin/games/{id}` |
-| Delete | `DELETE /api/v9/admin/games/{id}` (204) |
+| `/admin` | `admin.index.html` (branded) |
+| `/admin/admin.css` | `admin.css` |
+| `/admin/admin.js` | `admin.js` |
+| `/admin/{automod,guild-admin,overview,site-content,staff,user-customization}.js` | same names |
 
-Art fields are `data:image/*;base64,...` URIs. The API stores them under
-`app-icons/{gameId}/{hash}` and the page previews them from that route. Uploads are capped at
-8 MB in the page; the CDN policy limit still applies server-side.
+All are `Cache-Control: no-cache`, matching upstream `compressedStatic` + `express.static` with
+`setHeaders` no-cache.
 
-## Running it
+## Games
 
-The stack starts the published app on `http://127.0.0.1:5199` when `znwapp-bin` exists
-(`start-stack.ps1`). Rebuild after changing the page:
+The Games tab uses the same admin API as before: `GET/POST /api/v9/admin/games`,
+`PATCH/DELETE /api/v9/admin/games/{id}`. Art fields are `data:image/*;base64,...` URIs stored under
+`app-icons/{gameId}/{hash}`. Seeded games without local art show their initials until the CDN
+proxy can fetch them.
 
-```powershell
-dotnet publish D:\Users\Administrator\source\repos\ZNW\Zircord\Zircord\.old\ZNWapp -c Release -o D:\Users\Administrator\source\repos\ZNW\Zircord\Rust\PhoenixWASM-local\local-instance\znwapp-bin
-```
+## Override
 
-The app must run with the published folder as its working directory (content root) or the
-fingerprinted static assets 404. `stop-all.ps1` stops port 5199 with the rest of the stack.
+`Spacebar:AdminUiUrl` redirects `/admin` to an external dashboard instead of serving the vendored
+one. `/admin?shell=1` keeps the bare placeholder for a quick check.
 
-## Scope
+## ZNWapp page
 
-Games only. The rest of the admin surface (users, guilds, store packs, sticker packs, staff
-roles) is still API-only.
+The workspace Blazor app at `Zircord\Zircord\.old\ZNWapp` still has its own games page
+(`Components/Pages/AdminGames.razor`). It is optional: run it from `znwapp-bin` on port 5199. The
+stack still starts it for convenience, but `/admin` no longer redirects there.
