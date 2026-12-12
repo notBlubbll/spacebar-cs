@@ -81,8 +81,6 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
-ChannelDocGapsEndpoints.Map(app);
-RelationshipsDocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
@@ -151,8 +149,6 @@ app.MapEmailPhoneVerification();
 app.MapNotificationPrefs();
 app.MapDataHarvest();
 app.MapApplicationsExtra();
-
-PresenceDocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
