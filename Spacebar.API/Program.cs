@@ -178,6 +178,7 @@ FamilyCenterDocGapsEndpoints.Map(app);
 EntitlementDocGapsEndpoints.Map(app);
 AuditLogDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
+SafetyHubDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
 StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
