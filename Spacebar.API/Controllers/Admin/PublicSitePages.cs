@@ -32,7 +32,15 @@ public static class PublicSitePages
         // Static shells. Upstream fills these from public/*.html (admin.ts, appeal.ts, developers.ts,
         // status.ts). Those assets are not in this repo, so the documents below are the route plus
         // the headers the route sets. unverified: page body.
-        app.MapGet("/admin", (HttpContext http, InstanceSettings settings) => Shell(http, settings, "Admin"));
+        // The admin UI is the ZNWapp Blazor app (Components/Pages/AdminGames.razor). Operators open it
+        // there; ?shell=1 keeps the bare placeholder for a quick check.
+        app.MapGet("/admin", (HttpContext http, InstanceSettings settings, IConfiguration configuration) =>
+        {
+            if (http.Request.Query.ContainsKey("shell")) return Shell(http, settings, "Admin");
+            var target = configuration["Spacebar:AdminUiUrl"];
+            if (string.IsNullOrWhiteSpace(target)) target = "http://127.0.0.1:5199/admin";
+            return Results.Redirect(target);
+        });
         app.MapGet("/appeal", (HttpContext http, InstanceSettings settings) =>
         {
             http.Response.Headers["Referrer-Policy"] = "no-referrer";
