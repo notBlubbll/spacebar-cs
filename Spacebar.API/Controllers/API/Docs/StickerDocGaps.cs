@@ -123,6 +123,12 @@ public static class StickerDocGapsEndpoints
                AND (@all=1 OR EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE'))
             """, ("g", guild), ("all", showAll ? 1 : 0))).SingleOrDefault();
         if (row is null || !await ExpressionDiscoverable(store, guild)) return Missing(10004, "Guild");
+        // GuildStore leaves primary_category as JSON text (CommunityEndpoints' reader parses it).
+        if (row["primary_category"] is string category)
+        {
+            try { using var document = JsonDocument.Parse(category); row["primary_category"] = document.RootElement.Clone(); }
+            catch (JsonException) { row["primary_category"] = null; }
+        }
         CommunityEndpoints.CompleteDiscovery(row);
         var stickers = await ReadStickers(store, ct, guild: guild);
         row["stickers"] = stickers.Take(30).ToList();
