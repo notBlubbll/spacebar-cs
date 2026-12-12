@@ -87,7 +87,6 @@ Pr563DocGapsEndpoints.Map(app);
 PromotionDocGapsEndpoints.Map(app);
 ChannelDocGapsEndpoints.Map(app);
 AiDocGapsEndpoints.Map(app);
-DirectoryEntryDocGapsEndpoints.Map(app);
 BillingDocGapsEndpoints.Map(app);
 PremiumReferralDocGapsEndpoints.Map(app);
 SubscriptionDocGapsEndpoints.Map(app);
@@ -132,9 +131,6 @@ app.MapSettingsProto();
 app.MapGateway();
 UsingGatewayDocGapsEndpoints.Map(app);
 app.MapGuilds();
-GuildDocGapsEndpoints.Map(app);
-GuildTemplateDocGapsEndpoints.Map(app);
-GuildAnalyticsDocGapsEndpoints.Map(app);
 GuildBoosts.Map(app);
 app.MapGuildClientRemainder();
 app.MapChat();
@@ -157,7 +153,6 @@ app.MapCdnAvatarMaintenance();
 app.MapUApiDisclosures();
 app.MapCommunity();
 GameDocGapsEndpoints.Map(app);
-DiscoveryDocGapsEndpoints.Map(app);
 app.MapCollectiblePurchases();
 CollectiblesDocGapsEndpoints.Map(app);
 app.MapIntegrations();
@@ -168,10 +163,8 @@ app.MapSavedMessages();
 app.MapScheduledMessages();
 Pr649DocGapsEndpoints.Map(app);
 app.MapFriendInvites();
-InviteDocGapsEndpoints.Map(app);
 ClientDistributionDocGapsEndpoints.Map(app);
 app.MapScheduledEvents();
-GuildScheduledEventDocGapsEndpoints.Map(app);
 app.MapSpaceHome();
 app.MapOnboarding();
 app.MapJoinRequests();
@@ -205,7 +198,6 @@ AuditLogDocGapsEndpoints.Map(app);
 RpcDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
-EmojiDocGapsEndpoints.Map(app);
 CaptchaDocGapsEndpoints.Map(app);
 PresenceDocGapsEndpoints.Map(app);
 StickerDocGapsEndpoints.Map(app);
@@ -217,10 +209,8 @@ AuthenticationDocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
 Pr628DocGapsEndpoints.Map(app);
-StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 RelationshipsDocGapsEndpoints.Map(app);
-SoundboardDocGapsEndpoints.Map(app);
 AuthenticationDocGapsEndpoints.Map(app);
 
 if (listRoutes)
@@ -237,7 +227,7 @@ if (listRoutes)
 // EF Core builds its full model (now ~85+ mapped entities) lazily on first DbContext use;
 // observed cold-build cost is ~16s, which previously landed on whichever request happened to
 // be first (looked like a hang against clients/tests with ordinary timeouts). Pay that cost
-// once here during startup instead — .Model access alone triggers the build with no DB round trip.
+// once here during startup instead ΓÇö .Model access alone triggers the build with no DB round trip.
 using (var warmup = app.Services.CreateScope())
     _ = warmup.ServiceProvider.GetRequiredService<Spacebar.Server.Data.SpacebarDbContext>().Model;
 

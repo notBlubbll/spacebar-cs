@@ -61,6 +61,7 @@ public static partial class GuildEndpoints
     {
         const string analytics = GuildPath + "/analytics";
         foreach (var (path, _) in InsightReports) Map(app, "GET", analytics + path, InsightReport);
+        GuildAnalyticsDocGaps.Map(app);
     }
 
     private static JsonObject Stamp(InsightBucket bucket, JsonObject row)

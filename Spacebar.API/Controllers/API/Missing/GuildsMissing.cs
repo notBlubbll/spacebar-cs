@@ -821,16 +821,29 @@ public static partial class MissingClientRoutes
         return Results.Json(Array.Empty<object>());
     }
 
+    // pages/resources/directory-entry.mdx GET /guilds/{guild.id}/directory-entries/broadcast:
+    // can_broadcast needs MANAGE_GUILD and a directory entry linked to this guild; has_broadcast is
+    // only included when entity_id is provided. The entry store is the dbo.config document
+    // maintained by Missing/ChannelsMissing.DirectoryEntries.cs.
     private static async Task<IResult> DirectoryBroadcast(GuildRequest r)
     {
-        await r.Authority(GuildsGuildId(r));
-        var meta = await GuildsMeta(r, "directory-broadcast");
-        var body = await GuildsOptionalBody(r);
-        if (body is JsonElement element) GuildsMerge(meta, element);
-        if (body is JsonElement) await GuildsSaveMeta(r, "directory-broadcast", meta);
-        if (meta["entries"] == null) meta["entries"] = new JsonArray();
-        if (meta["broadcasting"] == null) meta["broadcasting"] = false;
-        return Results.Json(meta);
+        var c = new Ctx(r.Http, r.Db.Connection, r.User);
+        long guildId = GuildsGuildId(r);
+        // docs: the user must be a member of the guild.
+        var authority = await ChannelAccess.GuildAsync(new GuildStore(r.Db.Connection, null, r.Http.RequestAborted), r.User, guildId) ?? throw GuildError.NotMember();
+        int? type = DirectoryQueryInt(c, "type", 0, 1);
+        if (type is null) throw GuildError.Invalid("type");
+        long? entityId = DirectoryQuerySnowflake(c, "entity_id");
+        var entries = await DirectoryAllEntries(c);
+        int linked = entries.Where(entry => entry.Entity == guildId).Select(entry => entry.Channel).Distinct().Count();
+        var result = new JsonObject
+        {
+            ["can_broadcast"] = (authority.Bits & GuildPerm.Guild) != 0 && linked > 0
+        };
+        // docs: has_broadcast is only included when entity_id is provided.
+        if (entityId is long entity)
+            result["has_broadcast"] = entries.Any(entry => entry.Entity == entity && entry.Entry.Type == type.Value);
+        return Results.Json(result);
     }
 
     private static async Task<IResult> GuildEntitlement(GuildRequest r)
@@ -917,20 +930,31 @@ public static partial class MissingClientRoutes
         return Results.Json(row);
     }
 
+    // pages/resources/invite.mdx GET /invites/{code}/friend-members: { friend_member_ids }.
+    // Friend invites and group DM invites answer an empty list; a guild invite lists the caller's
+    // friends that are members of that guild.
     private static async Task<IResult> InviteFriendMembers(GuildRequest r)
     {
         string code = r.Route("id");
-        var friendIds = await r.Db.Rows("""
-            SELECT u.id,u.username,u.avatar,u.discriminator
+        var raw = (await r.Db.Rows("SELECT guild_id FROM dbo.invites i WHERE i.code=@code AND " + CommunityEndpoints.ActiveInviteSql, ("code", code)))
+            .SingleOrDefault();
+        if (raw == null)
+        {
+            if (await r.Db.Scalar("SELECT 1 FROM dbo.friend_invites WHERE code=@code", ("code", code)) != null)
+                return Results.Json(new { friend_member_ids = Array.Empty<string>() });
+            throw new GuildError(404, 10006, "Unknown Invite");
+        }
+        if (raw["guild_id"] is not string guildText)
+            return Results.Json(new { friend_member_ids = Array.Empty<string>() });
+        long guild = GuildInput.Id(guildText, "guild_id");
+        var ids = await r.Db.Rows("""
+            SELECT DISTINCT rel.to_id
             FROM dbo.relationships rel
-            JOIN dbo.members m ON m.id=rel.to_id
-            JOIN dbo.users u ON u.id=m.id
-            JOIN dbo.invites i ON i.guild_id=m.guild_id
-            WHERE rel.from_id=@u AND rel.type=1 AND i.code=@c
-            ORDER BY u.id
-            """, ("u", r.User), ("c", code));
-        foreach (var row in friendIds) row["id"] = GuildInput.Snow(row.Id());
-        return Results.Json(friendIds);
+            JOIN dbo.members m ON m.id=rel.to_id AND m.guild_id=@g
+            WHERE rel.from_id=@u AND rel.type=1
+            ORDER BY rel.to_id
+            """, ("g", guild), ("u", r.User));
+        return Results.Json(new { friend_member_ids = ids.Select(row => GuildInput.Snow(Convert.ToInt64(row["to_id"], CultureInfo.InvariantCulture))).ToArray() });
     }
 
     private static async Task<IResult> SoundboardSound(GuildRequest r)

@@ -30,10 +30,10 @@ public static partial class MissingClientRoutes
         Handle(ChannelPath + "/conversations/{id2}/messages", ConversationMessages);
         Handle(ChannelPath + "/convert", ConvertChannel);
         Handle(ChannelPath + "/custom-call-sounds", CustomCallSounds);
-        Handle(ChannelPath + "/directory-entries/counts", DirectoryCounts);
-        Handle(ChannelPath + "/directory-entries/list", DirectoryList);
-        Handle(ChannelPath + "/directory-entries/search", DirectorySearch);
-        Handle(ChannelPath + "/directory-entry/{id2}", DirectoryEntry);
+        Handle(ChannelPath + "/directory-entries/counts", http => WithDb(http, DirectoryCounts));
+        Handle(ChannelPath + "/directory-entries/list", http => WithDb(http, DirectoryListPartial));
+        Handle(ChannelPath + "/directory-entries/search", http => WithDb(http, DirectorySearch));
+        Handle(ChannelPath + "/directory-entry/{id2}", http => WithDb(http, DirectoryEntryRoute));
         Handle(ChannelPath + "/follower-message-stats", FollowerMessageStats);
         Handle(ChannelPath + "/icons/{id2}.jpg", ChannelIcon);
         Handle(ChannelPath + "/integrations/{id2}", ChannelIntegration);
@@ -474,40 +474,6 @@ public static partial class MissingClientRoutes
         ["member_count"] = Int(row, 6), ["presence_count"] = Int(row, 7),
         ["features"] = Node(row, 8) ?? new JsonArray(), ["primary_category_id"] = Int(row, 9)
     };
-
-    private static Task<IResult> DirectoryCounts(HttpContext http) => WithDb(http, async c =>
-    {
-        await RequireChannel(c, c.RouteId("id"));
-        var counts = (await c.Rows("SELECT COUNT(*),COALESCE(SUM(CAST(member_count AS bigint)),0) FROM dbo.guilds",
-            row => new { Guilds = row.GetInt32(0), Members = row.GetInt64(1) })).Single();
-        return Results.Json(new { count = counts.Guilds, guilds = counts.Guilds, users = counts.Members });
-    });
-
-    private static Task<IResult> DirectoryList(HttpContext http) => WithDb(http, async c =>
-    {
-        await RequireChannel(c, c.RouteId("id"));
-        return Results.Json(await c.Rows(GuildEntrySelect + " ORDER BY id DESC", GuildEntryJson));
-    });
-
-    private static Task<IResult> DirectorySearch(HttpContext http) => WithDb(http, async c =>
-    {
-        await RequireChannel(c, c.RouteId("id"));
-        var query = c.Http.Request.Query["query"].ToString();
-        if (query.Length == 0) query = c.Http.Request.Query["q"].ToString();
-        var like = "%" + query.Replace("[", "[[]", StringComparison.Ordinal).Replace("%", "[%]", StringComparison.Ordinal) + "%";
-        return Results.Json(await c.Rows(GuildEntrySelect + " WHERE name LIKE @q OR description LIKE @q ORDER BY id DESC",
-            GuildEntryJson, ("@q", like)));
-    });
-
-    private static Task<IResult> DirectoryEntry(HttpContext http) => WithDb(http, async c =>
-    {
-        await RequireChannel(c, c.RouteId("id"));
-        var id = c.RouteId("id2");
-        var rows = await c.Rows(GuildEntrySelect + " WHERE id=@id", GuildEntryJson, ("@id", id));
-        var entry = rows.SingleOrDefault() ?? throw new MissingError(404, 10004, "Unknown Guild");
-        if (HttpMethods.IsDelete(c.Http.Request.Method)) return Results.Json(new { id = Id(id), deleted = false });
-        return Results.Json(entry);
-    });
 
     // ---- followers / integrations / icons --------------------------------------------------
 

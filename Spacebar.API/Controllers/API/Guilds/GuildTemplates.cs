@@ -24,12 +24,13 @@ public static partial class GuildEndpoints
         Map(app, "DELETE", templates + "/{code}", ChangeTemplate);
         Map(app, "GET", "/api/guilds/templates/{code}", UseTemplate);
         Map(app, "POST", "/api/guilds/templates/{code}", UseTemplate);
+        MapAnonymousTemplateRead(app);
     }
 
     private static GuildError UnknownTemplate() => new(404, 10057, "Unknown guild template");
     // discord-oss Template.toJSON(): no id, creator included, is_dirty is computed by the callers
     // (withDirty canonicalizes the stored snapshot against a fresh serialization of the guild).
-    private static async Task<GuildRow> TemplateProjection(GuildRequest r, GuildRow row)
+    private static async Task<GuildRow> TemplateProjection(GuildRequest r, GuildRow row, bool anonymous = false)
     {
         string snapshot = (string)row["snapshot"]!;
         long source = row.Id("source_guild_id");
@@ -39,7 +40,9 @@ public static partial class GuildEndpoints
         row["creator"] = row["creator_id"] is string creator
             ? await EfAccountReads.User(r.Http, Convert.ToInt64(creator, System.Globalization.CultureInfo.InvariantCulture), false, r.Http.RequestAborted)
             : null;
-        row["is_dirty"] = Canonical(await TemplateSnapshot(r, source)) != Canonical(snapshot);
+        // is_dirty is documented as nullable; the anonymous read has no session to canonicalize
+        // the source guild's live serialization against, so it stays null there.
+        row["is_dirty"] = anonymous ? null : Canonical(await TemplateSnapshot(r, source)) != Canonical(snapshot);
         return row;
     }
 
@@ -121,7 +124,7 @@ public static partial class GuildEndpoints
         return Results.Json(await TemplateProjection(r, (await r.Db.Rows(TemplateFields + where, key)).Single()));
     }
 
-    private static async Task<JsonElement> ResolveTemplate(GuildRequest r, string code)
+    private static async Task<JsonElement> ResolveTemplate(GuildRequest r, string code, bool anonymous = false)
     {
         if (!await Setting(r, "templates_enabled", true)) throw GuildError.Denied();
         if (code.StartsWith("discord:", StringComparison.Ordinal))
@@ -146,7 +149,7 @@ public static partial class GuildEndpoints
             return JsonSerializer.SerializeToElement(code[9..]);
         }
         var row = (await r.Db.Rows(TemplateFields + " WHERE code=@code", ("code", code))).SingleOrDefault() ?? throw UnknownTemplate();
-        return JsonSerializer.SerializeToElement(await TemplateProjection(r, row));
+        return JsonSerializer.SerializeToElement(await TemplateProjection(r, row, anonymous));
     }
 
     private static async Task<IResult> UseTemplate(GuildRequest r)
@@ -448,4 +451,40 @@ public static partial class GuildEndpoints
             if (row.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) result[key] = JsonNode.Parse(value.GetRawText());
         return result;
     }
+
+    // Anonymous read of GET /api/guilds/templates/{code}: the RouteHeader carries
+    // `unauthenticated`, the official OpenAPI security is [{}, BotToken], and OperationRoutes
+    // already rate-limits it as an anonymous bucket, but the shared Map() helper always resolves
+    // a session first. This middleware answers only anonymous GETs of that exact route and leaves
+    // every other request to the authenticated endpoint, so no route is registered twice.
+    private const string TemplateReadPath = "/api/guilds/templates";
+
+    private static void MapAnonymousTemplateRead(WebApplication app) => app.Use(async (context, next) =>
+    {
+        if (HttpMethods.IsGet(context.Request.Method)
+            && string.IsNullOrEmpty(context.Request.Headers.Authorization)
+            && context.Request.Path.StartsWithSegments(TemplateReadPath, out var remainder)
+            && remainder.Value?.Trim('/') is { Length: > 0 } code
+            && !code.Contains('/'))
+        {
+            await GetAnonymousTemplate(context, code);
+            return;
+        }
+        await next(context);
+    });
+
+    private static async Task GetAnonymousTemplate(HttpContext http, string code)
+    {
+        var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
+        await using var db = await database.OpenAsync(http.RequestAborted);
+        var request = new GuildRequest(http, new GuildStore(db, null, http.RequestAborted), 0L,
+            http.RequestServices.GetRequiredService<SpacebarSnowflake>());
+        try
+        {
+            await Results.Json(await ResolveTemplate(request, code, anonymous: true)).ExecuteAsync(http);
+        }
+        catch (GuildError error) { await error.Result.ExecuteAsync(http); }
+        catch (JsonException) { await GuildError.Invalid("JSON").Result.ExecuteAsync(http); }
+    }
+
 }

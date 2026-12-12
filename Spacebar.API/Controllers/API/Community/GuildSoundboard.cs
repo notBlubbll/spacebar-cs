@@ -46,13 +46,32 @@ public static partial class CommunityEndpoints
         new("ba dum tss", 7, "\U0001F941"),
     ];
 
-    private static readonly object[] DefaultSoundboardSounds = StandardSounds.Select(s => new
+    // Soundboard Sound Object (pages/resources/soundboard.mdx): sound_id, name, volume,
+    // emoji_id, emoji_name, available. Default sounds have no source guild and no uploader;
+    // user_id is Gateway-only per the page, so the REST projection omits it.
+    private static readonly object[] DefaultSoundboardSounds = StandardSounds.Select(s => new Dictionary<string, object?>
     {
-        name = s.Name, sound_id = Id(s.SoundId), emoji_name = s.EmojiName, volume = 1, emoji_id = (string?)null, user_id = "0", available = true
+        ["sound_id"] = Id(s.SoundId), ["name"] = s.Name, ["volume"] = 1, ["emoji_id"] = null,
+        ["emoji_name"] = s.EmojiName, ["available"] = true
     }).ToArray();
 
     private const string SoundFields = "SELECT s.id,s.name,s.volume,s.emoji_id,s.emoji_name,s.guild_id,s.available,s.user_id," +
         "(" + PartialUserJson + " FROM dbo.users u WHERE u.id=s.user_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user] FROM dbo.soundboard_sounds s";
+
+    // Documented read projection: sound_id (not the internal id), no user_id (Gateway-only), and
+    // the uploader only attached when the caller may read it.
+    private const string SoundReadFields = """
+        SELECT s.id sound_id,s.name,s.volume,s.emoji_id,s.emoji_name,s.guild_id,s.available,
+          (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot,u.[system],u.banner,u.accent_color,u.public_flags,
+                  JSON_QUERY(u.avatar_decoration_data) avatar_decoration_data
+           FROM dbo.users u WHERE u.id=s.user_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user]
+        FROM dbo.soundboard_sounds s
+        """;
+
+    private static void Shape(Dictionary<string, object?> sound, bool includeUser)
+    {
+        if (!includeUser || sound["user"] is null) sound.Remove("user");
+    }
 
     private static async Task<IResult> DefaultSounds(Request _) => Results.Json(DefaultSoundboardSounds);
 
@@ -64,16 +83,31 @@ public static partial class CommunityEndpoints
     private static async Task<Dictionary<string, object?>?> SoundRow(Request r, long guild, long id) =>
         (await r.Rows(SoundFields + " WHERE s.guild_id=@g AND s.id=@id", ("g", guild), ("id", id))).SingleOrDefault();
 
+    // pages/resources/soundboard.mdx: the user field is included on guild reads only when the
+    // caller holds CREATE_GUILD_EXPRESSIONS (43) or MANAGE_GUILD_EXPRESSIONS (30).
+    private static async Task<bool> CanReadUploader(Request r, long guild)
+    {
+        var authority = await ChannelAccess.GuildAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.User, guild) ?? throw Forbidden();
+        return (authority.Bits & ((ulong)CreateExpressions | (ulong)ManageExpressions)) != 0;
+    }
+
     private static async Task<IResult> ListSounds(Request r)
     {
         if (!await InGuild(r, r.Guild)) throw Forbidden();
-        return Results.Json(new { items = await r.Rows(SoundFields + " WHERE s.guild_id=@g ORDER BY s.id", ("g", r.Guild)) });
+        bool includeUser = await CanReadUploader(r, r.Guild);
+        var rows = await r.Rows(SoundReadFields + " WHERE s.guild_id=@g ORDER BY s.id", ("g", r.Guild));
+        foreach (var row in rows) Shape(row, includeUser);
+        return Results.Json(new { items = rows });
     }
 
     private static async Task<IResult> GetSound(Request r)
     {
         if (!await InGuild(r, r.Guild)) throw Forbidden();
-        var sound = await SoundRow(r, r.Guild, r.Key("sound_id")) ?? throw Missing(0, "Soundboard Sound");
+        bool includeUser = await CanReadUploader(r, r.Guild);
+        long soundId = r.Key("sound_id");
+        var sound = (await r.Rows(SoundReadFields + " WHERE s.guild_id=@g AND s.id=@id", ("g", r.Guild), ("id", soundId))).SingleOrDefault()
+            ?? throw Missing(0, "Soundboard Sound");
+        Shape(sound, includeUser);
         return Results.Json(sound);
     }
 
@@ -327,9 +361,27 @@ public static partial class CommunityEndpoints
     // argument (so, unlike the /discoverable-guilds listing, it never honors guild_discovery_showAllGuilds).
     private static async Task<IResult> SoundGuild(Request r)
     {
-        var guild = (await r.Rows(DiscoveryFields + " JOIN dbo.soundboard_sounds s ON s.guild_id=g.id WHERE s.id=@id AND g.id=@g AND g.discovery_excluded=0 AND " + Discoverable,
-            ("id", r.Key("sound_id")), ("g", r.Key("guild_id")), ("all", false))).SingleOrDefault();
+        long sound = r.Key("sound_id"), guildId = r.Key("guild_id");
+        // Get Soundboard Sound Guild: the guild must be discoverable, not auto-removed and allow
+        // guild expression discoverability; the sound and guild must reference each other.
+        var guild = (await r.Rows(DiscoveryFields + """
+             JOIN dbo.soundboard_sounds s ON s.guild_id=g.id
+             WHERE s.id=@id AND g.id=@g AND g.discovery_excluded=0
+               AND EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE')
+            """, ("id", sound), ("g", guildId))).SingleOrDefault();
         if (guild == null) throw Missing(0, "Guild");
+        // discovery_metadata.emoji_discoverability_enabled defaults to true (Guilds/GuildMiscExtra.cs).
+        if (await r.Scalar("SELECT discovery_metadata FROM dbo.guild_misc_profiles WHERE guild_id=@g", ("g", guildId)) is string metadata)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(metadata);
+                if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("emoji_discoverability_enabled", out var enabled) &&
+                    enabled.ValueKind == JsonValueKind.False) throw Missing(0, "Guild");
+            }
+            catch (JsonException) { }
+        }
         CompleteDiscovery(guild);
         return Results.Json(guild);
     }

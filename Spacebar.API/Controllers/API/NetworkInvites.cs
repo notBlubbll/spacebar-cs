@@ -42,11 +42,31 @@ internal static class FriendInviteEndpoints
         await using var db = await database.OpenAsync(ct);
         if (HttpMethods.IsDelete(http.Request.Method))
         {
+            // pages/resources/invite.mdx: DELETE /users/@me/invites returns the revoked friend
+            // invite objects, not an empty array.
+            var revoked = new List<object>();
+            await using (var select = db.CreateCommand())
+            {
+                select.CommandText = """
+                    SELECT code,uses,max_uses,expires_at,created_at FROM dbo.friend_invites
+                    WHERE user_id=@user ORDER BY created_at DESC
+                    """;
+                select.Parameters.Add("@user", SqlDbType.BigInt).Value = self;
+                await using var inviteReader = await select.ExecuteReaderAsync(ct);
+                while (await inviteReader.ReadAsync(ct))
+                    revoked.Add(new
+                    {
+                        code = inviteReader.GetString(0), type = 2, channel = (string?)null,
+                        uses = inviteReader.GetInt32(1), max_uses = inviteReader.GetInt32(2),
+                        max_age = FriendInviteMaxAgeSeconds, temporary = false,
+                        expires_at = Iso(inviteReader.GetValue(3)), created_at = Iso(inviteReader.GetValue(4)),
+                    });
+            }
             await using var wipe = db.CreateCommand();
             wipe.CommandText = "DELETE FROM dbo.friend_invites WHERE user_id=@user";
             wipe.Parameters.Add("@user", SqlDbType.BigInt).Value = self;
             await wipe.ExecuteNonQueryAsync(ct);
-            return Results.Json(Array.Empty<object>());
+            return Results.Json(revoked);
         }
         // Expired codes prune lazily on the read, matching upstream listFriendInvites.
         await using var cmd = db.CreateCommand();
