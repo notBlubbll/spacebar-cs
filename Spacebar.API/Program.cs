@@ -167,6 +167,7 @@ app.MapSlackWebhooks();
 app.MapWebhookDocGaps();
 app.MapStubCosmetics();
 app.MapEmailPhoneVerification();
+EmailVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
 app.MapDataHarvest();
 app.MapApplicationsExtra();
