@@ -83,6 +83,7 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
+Pr563DocGapsEndpoints.Map(app);
 PromotionDocGapsEndpoints.Map(app);
 ChannelDocGapsEndpoints.Map(app);
 AiDocGapsEndpoints.Map(app);
