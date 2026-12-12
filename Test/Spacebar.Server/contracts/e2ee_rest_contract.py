@@ -195,7 +195,8 @@ def run_contract(origin, datasource):
         dm_ad = call("POST", "/users/@me/channels", alice, {"recipients": [dana_id]})["id"]
         channels["dm_ad"] = (alice, dm_ad)
         # Captured before the first GET /channels/:id/e2ee, which turns the DM private by default.
-        # A plaintext send after that point is E2EE_REQUIRED (90002).
+        # A plaintext send after that point is stored as-is here (upstream refuses with 90002; the
+        # native server accepts it so clients/builds without E2EE keys can still send).
         backup_message = call("POST", f"/channels/{dm_ad}/messages", alice, {"content": "e2ee backup key contract"})
         state = call("GET", "/users/@me/e2ee", alice)
         assert state["identity_key"] == alice_identity, state
@@ -616,8 +617,8 @@ def run_contract(origin, datasource):
         }, expected=400)
         assert self_mention["code"] == 90003, self_mention
 
-        plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"}, expected=400)
-        assert plaintext["code"] == 90002, plaintext
+        plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"})
+        assert plaintext["content"] == "not encrypted", plaintext
 
         # Envelope version and key sizes are checked before any device lookup; a bad v, enc or
         # wrapped is always 90003 (e2ee.ts isEnvelope).
