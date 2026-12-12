@@ -3,6 +3,17 @@ using System.ComponentModel.DataAnnotations.Schema;
 
 namespace Spacebar.Server.Data.Entities;
 
+// discord-oss src/database/entities/ScheduledMessage.ts:6-13. Stored in dbo.scheduled_messages.state.
+public enum ScheduledMessageState : short
+{
+    Scheduled = 0,
+    ErrorScheduledMessagesDisabled = 1,
+    ErrorUserNotFound = 2,
+    ErrorUserCannotUseScheduledMessages = 3,
+    ErrorChannelNotFound = 4,
+    ErrorSendFailed = 5,
+}
+
 // Mirrors dbo.scheduled_messages (Database/0006_discord_oss_more.sql).
 [Table("scheduled_messages", Schema = "dbo")]
 public class ScheduledMessage
