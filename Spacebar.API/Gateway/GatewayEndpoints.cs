@@ -481,10 +481,10 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         me = await CheckIdentity(credential);
         // Identify.ts:151-157: intents default to every user bit for an account and to none for a
         // bot; a bot may only ask for a privileged intent its application is approved for (or, under
-        // 100 guilds, the limited bit).
+        // 10k reached users, the limited bit).
         bool bot;
         long applicationFlags = 0;
-        int guildCount = 0;
+        long userCount = 0;
         await using (var probe = await database.OpenAsync(ct))
         {
             var lookup = new GuildStore(probe, null, ct);
@@ -495,7 +495,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 // "is long" pattern would always miss and every bot would look unapproved.
                 var storedFlags = await lookup.Scalar("SELECT flags FROM dbo.applications WHERE id=@u", ("u", me.UserId));
                 applicationFlags = storedFlags == null ? 0 : Convert.ToInt64(storedFlags, CultureInfo.InvariantCulture);
-                guildCount = Convert.ToInt32(await lookup.Scalar("SELECT COUNT(*) FROM dbo.members WHERE id=@u", ("u", me.UserId)) ?? 0);
+                // "Users reached" is the distinct users across every guild the bot is in, not the
+                // guild count (discord-userdoccers #637: 100 guilds -> 10k users).
+                userCount = Convert.ToInt64(await lookup.Scalar("SELECT COUNT(DISTINCT reach.id) FROM dbo.members mine JOIN dbo.members reach ON reach.guild_id=mine.guild_id WHERE mine.id=@u", ("u", me.UserId)) ?? 0);
             }
         }
         var intentsValue = GatewayInput.Property(data, "intents");
@@ -512,7 +514,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         // src/gateway/util/Constants.ts:45,47, but src/gateway never emits them. The only intent/
         // shard closes upstream emits are Disallowed_intent here (Identify.ts:156 -> 4014) and
         // Invalid_shard below (Identify.ts:170 -> 4010); native matches both and adds neither 4011 nor 4013.
-        if (bot && !GatewayIntents.BotIntentsAllowed(requestedIntents, applicationFlags, guildCount))
+        if (bot && !GatewayIntents.BotIntentsAllowed(requestedIntents, applicationFlags, userCount))
             throw new GatewayError(4014, "Disallowed intent(s)");
         // discord-oss gateway identify bucket: 12 requests / 60s (bot 60), keyed per identified account.
         var rateWindows = http.RequestServices.GetRequiredService<RateWindows>();

@@ -93,14 +93,15 @@ internal static class GatewayIntents
     }
 
     // GatewayIntents.ts:20-28. An application approved for a privileged intent may use it; otherwise
-    // it may use the "limited" bit while it is in fewer than 100 guilds.
-    internal static bool BotIntentsAllowed(long intents, long flags, int guildCount)
+    // it may use the "limited" bit while it reaches fewer than 10,000 users (discord-userdoccers
+    // #637 raised the old 100-guild threshold to 10k users).
+    internal static bool BotIntentsAllowed(long intents, long flags, long userCount)
     {
-        static bool Approved(long intents, long intent, long approved, long limited, long flags, int guildCount) =>
-            (intents & intent) == 0 || (flags & approved) != 0 || (guildCount < 100 && (flags & limited) != 0);
-        return Approved(intents, GuildPresences, 1L << 12, 1L << 13, flags, guildCount)
-            && Approved(intents, GuildMembers, 1L << 14, 1L << 15, flags, guildCount)
-            && Approved(intents, GuildMessagesContent, 1L << 18, 1L << 19, flags, guildCount);
+        static bool Approved(long intents, long intent, long approved, long limited, long flags, long userCount) =>
+            (intents & intent) == 0 || (flags & approved) != 0 || (userCount < 10_000 && (flags & limited) != 0);
+        return Approved(intents, GuildPresences, 1L << 12, 1L << 13, flags, userCount)
+            && Approved(intents, GuildMembers, 1L << 14, 1L << 15, flags, userCount)
+            && Approved(intents, GuildMessagesContent, 1L << 18, 1L << 19, flags, userCount);
     }
 
     // GatewayIntents.ts:46-80 filterBotDispatch. Returns null to drop the dispatch.
