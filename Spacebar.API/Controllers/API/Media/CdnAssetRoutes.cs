@@ -51,7 +51,8 @@ public static class CdnAssetRoutes
         routes.MapGet("/assets/{file}", async (HttpContext ctx, string file) =>
         {
             if (!Regex.IsMatch(file, "^[0-9a-f]{16,64}\\.[a-z0-9]{2,6}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
-            return await UpstreamAsset(ctx, store, $"client-assets/{file}", $"{DiscordCdn(ctx)}/assets/{file}", file);
+            // Webapp assets (emoji art, icons) are addressed on the origin, not the CDN host.
+            return await UpstreamAsset(ctx, store, $"client-assets/{file}", $"{DiscordWebapp(ctx)}/assets/{file}", file);
         });
         routes.MapGet("/detectables/games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "games-v1.json")));
         routes.MapGet("/detectables/non-games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "non-games-v1.json")));
@@ -403,6 +404,10 @@ private static async Task<List<Dictionary<string, object?>>> MergeCustomGames(Ht
     internal static string DiscordCdn(HttpContext ctx) =>
         (ctx.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Cdn:UpstreamBaseUrl"] ?? "https://cdn.discordapp.com").TrimEnd('/');
 
+    /// <summary>Discord's webapp origin for bundle assets (the client addresses /assets there).</summary>
+    internal static string DiscordWebapp(HttpContext ctx) =>
+        (ctx.RequestServices.GetRequiredService<IConfiguration>()["Spacebar:Webapp:UpstreamBaseUrl"] ?? "https://discord.com").TrimEnd('/');
+
     private static readonly Dictionary<string, string> ExtensionTypes = new(StringComparer.OrdinalIgnoreCase) {
         ["svg"] = "image/svg+xml", ["json"] = "application/json", ["lottie"] = "application/json", ["riv"] = "application/octet-stream",
         ["webm"] = "video/webm", ["mp4"] = "video/mp4", ["mp3"] = "audio/mpeg", ["ogg"] = "audio/ogg" };
@@ -449,8 +454,18 @@ private static async Task<List<Dictionary<string, object?>>> MergeCustomGames(Ht
     }
 
     // Upstream fetchUpstreamAsset: Discord's CDN is contacted directly (no redirects), bounded to 10 MiB.
-    private static readonly HttpClient Http = new(new SocketsHttpHandler {
-        AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None, UseCookies = false, UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(5) }) { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient Http = CreateUpstreamClient();
+
+    private static HttpClient CreateUpstreamClient()
+    {
+        var client = new HttpClient(new SocketsHttpHandler {
+            AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None, UseCookies = false, UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(5) })
+        { Timeout = TimeSpan.FromSeconds(15) };
+        // discord.com resolves to this instance through the hosts file; the terminator only forwards to real
+        // Discord for this user agent, so every server-side asset fetch must send it.
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 ZircordPatcher");
+        return client;
+    }
 
     // Upstream keeps one in-flight fetch per storage path and a 30s negative cache (bounded to 1024) so a
     // burst of misses cannot stampede Discord's CDN. A success clears the negative entry; a failure keeps it.
@@ -546,6 +561,8 @@ internal sealed class ExternalRequestPolicy
     {
         if (!Uri.TryCreate(raw, UriKind.Absolute, out var url) || url.Scheme != "https" || url.UserInfo.Length > 0 || url.Port != 443 ||
             Regex.IsMatch(url.AbsolutePath, "%2f|%5c", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return false;
+        if (url.Host is "discord.com" or "www.discord.com")
+            return url.AbsolutePath.StartsWith("/assets/", StringComparison.Ordinal) ? DiscordClientAssets : DiscordAssetFallback;
         if (url.Host != "cdn.discordapp.com") return thirdParty ?? ThirdParty;
         string path = url.AbsolutePath;
         if (Regex.IsMatch(path, "^/stickers/\\d+\\.(?:png|json|gif)$", RegexOptions.CultureInvariant)) return DiscordStickerPacks;

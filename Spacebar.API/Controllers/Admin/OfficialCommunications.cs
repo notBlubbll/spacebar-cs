@@ -920,9 +920,32 @@ internal static class OfficialDelivery
         // new (both participants), then MESSAGE_CREATE to the recipient.
         if (created)
         {
-            var channelJson = new { id = AccountSql.Id(dmChannel), type = 1 };
-            events.PublishToUser(recipientId, "CHANNEL_CREATE", channelJson);
-            events.PublishToUser(sender.Id, "CHANNEL_CREATE", channelJson);
+            // CHANNEL_CREATE carries the other participant like the chat path does, otherwise a client
+            // that has never fetched the channel has no recipient to name it by ("???").
+            foreach (var viewer in new[] { recipientId, sender.Id })
+            {
+                await using var cmd = AccountSql.Command(db, """
+                    SELECT c.id,c.type,c.last_message_id,c.name,
+                      (SELECT CONVERT(varchar(20),u.id) AS id,u.username,u.discriminator,u.avatar,u.public_flags,u.bot,u.accent_color,u.banner,u.avatar_decoration_data
+                       FROM dbo.recipients rc JOIN dbo.users u ON u.id=rc.user_id WHERE rc.channel_id=c.id AND u.id<>@viewer FOR JSON PATH,INCLUDE_NULL_VALUES)
+                    FROM dbo.channels c WHERE c.id=@c;
+                    """, null, ("c", dmChannel), ("viewer", viewer));
+                string? id, type, last, name, users;
+                await using (var reader = await cmd.ExecuteReaderAsync(ct))
+                {
+                    if (!await reader.ReadAsync(ct)) continue;
+                    id = AccountSql.Id(reader.GetInt64(0)); type = Convert.ToString(reader.GetValue(1));
+                    last = reader.IsDBNull(2) ? null : AccountSql.Id(reader.GetInt64(2));
+                    name = reader.IsDBNull(3) ? null : reader.GetString(3);
+                    users = reader.IsDBNull(4) ? null : reader.GetString(4);
+                }
+                var channelJson = new Dictionary<string, object?>
+                {
+                    ["id"] = id, ["type"] = int.Parse(type!), ["last_message_id"] = last, ["icon"] = null, ["name"] = name,
+                    ["origin_channel_id"] = null, ["recipients"] = users is null ? new JsonArray() : JsonNode.Parse(users),
+                };
+                events.PublishToUser(viewer, "CHANNEL_CREATE", channelJson);
+            }
         }
         events.PublishToUser(recipientId, "MESSAGE_CREATE", new
         {
