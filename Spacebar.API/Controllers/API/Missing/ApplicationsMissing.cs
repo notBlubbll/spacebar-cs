@@ -571,6 +571,8 @@ public static partial class MissingClientRoutes
 
     private static async Task<IResult> ApplicationsStreamMetadata(GuildRequest r)
     {
+        // voice.mdx PATCH /streams/{stream_key}/stream modifies a stream the caller owns.
+        if (HttpMethods.IsPatch(r.Http.Request.Method)) return await VoiceDocHandlers.ModifyStream(r.Http);
         GuildRow? row = null;
         if (ApplicationsNumericRoute(r, "id", out var streamId))
             row = (await r.Db.Rows("SELECT id,channel_id,owner_id FROM dbo.streams WHERE id=@id", ("id", streamId))).SingleOrDefault();

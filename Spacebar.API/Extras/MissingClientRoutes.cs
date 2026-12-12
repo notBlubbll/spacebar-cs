@@ -468,7 +468,6 @@ public static partial class MissingClientRoutes
         "/api/users/@me/partner-perks/{id}",
         "/api/users/@me/partner-perks/{id}/activation-status",
         "/api/users/@me/perks-demos",
-        "/api/users/@me/phone/reverify",
         "/api/users/@me/phone/verify",
         "/api/users/@me/premium-group/invites",
         "/api/users/@me/premium-group/invites/{id}",
