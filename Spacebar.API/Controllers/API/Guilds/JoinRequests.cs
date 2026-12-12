@@ -29,6 +29,10 @@ public static partial class GuildEndpoints
     // specific invite skip the apply gate even on a MEMBER_VERIFICATION guild.
     internal const long ApplicationBypassInviteFlag = 1L << 3;
 
+    // pages/resources/invite.mdx Invite Flags (discord-userdoccers#541): the invite has a Target
+    // Users job (Community/InviteTargetUsers.cs exposes its job-status object).
+    internal const long HasTargetUsersJobStatusInviteFlag = 1L << 4;
+
     internal static bool IsApplyGuild(IEnumerable<string?> features) =>
         features.Contains("MEMBER_VERIFICATION_GATE_ENABLED") && features.Contains("MEMBER_VERIFICATION_MANUAL_APPROVAL");
 

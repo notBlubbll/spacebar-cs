@@ -130,6 +130,11 @@ internal sealed partial class GatewayState
 
     internal async Task<bool> CanViewGuild(long guild) => await ChannelAccess.GuildAsync(store, User, guild) is { } authority && (authority.Bits & GuildPerm.View) != 0;
 
+    // pages/resources/presence.mdx Activity Flags (discord-userdoccers#541). The mask is
+    // client-defined and echoed back unchanged; these are the two newly documented bits.
+    private const long ActivitySupportsRemoteActivityActionJoin = 1L << 10;
+    private const long ActivitySupportsJoinUrl = 1L << 11;
+
     internal async Task UpdatePresence(JsonElement data, bool identify, JsonElement properties = default)
     {
         string? status = GatewayInput.Text(data, "status");
@@ -148,6 +153,12 @@ internal sealed partial class GatewayState
                 var result = new JsonObject { ["name"] = name, ["type"] = n };
                 foreach (string key in new[] { "id", "url", "application_id", "details", "state" })
                     if (GatewayInput.Text(activity, key) is { Length: <= 512 } text) result[key] = text;
+                // Activity Flags are a client-defined bitmask (documented bits include
+                // SUPPORTS_REMOTE_ACTIVITY_ACTION_JOIN and SUPPORTS_JOIN_URL); keep the mask so
+                // presence fan-out hands peers exactly what the client sent.
+                if (GatewayInput.Property(activity, "flags") is { ValueKind: JsonValueKind.Number } flagsField
+                    && flagsField.TryGetInt64(out long activityFlags))
+                    result["flags"] = activityFlags;
                 if (GatewayInput.Property(activity, "emoji") is { ValueKind: JsonValueKind.Object } emoji)
                 {
                     result["emoji"] = new JsonObject { ["id"] = GatewayInput.Text(emoji, "id"), ["name"] = GatewayInput.Text(emoji, "name"),
