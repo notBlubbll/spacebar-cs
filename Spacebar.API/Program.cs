@@ -163,6 +163,7 @@ app.MapEmailPhoneVerification();
 app.MapNotificationPrefs();
 app.MapDataHarvest();
 app.MapApplicationsExtra();
+ApplicationDocGapsEndpoints.Map(app);
 GameInviteDocGapsEndpoints.Map(app);
 FamilyCenterDocGapsEndpoints.Map(app);
 EntitlementDocGapsEndpoints.Map(app);
