@@ -177,6 +177,7 @@ EntitlementDocGapsEndpoints.Map(app);
 AuditLogDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 EmojiDocGapsEndpoints.Map(app);
+Pr633DocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
