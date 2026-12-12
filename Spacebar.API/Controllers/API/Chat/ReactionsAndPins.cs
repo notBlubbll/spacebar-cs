@@ -197,6 +197,8 @@ public static partial class ChatEndpoints
         bool hasMore = take != null && ids.Count >= take;
         if (hasMore) ids = ids.Take(take!.Value - 1).ToList();
         var messages = await ForViewer(r,await LoadMessages(r,ids,[ch.Id]));
+        // message.mdx documents the Message Pin Object message without the reactions key.
+        foreach (var message in messages) message.Remove("reactions");
         if (paged)
             return Results.Json(new { items=messages.Select(m => new { message=m,pinned_at=m["pinned_at"] }),has_more=hasMore });
         return Results.Json(messages);

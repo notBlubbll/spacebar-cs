@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Discord docs parity: pages/resources/ai.mdx
-// (https://docs.discord.food/resources/ai, discord-userdoccers master).
+// (https://docs.discord.food/resources/ai, discord-userdoccers master), consolidated from
+// Docs/AiDocGaps.cs.
 //
 // RouteHeader inventory on that page, all filled here:
 //   POST /ai/translate                      -> { content }   (content 1-2000, locale 1-10)
@@ -11,9 +12,9 @@
 //
 // The canary hub (Extras/MissingClientRoutes.cs) already maps every /api/ai/* template for every
 // method, but with placeholder shapes: { text, ... } instead of { content }, and a 200 JSON body
-// for summarize-thread where the docs specify an empty 204. These endpoints register the same
-// templates with Order = -1 (and a long constraint on the thread id), which wins endpoint
-// selection over the hub's default-order routes without editing the hub.
+// for summarize-thread where the docs specify an empty 204. RegisterConjureMissing swaps in
+// these handlers for POST (the documented method) instead of mapping duplicate routes, so the
+// hub keeps its placeholder handlers for every other method.
 //
 // No AI model provider is configured on this host, so every handler is deterministic and local:
 //   translate    - the source content is returned unchanged, which the docs define as the
@@ -24,28 +25,24 @@
 //                  ephemeral summary is flagged (1 << 6) and delivered only to the requester.
 using System.Globalization;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class AiDocGapsEndpoints
+public static partial class MissingClientRoutes
 {
-    public static void Map(WebApplication app)
-    {
-        MapPost(app, "/api/ai/translate", Translate);
-        MapPost(app, "/api/ai/title", Title);
-        MapPost(app, "/api/ai/fix-grammar", FixGrammar);
-        MapPost(app, "/api/ai/summarize-thread/{id:long}", SummarizeThread);
-    }
+    // POST is the documented method; every other method keeps the hub's placeholder handler.
+    private static Task<IResult> AiDocPost(HttpContext http, Func<HttpContext, Task<IResult>> documented, Func<HttpContext, Task<IResult>> legacy) =>
+        HttpMethods.IsPost(http.Request.Method) ? documented(http) : legacy(http);
 
-    // Lower Order wins the match when a literal template is registered twice (verified against
-    // this runtime); the hub keeps its placeholder handlers for every other method.
-    private static void MapPost(WebApplication app, string path, Func<HttpContext, Task<IResult>> handler) =>
-        app.MapMethods(path, [HttpMethods.Post], handler)
-            .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
+    // The documented thread id is a snowflake; the hub template is unconstrained, so a
+    // non-numeric id keeps the hub handler (the old {id:long} route never matched those).
+    private static Task<IResult> AiDocSummarizeThread(HttpContext http) =>
+        HttpMethods.IsPost(http.Request.Method)
+        && long.TryParse(RouteValue(http, "id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
+            ? SummarizeThread(http) : AiSummarizeThread(http);
 
-    private static async Task<long?> User(HttpContext http) =>
+    private static async Task<long?> AiDocUser(HttpContext http) =>
         await http.RequestServices.GetRequiredService<SpacebarSessions>()
             .FindUserAsync(http.Request.Headers.Authorization.ToString(), http.RequestAborted);
 
@@ -89,7 +86,7 @@ public static class AiDocGapsEndpoints
     // POST /ai/translate: {"content": string, "locale": string} -> {"content": string}.
     private static async Task<IResult> Translate(HttpContext http)
     {
-        if (await User(http) is null) return Unauthorized();
+        if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
         if (Content(body, out var content) is { } invalid) return invalid;
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("locale", out var localeNode) ||
@@ -105,7 +102,7 @@ public static class AiDocGapsEndpoints
     // POST /ai/title: {"content": string} -> {"title": string}.
     private static async Task<IResult> Title(HttpContext http)
     {
-        if (await User(http) is null) return Unauthorized();
+        if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
         if (Content(body, out var content) is { } invalid) return invalid;
         var first = content.Split(['.', '!', '?', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -117,7 +114,7 @@ public static class AiDocGapsEndpoints
     // POST /ai/fix-grammar: {"content": string} -> {"content": string}.
     private static async Task<IResult> FixGrammar(HttpContext http)
     {
-        if (await User(http) is null) return Unauthorized();
+        if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
         if (Content(body, out var content) is { } invalid) return invalid;
         var words = content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
@@ -134,7 +131,7 @@ public static class AiDocGapsEndpoints
     // Requires READ_MESSAGE_HISTORY (and VIEW_CHANNEL) on the thread.
     private static async Task<IResult> SummarizeThread(HttpContext http)
     {
-        if (await User(http) is not long user) return Unauthorized();
+        if (await AiDocUser(http) is not long user) return Unauthorized();
         if (!long.TryParse(http.Request.RouteValues["id"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var channelId))
             return Invalid("channel_id", "BASE_TYPE_SNOWFLAKE", "Value is not a valid snowflake.");
         var body = await Body(http);

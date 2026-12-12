@@ -77,6 +77,7 @@ public static partial class ApplicationEndpoints
             foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, path, Hook);
         Map("POST", TokenHook, HookMessage);
         Map("POST", TokenHook + "/github", GithubMessage);
+        MapWebhookDocs(app);
         // messageId is unconstrained so "@original" (the callback's response message) can reach the handler.
         foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId}", HookMessage);
         Map("POST", App + "/reset", ResetClientSecret);

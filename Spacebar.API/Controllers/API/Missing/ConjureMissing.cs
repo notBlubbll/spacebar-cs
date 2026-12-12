@@ -28,12 +28,13 @@ public static partial class MissingClientRoutes
 
     static partial void RegisterConjureMissing()
     {
-        // AI (no model provider configured on this host)
-        Handle("/api/ai/fix-grammar", AiFixGrammar);
-        Handle("/api/ai/summarize-thread/{id}", AiSummarizeThread);
+        // AI (no model provider configured on this host). POST uses the documented handlers
+        // from ConjureMissing.AiDocs.cs; every other method keeps the placeholder shape.
+        Handle("/api/ai/fix-grammar", http => AiDocPost(http, FixGrammar, AiFixGrammar));
+        Handle("/api/ai/summarize-thread/{id}", AiDocSummarizeThread);
         Handle("/api/ai/text-transform", AiTextTransform);
-        Handle("/api/ai/title", AiTitle);
-        Handle("/api/ai/translate", AiTranslate);
+        Handle("/api/ai/title", http => AiDocPost(http, Title, AiTitle));
+        Handle("/api/ai/translate", http => AiDocPost(http, Translate, AiTranslate));
 
         // Ads (no ad / attribution provider configured on this host)
         Handle("/api/ads/creatives/{id}/preview/delivery-state", AdsCreativeDeliveryState);

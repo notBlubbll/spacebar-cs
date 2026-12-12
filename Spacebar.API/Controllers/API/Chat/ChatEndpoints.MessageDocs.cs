@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Documented-shape completion for pages/resources/message.mdx
-// (https://docs.discord.food/resources/message, discord-userdoccers master).
+// (https://docs.discord.food/resources/message, discord-userdoccers master), consolidated
+// from Docs/MessageDocGaps.cs.
 //
-// Of the RouteHeader blocks on that page, these had no registration at all:
+// Of the RouteHeader blocks on that page, these had no registration at all and are mapped
+// here from MapChat:
 //   POST   /users/{user.id}/messages                     Create DM Message
 //   PATCH  /users/{user.id}/messages/{message.id}        Edit DM Message
 //   DELETE /users/{user.id}/messages/{message.id}        Delete DM Message
@@ -11,137 +13,46 @@
 //   GET    /channels/{channel.id}/summaries              List Conversation Summaries
 //   DELETE /channels/{channel.id}/summaries/{summary.id} Delete Conversation Summary
 //   GET    /partner-sdk/users/@me/channels               List User Message Summaries
-//   POST   /unfurler/unfurl                              Unfurl Embed
+//
 // The DM verbs resolve the one-to-one DM with {user.id} and then reuse the native
 // Create/Edit/Delete Message pipeline, so permissions, automod, gateway dispatch and the
 // message projection stay identical to their /channels twins. hide-guild-feed toggles the
 // documented GUILD_FEED_HIDDEN message flag (1 << 9) and fires MESSAGE_UPDATE.
 //
-// Wrong-shaped routes re-registered with Order = -1 (the documented shape wins; the shared
-// controllers are owned by other slices and are not edited):
-//   POST /unfurler/embed-urls                  was the generic "[]" default -> {embeds:[...]}
-//   GET  /channels/{channel.id}/media-post-preview  was a message preview -> {media:{...}}
-//   GET  /channels/{channel.id}/messages/pins  and the deprecated /pins alias included the
-//                                             reactions key; the page documents it removed
+// Wrong-shaped routes re-registered with the documented shape:
+//   GET /channels/{channel.id}/media-post-preview  was a message preview -> {media:{...}}
+//   GET /channels/{channel.id}/messages/pins and the deprecated /pins alias included the
+//                                                  reactions key; the page documents it removed
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Spacebar.Server;
 
-public static class MessageDocGapsEndpoints
-{
-    public static void Map(WebApplication app)
-    {
-        // ---- routes with no native registration -------------------------------------------
-        app.MapMethods("/api/users/{userId:long}/messages", [HttpMethods.Post],
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocCreateDmEntry);
-        app.MapMethods("/api/users/{userId:long}/messages/{messageId:long}", [HttpMethods.Patch],
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocEditDmEntry);
-        app.MapMethods("/api/users/{userId:long}/messages/{messageId:long}", [HttpMethods.Delete],
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocDeleteDmEntry);
-        app.MapMethods("/api/channels/{channelId:long}/messages/{messageId:long}/hide-guild-feed", [HttpMethods.Post, HttpMethods.Delete],
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocGuildFeedEntry);
-        app.MapGet("/api/channels/{channelId:long}/summaries",
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocListSummariesEntry);
-        app.MapDelete("/api/channels/{channelId:long}/summaries/{summaryId:long}",
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocDeleteSummaryEntry);
-        app.MapGet("/api/partner-sdk/users/@me/channels",
-            (Func<HttpContext, Task<IResult>>)ChatEndpoints.MessageDocUserMessageSummariesEntry);
-
-        // ---- documented-shape overrides ---------------------------------------------------
-        Override(app, "POST", "/api/unfurler/unfurl", Unfurl);
-        Override(app, "POST", "/api/unfurler/embed-urls", EmbedUrls);
-        Override(app, "GET", "/api/channels/{channelId:long}/media-post-preview", ChatEndpoints.MessageDocMediaPostPreviewEntry);
-        Override(app, "GET", "/api/channels/{channelId:long}/messages/pins", ChatEndpoints.MessageDocListPinsEntry);
-        Override(app, "GET", "/api/channels/{channelId:long}/pins", ChatEndpoints.MessageDocListPinsEntry);
-    }
-
-    // Duplicate templates are otherwise an AmbiguousMatchException; the lowest Order wins.
-    private static void Override(WebApplication app, string method, string pattern, Func<HttpContext, Task<IResult>> handler) =>
-        app.MapMethods(pattern, [method], handler).Add(builder =>
-        {
-            if (builder is RouteEndpointBuilder endpoint) endpoint.Order = -1;
-        });
-
-    private static IResult InvalidBody() =>
-        Results.Json(new { code = 50035, message = "Invalid JSON body" }, statusCode: 400);
-
-    private static async Task<long?> Session(HttpContext http) =>
-        await http.RequestServices.GetRequiredService<SpacebarSessions>()
-            .FindUserAsync(http.Request.Headers.Authorization.ToString(), http.RequestAborted);
-
-    // ---- POST /unfurler/unfurl --------------------------------------------------------------
-    // message.mdx: debug information about an embed for one URL:
-    // { response?, error?, context_errors, embeds? }. The raw origin response (headers/body) is
-    // not echoed: this instance only exposes the parsed embeds through its preview pipeline.
-    private static async Task<IResult> Unfurl(HttpContext http)
-    {
-        if (await Session(http) is null) return SpacebarHttp.Unauthenticated(http.Request);
-        JsonObject body;
-        try { body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject ?? new JsonObject(); }
-        catch (JsonException) { return InvalidBody(); }
-        var policy = await PreviewPolicy.LoadAsync(
-            http.RequestServices.GetRequiredService<IConfiguration>(),
-            http.RequestServices.GetRequiredService<SpacebarDatabase>(), http.RequestAborted);
-        if (!policy.Enabled)
-            return Results.Json(new { context_errors = Array.Empty<string>(), error = "Previews are disabled on this instance" });
-        var target = policy.Target(body["url"]?.ToString());
-        if (target is null)
-            return Results.Json(new { context_errors = Array.Empty<string>(), error = "The URL is not an allowed preview origin" });
-        using var client = new PublicPreviewHttp(policy);
-        try
-        {
-            var card = await new PreviewGenerator(policy, client).Generate(target, http.RequestAborted);
-            return Results.Json(new { context_errors = Array.Empty<string>(), embeds = card is null ? new JsonArray() : new JsonArray(card) });
-        }
-        catch (PreviewFailure failure)
-        {
-            return Results.Json(new { context_errors = Array.Empty<string>(), error = $"Origin request failed with status {failure.Status}" });
-        }
-        catch (HttpRequestException)
-        {
-            return Results.Json(new { context_errors = Array.Empty<string>(), error = "Origin request failed" });
-        }
-    }
-
-    // ---- POST /unfurler/embed-urls ----------------------------------------------------------
-    // message.mdx: { embeds: [...] } for up to 4 URLs. The generic missing-routes default used
-    // to answer a bare [] here; that is not the documented document.
-    private static async Task<IResult> EmbedUrls(HttpContext http)
-    {
-        if (await Session(http) is null) return SpacebarHttp.Unauthenticated(http.Request);
-        JsonObject body;
-        try { body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject ?? new JsonObject(); }
-        catch (JsonException) { return InvalidBody(); }
-        if (body["urls"] is not JsonArray urls || urls.Count > 4)
-            return Results.Json(new { code = 50035, message = "urls must be an array of at most 4 strings" }, statusCode: 400);
-        var policy = await PreviewPolicy.LoadAsync(
-            http.RequestServices.GetRequiredService<IConfiguration>(),
-            http.RequestServices.GetRequiredService<SpacebarDatabase>(), http.RequestAborted);
-        var embeds = new JsonArray();
-        if (policy.Enabled)
-        {
-            using var client = new PublicPreviewHttp(policy);
-            var generator = new PreviewGenerator(policy, client);
-            foreach (var item in urls)
-            {
-                var target = policy.Target(item?.ToString());
-                if (target is null) continue;
-                try { if (await generator.Generate(target, http.RequestAborted) is JsonObject card) embeds.Add(card); }
-                catch (PreviewFailure) { }
-                catch (HttpRequestException) { }
-            }
-        }
-        return Results.Json(new { embeds });
-    }
-}
-
 public static partial class ChatEndpoints
 {
+    public static void MapMessageDocs(this WebApplication app)
+    {
+        app.MapMethods("/api/users/{userId:long}/messages", [HttpMethods.Post],
+            (Func<HttpContext, Task<IResult>>)MessageDocCreateDmEntry);
+        app.MapMethods("/api/users/{userId:long}/messages/{messageId:long}", [HttpMethods.Patch],
+            (Func<HttpContext, Task<IResult>>)MessageDocEditDmEntry);
+        app.MapMethods("/api/users/{userId:long}/messages/{messageId:long}", [HttpMethods.Delete],
+            (Func<HttpContext, Task<IResult>>)MessageDocDeleteDmEntry);
+        app.MapMethods("/api/channels/{channelId:long}/messages/{messageId:long}/hide-guild-feed", [HttpMethods.Post, HttpMethods.Delete],
+            (Func<HttpContext, Task<IResult>>)MessageDocGuildFeedEntry);
+        app.MapGet("/api/channels/{channelId:long}/summaries",
+            (Func<HttpContext, Task<IResult>>)MessageDocListSummariesEntry);
+        app.MapDelete("/api/channels/{channelId:long}/summaries/{summaryId:long}",
+            (Func<HttpContext, Task<IResult>>)MessageDocDeleteSummaryEntry);
+        app.MapGet("/api/partner-sdk/users/@me/channels",
+            (Func<HttpContext, Task<IResult>>)MessageDocUserMessageSummariesEntry);
+        app.MapGet("/api/channels/{channelId:long}/media-post-preview",
+            (Func<HttpContext, Task<IResult>>)MessageDocMediaPostPreviewEntry);
+    }
+
     private const int GuildFeedHidden = 1 << 9; // message.mdx Message Flags: GUILD_FEED_HIDDEN
 
     internal static Task<IResult> MessageDocCreateDmEntry(HttpContext http) => Run(http, MessageDocCreateDm);
@@ -152,7 +63,6 @@ public static partial class ChatEndpoints
     internal static Task<IResult> MessageDocDeleteSummaryEntry(HttpContext http) => Run(http, MessageDocDeleteSummary);
     internal static Task<IResult> MessageDocUserMessageSummariesEntry(HttpContext http) => Run(http, MessageDocUserMessageSummaries);
     internal static Task<IResult> MessageDocMediaPostPreviewEntry(HttpContext http) => Run(http, MessageDocMediaPostPreview);
-    internal static Task<IResult> MessageDocListPinsEntry(HttpContext http) => Run(http, MessageDocListPins);
 
     // The DM channel between the caller and {user.id}: both are recipients and a one-to-one DM
     // has exactly two (one for a note-to-self). Same lookup as GET /users/{user.id}/messages.
@@ -345,35 +255,5 @@ public static partial class ChatEndpoints
                 thumbnail
             }
         });
-    }
-
-    // ---- GET /channels/{channel.id}/messages/pins and /pins ---------------------------------
-    // Same paging as ChatEndpoints.ListPins, but the documented Message Pin Object message is
-    // returned without the reactions key (the old shape kept it).
-    private static async Task<IResult> MessageDocListPins(Request r)
-    {
-        var ch = await r.GetChannel();
-        await r.Require(ch, History);
-        bool paged = r.Http.Request.Path.Value?.Contains("/messages/pins", StringComparison.OrdinalIgnoreCase) == true;
-        int? take = null;
-        DateTime? before = null;
-        if (paged)
-        {
-            int limit = 50;
-            if (r.Query("limit") is string raw && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed != 0)
-                limit = Math.Clamp(parsed, 1, 50);
-            if (r.Query("before") is string instant && DateTime.TryParse(instant, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsedAt))
-                before = parsedAt;
-            take = limit + 1;
-        }
-        var ids = await EfChatReads.PinnedIds(EfChatReads.Context(r.Services), r.Ct, ch.Id, take, before);
-        bool hasMore = take != null && ids.Count >= take;
-        if (hasMore) ids = ids.Take(take!.Value - 1).ToList();
-        var messages = await ForViewer(r, await LoadMessages(r, ids, [ch.Id]));
-        foreach (var message in messages) message.Remove("reactions");
-        if (paged)
-            return Results.Json(new { items = messages.Select(m => new { message = m, pinned_at = m["pinned_at"] }), has_more = hasMore });
-        return Results.Json(messages);
     }
 }

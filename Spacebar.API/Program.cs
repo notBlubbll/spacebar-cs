@@ -81,7 +81,7 @@ app.UseSpacebarValidation();
 app.MapInstance();
 app.MapInstancePolicy();
 app.MapMissingClientRoutes();
-AiDocGapsEndpoints.Map(app);
+ChannelDocGapsEndpoints.Map(app);
 RelationshipsDocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
@@ -95,7 +95,6 @@ app.MapStaff();
 app.MapStatus();
 app.MapAdminAutomod();
 app.MapAdminUsersAndConfig();
-ExperimentsDocGapsEndpoints.Map(app);
 app.MapAdminSystem();
 app.MapAdminUserDirectory();
 app.MapAdminGuilds();
@@ -159,9 +158,6 @@ app.MapDataHarvest();
 app.MapApplicationsExtra();
 
 PresenceDocGapsEndpoints.Map(app);
-MessageDocGapsEndpoints.Map(app);
-
-app.MapWebhookDocGaps();
 
 if (listRoutes)
 {

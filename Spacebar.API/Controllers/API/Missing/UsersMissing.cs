@@ -187,7 +187,7 @@ public static partial class MissingClientRoutes
         UsersJson("/api/users/@me/connections/contacts/@me/external-friend-list-entries", System.Array.Empty<object>());
 
         // ---- unfurler and game servers --------------------------------------------------------
-        UsersJson("/api/unfurler/embed-urls", System.Array.Empty<object>());
+        // /unfurler/embed-urls is served by Previews/PreviewEndpoints.UnfurlDocs.cs.
         // Gravecord shop/game_servers.rs: GET the server and region lists, POST wake.
         UsersJson("/api/users/@me/game-server-regions", System.Array.Empty<object>());
         UsersJson("/api/users/@me/game-servers", System.Array.Empty<object>());

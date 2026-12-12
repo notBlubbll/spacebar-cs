@@ -38,7 +38,6 @@ public static partial class MissingClientRoutes
         Handle(ChannelPath + "/icons/{id2}.jpg", ChannelIcon);
         Handle(ChannelPath + "/integrations/{id2}", ChannelIntegration);
         Handle(ChannelPath + "/linked-lobby", LinkedLobby);
-        Handle(ChannelPath + "/media-post-preview", MediaPostPreview);
         Handle(ChannelPath + "/safety-warning/report-false-positive", SafetyWarningFalsePositive);
         Handle(ChannelPath + "/safety-warnings", SafetyWarnings);
         Handle(ChannelPath + "/safety-warnings/ack", SafetyWarningsAck);
@@ -569,26 +568,6 @@ public static partial class MissingClientRoutes
     });
 
     // ---- media / store / logs / reports / voice keys ----------------------------------------
-
-    private static Task<IResult> MediaPostPreview(HttpContext http) => WithDb(http, async c =>
-    {
-        var channel = await RequireChannel(c, c.RouteId("id"));
-        var body = await c.Body();
-        string? raw = c.Http.Request.Query["message_id"].ToString();
-        if (string.IsNullOrEmpty(raw)) raw = body["message_id"]?.ToString();
-        List<JsonObject> messages;
-        if (long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var message))
-            messages = await c.Rows(MessageSelect + " WHERE m.id=@m AND m.channel_id=@c", MessageJson, ("@m", message), ("@c", channel.Id));
-        else
-            messages = await c.Rows(MessageSelect + " WHERE m.channel_id=@c ORDER BY m.id DESC", MessageJson, ("@c", channel.Id));
-        var preview = messages.FirstOrDefault();
-        if (preview is null)
-            return Results.Json(new { id = (string?)null, channel_id = Id(channel.Id), content = "", author = (object?)null,
-                timestamp = (string?)null, attachments = new JsonArray(), embeds = new JsonArray() });
-        return Results.Json(new { id = preview["id"], channel_id = preview["channel_id"], content = preview["content"],
-            author = preview["author"], timestamp = preview["timestamp"], attachments = preview["attachments"], embeds = preview["embeds"],
-            message = preview });
-    });
 
     private static Task<IResult> StoreListing(HttpContext http) => WithDb(http, async c =>
     {

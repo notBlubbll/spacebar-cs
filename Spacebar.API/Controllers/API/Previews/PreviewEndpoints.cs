@@ -5,7 +5,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Spacebar.Server;
 
-public static class PreviewEndpoints
+public static partial class PreviewEndpoints
 {
     public static IServiceCollection AddSpacebarPreviews(this IServiceCollection services)
     {
@@ -18,8 +18,11 @@ public static class PreviewEndpoints
         return services;
     }
 
-    public static void MapPreviews(this WebApplication app) =>
+    public static void MapPreviews(this WebApplication app)
+    {
         app.MapGet("/imageproxy/{hash}/{size}/{**origin}", (HttpContext http, ImageProxy proxy) => proxy.Handle(http));
+        MapUnfurlDocs(app);
+    }
 }
 
 internal sealed class ImageProxy(MessagePreviewService previews) : IDisposable

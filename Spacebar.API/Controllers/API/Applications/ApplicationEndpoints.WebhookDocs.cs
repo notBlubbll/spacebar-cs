@@ -3,7 +3,8 @@ namespace Spacebar.Server;
 
 /// <summary>
 /// Docs-gap hook for <c>pages/resources/webhook.mdx</c>
-/// (https://docs.discord.food/resources/webhook).
+/// (https://docs.discord.food/resources/webhook), consolidated from
+/// <c>Docs/WebhookDocGaps.cs</c>.
 /// </summary>
 /// <remarks>
 /// Every documented webhook route is already served by
@@ -18,7 +19,7 @@ namespace Spacebar.Server;
 /// (<c>GithubWebhooks.cs</c>) and <c>POST /webhooks/{id}/{token}/slack</c> is
 /// <c>MapSlackWebhooks</c> (<c>Webhooks.cs</c>);</item>
 /// <item><c>GET /webhooks/{id}/{token}/{webhook_service}</c> ("Get Service Webhook",
-/// "Validates a given webhook and service") had no handler at all, so this file adds it.
+/// "Validates a given webhook and service") had no handler at all, so this partial adds it.
 /// A supported service (<c>github</c> or <c>slack</c>) with a valid token answers
 /// <c>200 OK</c>; an unknown service answers the documented webhook 404 (10015), a bad
 /// token keeps the shared 400 (50027) "Invalid webhook token provided" error, and a
@@ -42,7 +43,7 @@ public static partial class ApplicationEndpoints
         return Results.Ok();
     }
 
-    public static void MapWebhookDocGaps(this WebApplication app) =>
+    public static void MapWebhookDocs(this WebApplication app) =>
         app.MapMethods(TokenHook + "/{service}", ["GET"],
             (Func<HttpContext, Task<IResult>>)(context => Run(context, ServiceHook)));
 }
