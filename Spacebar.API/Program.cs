@@ -188,6 +188,8 @@ Pr621DocGapsEndpoints.Map(app);
 StageInstanceDocGapsEndpoints.Map(app);
 RemoteAuthDesktopDocGapsEndpoints.Map(app);
 
+RelationshipsDocGapsEndpoints.Map(app);
+
 if (listRoutes)
 {
     var routes = ((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints)
