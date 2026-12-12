@@ -27,7 +27,7 @@ public static partial class ChatEndpoints
         Map("POST", "/{jobId:long}/send-now", SendScheduledNow);
     }
 
-    private sealed record Job(long Id, long Channel, long User, string Content, DateTime SendAt);
+    private sealed record Job(long Id, long Channel, long User, string Content, DateTime SendAt, short State = 0);
 
     private static async Task<IResult> ScheduledList(Request r) =>
         Results.Json((await DueJobs(r.Db, "user_id=@u ORDER BY send_at ASC", ("@u", r.User))).Select(JobJson));
@@ -35,7 +35,8 @@ public static partial class ChatEndpoints
     private static JsonObject JobJson(Job job) => new()
     {
         ["id"] = Id(job.Id), ["scheduled_message_id"] = Id(job.Id), ["user_id"] = Id(job.User), ["channel_id"] = Id(job.Channel),
-        ["send_at"] = UtcIso(job.SendAt), ["scheduled_timestamp"] = UtcIso(job.SendAt), ["content"] = job.Content,
+        ["send_at"] = UtcIso(job.SendAt), ["send_at_timestamp"] = UtcIso(job.SendAt), ["scheduled_timestamp"] = UtcIso(job.SendAt),
+        ["content"] = job.Content, ["state"] = job.State,
     };
 
     private static async Task<IResult> ScheduleMessage(Request r)
@@ -69,10 +70,10 @@ public static partial class ChatEndpoints
         ef.ScheduledMessages.Add(new ScheduledMessage
         {
             Id = id, UserId = r.User, ChannelId = channel.Id, Content = content,
-            SendAt = due.UtcDateTime, CreatedAt = DateTime.UtcNow
+            SendAt = due.UtcDateTime, CreatedAt = DateTime.UtcNow, State = (short)ScheduledMessageState.Scheduled
         });
         await ef.SaveChangesAsync(r.Ct);
-        var json = JobJson(new Job(id, channel.Id, r.User, content, due.UtcDateTime));
+        var json = JobJson(new Job(id, channel.Id, r.User, content, due.UtcDateTime, (short)ScheduledMessageState.Scheduled));
         return Results.Json(json, statusCode: 201);
     }
 
@@ -104,7 +105,7 @@ public static partial class ChatEndpoints
         await using var ef = EfChatReads.Bound(r.Db);
         await ef.ScheduledMessages.Where(j => j.Id == id && j.UserId == r.User)
             .ExecuteUpdateAsync(s => s.SetProperty(j => j.Content, content).SetProperty(j => j.SendAt, due), r.Ct);
-        return Results.Json(JobJson(new Job(id, job.Channel, r.User, content, due)));
+        return Results.Json(JobJson(new Job(id, job.Channel, r.User, content, due, job.State)));
     }
 
     private static async Task<IResult> CancelScheduled(Request r)
@@ -130,7 +131,7 @@ public static partial class ChatEndpoints
     private static async Task<List<Job>> DueJobs(SqlConnection db, string where, params (string, object?)[] args)
     {
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = $"SELECT id,channel_id,user_id,content,send_at FROM dbo.scheduled_messages WHERE {where}";
+        cmd.CommandText = $"SELECT id,channel_id,user_id,content,send_at,state FROM dbo.scheduled_messages WHERE {where}";
         foreach (var (name, value) in args)
         {
             if (value is string text) cmd.Parameters.Add(name, SqlDbType.NVarChar, -1).Value = text;
@@ -140,7 +141,7 @@ public static partial class ChatEndpoints
         await using var reader = await cmd.ExecuteReaderAsync();
         var jobs = new List<Job>();
         while (await reader.ReadAsync())
-            jobs.Add(new Job(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetDateTime(4)));
+            jobs.Add(new Job(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetDateTime(4), reader.GetInt16(5)));
         return jobs;
     }
 
@@ -179,10 +180,12 @@ public static partial class ChatEndpoints
     {
         var probe = new Request(services, db, ct);
         probe.Policy = await ChatPolicy.Load(probe);
-        var due = await DueJobs(db, "send_at<=SYSUTCDATETIME() ORDER BY send_at");
+        var due = await DueJobs(db, "state=@state AND send_at<=SYSUTCDATETIME() ORDER BY send_at",
+            ("@state", (short)ScheduledMessageState.Scheduled));
         foreach (var job in due)
         {
             if (ct.IsCancellationRequested) return;
+            bool delivered;
             try
             {
                 var r = new Request(services, db, ct) { Policy = probe.Policy };
@@ -190,7 +193,8 @@ public static partial class ChatEndpoints
                     { IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted }, TransactionScopeAsyncFlowOption.Enabled))
                 {
                     db.EnlistTransaction(Transaction.Current);
-                    if (await DeliverScheduled(r, job))
+                    delivered = await DeliverScheduled(r, job);
+                    if (delivered)
                     {
                         await using var ef = EfChatReads.Bound(r.Db);
                         await ef.ScheduledMessages.Where(j => j.Id == job.Id).ExecuteDeleteAsync(r.Ct);
@@ -203,8 +207,26 @@ public static partial class ChatEndpoints
             {
                 services.GetRequiredService<ILoggerFactory>().CreateLogger("Spacebar.ScheduledMessages").LogWarning(e,
                     "Could not deliver scheduled message {Id}", job.Id);
+                await SetJobState(db, job.Id, ScheduledMessageState.ErrorSendFailed, ct);
+                continue;
             }
+            // discord-oss sendScheduledMessage: a missing channel ends the retry loop with ERROR_CHANNEL_NOT_FOUND.
+            if (!delivered) await SetJobState(db, job.Id, ScheduledMessageState.ErrorChannelNotFound, ct);
         }
+    }
+
+    /// <summary>Records a terminal delivery state so the sweep stops retrying (discord-oss ScheduledMessageDispatch).</summary>
+    private static async Task SetJobState(SqlConnection db, long id, ScheduledMessageState state, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE dbo.scheduled_messages SET state=@state WHERE id=@id";
+            cmd.Parameters.Add("@state", SqlDbType.SmallInt).Value = (short)state;
+            cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = id;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
     }
 }
 
