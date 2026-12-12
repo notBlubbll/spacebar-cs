@@ -105,6 +105,7 @@ app.MapStatus();
 app.MapAdminAutomod();
 app.MapAdminUsersAndConfig();
 ExperimentsDocGapsEndpoints.Map(app);
+Pr647DocGapsEndpoints.Map(app);
 app.MapAdminSystem();
 app.MapAdminUserDirectory();
 app.MapAdminGuilds();
