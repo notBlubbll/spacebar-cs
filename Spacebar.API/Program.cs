@@ -134,6 +134,7 @@ app.MapSavedMessages();
 app.MapScheduledMessages();
 app.MapFriendInvites();
 app.MapScheduledEvents();
+GuildScheduledEventDocGapsEndpoints.Map(app);
 app.MapSpaceHome();
 app.MapOnboarding();
 app.MapJoinRequests();
