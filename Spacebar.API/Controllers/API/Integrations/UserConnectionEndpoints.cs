@@ -8,7 +8,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-internal static class UserConnectionEndpoints
+internal static partial class UserConnectionEndpoints
 {
     internal static void Map(WebApplication app)
     {
@@ -19,6 +19,8 @@ internal static class UserConnectionEndpoints
         group.MapDelete("/{connection_name}/{connection_id}", Delete);
         group.MapGet("/{connection_name}/{connection_id}/access-token", AccessToken);
         group.MapGet("/{connection_name}/{connection_id}/now-playing", NowPlaying);
+        // Documented connected-account routes consolidated from Docs/ConnectedAccountsDocGaps.cs.
+        ConnectedAccountsDocs.Map(app);
     }
 
     // The list returns the external ID and, when present, the owner's access token. Neither

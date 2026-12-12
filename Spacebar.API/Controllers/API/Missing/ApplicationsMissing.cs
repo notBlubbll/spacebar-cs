@@ -22,8 +22,6 @@ public static partial class MissingClientRoutes
 
     static partial void RegisterApplicationsMissing()
     {
-        ApplicationsHandle("/api/activities", ApplicationsActivitiesIndex);
-        ApplicationsHandle("/api/activities/statistics/applications/{id}", ApplicationsActivityStatistics);
         ApplicationsHandle("/api/activities/trace-grant", ApplicationsActivityTraceGrant);
         ApplicationsHandle("/api/application-directory/collection-items/{id}/{id2}.{ext}", ApplicationsDirectoryCollectionItem);
         ApplicationsHandle("/api/applications-with-assets", ApplicationsWithAssets);

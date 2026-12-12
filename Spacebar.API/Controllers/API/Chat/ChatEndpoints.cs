@@ -54,8 +54,9 @@ public static partial class ChatEndpoints
         Map("GET", "/api/users/@me/mentions", MentionInbox);
         Map("POST", channel + "/typing", Typing);
         Map("POST", message + "/ack", Ack);
-        Map("DELETE", messages + "/ack", DeleteAck);
-        Map("POST", "/api/read-states/ack-bulk", BulkAck);
+        // Documented read-state routes (user feature ack, guild feature ack, pins ack, ack-bulk,
+        // delete read state) are owned by ChatEndpoints.ReadStateDocs.cs.
+        ReadStateDocs.Map(app);
         foreach (var path in new[] { channel + "/pins", messages + "/pins" })
         {
             Map("GET", path, ListPins);
