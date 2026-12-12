@@ -560,6 +560,10 @@ def contract(origin, datasource):
     call("PATCH", f"/channels/{group}", owner, {"name": "Group Renamed"})
     group_messages = call("GET", f"/channels/{group}/messages", owner)
     assert any(m["type"] == 4 and m["content"] == "Group Renamed" for m in group_messages), [m["type"] for m in group_messages]
+    # Clearing the custom name keeps the message empty so clients render "removed the custom group name".
+    call("PATCH", f"/channels/{group}", owner, {"name": None})
+    group_messages = call("GET", f"/channels/{group}/messages", owner)
+    assert any(m["type"] == 4 and m["content"] == "" for m in group_messages), [(m["type"], m["content"]) for m in group_messages]
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
     call("PATCH", f"/channels/{group}", owner, {"icon": "data:image/png;base64," + png})
     group_messages = call("GET", f"/channels/{group}/messages", owner)
