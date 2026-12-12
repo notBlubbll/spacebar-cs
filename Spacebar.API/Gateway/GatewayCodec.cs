@@ -15,7 +15,7 @@ internal sealed class GatewayCodec : IDisposable
     private readonly MemoryStream input = new();
     private readonly ZLibStream? deflate;
     private readonly ZLibStream? inflate;
-    private readonly Compressor? zstd;
+    private readonly CompressionStream? zstd;
     private readonly Decompressor? unzstd;
 
     public GatewayCodec(IQueryCollection query)
@@ -33,8 +33,9 @@ internal sealed class GatewayCodec : IDisposable
                 inflate = new(input, CompressionMode.Decompress, leaveOpen: true);
                 break;
             case "zstd-stream":
-                // @toondepauw/node-zstd Encoder.encode returns a complete frame per send.
-                zstd = new(6);
+                // One stream for the connection: a fresh frame per send leaves the client's streaming
+                // decoder waiting for a header it has already consumed, so it never sees READY.
+                zstd = new(output, 6, leaveOpen: true);
                 unzstd = new();
                 break;
             default: throw new GatewayError(4002, "Unknown compression");
@@ -52,7 +53,13 @@ internal sealed class GatewayCodec : IDisposable
             deflate.Flush();
             message = output.GetBuffer().AsMemory(0, checked((int)output.Length));
         }
-        else if (zstd is not null) message = zstd.Wrap(payload).ToArray();
+        else if (zstd is not null)
+        {
+            output.SetLength(0);
+            zstd.Write(payload);
+            zstd.Flush();
+            message = output.GetBuffer().AsMemory(0, checked((int)output.Length));
+        }
 
         var type = etf || deflate is not null || zstd is not null ? WebSocketMessageType.Binary : WebSocketMessageType.Text;
         await socket.SendAsync(message, type, true, ct);
