@@ -21,6 +21,8 @@ public static partial class ApplicationEndpoints
         Map("POST", "/api/activities/{channelId:long}/{appId:long}", r => LaunchActivity(r, r.Id("channelId")));
         Map("POST", "/api/activities/applications/{appId:long}/activity-instances/{instanceId}/join", JoinActivityInstance);
         Map("POST", App + "/activities/{locationId}/instances/{instanceId}/leave", LeaveActivityInstance);
+        Map("GET", "/api/activities/{appId:long}/test-mode", DocGapTestMode);
+        Map("GET", "/api/activities/{appId:long}/instances/{channelId:long}", DocGapActivityInstances);
     }
 
     private static async Task<IResult> ActivityShelf(Request r)
@@ -336,4 +338,50 @@ public static partial class ApplicationEndpoints
         if (instance != null) await RemoveParticipant(r, instance, await RequestedActivitySession(r));
         return Results.NoContent();
     }
+    // ---- GET /activities/{application.id}/test-mode -------------------------------------------
+
+    private static async Task<IResult> DocGapTestMode(Request r)
+    {
+        await DocGapApp(r);
+        return Results.NoContent();
+    }
+
+    // ---- GET /activities/{application.id}/instances/{channel.id} ------------------------------
+    // Deprecated in the docs, replaced by Get Embedded Activity Instance.
+
+    private static async Task DocGapRequireAppBot(Request r, long appId)
+    {
+        if (r.User == appId) return;
+        await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
+        if (!await ef.Applications.AsNoTracking().AnyAsync(a => a.Id == appId && a.BotUserId == r.User, r.Ct))
+            throw GuildError.NotMember();
+    }
+
+    private static async Task<IResult> DocGapActivityInstances(Request r)
+    {
+        long appId = r.Id("appId"), channelId = r.Id("channelId");
+        await DocGapRequireAppBot(r, appId);
+        var rows = await r.Db.Rows("SELECT id,application_id,channel_id,guild_id FROM dbo.activity_instances WHERE application_id=@a AND channel_id=@c ORDER BY id",
+            ("a", appId), ("c", channelId));
+        var instances = new List<object>(rows.Count);
+        foreach (var row in rows)
+        {
+            long instanceId = row.Id();
+            long? guildId = row["guild_id"] == null ? null : row.Id("guild_id");
+            string locationId = guildId is long guild ? $"gc-{Snow(guild)}-{Snow(channelId)}" : $"pc-{Snow(channelId)}";
+            var users = (await r.Db.Rows("SELECT user_id FROM dbo.activity_instance_participants WHERE instance_id=@i ORDER BY joined_at,id",
+                ("i", instanceId))).Select(p => p["user_id"]).ToArray();
+            var instance = new Dictionary<string, object?> {
+                ["application_id"] = Snow(appId),
+                ["instance_id"] = $"i-{Snow(instanceId)}-{locationId}",
+                ["channel_id"] = Snow(channelId),
+                ["users"] = users,
+            };
+            if (guildId is long g) instance["guild_id"] = Snow(g);
+            instances.Add(instance);
+        }
+        return Results.Json(new { instances });
+    }
+
+
 }

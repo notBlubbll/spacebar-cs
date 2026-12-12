@@ -7,10 +7,10 @@
 //   GET    /oauth2/keys                                  Applications/ApplicationStoreAndRoleConnections.cs
 //   GET    /oauth2/userinfo                              Applications/OAuth2Routes.cs
 //   POST   /oauth2/device/authorize                      here (device code grant issuance)
-//   POST   /oauth2/device/verify                         here, Order -1 over Missing/MiscMissing.cs
-//   POST   /oauth2/device/finish                         here, Order -1 over Missing/MiscMissing.cs
+//   POST   /oauth2/device/verify                         here
+//   POST   /oauth2/device/finish                         here
 //   POST   /oauth2/token                                Applications/OAuth2Routes.cs; the device_code
-//                                                       grant is added here (middleware, see below)
+//                                                       grant is a branch of ExchangeToken
 //   POST   /oauth2/token/revoke                          Applications/OAuth2Routes.cs
 //   POST   /partner-sdk/token                           PartnerSdk/PartnerSdkEndpoints.cs
 //   POST   /partner-sdk/child-token                      here
@@ -24,51 +24,26 @@
 //   GET    /oauth2/tokens/{token.id}                     Applications/OAuth2Routes.cs
 //   DELETE /oauth2/tokens/{token.id}                     Applications/OAuth2Routes.cs
 //
-// The device code grant has no table in the native schema and this file may not add one, so
-// pending device codes live in memory for their documented 300 second lifetime; the tokens the
-// flow eventually issues go through OAuth2Routes.IssueTokenFor like every other grant.
+// The device code grant has no table in the native schema, so pending device codes live in
+// memory for their documented 300 second lifetime; the tokens the flow eventually issues go
+// through OAuth2Routes.IssueTokenFor like every other grant.
 using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class OAuth2DocGapsEndpoints
+internal static partial class OAuth2Routes
 {
     private const int DeviceCodeLifetimeSeconds = 300;
     private const int DevicePollIntervalSeconds = 5;
     private const int PartnerTokenLifetimeSeconds = 604800;
     private const string DeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code";
     private const string UserCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-
-    public static void Map(WebApplication app)
-    {
-        app.MapPost("/api/oauth2/device/authorize",
-            (Func<HttpContext, SpacebarDatabase, InstanceSettings, CancellationToken, Task<IResult>>)DeviceAuthorize);
-        // Missing/MiscMissing.cs answers these two with generic placeholders; the documented shape
-        // wins through a lower endpoint Order (duplicate templates otherwise throw).
-        Override(app, "POST", "/api/oauth2/device/verify", DeviceVerify);
-        Override(app, "POST", "/api/oauth2/device/finish", DeviceFinish);
-        app.MapPost("/api/partner-sdk/child-token",
-            (Func<HttpContext, JsonElement, SpacebarDatabase, SpacebarSnowflake, CancellationToken, Task<IResult>>)ChildToken);
-        app.MapGet("/api/oauth2/applications/{applicationId:long}/tokens",
-            (Func<HttpContext, long, SpacebarDatabase, SpacebarSessions, CancellationToken, Task<IResult>>)ApplicationAuthorizations);
-        // /oauth2/token is owned by OAuth2Routes.cs, which this file may not edit; the device_code
-        // grant is intercepted before that endpoint runs. ReadFormAsync caches the parsed form, so
-        // the other grants still read it again in ExchangeToken unchanged.
-        app.Use(async (HttpContext context, Func<Task> next) => await DeviceCodeGrant(context, next));
-    }
-
-    private static void Override(WebApplication app, string method, string pattern, Func<HttpContext, Task<IResult>> handler) =>
-        app.MapMethods(pattern, [method], handler).Add(builder =>
-        {
-            if (builder is RouteEndpointBuilder endpoint) endpoint.Order = -1;
-        });
 
     // ------------------------------------------------------------------ device code grant
 
@@ -130,26 +105,27 @@ public static class OAuth2DocGapsEndpoints
     private static async Task<IResult> DeviceAuthorize(HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
     {
         if (!http.Request.HasFormContentType)
-            return OAuthError("invalid_request", "Expected application/x-www-form-urlencoded request body");
+            return DeviceOAuthError("invalid_request", "Expected application/x-www-form-urlencoded request body");
         IFormCollection form;
         try { form = await http.Request.ReadFormAsync(ct); }
-        catch { return OAuthError("invalid_request", "Expected application/x-www-form-urlencoded request body"); }
+        catch { return DeviceOAuthError("invalid_request", "Expected application/x-www-form-urlencoded request body"); }
         foreach (var (name, max) in new[] { ("client_id", 20), ("client_secret", 256), ("scope", 1024) })
-            if (form[name].ToString().Length > max) return OAuthError("invalid_request", $"{name} is too long");
+            if (form[name].ToString().Length > max) return DeviceOAuthError("invalid_request", $"{name} is too long");
         await using var db = await database.OpenAsync(ct);
-        var (client, clientError) = await AuthenticateClient(db, form, http.Request, ct);
-        if (clientError is not null) return clientError;
+        Client client;
+        try { client = await AuthenticateClient(db, null, form, http.Request, optionalPublic: true, requireSecret: false, ct); }
+        catch (OAuthProtocolError e) { return e.Result; }
         string[] scopes = form["scope"].ToString().Split([' ', '+'], StringSplitOptions.RemoveEmptyEntries)
             .Distinct(StringComparer.Ordinal).ToArray();
         if (scopes.Length == 0) scopes = ["identify"];
         if (scopes.Any(s => !OAuth2Routes.AllScopes.Contains(s, StringComparer.Ordinal)))
-            return OAuthError("invalid_scope", "Requested scope is invalid");
+            return DeviceOAuthError("invalid_scope", "Requested scope is invalid");
 
         PurgeExpiredGrants();
         string deviceCode = OAuth2Routes.RandomToken(32);
         string userCode;
         do { userCode = NewUserCode(); } while (DeviceCodesByUserCode.ContainsKey(userCode));
-        DeviceCodes[deviceCode] = new DeviceGrant(userCode, client!.Id, scopes);
+        DeviceCodes[deviceCode] = new DeviceGrant(userCode, client.Id, scopes);
         DeviceCodesByUserCode[userCode] = deviceCode;
 
         http.Response.Headers.CacheControl = "no-store";
@@ -174,15 +150,15 @@ public static class OAuth2DocGapsEndpoints
         var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
         long? user = await sessions.FindUserAsync(http.Request.Headers.Authorization.ToString(), ct);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        var body = await JsonBody(http);
-        string? rawCode = Text(body, "user_code", 64);
-        if (rawCode is null) return FieldError("user_code", "This field is required.");
+        var body = await DeviceJsonBody(http);
+        string? rawCode = DeviceText(body, "user_code", 64);
+        if (rawCode is null) return DeviceFieldError("user_code", "This field is required.");
         var grant = FindGrantByUserCode(rawCode);
-        if (grant is null) return UnknownUserCode();
+        if (grant is null) return DeviceUnknownUserCode();
         await using var db = await database.OpenAsync(ct);
         if (await AccountSql.Command(db, "SELECT 1 FROM dbo.applications WHERE id=@id", null, ("id", grant.ClientId))
                 .ExecuteScalarAsync(ct) is null)
-            return UnknownUserCode();
+            return DeviceUnknownUserCode();
         string status;
         lock (grant) status = grant.Status is "granted" or "denied" ? grant.Status : "pending";
         return Results.Json(new
@@ -204,13 +180,13 @@ public static class OAuth2DocGapsEndpoints
         var ids = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
         long? user = await sessions.FindUserAsync(http.Request.Headers.Authorization.ToString(), ct);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        var body = await JsonBody(http);
-        string? rawCode = Text(body, "user_code", 64);
-        string? result = Text(body, "result", 16);
-        if (rawCode is null) return FieldError("user_code", "This field is required.");
-        if (result is not ("granted" or "denied")) return FieldError("result", "Must be one of granted, denied.");
+        var body = await DeviceJsonBody(http);
+        string? rawCode = DeviceText(body, "user_code", 64);
+        string? result = DeviceText(body, "result", 16);
+        if (rawCode is null) return DeviceFieldError("user_code", "This field is required.");
+        if (result is not ("granted" or "denied")) return DeviceFieldError("result", "Must be one of granted, denied.");
         var grant = FindGrantByUserCode(rawCode);
-        if (grant is null) return UnknownUserCode();
+        if (grant is null) return DeviceUnknownUserCode();
         lock (grant)
         {
             if (grant.Status is "granted" or "denied") return Results.NoContent();
@@ -228,7 +204,7 @@ public static class OAuth2DocGapsEndpoints
             await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
             if (await AccountSql.Command(db, "SELECT 1 FROM dbo.applications WHERE id=@id", tx, ("id", grant.ClientId))
                     .ExecuteScalarAsync(ct) is null)
-                return UnknownUserCode();
+                return DeviceUnknownUserCode();
             string[] scopes = grant.Scopes.Where(s => s != "bot").Distinct(StringComparer.Ordinal).ToArray();
             long authorizationId;
             await using (var read = AccountSql.Command(db,
@@ -267,45 +243,22 @@ public static class OAuth2DocGapsEndpoints
         }
     }
 
-    // Device code grant on POST /oauth2/token (RFC 8628 section 3.4/3.5): pending and slow_down
-    // while the user has not finished, access_denied when they refused, expired_token past the
-    // documented 300 seconds, and the usual access token response once granted.
-    private static async Task DeviceCodeGrant(HttpContext http, Func<Task> next)
+    // Device code grant on POST /oauth2/token (RFC 8628 section 3.4/3.5): pending and
+    // slow_down while the user has not finished, access_denied when they refused, expired_token
+    // past the documented 300 seconds, and the usual access token response once granted.
+    // Called from ExchangeToken, which owns the request transaction.
+    private static async Task<IResult> DeviceCodeGrantExchange(HttpContext http, SqlConnection db, SqlTransaction tx,
+        IFormCollection form, SpacebarSnowflake ids, CancellationToken ct)
     {
-        if (!HttpMethods.IsPost(http.Request.Method) ||
-            !string.Equals(http.Request.Path.Value, "/api/oauth2/token", StringComparison.OrdinalIgnoreCase) ||
-            !http.Request.HasFormContentType)
-        {
-            await next();
-            return;
-        }
-        IFormCollection form;
-        try { form = await http.Request.ReadFormAsync(http.RequestAborted); }
-        catch { await next(); return; }
-        if (!string.Equals(form["grant_type"].ToString(), DeviceGrantType, StringComparison.Ordinal))
-        {
-            await next();
-            return;
-        }
-        var ct = http.RequestAborted;
-        var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
-        var ids = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
-        await using var db = await database.OpenAsync(ct);
-        var (client, clientError) = await AuthenticateClient(db, form, http.Request, ct);
-        if (clientError is not null) { await clientError.ExecuteAsync(http); return; }
+        var client = await AuthenticateClient(db, tx, form, http.Request, optionalPublic: true, requireSecret: false, ct);
         string raw = form["device_code"].ToString();
-        if (raw.Length is 0 or > 256) { await OAuthError("invalid_request", "Missing or invalid device_code").ExecuteAsync(http); return; }
+        if (raw.Length is 0 or > 256) return DeviceOAuthError("invalid_request", "Missing or invalid device_code");
         if (!DeviceCodes.TryGetValue(raw, out var grant) || grant.Expired)
         {
             RemoveGrant(raw);
-            await OAuthError("expired_token", "The device code has expired").ExecuteAsync(http);
-            return;
+            return DeviceOAuthError("expired_token", "The device code has expired");
         }
-        if (grant.ClientId != client!.Id)
-        {
-            await OAuthError("invalid_grant", "Invalid device code").ExecuteAsync(http);
-            return;
-        }
+        if (grant.ClientId != client.Id) return DeviceOAuthError("invalid_grant", "DeviceInvalid device code");
         bool slowDown = false;
         string status;
         lock (grant)
@@ -321,18 +274,12 @@ public static class OAuth2DocGapsEndpoints
         http.Response.Headers.CacheControl = "no-store";
         http.Response.Headers.Pragma = "no-cache";
         if (status is not ("granted" or "denied"))
-        {
-            await (slowDown
-                    ? OAuthError("slow_down", "Polling too quickly")
-                    : OAuthError("authorization_pending", "The authorization request is still pending"))
-                .ExecuteAsync(http);
-            return;
-        }
+            return slowDown ? DeviceOAuthError("slow_down", "Polling too quickly")
+                : DeviceOAuthError("authorization_pending", "The authorization request is still pending");
         if (status == "denied")
         {
             RemoveGrant(raw);
-            await OAuthError("access_denied", "The user denied the authorization request").ExecuteAsync(http);
-            return;
+            return DeviceOAuthError("access_denied", "The user denied the authorization request");
         }
         long userId, authorizationId;
         string[] scopes;
@@ -342,75 +289,33 @@ public static class OAuth2DocGapsEndpoints
             authorizationId = grant.AuthorizationId!.Value;
             scopes = grant.Scopes;
         }
-        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         await using (var live = AccountSql.Command(db,
             "SELECT 1 FROM dbo.application_authorizations WHERE id=@id AND user_id=@u AND application_id=@a",
             tx, ("id", authorizationId), ("u", userId), ("a", client.Id)))
         {
             if (await live.ExecuteScalarAsync(ct) is null)
             {
-                await tx.RollbackAsync(ct);
                 RemoveGrant(raw);
-                await OAuthError("invalid_grant", "Authorization was revoked").ExecuteAsync(http);
-                return;
+                return DeviceOAuthError("invalid_grant", "Authorization was revoked");
             }
         }
-        object response = await OAuth2Routes.IssueTokenFor(db, tx, ids.Next(), userId, client.Id, authorizationId,
+        object response = await IssueTokenFor(db, tx, ids.Next(), userId, client.Id, authorizationId,
             scopes, refresh: true, codeHash: null, ct);
-        await tx.CommitAsync(ct);
         RemoveGrant(raw);
-        await Results.Json(response).ExecuteAsync(http);
+        return Results.Json(response);
     }
 
-    // ------------------------------------------------------------------ oauth2 client auth
-
-    private sealed record OAuthClient(long Id, int Flags, string? SecretHash);
-
-    // Same rules as OAuth2Routes.AuthenticateClient for the public-client flag: client_id and
-    // client_secret come from the form or basic auth, and only PUBLIC_OAUTH2_CLIENT may omit the
-    // secret.
-    private static async Task<(OAuthClient? Client, IResult? Error)> AuthenticateClient(SqlConnection db,
-        IFormCollection form, HttpRequest request, CancellationToken ct)
+    // Registered from OAuth2Routes.Map.
+    private static void MapDeviceAndPartnerTokens(WebApplication app)
     {
-        string? id = form["client_id"].FirstOrDefault();
-        string? secret = form["client_secret"].FirstOrDefault();
-        string? header = request.Headers.Authorization.FirstOrDefault();
-        if (header?.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase) == true)
-        {
-            try
-            {
-                string raw = Encoding.UTF8.GetString(Convert.FromBase64String(header[6..].Trim()));
-                int colon = raw.IndexOf(':');
-                if (colon < 0) throw new FormatException();
-                id = Uri.UnescapeDataString(raw[..colon]);
-                secret = Uri.UnescapeDataString(raw[(colon + 1)..]);
-            }
-            catch (FormatException) { return (null, OAuthError("invalid_client", "Invalid client authentication", 401)); }
-        }
-        if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out long clientId) || clientId <= 0)
-            return (null, OAuthError("invalid_client", "Unknown client", 401));
-        int flags;
-        string? secretHash;
-        await using (var cmd = AccountSql.Command(db, "SELECT flags,client_secret_hash FROM dbo.applications WHERE id=@id", null, ("id", clientId)))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct)) return (null, OAuthError("invalid_client", "Unknown client", 401));
-            flags = reader.GetInt32(0);
-            secretHash = reader.IsDBNull(1) ? null : reader.GetString(1);
-        }
-        bool isPublic = (flags & OAuth2Routes.PublicClientFlag) == OAuth2Routes.PublicClientFlag;
-        if (secret is null)
-        {
-            if (!isPublic) return (null, OAuthError("invalid_client", "Missing client_secret", 401));
-        }
-        else
-        {
-            byte[] expected = Encoding.ASCII.GetBytes(secretHash ?? "");
-            byte[] actual = Encoding.ASCII.GetBytes(OAuth2Routes.Hash(secret));
-            if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
-                return (null, OAuthError("invalid_client", "Invalid client_secret", 401));
-        }
-        return (new OAuthClient(clientId, flags, secretHash), null);
+        app.MapPost("/api/oauth2/device/authorize",
+            (Func<HttpContext, SpacebarDatabase, InstanceSettings, CancellationToken, Task<IResult>>)DeviceAuthorize);
+        app.MapPost("/api/oauth2/device/verify", DeviceVerify);
+        app.MapPost("/api/oauth2/device/finish", DeviceFinish);
+        app.MapPost("/api/partner-sdk/child-token",
+            (Func<HttpContext, JsonElement, SpacebarDatabase, SpacebarSnowflake, CancellationToken, Task<IResult>>)ChildToken);
+        app.MapGet("/api/oauth2/applications/{applicationId:long}/tokens",
+            (Func<HttpContext, long, SpacebarDatabase, SpacebarSessions, CancellationToken, Task<IResult>>)ApplicationAuthorizations);
     }
 
     // ------------------------------------------------------------------ authorizations
@@ -469,12 +374,12 @@ public static class OAuth2DocGapsEndpoints
     private static async Task<IResult> ChildToken(HttpContext http, JsonElement body, SpacebarDatabase database,
         SpacebarSnowflake ids, CancellationToken ct)
     {
-        if (body.ValueKind != JsonValueKind.Object) return Invalid(http.Request, "body", "Expected a JSON object");
-        if (!body.TryGetProperty("child_application_id", out var childValue) || !TrySnowflake(childValue, out long childId) || childId <= 0)
-            return Invalid(http.Request, "child_application_id", "Value is not a snowflake");
+        if (body.ValueKind != JsonValueKind.Object) return DeviceInvalid(http.Request, "body", "Expected a JSON object");
+        if (!body.TryGetProperty("child_application_id", out var childValue) || !DeviceTrySnowflake(childValue, out long childId) || childId <= 0)
+            return DeviceInvalid(http.Request, "child_application_id", "Value is not a snowflake");
         if (!body.TryGetProperty("parent_access_token", out var tokenValue) || tokenValue.ValueKind != JsonValueKind.String ||
             tokenValue.GetString() is not { Length: >= 1 and <= 10240 } parentToken)
-            return Invalid(http.Request, "parent_access_token", "Must be between 1 and 10240 in length");
+            return DeviceInvalid(http.Request, "parent_access_token", "Must be between 1 and 10240 in length");
 
         await using var db = await database.OpenAsync(ct);
         long parentApp;
@@ -488,16 +393,16 @@ public static class OAuth2DocGapsEndpoints
         await using (var reader = await read.ExecuteReaderAsync(ct))
         {
             if (!await reader.ReadAsync(ct))
-                return Results.Json(new { code = 40001, message = "Invalid parent access token" }, statusCode: 401);
+                return Results.Json(new { code = 40001, message = "DeviceInvalid parent access token" }, statusCode: 401);
             parentApp = reader.GetInt64(0);
             provisionalAccountId = reader.IsDBNull(1) ? null : reader.GetInt64(1);
             userId = reader.IsDBNull(2) ? null : reader.GetInt64(2);
             scope = reader.GetString(3);
         }
 
-        var child = await ReadApplicationOwner(db, childId, ct);
+        var child = await DeviceReadApplicationOwner(db, childId, ct);
         if (child is null) return Results.Json(new { code = 10002, message = "Unknown Application" }, statusCode: 404);
-        var parent = await ReadApplicationOwner(db, parentApp, ct);
+        var parent = await DeviceReadApplicationOwner(db, parentApp, ct);
         if (parent is null) return Results.Json(new { code = 10002, message = "Unknown Application" }, statusCode: 404);
         if (parent.Value.Owner != child.Value.Owner && !(parent.Value.Team is long team && child.Value.Team == team))
             return Results.Json(new { code = 50001, message = "Missing Access" }, statusCode: 403);
@@ -521,7 +426,7 @@ public static class OAuth2DocGapsEndpoints
         });
     }
 
-    private static async Task<(long Owner, long? Team)?> ReadApplicationOwner(SqlConnection db, long applicationId, CancellationToken ct)
+    private static async Task<(long Owner, long? Team)?> DeviceReadApplicationOwner(SqlConnection db, long applicationId, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, "SELECT owner_id,team_id FROM dbo.applications WHERE id=@id", null, ("id", applicationId));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -531,27 +436,27 @@ public static class OAuth2DocGapsEndpoints
 
     // ------------------------------------------------------------------ helpers
 
-    private static IResult OAuthError(string error, string description, int status = 400) =>
+    private static IResult DeviceOAuthError(string error, string description, int status = 400) =>
         Results.Json(new { error, error_description = description }, statusCode: status);
 
-    private static IResult FieldError(string field, string message) =>
+    private static IResult DeviceFieldError(string field, string message) =>
         Results.Json(new
         {
             code = 50035,
-            message = "Invalid Form Body",
+            message = "DeviceInvalid Form Body",
             errors = new Dictionary<string, object>
             {
                 [field] = new { _errors = new[] { new { code = "BASE_TYPE_INVALID", message } } }
             }
         }, statusCode: 400);
 
-    private static IResult UnknownUserCode() => FieldError("user_code", "Invalid user code");
+    private static IResult DeviceUnknownUserCode() => DeviceFieldError("user_code", "DeviceInvalid user code");
 
-    private static IResult Invalid(HttpRequest request, string field, string message) =>
+    private static IResult DeviceInvalid(HttpRequest request, string field, string message) =>
         Results.Json(new
         {
             code = 50035,
-            message = "Invalid Form Body",
+            message = "DeviceInvalid Form Body",
             errors = new Dictionary<string, object>
             {
                 [field] = new { _errors = new[] { new { code = "BASE_TYPE_INVALID", message } } }
@@ -559,7 +464,7 @@ public static class OAuth2DocGapsEndpoints
             request = SpacebarHttp.RequestLine(request)
         }, statusCode: 400);
 
-    private static async Task<JsonElement?> JsonBody(HttpContext http)
+    private static async Task<JsonElement?> DeviceJsonBody(HttpContext http)
     {
         if (http.Request.ContentLength is null or 0) return null;
         try
@@ -570,7 +475,7 @@ public static class OAuth2DocGapsEndpoints
         catch (JsonException) { return null; }
     }
 
-    private static string? Text(JsonElement? body, string name, int max)
+    private static string? DeviceText(JsonElement? body, string name, int max)
     {
         if (body is not { ValueKind: JsonValueKind.Object } obj || !obj.TryGetProperty(name, out var value) ||
             value.ValueKind != JsonValueKind.String)
@@ -579,7 +484,7 @@ public static class OAuth2DocGapsEndpoints
         return text is { Length: > 0 } && text.Length <= max ? text : null;
     }
 
-    private static bool TrySnowflake(JsonElement value, out long id)
+    private static bool DeviceTrySnowflake(JsonElement value, out long id)
     {
         id = 0;
         if (value.ValueKind == JsonValueKind.String)

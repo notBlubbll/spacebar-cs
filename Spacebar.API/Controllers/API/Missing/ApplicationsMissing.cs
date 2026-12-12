@@ -25,7 +25,6 @@ public static partial class MissingClientRoutes
         ApplicationsHandle("/api/activities", ApplicationsActivitiesIndex);
         ApplicationsHandle("/api/activities/statistics/applications/{id}", ApplicationsActivityStatistics);
         ApplicationsHandle("/api/activities/trace-grant", ApplicationsActivityTraceGrant);
-        ApplicationsHandle("/api/application-directory/applications/{id}/embed", ApplicationsDirectoryEmbed);
         ApplicationsHandle("/api/application-directory/collection-items/{id}/{id2}.{ext}", ApplicationsDirectoryCollectionItem);
         ApplicationsHandle("/api/applications-with-assets", ApplicationsWithAssets);
         ApplicationsHandle("/api/applications/{id}/app-assets/{id2}.{ext}", ApplicationsApplicationAsset);
@@ -34,12 +33,9 @@ public static partial class MissingClientRoutes
         ApplicationsHandle("/api/applications/{id}/branches/{id2}/builds/{id3}/size", ApplicationsApplicationBuildSize);
         ApplicationsHandle("/api/applications/{id}/branches/{id2}/builds/live", ApplicationsApplicationLiveBuild);
         ApplicationsHandle("/api/applications/{id}/branches/{id2}/storage", ApplicationsApplicationBranchStorage);
-        ApplicationsHandle("/api/applications/{id}/managed-links/{id2}", ApplicationsApplicationManagedLink);
         ApplicationsHandle("/api/applications/{id}/payment-payout-groups", ApplicationsApplicationPaymentPayoutGroups);
-        ApplicationsHandle("/api/applications/{id}/quick-links/{id2}", ApplicationsApplicationQuickLink);
         ApplicationsHandle("/api/applications/{id}/store-layout", ApplicationsApplicationStoreLayout);
         ApplicationsHandle("/api/applications/{id}/subscription-group-listings/{id2}", ApplicationsApplicationSubscriptionGroupListing);
-        ApplicationsHandle("/api/applications/{id}/transfer", ApplicationsApplicationTransfer);
         ApplicationsHandle("/api/applications/{id}/trusted-links/check", ApplicationsApplicationTrustedLinksCheck);
         ApplicationsHandle("/api/applications/non-games/detectable", ApplicationsNonGameDetectable);
         ApplicationsHandle("/api/applications/storefront/interactions/premium-button/{id}", ApplicationsPremiumButtonInteraction);
@@ -210,9 +206,6 @@ public static partial class MissingClientRoutes
 
     // ---- application directory --------------------------------------------------------------
 
-    private static Task<IResult> ApplicationsDirectoryEmbed(GuildRequest r) =>
-        Task.FromResult<IResult>(Results.Json(new { application_id = ApplicationsRouteId(r, "id"), embed = (object?)null, enabled = false }));
-
     private static Task<IResult> ApplicationsDirectoryCollectionItem(GuildRequest r) =>
         Task.FromResult<IResult>(Results.Json(new
         {
@@ -313,25 +306,6 @@ public static partial class MissingClientRoutes
             storage_bytes = 0L, assets = Array.Empty<object>(),
         }));
 
-    private static async Task<IResult> ApplicationsApplicationManagedLink(GuildRequest r)
-    {
-        if (r.Http.Request.Method == "DELETE") return Results.NoContent();
-        var body = await ApplicationsOptionalBody(r);
-        return Results.Json(new
-        {
-            id = ApplicationsRouteId(r, "id2"), application_id = ApplicationsRouteId(r, "id"),
-            name = ApplicationsBodyString(body, "name"), url = ApplicationsBodyString(body, "url"),
-            type = ApplicationsBodyString(body, "type"), created_at = (object?)null,
-        });
-    }
-
-    private static Task<IResult> ApplicationsApplicationQuickLink(GuildRequest r) =>
-        Task.FromResult<IResult>(Results.Json(new
-        {
-            id = ApplicationsRouteId(r, "id2"), application_id = ApplicationsRouteId(r, "id"),
-            name = (string?)null, url = (string?)null, sku_id = (string?)null,
-        }));
-
     private static async Task<IResult> ApplicationsApplicationStoreLayout(GuildRequest r)
     {
         var body = r.Http.Request.Method == "POST" ? await ApplicationsOptionalBody(r) : JsonSerializer.SerializeToElement(new { });
@@ -357,19 +331,6 @@ public static partial class MissingClientRoutes
         {
             application_id = ApplicationsRouteId(r, "id"), payout_groups = Array.Empty<object>(), provider = (string?)null,
         }));
-
-    private static async Task<IResult> ApplicationsApplicationTransfer(GuildRequest r)
-    {
-        if (r.Http.Request.Method == "DELETE") return Results.NoContent();
-        var body = await ApplicationsOptionalBody(r);
-        var target = ApplicationsBodyString(body, "target_user_id") ?? ApplicationsBodyString(body, "user_id");
-        return Results.Json(new
-        {
-            application_id = ApplicationsRouteId(r, "id"),
-            status = r.Http.Request.Method == "POST" ? "pending" : "none",
-            target_user_id = target, requires_verification = false,
-        });
-    }
 
     private static Task<IResult> ApplicationsApplicationTrustedLinksCheck(GuildRequest r) =>
         Task.FromResult<IResult>(Results.Json(new { trusted = false, links = Array.Empty<object>() }));
