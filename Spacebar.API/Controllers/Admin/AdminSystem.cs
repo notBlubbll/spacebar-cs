@@ -91,7 +91,9 @@ public static class AdminSystem
                 id = settings.Id,
                 name = settings.Name,
                 description = settings.Description,
-                image = settings.Get("image") ?? $"{{\"cdn\": \"{settings.Cdn}\", \"id\": \"default\"}}"
+                // brandImageUrls().icon ?? general.image: the dashboard puts this straight into an <img src>,
+                // so it has to be a URL; the embedded logo is the instance icon here.
+                image = "/static/logo.png"
             },
             counts,
             counts_sampled_at = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
@@ -572,12 +574,27 @@ public static class AdminSystem
         var process = Process.GetCurrentProcess();
         try
         {
+            // Monitoring.snapshot() field names: the dashboard reads memory.*, event_loop.p95_ms and
+            // requests directly. .NET has no JS event loop, so those delays are zero.
+            var memory = new
+            {
+                rss = process.WorkingSet64, heapTotal = GC.GetGCMemoryInfo().HeapSizeBytes, heapUsed = GC.GetTotalMemory(false),
+                rss_bytes = process.WorkingSet64, heap_bytes = GC.GetGCMemoryInfo().HeapSizeBytes, heap_used_bytes = GC.GetTotalMemory(false),
+            };
+            http.Response.Headers.CacheControl = "no-store";
             return Results.Json(new
             {
-                memory = new { rss_bytes = process.WorkingSet64, heap_bytes = GC.GetGCMemoryInfo().HeapSizeBytes, heap_used_bytes = GC.GetTotalMemory(false) },
-                event_loop_ms = (double?)null,
+                sampled_at = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+                scope = "This API process, since startup",
+                node = ".NET " + Environment.Version,
                 uptime_seconds = UpTime().TotalSeconds,
-                requests = (object?)null,
+                memory,
+                event_loop = new { mean_ms = 0d, p95_ms = 0d, p99_ms = 0d, max_ms = 0d },
+                event_loop_ms = (double?)null,
+                requests = 0,
+                errors = 0,
+                rate_limited = 0,
+                routes = Array.Empty<object>(),
                 database = new { connected, round_trip_ms = Math.Round(roundTrip, 3) }
             });
         }

@@ -203,6 +203,115 @@ public static class AdminAutomod
         return JsonNode.Parse(json) as JsonObject ?? new JsonObject();
     }
 
+    // The dashboard binds settings.spam.<rule> and one object per section; the stored JSON keeps the
+    // engine's PascalCase sections. Map on read and fill sections the engine does not model with the
+    // upstream defaults so the page renders before anything is saved.
+    private static JsonObject AutomodUiSettings(JsonObject stored)
+    {
+        var cfg = ParseEngineConfig(stored);
+        JsonObject Section(string key, JsonObject defaults)
+        {
+            if (stored[key] is JsonObject saved)
+                foreach (var prop in saved) defaults[prop.Key] = prop.Value?.DeepClone();
+            return defaults;
+        }
+        JsonObject Rule(bool enabled, string action, int exempt, params (string Key, int Value)[] fields)
+        {
+            var rule = new JsonObject { ["enabled"] = enabled, ["action"] = action, ["exemptAccountAgeDays"] = exempt };
+            foreach (var (key, value) in fields) rule[key] = value;
+            return rule;
+        }
+        JsonArray ArrayOf(string? key) => stored[key] is JsonArray saved ? (JsonArray)saved.DeepClone() : [];
+
+        var spam = new JsonObject
+        {
+            ["everyone"] = Rule(cfg.EveryoneSpam.Enabled, cfg.EveryoneSpam.Action, cfg.ExemptAccountAgeDays,
+                ("unpermittedLimit", cfg.EveryoneSpam.UnpermittedLimit), ("permittedLimit", cfg.EveryoneSpam.PermittedLimit), ("windowSeconds", cfg.EveryoneSpam.WindowSeconds)),
+            ["mentions"] = Rule(cfg.MentionSpam.Enabled, cfg.MentionSpam.Action, cfg.ExemptAccountAgeDays,
+                ("messageLimit", cfg.MentionSpam.MessageLimit), ("windowLimit", cfg.MentionSpam.WindowLimit), ("windowSeconds", cfg.MentionSpam.WindowSeconds)),
+            ["flood"] = Rule(cfg.Flood.Enabled, cfg.Flood.Action, cfg.ExemptAccountAgeDays,
+                ("messageLimit", cfg.Flood.MessageLimit), ("windowSeconds", cfg.Flood.WindowSeconds), ("channelLimit", cfg.Flood.ChannelLimit), ("channelWindowSeconds", cfg.Flood.ChannelWindowSeconds)),
+            ["duplicates"] = Rule(cfg.Duplicate.Enabled, cfg.Duplicate.Action, cfg.ExemptAccountAgeDays,
+                ("minLength", cfg.Duplicate.MinLength), ("channelLimit", cfg.Duplicate.ChannelLimit), ("accountLimit", cfg.Duplicate.AccountLimit), ("windowSeconds", cfg.Duplicate.WindowSeconds)),
+            ["links"] = Rule(cfg.LinkSpam.Enabled, cfg.LinkSpam.Action, cfg.ExemptAccountAgeDays,
+                ("inviteLimit", cfg.LinkSpam.InviteLimit), ("linkLimit", cfg.LinkSpam.LinkLimit), ("windowSeconds", cfg.LinkSpam.WindowSeconds)),
+            ["burst"] = Rule(cfg.NewAccountBurst.Enabled, cfg.NewAccountBurst.Action, cfg.NewAccountBurst.AccountAgeDays,
+                ("accountLimit", cfg.NewAccountBurst.AccountLimit), ("minLength", cfg.NewAccountBurst.MinLength), ("windowSeconds", cfg.NewAccountBurst.WindowSeconds)),
+            ["attachments"] = Rule(cfg.DuplicateAttachment.Enabled, cfg.DuplicateAttachment.Action, cfg.ExemptAccountAgeDays,
+                ("channelLimit", cfg.DuplicateAttachment.ChannelLimit), ("accountLimit", cfg.DuplicateAttachment.AccountLimit), ("minBytes", cfg.DuplicateAttachment.MinBytes), ("windowSeconds", cfg.DuplicateAttachment.WindowSeconds)),
+            ["dms"] = Rule(cfg.DmSpam.Enabled, cfg.DmSpam.Action, cfg.DmSpam.ExemptAccountAgeDays,
+                ("openLimit", cfg.DmSpam.OpenLimit), ("friendRequestLimit", cfg.DmSpam.FriendRequestLimit), ("sameContentLimit", cfg.DmSpam.SameContentLimit),
+                ("minLength", cfg.DmSpam.MinLength), ("windowSeconds", cfg.DmSpam.WindowSeconds), ("newAccountHours", cfg.DmSpam.NewAccountHours), ("newAccountDmsPerHour", cfg.DmSpam.NewAccountDmsPerHour)),
+            ["timeoutMinutes"] = cfg.TimeoutMinutes,
+            ["suspendHours"] = cfg.SuspendHours,
+            ["escalateAfterStrikes"] = 3,
+            ["strikeWindowHours"] = 24,
+            ["ignoreLinkDomains"] = ArrayOf("IgnoreLinkDomains"),
+        };
+
+        var slurs = new JsonObject
+        {
+            ["enabled"] = cfg.Slurs.Enabled, ["action"] = cfg.Slurs.Action, ["includeSoftA"] = cfg.Slurs.IncludeSoftA,
+            ["suspendDays"] = cfg.Slurs.SuspendDays, ["deleteAllMessages"] = cfg.Slurs.DeleteAllMessages,
+            ["actOnVerifiedReports"] = cfg.Slurs.ActOnVerifiedReports, ["violationDays"] = cfg.Slurs.ViolationDays,
+        };
+        if (stored["slurs"] is JsonObject savedSlurs)
+            foreach (var prop in savedSlurs) slurs[prop.Key] = prop.Value?.DeepClone();
+
+        return new JsonObject
+        {
+            ["spam"] = spam,
+            ["scam"] = Section("scam", new JsonObject
+            {
+                ["enabled"] = true, ["lookalikes"] = true, ["giftBait"] = true, ["qrLogin"] = true, ["ipLoggers"] = true,
+                ["action"] = "delete", ["shortenerAccountAgeDays"] = 7, ["extraDomains"] = new JsonArray(), ["allowDomains"] = new JsonArray(),
+                ["remoteListUrl"] = null, ["remoteListRefreshMinutes"] = 360,
+            }),
+            ["quarantine"] = Section("quarantine", new JsonObject
+            {
+                ["enabled"] = true, ["allowLinks"] = true, ["allowAttachments"] = true, ["allowEmbeds"] = true,
+                ["hours"] = 24, ["maxMentions"] = 5, ["maxDms"] = 5,
+            }),
+            ["verification"] = Section("verification", new JsonObject { ["enforce"] = false, ["requirePhoneForHighest"] = false }),
+            ["explicitContent"] = Section("explicitContent", new JsonObject
+            {
+                ["enabled"] = false, ["flagAllMedia"] = false, ["terms"] = new JsonArray(), ["blockedHashes"] = new JsonArray(),
+            }),
+            ["raids"] = Section("raids", new JsonObject
+            {
+                ["raidJoinThreshold"] = 0, ["raidJoinWindowSeconds"] = 60, ["raidNewAccountJoinThreshold"] = 0, ["raidNewAccountHours"] = 24,
+                ["raidInviteJoinThreshold"] = 0, ["raidPauseInvitesMinutes"] = 0, ["dmRaidThreshold"] = 0, ["dmRaidWindowSeconds"] = 60,
+                ["dmRaidPauseDmsMinutes"] = 0, ["mentionRaidThreshold"] = 0, ["mentionRaidWindowSeconds"] = 60,
+            }),
+            ["slurs"] = slurs,
+            ["registration"] = Section("registration", new JsonObject
+            {
+                ["joinReasonRequired"] = false, ["joinReasonMinLength"] = 2, ["requireApproval"] = false, ["maxAccountsPerIpPerDay"] = 0,
+                ["maxAccountsPerIp"] = 0, ["rateLimit"] = new JsonObject { ["count"] = 10, ["window"] = 60000, ["enabled"] = true },
+            }),
+            ["login"] = Section("login", new JsonObject
+            {
+                ["maxAccountsPerIp"] = 0, ["sessionActiveDays"] = 30, ["maxFailedAttemptsPerAccount"] = 10, ["lockoutMinutes"] = 15,
+            }),
+            ["signup"] = Section("signup", new JsonObject
+            {
+                ["enabled"] = true, ["logScore"] = 50, ["holdScore"] = 70, ["refuseScore"] = 90, ["windowMinutes"] = 1440,
+                ["disposableEmailWeight"] = 30, ["similarNameWeight"] = 20, ["similarNameLimit"] = 2, ["samePasswordWeight"] = 20,
+                ["samePasswordLimit"] = 2, ["fastCaptchaWeight"] = 20, ["fastCaptchaMs"] = 1500,
+                ["deniedEmailDomains"] = new JsonArray(), ["allowedEmailDomains"] = new JsonArray(),
+            }),
+            ["scamList"] = stored["ScamList"] is JsonObject list ? (JsonObject)list.DeepClone() : new JsonObject
+            {
+                ["Domains"] = new JsonArray(), ["FetchedAt"] = null, ["LastError"] = null,
+            },
+            ["wordLists"] = stored["wordLists"] is JsonArray lists ? (JsonArray)lists.DeepClone() : new JsonArray(),
+            ["allowList"] = ArrayOf("allowList"),
+            ["identityBlockedTerms"] = ArrayOf("IdentityBlockedTerms"),
+            ["ipAllowList"] = ArrayOf("ipAllowList"),
+            ["policies"] = stored["Policies"] is JsonObject policies ? (JsonObject)policies.DeepClone() : new JsonObject(),
+        };
+    }
+
     private static async Task SaveSettingsAsync(SqlConnection db, SqlTransaction? tx, JsonObject settings, CancellationToken ct)
     {
         var json = settings.ToJsonString();
@@ -254,7 +363,8 @@ public static class AdminAutomod
     private static async Task<IResult> GetOverview(SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        var settings = await LoadSettingsAsync(db, ct);
+        var stored = await LoadSettingsAsync(db, ct);
+        var settings = AutomodUiSettings(stored);
         var now = DateTime.UtcNow;
         var day = new Dictionary<string, long>();
         var week = new Dictionary<string, long>();
@@ -299,6 +409,14 @@ public static class AdminAutomod
         ["dmRaidThreshold"] = "DmRaidThreshold", ["dmWindowSeconds"] = "DmWindowSeconds", ["pauseDmsMinutes"] = "PauseDmsMinutes",
         ["mentionRaidThreshold"] = "MentionRaidThreshold", ["mentionWindowSeconds"] = "MentionWindowSeconds",
     };
+
+    // The dashboard posts one object per rule under "spam" with the UI's rule names; RuleSections
+    // below stays for the older flat body shape.
+    private static readonly (string Body, string Section)[] SpamUiSections =
+    [
+        ("everyone", "EveryoneSpam"), ("mentions", "MentionSpam"), ("flood", "Flood"), ("duplicates", "Duplicate"),
+        ("links", "LinkSpam"), ("burst", "NewAccountBurst"), ("attachments", "DuplicateAttachment"), ("dms", "DmSpam"),
+    ];
 
     private static readonly (string Body, string Section)[] RuleSections =
     [
@@ -357,6 +475,24 @@ public static class AdminAutomod
         foreach (var (bodyKey, section) in RuleSections)
             if (body.TryGetProperty(bodyKey, out var value) && value.ValueKind == JsonValueKind.Object)
                 MergeSection(settings, section, value, RuleFieldMap);
+
+        // Dashboard shape: { spam: { everyone: {...}, ..., timeoutMinutes, suspendHours, ignoreLinkDomains } }.
+        if (body.TryGetProperty("spam", out var spam) && spam.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var (uiKey, section) in SpamUiSections)
+                if (spam.TryGetProperty(uiKey, out var value) && value.ValueKind == JsonValueKind.Object)
+                    MergeSection(settings, section, value, RuleFieldMap);
+            // The burst rule labels its age field AccountAgeDays in the engine.
+            if (spam.TryGetProperty("burst", out var burst) && burst.ValueKind == JsonValueKind.Object &&
+                burst.TryGetProperty("exemptAccountAgeDays", out var burstAge) && burstAge.ValueKind == JsonValueKind.Number)
+                (settings["NewAccountBurst"] as JsonObject ?? new JsonObject())["AccountAgeDays"] = burstAge.GetInt32();
+            if (spam.TryGetProperty("timeoutMinutes", out var timeout) && timeout.ValueKind == JsonValueKind.Number)
+                settings["TimeoutMinutes"] = timeout.GetInt32();
+            if (spam.TryGetProperty("suspendHours", out var suspend) && suspend.ValueKind == JsonValueKind.Number)
+                settings["SuspendHours"] = suspend.GetInt32();
+            if (spam.TryGetProperty("ignoreLinkDomains", out var ignored) && ignored.ValueKind == JsonValueKind.Array)
+                settings["IgnoreLinkDomains"] = JsonNode.Parse(ignored.GetRawText());
+        }
 
         if (body.TryGetProperty("raids", out var raids) && raids.ValueKind == JsonValueKind.Object)
             MergeSection(settings, "raids", raids, RaidFieldMap);

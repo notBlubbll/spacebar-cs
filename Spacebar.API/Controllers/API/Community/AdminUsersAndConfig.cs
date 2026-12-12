@@ -1674,7 +1674,9 @@ public static class AdminUsersAndConfig
     {
         // EF twin of the settings key scan. [_] is a LIKE character class for a literal underscore,
         // so the patterns are passed through unchanged and the column collation still applies.
-        string[] exact = ["passwordReset_requireCaptcha", "security_statsWorldReadable"];
+        string[] exact = ["passwordReset_requireCaptcha", "security_statsWorldReadable",
+            "security_captcha_enabled", "security_captcha_capMode", "security_captcha_sitekey", "security_captcha_secret",
+            "security_captcha_instance", "security_captcha_blockAutomatedBrowsers"];
         var found = await EfAccountReads.Bound(db).ConfigEntries.AsNoTracking()
             .Where(c => EF.Functions.Like(c.Key, "general[_]%") || EF.Functions.Like(c.Key, "register[_]%")
                 || EF.Functions.Like(c.Key, "login[_]%") || EF.Functions.Like(c.Key, "defaults[_]user[_]%")
@@ -1717,11 +1719,60 @@ public static class AdminUsersAndConfig
             disabled = GetSettingBool(rows, configuration, "register_disabled", false),
             allowNewRegistration = GetSettingBool(rows, configuration, "register_allowNewRegistration", true),
             requireInvite = GetSettingBool(rows, configuration, "register_requireInvite", false),
+            requireCaptcha = GetSettingBool(rows, configuration, "register_requireCaptcha", true),
+            blacklistedUsernames = Array.Empty<string>(),
             guestsRequireInvite = GetSettingBool(rows, configuration, "register_guestsRequireInvite", true),
             allowMultipleAccounts = GetSettingBool(rows, configuration, "register_allowMultipleAccounts", true),
             email = new { required = GetSettingBool(rows, configuration, "register_email_required", false) },
             dateOfBirth = new { required = GetSettingBool(rows, configuration, "register_dateOfBirth_required", true) },
             password = new { required = GetSettingBool(rows, configuration, "register_password_required", false) }
+        },
+        client = new { instanceName = "", icon = (string?)null, logo = (string?)null, loadingTips = Array.Empty<string>(), loadingSvg = (string?)null },
+        user = new { identityBlockedTerms = Array.Empty<string>() },
+        guild = new { defaultFeatures = Array.Empty<string>(), publicThreadsInvitable = true },
+        network = new { forwardedFor = (string?)null, trustedProxies = "" },
+        rate = new Dictionary<string, object>
+        {
+            ["ip"] = new { count = 100, window = 60 },
+            ["global"] = new { count = 1000, window = 60 },
+            ["error"] = new { count = 50, window = 60 },
+            ["login"] = new { count = 10, window = 60 },
+            ["register"] = new { count = 10, window = 600 },
+            ["OPERATOR"] = new { count = 100, window = 60 },
+            ["MANAGE_GUILDS"] = new { count = 100, window = 60 },
+            ["MANAGE_MESSAGES"] = new { count = 100, window = 60 },
+            ["MANAGE_USERS"] = new { count = 100, window = 60 },
+            ["BYPASS_RATE_LIMITS"] = new { count = 100, window = 60 },
+            ["CREATE_GUILDS"] = new { count = 100, window = 60 },
+            ["CREATE_INVITES"] = new { count = 100, window = 60 },
+            ["JOIN_GUILDS"] = new { count = 100, window = 60 },
+            ["SELF_ADD_REACTIONS"] = new { count = 100, window = 60 },
+            ["SELF_DELETE_MESSAGES"] = new { count = 100, window = 60 },
+            ["SELF_EDIT_MESSAGES"] = new { count = 100, window = 60 },
+            ["SEND_MESSAGES"] = new { count = 100, window = 60 },
+            ["KICK_BAN_MEMBERS"] = new { count = 100, window = 60 },
+            ["SELF_LEAVE_GROUPS"] = new { count = 100, window = 60 },
+            ["PRESENCE"] = new { count = 100, window = 60 },
+            ["SEND_BACKDATED_EVENTS"] = new { count = 100, window = 60 },
+            ["USE_MASS_INVITES"] = new { count = 100, window = 60 },
+            ["VIEW_USERS"] = new { count = 100, window = 60 },
+            ["MODERATE_USERS"] = new { count = 100, window = 60 },
+            ["VIEW_MODERATION"] = new { count = 100, window = 60 },
+            ["SUPPORT_USERS"] = new { count = 100, window = 60 },
+            ["MANAGE_STAFF"] = new { count = 100, window = 60 },
+            ["VIEW_AUDIT_LOG"] = new { count = 100, window = 60 },
+            ["TESTING_PRESENCE"] = new { count = 100, window = 60 }
+        },
+        captcha = new
+        {
+            capMode = GetSettingString(rows, configuration, "security_captcha_capMode") ?? "core",
+            enabled = GetSettingBool(rows, configuration, "security_captcha_enabled", false),
+            sitekey = GetSettingString(rows, configuration, "security_captcha_sitekey"),
+            instance = GetSettingString(rows, configuration, "security_captcha_instance"),
+            secret_set = !string.IsNullOrEmpty(GetSettingString(rows, configuration, "security_captcha_secret")),
+            active = GetSettingBool(rows, configuration, "security_captcha_enabled", false)
+                && !string.IsNullOrEmpty(GetSettingString(rows, configuration, "security_captcha_sitekey")),
+            blockAutomatedBrowsers = GetSettingBool(rows, configuration, "security_captcha_blockAutomatedBrowsers", true)
         },
         login = new
         {
@@ -1792,6 +1843,12 @@ public static class AdminUsersAndConfig
         NestedBool("register", "email", "required", "register_email_required");
         NestedBool("register", "dateOfBirth", "required", "register_dateOfBirth_required");
         NestedBool("register", "password", "required", "register_password_required");
+        Str("captcha", "capMode", "security_captcha_capMode");
+        Str("captcha", "sitekey", "security_captcha_sitekey");
+        Str("captcha", "instance", "security_captcha_instance");
+        Str("captcha", "secret", "security_captcha_secret");
+        Bool("captcha", "enabled", "security_captcha_enabled");
+        Bool("captcha", "blockAutomatedBrowsers", "security_captcha_blockAutomatedBrowsers");
         Bool("login", "requireCaptcha", "login_requireCaptcha");
         Bool("login", "requireVerification", "login_requireVerification");
         Bool("login", "allowUsername", "login_allowUsername");
