@@ -164,7 +164,7 @@ public static partial class CommunityEndpoints
     }
 
     private static async Task<Dictionary<string, object?>?> ActiveFriendInvite(Request r, string code) =>
-        (await r.Rows("SELECT code,uses,max_uses,expires_at,created_at,user_id FROM dbo.friend_invites WHERE code=@code AND uses<max_uses AND expires_at>SYSUTCDATETIME",
+        (await r.Rows("SELECT code,uses,max_uses,expires_at,created_at,user_id FROM dbo.friend_invites WHERE code=@code AND uses<max_uses AND expires_at>SYSUTCDATETIME()",
             ("code", code))).SingleOrDefault();
 
     // @everyone's CHANGE_NICKNAME bit (26) in the invite's guild.
