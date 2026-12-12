@@ -532,6 +532,9 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             !shard[0].TryGetInt32(out int id) || !shard[1].TryGetInt32(out int count) || id < 0 || count < 1 || id >= count)) throw new GatewayError(4010, "Invalid shard");
         threshold = GatewayInput.Int(data, "large_threshold", 250, 1, int.MaxValue);
         var capabilities = GatewayInput.Int(data, "capabilities", 0, 0, int.MaxValue);
+        // QoS token (discord-userdoccers #629): IDENTIFY may carry the client's QosToken. Decode
+        // client_provided.is_active, but never retain QoS telemetry (see Parity.md).
+        _ = GatewayQosToken.ClientProvidedActive(GatewayInput.Text(data, "qos_token"));
         if (events.DeviceLocks is { } locks) deviceLease = await locks.Acquire(me.UserId,me.DeviceId,ct);
 
         // In-memory only, and created exactly once before any SQL attempt below: an event another
@@ -558,6 +561,12 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
             if (snapshot.Ready is Dictionary<string, object?> ready)
             {
                 ready["session_id"] = gatewaySessionId;
+                // QoS token (discord-userdoccers #629): READY carries the gateway-derived QosToken
+                // for users. Bots are not tracked, so the field is omitted for them (Ready footnote 1).
+                if (!isBot)
+                    ready["qos_token"] = GatewayQosToken.Derive(me.UserId,
+                        (me.Flags & 1L) != 0 || (me.Rights & AdminAccess.StaffRights) != 0,
+                        credential ?? "", http.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow());
                 // GW-S03: discord-oss Identify.ts:892-898,968-971 builds
                 // _trace = [JSON.stringify([gatewayShardName, {micros, calls:[...]}])] and assigns
                 // d._trace unconditionally; Event.ts:130 declares _trace?: string[] on ReadyEventData.
