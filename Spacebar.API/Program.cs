@@ -118,6 +118,7 @@ app.MapAdminHelp();
 app.MapPublicBlog();
 app.MapPublicSupport();
 app.MapTeams();
+TeamDocGapsEndpoints.Map(app);
 app.MapReports();
 ReportsDocGapsEndpoints.Map(app);
 app.MapAccounts();
