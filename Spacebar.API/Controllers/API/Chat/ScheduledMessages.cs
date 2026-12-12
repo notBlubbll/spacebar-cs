@@ -560,7 +560,6 @@ public sealed class ScheduledMessageSendService : BackgroundService
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-
 }
 
 internal static class ScheduledMessageShapes

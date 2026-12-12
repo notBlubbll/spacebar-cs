@@ -92,7 +92,6 @@ Pr515DocGapsEndpoints.Map(app);
 RelationshipsDocGapsEndpoints.Map(app);
 Pr595DocGapsEndpoints.Map(app);
         PaymentDocGapsEndpoints.Map(app);
-Pr577DocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
@@ -178,19 +177,22 @@ NotificationCenterDocGapsEndpoints.Map(app);
 app.MapDataHarvest();
 WidgetsDocGapsEndpoints.Map(app);
 app.MapApplicationsExtra();
+
 GameInviteDocGapsEndpoints.Map(app);
 FamilyCenterDocGapsEndpoints.Map(app);
 EntitlementDocGapsEndpoints.Map(app);
 AuditLogDocGapsEndpoints.Map(app);
 CheckpointDocGapsEndpoints.Map(app);
 SafetyHubDocGapsEndpoints.Map(app);
+
 PresenceDocGapsEndpoints.Map(app);
 StickerDocGapsEndpoints.Map(app);
 QuestsDocGapsEndpoints.Map(app);
 Pr621DocGapsEndpoints.Map(app);
 Pr633DocGapsEndpoints.Map(app);
 MessageDocGapsEndpoints.Map(app);
-RelationshipsDocGapsEndpoints.Map(app);
+
+app.MapWebhookDocGaps();
 
 if (listRoutes)
 {
