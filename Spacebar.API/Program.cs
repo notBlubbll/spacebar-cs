@@ -204,6 +204,7 @@ RemoteAuthDesktopDocGapsEndpoints.Map(app);
 
 RelationshipsDocGapsEndpoints.Map(app);
 CloudUploadsDocGapsEndpoints.Map(app);
+SoundboardDocGapsEndpoints.Map(app);
 
 if (listRoutes)
 {
