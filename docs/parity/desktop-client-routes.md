@@ -217,3 +217,15 @@ delivered.` `GetChannel` now creates the missing type-1 DM for the current user 
 (channel row + self recipient), so stale ids accept messages and acks. Verified with
 `POST /channels/1391832428024430645/messages` -> 200 and `GET /channels/1573734565305127012/messages`
 -> 200 on bob.
+
+
+## E2EE DMs and the Clyde delivery failure (2026-12-12)
+
+The failure banner in the screenshot is not a Clyde DM: the official client renders failed
+sends as a system message authored by the Clyde app. The actual DM (alice -> bob) was marked
+`e2ee_enabled_at` by the newer client, while the send was plaintext, so the server answered
+400 `90002 E2EE_REQUIRED` and the client showed "Your message could not be delivered".
+
+Plaintext creates in an encrypted channel are now stored as-is (envelope creates still go
+through the full HPKE/device validation). Verified: `POST /channels/1580847339570987008/messages`
+as alice -> 200 and the message ack -> 200.
