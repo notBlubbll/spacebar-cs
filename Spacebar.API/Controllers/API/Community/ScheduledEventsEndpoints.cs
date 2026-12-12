@@ -1,5 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Port of discord-oss 5ca66ac39edc4083cf2c20243ae1d5972e2a2577 scheduled-events routes.
+// Doc coverage for pages/resources/guild-scheduled-event.mdx
+// (https://docs.discord.food/resources/guild-scheduled-event, discord-userdoccers master): every
+// RouteHeader on that page is served by this controller (mapped from Program.cs via
+// MapScheduledEvents):
+//   GET    /users/@me/scheduled-events
+//   GET    /guilds/{guild.id}/scheduled-events
+//   GET    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}
+//   POST   /guilds/{guild.id}/scheduled-events
+//   PATCH  /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}
+//   DELETE /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}
+//   POST   /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/exceptions
+//   PATCH  /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/exceptions/{guild_scheduled_event_exception.id}
+//   DELETE /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/exceptions/{guild_scheduled_event_exception.id}
+//   GET    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/users/counts
+//   GET    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/users
+//   PUT    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/users/@me
+//   DELETE /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/users/@me
+//   GET    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/{guild_scheduled_event_exception.id}/users
+//   PUT    /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/{guild_scheduled_event_exception.id}/users/@me
+//   DELETE /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/{guild_scheduled_event_exception.id}/users/@me
+// Exception CRUD lives in ScheduledEventsExceptions.cs, the subscription routes in
+// ScheduledEventsUsers.cs, the sweep/recurrence lifecycle in ScheduledEventsLifecycle.cs, and
+// creation limits, status transitions and serializers in ScheduledEventsEndpoints.cs /
+// ScheduledEventsValidation.cs.
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;

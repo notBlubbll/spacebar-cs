@@ -16,8 +16,7 @@ namespace Spacebar.Server;
 
 public static class GuildDocGapsEndpoints
 {
-    /// <summary>Host wiring: call once from Program.cs next to MapGuilds.</summary>
-    public static void Map(WebApplication app) => GuildEndpoints.MapGuildDocGaps(app);
+    // Host wiring: MapGuilds calls MapGuildDocGaps at the end of its route table.
 }
 
 public static partial class GuildEndpoints

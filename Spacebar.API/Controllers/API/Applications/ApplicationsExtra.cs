@@ -54,6 +54,7 @@ public static partial class ApplicationEndpoints
         Map("GET", App + "/proxy-config", ProxyConfig);
         Map("PUT", App + "/proxy-config", ProxyConfig);
         Map("PATCH", App + "/proxy-config", ProxyConfig);
+        Map("POST", App + "/proxy-config", ProxyConfig);
         Map("GET", OAuth + "/applications/{appId:long}/rpc", RpcAppDetail);
         Map("GET", OAuth + "/applications/{appId:long}/assets", ApplicationAssets);
         Map("POST", OAuth + "/applications/{appId:long}/assets", ApplicationAssets);

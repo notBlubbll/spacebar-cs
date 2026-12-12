@@ -11,7 +11,7 @@ using Spacebar.Server.Data;
 
 namespace Spacebar.Server;
 
-internal static class OAuth2Routes
+internal static partial class OAuth2Routes
 {
     internal const int PublicClientFlag = 1 << 8;
     internal const int CodeLifetimeSeconds = 600;
@@ -39,6 +39,7 @@ internal static class OAuth2Routes
         app.MapGet("/api/oauth2/tokens", ListAuthorizations);
         app.MapGet("/api/oauth2/tokens/{authorizationId:long}", GetAuthorization);
         app.MapDelete("/api/oauth2/tokens/{authorizationId:long}", DeleteAuthorization);
+        MapDeviceAndPartnerTokens(app);
     }
 
     // Upstream oauth2/userinfo.ts: route({ oauth2: ["openid", "identify"] }) accepts either an
@@ -207,6 +208,7 @@ internal static class OAuth2Routes
             if (grant == "authorization_code") response = await ExchangeCode(http, db, tx, form, snowflakes, ct);
             else if (grant == "refresh_token") response = await Refresh(http, db, tx, form, snowflakes, ct);
             else if (grant == "client_credentials") response = await ClientCredentials(http, db, tx, form, snowflakes, ct);
+            else if (grant == DeviceGrantType) response = await DeviceCodeGrantExchange(http, db, tx, form, snowflakes, ct);
             else return OAuthError("unsupported_grant_type", "Unsupported grant_type").Result;
             await tx.CommitAsync(ct);
             return response;

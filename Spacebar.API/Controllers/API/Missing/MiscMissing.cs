@@ -38,8 +38,6 @@ public static partial class MissingClientRoutes
         Handle("/api/oauth2/account-linking-achievement", MiscSync(AccountLinkingAchievement));
         Handle("/api/oauth2/allowlist/accept", AllowlistAccept);
         Handle("/api/oauth2/authorize/webhook-channels", MiscSync(WebhookChannels));
-        Handle("/api/oauth2/device/finish", DeviceFinish);
-        Handle("/api/oauth2/device/verify", DeviceVerify);
         Handle("/api/oauth2/samsung/authorize", MiscSync(SamsungAuthorize));
         Handle("/api/oauth2/samsung/authorize/callback", MiscSync(SamsungCallback));
 
@@ -240,22 +238,6 @@ public static partial class MissingClientRoutes
 
     private static IResult WebhookChannels(HttpContext http) =>
         Results.Json(new { channels = System.Array.Empty<object>(), guilds = System.Array.Empty<object>() });
-
-    private static async Task<IResult> DeviceFinish(HttpContext http)
-    {
-        var body = await MiscBody(http);
-        var userCode = MiscText(body, "user_code", 64) ?? MiscQuery(http, "user_code", 64);
-        if (string.IsNullOrEmpty(userCode)) return MiscField("user_code", "BASE_TYPE_REQUIRED", "This field is required.");
-        return Results.Json(new { authorized = true, user_code = userCode });
-    }
-
-    private static async Task<IResult> DeviceVerify(HttpContext http)
-    {
-        var body = await MiscBody(http);
-        var userCode = MiscText(body, "user_code", 64) ?? MiscQuery(http, "user_code", 64);
-        if (string.IsNullOrEmpty(userCode)) return MiscField("user_code", "BASE_TYPE_REQUIRED", "This field is required.");
-        return Results.Json(new { verified = true, user_code = userCode, application = (object?)null });
-    }
 
     // Samsung is an external identity provider; without one configured the authorize page has
     // nothing to consent to and sends the client to the native authorized page.

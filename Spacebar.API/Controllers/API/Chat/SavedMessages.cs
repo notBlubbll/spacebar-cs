@@ -17,8 +17,8 @@ public static partial class ChatEndpoints
     {
         void Map(string method, string path, Func<Request, Task<IResult>> handler) =>
             app.MapMethods(path, [method], (Func<HttpContext, Task<IResult>>)(http => Run(http, handler)));
-        Map("GET", SavedRoute, SavedList);
-        Map("GET", SavedRoute + "/bookmarks", BookmarkPage);
+        Map("GET", SavedRoute, Pr643SavedList);
+        Map("GET", SavedRoute + "/bookmarks", Pr643BookmarkPage);
         Map("PUT", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Upsave);
         Map("POST", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Upsave);
         Map("DELETE", SavedRoute + "/channels/{channelId:long}/messages/{messageId:long}", Unsave);

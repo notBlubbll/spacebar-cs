@@ -25,7 +25,7 @@ public static partial class ApplicationEndpoints
         else body = await r.Body();
         GuildInput.Only(body,"type","data");
         if (!body.TryGetProperty("type",out var t)) throw GuildError.Invalid("type");
-        int type = GuildInput.Number(t,"type",1,12);
+        int type = GuildInput.Number(t,"type",1,13);
         // Interaction.ts processInteractionCallback allowed map (e9d908f3).
         bool allowed = type switch
         {
@@ -35,6 +35,7 @@ public static partial class ApplicationEndpoints
             6 or 7 => i.Type is 3 or 5,
             8 => i.Type == 4,
             9 => i.Type is 2 or 3,
+            11 => i.Type is 2 or 3,
             12 => i.Type is 2 or 3 or 5,
             _ => false,
         };
@@ -60,6 +61,7 @@ public static partial class ApplicationEndpoints
         else if (type == 6 && i.Message is long deferred) { registry.Response(i.Id, deferred, false, false); responseMessage = deferred; }
         else if (type == 8) autocomplete = await AutocompleteResult(r, i, body);
         else if (type == 9) await ModalResponse(r, i, body, registry);
+        else if (type == 11) return await IframeModalResponse(r, i, body);
         else if (type == 12) await LaunchActivityResponse(r, i);
         if (r.Http.Request.Query["with_response"].ToString() == "true")
             return Results.Json(new
@@ -396,4 +398,50 @@ public static partial class ApplicationEndpoints
         r.Http.Request.ContentLength = replay.Length;
         await LaunchActivity(r, i.Channel);
     }
+    // IFRAME_MODAL application flag (pages/resources/application.mdx: 1 << 26).
+    private const int IframeModalFlag = 1 << 26;
+
+    // InteractionCallbackType.IFRAME_MODAL (pages/interactions/receiving-and-responding.mdx):
+    // the Interaction Callback IFrame Modal Data Structure plus the gateway's
+    // Interaction IFrame Modal Create event. Allowed by APPLICATION_COMMAND and
+    // MESSAGE_COMPONENT only; the interaction is already claimed and access-checked here.
+    private static async Task<IResult> IframeModalResponse(Request r, Invocation i, JsonElement body)
+    {
+        var data = body.TryGetProperty("data", out var payload) && payload.ValueKind == JsonValueKind.Object ? payload : throw GuildError.Invalid("data");
+        GuildInput.Only(data, "iframe_path", "title", "modal_size", "custom_id");
+        string iframePath = RequiredText(data, "iframe_path", 1, 2048);
+        string title = RequiredText(data, "title", 1, 45);
+        int modalSize = data.TryGetProperty("modal_size", out var size) ? GuildInput.Number(size, "modal_size", 1, 3) : throw GuildError.Invalid("modal_size");
+        string customId = RequiredText(data, "custom_id", 1, 100);
+
+        var app = await FindApp(r, i.App);
+        // "Only available if the application has the IFRAME_MODAL flag."
+        if ((app.Int("flags") & IframeModalFlag) == 0) throw GuildError.Denied();
+
+        var application = new Dictionary<string, object?>
+        {
+            ["id"] = Snow(i.App), ["name"] = app["name"], ["icon"] = app["icon"],
+            ["description"] = app["description"] ?? "", ["flags"] = app.Int("flags"),
+            ["bot"] = await PublicUser(r, app["bot_user_id"]),
+        };
+        // Gateway Interaction IFrame Modal Create structure.
+        r.Guild.Emit([i.User], "INTERACTION_IFRAME_MODAL_CREATE", new
+        {
+            id = Snow(i.Id), channel_id = Snow(i.Channel), custom_id = customId, application,
+            title, iframe_path = iframePath, modal_size = modalSize, nonce = i.Nonce,
+        });
+
+        if (r.Http.Request.Query["with_response"].ToString() == "true")
+            return Results.Json(new
+            {
+                interaction = new
+                {
+                    id = Snow(i.Id), type = i.Type, channel_id = Snow(i.Channel),
+                    guild_id = i.Guild is long guild ? Snow(guild) : null,
+                },
+                resource = new { type = 11 },
+            });
+        return Results.NoContent();
+    }
+
 }

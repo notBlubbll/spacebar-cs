@@ -58,18 +58,59 @@ public static partial class CommunityEndpoints
     private static async Task<Dictionary<string,object?>> PublicInvite(Request r,string code) =>
         (await r.Rows(InviteFields + " WHERE i.code=@code AND " + ActiveInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
 
+    // GET /invites/{code}: guild, group DM (type 1) and friend (type 2) invites. Shapes and
+    // gating follow pages/resources/invite.mdx: with_counts/with_permissions gate the count and
+    // nickname fields, new_member/show_verification_form are Accept-Invite-only, and the guild
+    // scheduled event / activity / games are attached when requested.
     private static async Task<IResult> GetInvite(Request r)
     {
-        var invite = await PublicInvite(r, r.Param("code"));
-        // discord-oss e9d908f3 invites/index.ts:131 — activity is spread only when the query is
-        // exactly "true" and the invite belongs to a guild. The field is absent otherwise, including
-        // on create/join which still call PublicInvite.
-        if (invite["guild_id"] != null && r.Query("with_activity") == "true")
-            invite["activity"] = await InviteActivity(r, ParseId(invite["guild_id"] as string, "guild_id"), r.Param("code"));
-        // Get Invite with_games: the docs include the resolved games on the guild profile only
-        // when the query is exactly "true" (default false), like with_activity.
-        if (invite["guild_id"] != null && r.Query("with_games") == "true") await AttachGames(r, invite);
-        return Results.Json(invite);
+        string code = r.Param("code");
+        var raw = await InviteRow(r, code);
+        if (raw != null)
+        {
+            // InviteRow resolves an uppercase vanity code to its lowercase row.
+            code = raw["code"] as string ?? code;
+            if (raw["guild_id"] is string guildText)
+            {
+                long guild = ParseId(guildText, "guild_id");
+                var invite = await PublicInvite(r, code);
+                bool withCounts = r.Query("with_counts") == "true", withPermissions = r.Query("with_permissions") == "true";
+                // ^1: counts only with with_counts; ^3: is_nickname_changeable only with with_permissions;
+                // ^2 new_member/show_verification_form only on Accept Invite.
+                if (!withCounts) { invite.Remove("approximate_member_count"); invite.Remove("approximate_presence_count"); }
+                invite.Remove("new_member");
+                invite.Remove("show_verification_form");
+                if (withPermissions) invite["is_nickname_changeable"] = await NicknameChangeable(r, guild);
+                else invite.Remove("is_nickname_changeable");
+                if (raw["target_user_type"] is int targetType) invite["target_type"] = targetType;
+                if (raw["target_user_id"] is string targetUser) invite["target_user"] = await InvitePartialUser(r, ParseId(targetUser, "target_user_id"));
+                if (r.Query("guild_scheduled_event_id") is string eventText
+                    && long.TryParse(eventText, NumberStyles.None, CultureInfo.InvariantCulture, out long eventId) && eventId > 0)
+                    await AttachScheduledEvent(r, invite, guild, eventId);
+                // Same activity contract as before: only for "true" on a guild invite.
+                if (r.Query("with_activity") == "true") invite["activity"] = await InviteActivity(r, guild, code);
+                // with_games: the guild profile carries the resolved games only when asked for.
+                if (r.Query("with_games") == "true") await AttachGames(r, invite);
+                return Results.Json(invite);
+            }
+            var group = await GroupInviteDocument(r, code, raw, withRecipients: r.Query("with_counts") == "true");
+            if (r.Query("with_counts") == "true"
+                && group["channel"] is Dictionary<string, object?> groupChannel
+                && groupChannel["recipients"] is List<Dictionary<string, object?>> groupRecipients)
+                group["approximate_member_count"] = groupRecipients.Count;
+            return Results.Json(group);
+        }
+        var friend = await ActiveFriendInvite(r, code);
+        if (friend != null)
+        {
+            return Results.Json(new Dictionary<string, object?>
+            {
+                ["code"] = code, ["type"] = 2, ["channel"] = null,
+                ["inviter"] = await InvitePartialUser(r, ParseId(friend["user_id"] as string, "user_id")),
+                ["flags"] = 0, ["expires_at"] = friend["expires_at"]
+            });
+        }
+        throw Missing(10006, "Invite");
     }
 
     // discovery.mdx Guild Profile games: resolved from game_application_ids through the detectable
@@ -100,6 +141,7 @@ public static partial class CommunityEndpoints
     // messages, flag bit 64 excluded, in public non-NSFW guild text channels over the last 7 days.
     // hours is UTC hour-of-day (24), days is UTC day-of-week (7, Sunday = 0). Null when nothing matches.
     private const long SnowflakeEpoch = 1420070400000;
+    private const int FriendInviteMaxAgeSeconds = 7 * 24 * 60 * 60;
     private static async Task<object?> InviteActivity(Request r, long guild, string code)
     {
         // EF twins of the @everyone role probe and the guild-text channel scan. Both are single-table
@@ -304,22 +346,42 @@ public static partial class CommunityEndpoints
             if (row.Managed || row.Id == guild || row.Position >= highest) throw Invalid("Invalid role in role_ids");
         }
     }
+    // DELETE /invites/{code}: returns the invite metadata object (not { invite }), and covers
+    // group DM and friend invites as well as guild invites.
     private static async Task<IResult> DeleteInvite(Request r)
     {
         string code = r.Param("code");
         await r.Begin();
-        var invite = (await r.Rows(RawInvite,("code",code))).SingleOrDefault() ?? throw Missing(10006,"Invite");
-        long guild = ParseId(invite["guild_id"] as string,"guild_id"), channel = ParseId(invite["channel_id"] as string,"channel_id");
-        if (!await r.HasGuild(guild,r.User,ManageGuild)) await r.ChannelPermission(channel,ManageChannels);
+        var raw = (await r.Rows(RawInvite, ("code", code))).SingleOrDefault();
+        if (raw == null) return await DeleteFriendInvite(r, code);
+        if (raw["guild_id"] is not string guildText)
+        {
+            // Group DM invite: only a recipient may revoke it (discord-oss invites/index.ts).
+            long group = ParseId(raw["channel_id"] as string, "channel_id");
+            await using (var ctx = EfCommunityReads.Bound(r.Db, r.Tx))
+                if (!await ctx.Recipients.AsNoTracking().AnyAsync(x => x.ChannelId == group && x.UserId == r.User, r.Ct))
+                    throw Missing(10006, "Invite");
+            var groupInvite = await GroupInviteDocument(r, code, raw, withRecipients: true);
+            AddMetadata(groupInvite, raw);
+            await r.Execute("DELETE FROM dbo.invites WHERE code=@code", ("code", code));
+            await r.Commit();
+            return Results.Json(groupInvite);
+        }
+        long guild = ParseId(guildText, "guild_id"), channel = ParseId(raw["channel_id"] as string, "channel_id");
+        if (!await r.HasGuild(guild, r.User, ManageGuild)) await r.ChannelPermission(channel, ManageChannels);
         // discord-oss invites/index.ts DELETE: assertMfa("MANAGE_GUILD") after the OR check.
         await RequireGuildMfa(r, guild, GuildPerm.Guild);
-        // Single-statement DELETE over the shared connection inside the serializable transaction.
+        var invite = await PublicInvite(r, code);
+        invite.Remove("new_member");
+        invite.Remove("show_verification_form");
+        invite.Remove("is_nickname_changeable");
+        AddMetadata(invite, raw);
         await using (var del = EfCommunityReads.Bound(r.Db, r.Tx))
             await del.Invites.Where(i => i.Code == code).ExecuteDeleteAsync(r.Ct);
-        await r.Audit(guild,null,42,changes:new[] { new { key="code",old_value=code } });
+        await r.Audit(guild, null, 42, changes: new[] { new { key = "code", old_value = code } });
         await r.Commit();
-        await r.Publish(guild,"INVITE_DELETE",new { guild_id=Id(guild),channel_id=Id(channel),code },ManageChannels,channel);
-        return Results.Json(new { invite });
+        await r.Publish(guild, "INVITE_DELETE", new { guild_id = Id(guild), channel_id = Id(channel), code }, ManageChannels, channel);
+        return Results.Json(invite);
     }
 
     private static async Task<IResult> JoinInvite(Request r)
@@ -631,6 +693,105 @@ public static partial class CommunityEndpoints
         return await r.Rows(GuildEndpoints.ChannelSelect + " WHERE c.guild_id=@g AND c.type IN (10,11,12) AND c.id IN (SELECT TRY_CONVERT(bigint,value) FROM OPENJSON(@ids)) ORDER BY c.id",
             ("g", guild), ("ids", JsonSerializer.Serialize(ids.Select(x => x.ToString(System.Globalization.CultureInfo.InvariantCulture)))));
     }
+    // ---- documented invite reads/deletes (pages/resources/invite.mdx) ------------------------
+
+    // Discord's Invite.resolveCode: an exact code wins, otherwise a lowercase vanity code.
+    private static async Task<Dictionary<string, object?>?> InviteRow(Request r, string code)
+    {
+        var row = (await r.Rows("""
+            SELECT code,guild_id,channel_id,inviter_id,created_at,expires_at,temporary,uses,max_age,max_uses,
+                   target_user_id,target_user_type,vanity_url,flags,role_ids
+            FROM dbo.invites i WHERE i.code=@code AND
+            """ + ActiveInvite, ("code", code))).SingleOrDefault();
+        if (row != null || code == code.ToLowerInvariant()) return row;
+        string lower = code.ToLowerInvariant();
+        if (await r.Scalar("SELECT 1 FROM dbo.invites WHERE code=@code AND vanity_url=1", ("code", lower)) == null) return null;
+        return (await r.Rows("""
+            SELECT code,guild_id,channel_id,inviter_id,created_at,expires_at,temporary,uses,max_age,max_uses,
+                   target_user_id,target_user_type,vanity_url,flags,role_ids
+            FROM dbo.invites i WHERE i.code=@code AND
+            """ + ActiveInvite, ("code", lower))).SingleOrDefault();
+    }
+
+    private static async Task<Dictionary<string, object?>?> ActiveFriendInvite(Request r, string code) =>
+        (await r.Rows("SELECT code,uses,max_uses,expires_at,created_at,user_id FROM dbo.friend_invites WHERE code=@code AND uses<max_uses AND expires_at>SYSUTCDATETIME()",
+            ("code", code))).SingleOrDefault();
+
+    // @everyone's CHANGE_NICKNAME bit (26) in the invite's guild.
+    private static async Task<bool> NicknameChangeable(Request r, long guild)
+    {
+        var permissions = await r.Scalar("SELECT permissions FROM dbo.roles WHERE guild_id=@g AND id=@g", ("g", guild));
+        return ulong.TryParse(permissions?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var bits) && (bits & (1UL << 26)) != 0;
+    }
+
+    private static async Task AttachScheduledEvent(Request r, Dictionary<string, object?> invite, long guild, long eventId)
+    {
+        await using var ctx = EfCommunityReads.Bound(r.Db, r.Tx);
+        var item = await ctx.GuildScheduledEvents.AsNoTracking().SingleOrDefaultAsync(e => e.Id == eventId && e.GuildId == guild, r.Ct);
+        if (item == null) return;
+        var store = new GuildStore(r.Db, r.Tx, r.Ct);
+        if (await ScheduledEventsEndpoints.CanSee(ctx, store, r.User, item, r.Ct))
+            invite["guild_scheduled_event"] = await ScheduledEventsEndpoints.Serialize(ctx, item, r.Ct);
+    }
+
+    private static async Task<object?> InvitePartialUser(Request r, long? id)
+    {
+        if (id is not long user) return null;
+        return (await r.Rows(PartialUserJson + " FROM dbo.users u WHERE u.id=@u", ("u", user))).FirstOrDefault();
+    }
+
+    // Invite object for a group DM invite (type 1); recipients are only sent with with_counts.
+    private static async Task<Dictionary<string, object?>> GroupInviteDocument(Request r, string code, Dictionary<string, object?> raw, bool withRecipients)
+    {
+        long channelId = ParseId(raw["channel_id"] as string, "channel_id");
+        var channelRow = (await r.Rows("SELECT id,type,name,icon,owner_id,flags FROM dbo.channels WHERE id=@c", ("c", channelId)))
+            .SingleOrDefault() ?? throw Missing(10006, "Invite");
+        var recipients = await r.Rows("""
+            SELECT u.id,u.username,u.discriminator,u.avatar,JSON_VALUE(u.data,'$.global_name') global_name
+            FROM dbo.recipients rc JOIN dbo.users u ON u.id=rc.user_id
+            WHERE rc.channel_id=@c AND rc.closed=0 ORDER BY rc.id
+            """, ("c", channelId));
+        var channel = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = channelRow["id"], ["type"] = channelRow["type"], ["name"] = channelRow["name"],
+            ["icon"] = channelRow["icon"], ["owner_id"] = channelRow["owner_id"], ["flags"] = channelRow["flags"]
+        };
+        if (withRecipients) channel["recipients"] = recipients;
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["code"] = code, ["type"] = 1, ["channel"] = channel,
+            ["inviter"] = await InvitePartialUser(r, raw["inviter_id"] is string inviter ? ParseId(inviter, "inviter_id") : null),
+            ["flags"] = raw["flags"], ["expires_at"] = raw["expires_at"]
+        };
+    }
+
+    private static async Task<IResult> DeleteFriendInvite(Request r, string code)
+    {
+        var friend = (await r.Rows("SELECT code,uses,max_uses,expires_at,created_at,user_id FROM dbo.friend_invites WITH (UPDLOCK,HOLDLOCK) WHERE code=@code",
+            ("code", code))).SingleOrDefault();
+        long? owner = friend?["user_id"] is string text ? ParseId(text, "user_id") : null;
+        if (friend == null || owner != r.User) throw Missing(10006, "Invite");
+        await r.Execute("DELETE FROM dbo.friend_invites WHERE code=@code", ("code", code));
+        await r.Commit();
+        return Results.Json(new Dictionary<string, object?>
+        {
+            ["code"] = code, ["type"] = 2, ["channel"] = null,
+            ["inviter"] = await InvitePartialUser(r, r.User), ["flags"] = 0,
+            ["expires_at"] = friend["expires_at"], ["uses"] = friend["uses"], ["max_uses"] = friend["max_uses"],
+            ["max_age"] = FriendInviteMaxAgeSeconds, ["temporary"] = false, ["created_at"] = friend["created_at"]
+        });
+    }
+
+    // Invite metadata object: the public invite extended by the stored row's limits.
+    private static void AddMetadata(Dictionary<string, object?> invite, Dictionary<string, object?> raw)
+    {
+        invite["uses"] = raw["uses"];
+        invite["max_uses"] = raw["max_uses"];
+        invite["max_age"] = raw["max_age"];
+        invite["temporary"] = raw["temporary"];
+        invite["created_at"] = raw["created_at"];
+    }
+
 }
 
 public static partial class GuildEndpoints

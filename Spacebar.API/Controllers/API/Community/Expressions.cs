@@ -30,6 +30,55 @@ public static partial class CommunityEndpoints
     private static IResult JsonValue(object? value) => value is null ? Results.Text("null","application/json") : Results.Json(value);
     private const string EmojiFields = "SELECT e.id,e.name,e.roles,e.groups,e.guild_id,e.application_id,e.user_id,e.animated,e.available,e.managed,e.require_colons,(" + PartialUserJson +
         " FROM dbo.users u WHERE u.id=e.user_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user] FROM dbo.emojis e ";
+
+    // pages/resources/emoji.mdx Emoji Object: id, name, roles, user?, require_colons?, managed?,
+    // animated?, available?. No internal bookkeeping columns (guild_id/application_id/groups/user_id).
+    private const string EmojiReadFields = """
+        SELECT e.id,e.name,e.roles,e.animated,e.available,e.managed,e.require_colons,
+          (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.bot,u.[system],u.banner,u.accent_color,u.public_flags,
+                  JSON_QUERY(u.avatar_decoration_data) avatar_decoration_data
+           FROM dbo.users u WHERE u.id=e.user_id FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER) [user]
+        FROM dbo.emojis e
+        """;
+
+    private static bool CanReadEmojiUploader(GuildAuthority authority) =>
+        (authority.Bits & (GuildPerm.CreateExpressions | GuildPerm.Emojis)) != 0;
+
+    private static async Task<List<Dictionary<string, object?>>> ReadEmojis(Request r, long guild, long? emoji, bool includeUser)
+    {
+        var args = new List<(string, object?)> { ("g", guild) };
+        string filter = " WHERE e.guild_id=@g";
+        if (emoji != null) { filter += " AND e.id=@e"; args.Add(("e", emoji.Value)); }
+        var rows = await r.Rows(EmojiReadFields + filter + " ORDER BY e.id", args.ToArray());
+        foreach (var row in rows)
+        {
+            row.Remove("user_id");
+            if (!includeUser) row.Remove("user");
+        }
+        return rows;
+    }
+
+    private static async Task<bool> GuildDiscoverable(Request r, long guild)
+    {
+        bool showAll = await r.Setting("guild_discovery_showAllGuilds", false);
+        if (await r.Scalar("""
+            SELECT 1 FROM dbo.guilds g WHERE g.id=@g AND g.discovery_excluded=0
+              AND (@all=1 OR EXISTS(SELECT 1 FROM OPENJSON(g.features) f WHERE f.value=N'DISCOVERABLE'))
+            """, ("g", guild), ("all", showAll ? 1 : 0)) is null) return false;
+        // discovery_metadata.emoji_discoverability_enabled defaults to true (Guilds/GuildMiscExtra.cs).
+        if (await r.Scalar("SELECT discovery_metadata FROM dbo.guild_misc_profiles WHERE guild_id=@g", ("g", guild)) is string metadata)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(metadata);
+                if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("emoji_discoverability_enabled", out var enabled) &&
+                    enabled.ValueKind == JsonValueKind.False) return false;
+            }
+            catch (JsonException) { }
+        }
+        return true;
+    }
     private const string StickerFields = "SELECT s.id,s.name,s.description,s.available,s.tags,s.pack_id,s.guild_id,s.user_id,s.type,s.format_type FROM dbo.stickers s";
 
     private static async Task<IResult> Emojis(Request r,string operation)
@@ -41,12 +90,18 @@ public static partial class CommunityEndpoints
         const string scope = " WHERE e.guild_id=@g";
         if (operation=="list")
         {
-            return Results.Json(await r.Rows(EmojiFields + scope + " ORDER BY e.id",("g",r.Guild)));
+            var authority = await ChannelAccess.GuildAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.User, r.Guild) ?? throw Forbidden();
+            return Results.Json(await ReadEmojis(r, r.Guild, null, CanReadEmojiUploader(authority)));
         }
         bool create = operation=="create";
         long id = create ? r.Next() : r.Key("emoji_id");
         var old = create ? null : (await r.Rows(EmojiFields + scope + " AND e.id=@id",("id",id),("g",r.Guild))).SingleOrDefault() ?? throw Missing(10014,"Emoji");
-        if (operation=="get") return Results.Json(old);
+        if (operation=="get")
+        {
+            var authority = await ChannelAccess.GuildAsync(new GuildStore(r.Db, r.Tx, r.Ct), r.User, r.Guild) ?? throw Forbidden();
+            var rows = await ReadEmojis(r, r.Guild, id, CanReadEmojiUploader(authority));
+            return rows.Count == 0 ? throw Missing(10014, "Emoji") : Results.Json(rows[0]);
+        }
         string assetKey = "emojis/"+Id(id);
         var store = ExpressionStore(r);
         Dictionary<string,object?>? saved = null;
@@ -210,42 +265,36 @@ public static partial class CommunityEndpoints
         return operation=="delete" ? Results.NoContent() : Results.Json(stickers.Single(s=>Equals(s["id"],Id(id))));
     }
 
+    // Emoji source (pages/resources/emoji.mdx#get-emoji-source): type is GUILD|APPLICATION, both
+    // keys are present with the unused one null, and the guild object carries the documented
+    // emojis array. A guild source also requires the guild to be discoverable, not auto-removed,
+    // and to allow guild expression discoverability.
     private static async Task<IResult> EmojiSource(Request r)
     {
-        // EF twin of the source probe (SELECT guild_id,application_id FROM dbo.emojis WHERE id=@id);
-        // the guild-stats and applications probes below touch unmapped tables/subqueries and stay raw.
-        var src = await EfCommunityReads.Bound(r.Db, r.Tx).Emojis
-            .Where(e => e.Id == r.Key("emoji_id"))
-            .Select(e => new { e.GuildId, e.ApplicationId })
-            .FirstOrDefaultAsync(r.Ct);
-        var e = src is null ? null : new Dictionary<string, object?>(StringComparer.Ordinal)
+        long emoji = r.Key("emoji_id");
+        var source = (await r.Rows("SELECT guild_id,application_id FROM dbo.emojis WHERE id=@id", ("id", emoji))).SingleOrDefault();
+        if (source is null) throw Missing(10014, "Emoji");
+        if (source["guild_id"] is string guildText)
         {
-            ["guild_id"] = src.GuildId.HasValue ? src.GuildId.Value.ToString(CultureInfo.InvariantCulture) : null,
-            ["application_id"] = src.ApplicationId.HasValue ? src.ApplicationId.Value.ToString(CultureInfo.InvariantCulture) : null
-        };
-        if (e == null) throw Missing(10014,"Emoji");
-        if (e["guild_id"] is string guild)
-        {
+            long guild = long.Parse(guildText, CultureInfo.InvariantCulture);
+            if (!await GuildDiscoverable(r, guild)) throw Missing(10004, "Guild");
             var row = (await r.Rows("""
-                SELECT g.id,g.name,g.icon,g.description,g.features,g.premium_tier,g.premium_subscription_count,
+                SELECT g.id,g.name,g.icon,g.description,g.features,COALESCE(g.premium_tier,0) premium_tier,
+                  COALESCE(g.premium_subscription_count,0) premium_subscription_count,
                   (SELECT COUNT(*) FROM dbo.members m WHERE m.guild_id=g.id) approximate_member_count,
                   (SELECT COUNT(*) FROM dbo.members m WHERE m.guild_id=g.id AND EXISTS(SELECT 1 FROM dbo.sessions s WHERE s.user_id=m.id AND s.status IN ('online','away','dnd'))) approximate_presence_count
                 FROM dbo.guilds g WHERE g.id=@g
-                """,("g",guild))).Single();
-            return Results.Json(new { type="GUILD",guild=row });
+                """, ("g", guild))).Single();
+            row["emojis"] = await ReadEmojis(r, guild, null, false);
+            return Results.Json(new Dictionary<string, object?> { ["type"] = "GUILD", ["guild"] = row, ["application"] = null });
         }
-        // EF twin of SELECT id,name FROM dbo.applications WHERE id=@id. AccountSql.Row stringifies the id.
-        long appId = long.Parse((string)e["application_id"]!, CultureInfo.InvariantCulture);
-        var appRow = await EfCommunityReads.Bound(r.Db, r.Tx).Applications.AsNoTracking()
-            .Where(a => a.Id == appId).Select(a => new { a.Id, a.Name }).FirstOrDefaultAsync(r.Ct);
-        var app = appRow is null ? null : new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["id"] = appRow.Id.ToString(CultureInfo.InvariantCulture),
-            ["name"] = appRow.Name
-        };
-        if (app is null) throw Missing(10002,"Application");
-        return Results.Json(new { type="APPLICATION",application=app });
+        if (source["application_id"] is not string applicationText) throw Missing(10002, "Application");
+        long application = long.Parse(applicationText, CultureInfo.InvariantCulture);
+        var app = (await r.Rows("SELECT id,name FROM dbo.applications WHERE id=@id", ("id", application))).SingleOrDefault();
+        if (app is null) throw Missing(10002, "Application");
+        return Results.Json(new Dictionary<string, object?> { ["type"] = "APPLICATION", ["guild"] = null, ["application"] = app });
     }
+
     private static async Task<IResult> StickerGuild(Request r)
     {
         // The guild projection joins dbo.categories (no DbSet) with FOR JSON subqueries: raw stays.

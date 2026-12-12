@@ -4,7 +4,8 @@
 //
 // Every handler lives on the ApplicationEndpoints partial so it can reuse that file's
 // Request/Run session+OAuth plumbing, FindApp/ProjectApp projections and GuildError mapping.
-// ApplicationDocGapsEndpoints.Map is the Program.cs entry point.
+// MapApplicationManagement is called from ApplicationEndpoints.MapApplications; the two
+// /api/activities routes are mapped by EmbeddedActivities.MapEmbeddedActivities.
 //
 // Routes in this file (docs citations in each section):
 //   POST   /applications/{application.id}/request-additional-intents
@@ -50,15 +51,9 @@ using Spacebar.Server.Data.Entities;
 
 namespace Spacebar.Server;
 
-public static class ApplicationDocGapsEndpoints
-{
-    // Program.cs entry point. The handlers are on the ApplicationEndpoints partial (see above).
-    public static void Map(WebApplication app) => ApplicationEndpoints.MapApplicationDocGaps(app);
-}
-
 public static partial class ApplicationEndpoints
 {
-    public static void MapApplicationDocGaps(WebApplication app)
+    private static void MapApplicationManagement(WebApplication app)
     {
         void Map(string method, string path, Func<Request, Task<IResult>> handler) =>
             app.MapMethods(path, [method], (Func<HttpContext, Task<IResult>>)(context => Run(context, handler)));
@@ -67,11 +62,7 @@ public static partial class ApplicationEndpoints
 
         Map("POST", App + "/request-additional-intents", DocGapRequestAdditionalIntents);
         Map("GET", App + "/discoverability-state", DocGapDiscoverabilityState);
-        Map("GET", "/api/activities/{appId:long}/test-mode", DocGapTestMode);
         Map("POST", App + "/set-embedded", DocGapSetEmbedded);
-        Map("GET", "/api/activities/{appId:long}/instances/{channelId:long}", DocGapActivityInstances);
-        // The existing ProxyConfig handler already accepts every non-GET method; the docs route is POST.
-        Map("POST", App + "/proxy-config", ProxyConfig);
         Map("GET", App + "/assets", DocGapAssets);
         Map("POST", App + "/assets/upload", DocGapAssetUpload);
         Map("POST", App + "/assets", DocGapAssetCreate);
@@ -260,14 +251,6 @@ public static partial class ApplicationEndpoints
         });
     }
 
-    // ---- GET /activities/{application.id}/test-mode -------------------------------------------
-
-    private static async Task<IResult> DocGapTestMode(Request r)
-    {
-        await DocGapApp(r);
-        return Results.NoContent();
-    }
-
     // ---- POST /applications/{application.id}/set-embedded -------------------------------------
 
     private static async Task<IResult> DocGapSetEmbedded(Request r)
@@ -282,43 +265,6 @@ public static partial class ApplicationEndpoints
         await r.Db.Update("applications", new Dictionary<string, object?> { ["flags"] = flags }, "id=@id", ("id", app.Id()));
         if (embedded) await EnableApplicationActivity(r, app.Id());
         return Results.NoContent();
-    }
-
-    // ---- GET /activities/{application.id}/instances/{channel.id} ------------------------------
-    // Deprecated in the docs, replaced by Get Embedded Activity Instance.
-
-    private static async Task DocGapRequireAppBot(Request r, long appId)
-    {
-        if (r.User == appId) return;
-        await using var ef = EfApplicationReads.Bound(r.Connection, r.Transaction);
-        if (!await ef.Applications.AsNoTracking().AnyAsync(a => a.Id == appId && a.BotUserId == r.User, r.Ct))
-            throw GuildError.NotMember();
-    }
-
-    private static async Task<IResult> DocGapActivityInstances(Request r)
-    {
-        long appId = r.Id("appId"), channelId = r.Id("channelId");
-        await DocGapRequireAppBot(r, appId);
-        var rows = await r.Db.Rows("SELECT id,application_id,channel_id,guild_id FROM dbo.activity_instances WHERE application_id=@a AND channel_id=@c ORDER BY id",
-            ("a", appId), ("c", channelId));
-        var instances = new List<object>(rows.Count);
-        foreach (var row in rows)
-        {
-            long instanceId = row.Id();
-            long? guildId = row["guild_id"] == null ? null : row.Id("guild_id");
-            string locationId = guildId is long guild ? $"gc-{Snow(guild)}-{Snow(channelId)}" : $"pc-{Snow(channelId)}";
-            var users = (await r.Db.Rows("SELECT user_id FROM dbo.activity_instance_participants WHERE instance_id=@i ORDER BY joined_at,id",
-                ("i", instanceId))).Select(p => p["user_id"]).ToArray();
-            var instance = new Dictionary<string, object?> {
-                ["application_id"] = Snow(appId),
-                ["instance_id"] = $"i-{Snow(instanceId)}-{locationId}",
-                ["channel_id"] = Snow(channelId),
-                ["users"] = users,
-            };
-            if (guildId is long g) instance["guild_id"] = Snow(g);
-            instances.Add(instance);
-        }
-        return Results.Json(new { instances });
     }
 
     // ---- application assets -------------------------------------------------------------------

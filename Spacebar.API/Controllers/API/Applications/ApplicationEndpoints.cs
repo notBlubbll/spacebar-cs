@@ -81,6 +81,7 @@ public static partial class ApplicationEndpoints
         foreach (string method in new[] { "GET", "PATCH", "DELETE" }) Map(method, TokenHook + "/messages/{messageId}", HookMessage);
         Map("POST", App + "/reset", ResetClientSecret);
         MapApplicationsStoreAndRoleConnections(app);
+        MapApplicationManagement(app);
     }
 
     private sealed class Request(HttpContext http, SqlConnection connection, SqlTransaction transaction, long user, SpacebarSnowflake ids)
@@ -511,4 +512,27 @@ public static partial class ApplicationEndpoints
         await r.Db.Write("DELETE dbo.oauth2_tokens WHERE application_id=@id; DELETE dbo.oauth2_authorization_codes WHERE application_id=@id; DELETE dbo.application_authorizations WHERE application_id=@id; DELETE FROM dbo.application_commands WHERE application_id=@id; DELETE FROM dbo.messages WHERE webhook_id IN (SELECT id FROM dbo.webhooks WHERE application_id=@id); UPDATE dbo.messages SET application_id=NULL WHERE application_id=@id; DELETE FROM dbo.applications WHERE id=@id", ("id", app.Id()));
         return Results.Ok();
     }
+/// <summary>Application Type (pages/resources/application.mdx#application-type, discord-userdoccers#635).</summary>
+internal enum ApplicationType
+{
+    DeprecatedGame = 1,
+    Music = 2, // struck out in the docs; kept so legacy rows can still be read
+    TicketedEvents = 3,
+    GuildRoleSubscriptions = 4,
+    Game = 5,
+    NonGameDetectable = 6,
+}
+
+internal static class ApplicationTypes
+{
+    /// <summary>A value the current docs still list (2 is struck out).</summary>
+    internal static bool IsDocumented(int value) => value is 1 or 3 or 4 or 5 or 6;
+
+    /// <summary>A listed value or the removed MUSIC type, accepted when reading/filtering rows.</summary>
+    internal static bool IsKnown(int value) => value is >= 1 and <= 6;
+
+    /// <summary>Create Application: the docs say only GUILD_ROLE_SUBSCRIPTIONS is supported.</summary>
+    internal static bool CanCreate(int value) => value == (int)ApplicationType.GuildRoleSubscriptions;
+}
+
 }

@@ -44,7 +44,6 @@ internal static class StubCosmetics
         Fixture("/storefront/products/skus", """{"products":[]}""");
         Fixture("/collectibles-collection-sequenced-offers", """{"collection_id":null,"starts_at":null,"ends_at":null,"promotions":[]}""");
         Fixture("/partner-sdk/storefront-config", """{"storefronts":[],"announcement_modal_config":null}""");
-        Fixture("/application-directory-static/categories", "[]");
         Fixture("/family-center/@me", """{"teen_audit_log":null,"linked_users":[],"users":[]}""");
         Fixture("/users/@me/linked-users", """{"linked_users":[],"users":[]}""");
         Fixture("/users/@me/virtual-currency/balance", """{"balance":0}""");

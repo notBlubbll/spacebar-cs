@@ -23,6 +23,8 @@ public static partial class CommunityEndpoints
 
     private static void MapApplicationDirectory(RouteGroupBuilder api)
     {
+        Route(api, "GET", "/application-directory-static/categories", ApplicationDirectoryCategoriesRoute, anonymous: true);
+        Route(api, "GET", "/application-directory/applications/{application_id}/embed", ApplicationDirectoryEmbedRoute);
         Route(api, "GET", "/application-directory-static/applications/{application_id}", DirectoryApplication);
         Route(api, "GET", "/application-directory-static/applications/{application_id}/similar", DirectorySimilar);
         Route(api, "GET", "/application-directory-static/collections", DirectoryCollections);
@@ -370,4 +372,73 @@ public static partial class CommunityEndpoints
         var number = double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && parsed != 0 ? parsed : fallback;
         return (int)Math.Min(Math.Max(number, 1), max);
     }
+    // ---- resources/application-directory: categories and application embed ---------------------
+    // Discord-curated directory content: a local instance serves a deterministic built-in catalog.
+
+    // Stable local catalog. IDs are local integers (the docs only promise "the numerical ID
+    // associated with the category"). Only en-US names exist; every other locale falls back to
+    // them, the same way the client falls back for a missing translation.
+    private static readonly (int Id, Dictionary<string, string> Names)[] ApplicationDirectoryCategories =
+    [
+        (1, new() { ["en-US"] = "Social" }),
+        (2, new() { ["en-US"] = "Gaming" }),
+        (3, new() { ["en-US"] = "Music" }),
+        (4, new() { ["en-US"] = "Entertainment" }),
+        (5, new() { ["en-US"] = "Productivity" }),
+        (6, new() { ["en-US"] = "Education" }),
+        (7, new() { ["en-US"] = "Lifestyle" }),
+        (8, new() { ["en-US"] = "Utility" }),
+    ];
+
+    // categories.ts: [{id, name}], localized when the catalog has the requested locale.
+    // Query: locale? (default en-US).
+    private static Task<IResult> ApplicationDirectoryCategoriesRoute(Request r)
+    {
+        var locale = r.Query("locale") is { Length: > 0 } requested ? requested : "en-US";
+        var categories = ApplicationDirectoryCategories
+            .Select(category => new
+            {
+                id = category.Id,
+                name = category.Names.TryGetValue(locale, out var localized) ? localized : category.Names["en-US"],
+            })
+            .ToArray();
+        return Task.FromResult(Results.Json(categories));
+    }
+
+    // applications/#application_id/embed: the directory projection of one application with the
+    // entry descriptions, plus their localization maps when with_localizations=true.
+    // Query: with_localizations? (default false). Unknown or unlisted ids are UNKNOWN_APPLICATION.
+    private static async Task<IResult> ApplicationDirectoryEmbedRoute(Request r)
+    {
+        var (withLocalizations, flagError) = ApplicationDirectoryQueryFlag(r, "with_localizations", false);
+        if (flagError is not null) return flagError;
+        var id = DirectoryId(r.Param("application_id"));
+        var app = await LoadDirectoryApp(r, id) ?? throw new Failure(404, 10002, "Unknown application");
+        if (!await IsDirectoryApplication(r, app)) throw new Failure(404, 10002, "Unknown application");
+        var result = await ToDirectoryApplication(r, app);
+        if (withLocalizations && result["directory_entry"] is Dictionary<string, object?> entry)
+        {
+            // Only en-US exists locally; the maps keep the documented ?map[string, string] shape.
+            entry["short_description_localizations"] = new Dictionary<string, string> { ["en-US"] = entry["short_description"] as string ?? "" };
+            entry["detailed_description_localizations"] = new Dictionary<string, string> { ["en-US"] = entry["detailed_description"] as string ?? "" };
+        }
+        return Results.Json(result, DirectoryJson);
+    }
+
+    // Boolean query validator: one value, true/false (or 1/0), like Discord's optional boolean.
+    private static (bool Value, IResult? Error) ApplicationDirectoryQueryFlag(Request r, string field, bool fallback)
+    {
+        if (!r.Http.Request.Query.TryGetValue(field, out var values)) return (fallback, null);
+        if (values.Count > 1)
+            return (fallback, IntegrationEndpoints.FieldError(r.Http.Request, field, "Must have 1 or fewer values.", "BASE_TYPE_BAD_LENGTH"));
+        var text = values.ToString();
+        if (bool.TryParse(text, out var parsed)) return (parsed, null);
+        return text switch
+        {
+            "1" => (true, null),
+            "0" => (false, null),
+            _ => (fallback, IntegrationEndpoints.FieldError(r.Http.Request, field, "Value must be a boolean", "BASE_TYPE_INVALID")),
+        };
+    }
+
 }

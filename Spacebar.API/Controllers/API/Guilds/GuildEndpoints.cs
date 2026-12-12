@@ -42,6 +42,7 @@ public static partial class GuildEndpoints
         MapTheme(app);
         MapInsights(app);
         MapSpecRoutes(app);
+        MapGuildDocGaps(app);
     }
 
     private static void Map(WebApplication app, string method, string path, Func<GuildRequest, Task<IResult>> handle, bool anonymous = false, bool transactionalGet = false)

@@ -30,7 +30,7 @@ public static partial class GuildEndpoints
         Map(app, "GET", GuildPath + "/profile", GuildEndpoints.ReadMiscProfile);
         // These routes deliberately return fixed/unsupported responses in the pinned upstream handlers.
         Map(app, "GET", GuildPath + "/premium/subscriptions", GuildSubscriptions);
-        Map(app, "GET", ChannelPath + "/directory-entries", EmptyGuildList);
+        Map(app, "GET", ChannelPath + "/directory-entries", DirectoryEntriesListing);
         // Integrations list/removal live in Community/GuildIntegrationDirectory.cs (same partial).
         GuildIntegrationDirectory.MapIntegrations(app);
         Map(app, "GET", GuildPath + "/member-verification", GetMemberVerification);
@@ -40,7 +40,11 @@ public static partial class GuildEndpoints
         Map(app, "POST", domain + "/verify-code", LookupEmail);
     }
 
-    private static Task<IResult> EmptyGuildList(GuildRequest _) => Task.FromResult(Results.Json(Array.Empty<object>()));
+    // Directory entries are implemented by the shared directory-entry surface in
+    // Missing/ChannelsMissing.DirectoryEntries.cs (same partial controller family); this route
+    // just hands it the already-open request connection.
+    private static Task<IResult> DirectoryEntriesListing(GuildRequest r) =>
+        MissingClientRoutes.DirectoryEntriesListing(r.Http, r.Db.Connection, r.User);
 
     private static Task<IResult> GuildSubscriptions(GuildRequest r) =>
         GuildBoosts.GuildSubscriptions(r.Id("guildId"), r.User, r.Http.RequestServices.GetRequiredService<SpacebarDatabase>(), r.Http.RequestAborted);
