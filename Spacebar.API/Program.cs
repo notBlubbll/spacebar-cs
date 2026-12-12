@@ -164,6 +164,7 @@ app.MapSavedMessages();
 app.MapScheduledMessages();
 app.MapFriendInvites();
 InviteDocGapsEndpoints.Map(app);
+ClientDistributionDocGapsEndpoints.Map(app);
 app.MapScheduledEvents();
 GuildScheduledEventDocGapsEndpoints.Map(app);
 app.MapSpaceHome();
