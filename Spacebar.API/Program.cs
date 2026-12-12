@@ -126,6 +126,7 @@ GuildAnalyticsDocGapsEndpoints.Map(app);
 GuildBoosts.Map(app);
 app.MapGuildClientRemainder();
 app.MapChat();
+Pr648DocGapsEndpoints.Map(app);
 app.MapCalls();
 app.MapSearchTabs();
 app.MapThreadsExtra();
