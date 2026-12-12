@@ -47,6 +47,12 @@ internal sealed class ContractRoutes
         contracts.Remove(("DELETE", "/api/channels/{channel_id}/threads/ack"));
         contracts.Add(("DELETE", messages + "/ack"), new(messages + "/ack", "AcknowledgeDeleteSchema", true));
         contracts.Add(("POST", messages), new(messages, "MessageCreateSchema", true, StripMessageFields: true, UnwrapPayload: true));
+        // greet.ts feeds the same message-create parser, and the native handler is SendMessage
+        // (it enforces exactly one sticker). The pinned GreetRequestSchema only lists
+        // sticker_ids/allowed_mentions/message_reference, but the official client also sends
+        // the usual content/nonce/tts fields, so validate the body as a message create.
+        var greet = ("POST", "/api/channels/{channel_id}/greet");
+        if (contracts.TryGetValue(greet, out var greetContract)) contracts[greet] = greetContract with { Schema = "MessageCreateSchema" };
 
         const string hook = "/api/webhooks/{webhook_id}/{webhook_token}";
         foreach (var key in new[] { ("PUT", messages + "/{message_id}"), ("POST", "/api/channels/{channel_id}/threads"),
