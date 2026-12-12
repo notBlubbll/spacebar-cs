@@ -15,6 +15,7 @@ public static class BadgeEndpoints
     {
         var auth = app.MapGroup("/api/users").AddEndpointFilter(InstanceEndpoints.RequireSession);
         auth.MapGet("/{userId}/badges", GetUserBadges);
+        auth.MapGet("/@me/badges/{badgeId}", GetSelfBadge);
         auth.MapPatch("/@me/badges/settings", UpdateBadgeSettings);
         
         // Admin badge routes (upstream e9d908f3 src/api/routes/admin/badges): reads need
@@ -213,6 +214,25 @@ public static class BadgeEndpoints
         }
 
         return Results.Json(new { badges });
+    }
+
+    /// <summary>
+    /// GET /api/users/@me/badges/{badgeId} - One badge for the badge customisation view.
+    /// Unknown ids (client-bundled badges such as the Nitro tenure ones) answer an empty
+    /// placeholder instead of 404 so the view can still render the slot.
+    /// </summary>
+    private static async Task<IResult> GetSelfBadge(string badgeId, SpacebarDatabase database, CancellationToken ct)
+    {
+        await using var db = await database.OpenAsync(ct);
+        await using var cmd = AccountSql.Command(db,
+            "SELECT id, description, icon, link, rarity, details FROM dbo.badges WHERE id = @id;",
+            null, ("id", badgeId));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (await reader.ReadAsync(ct)) return Results.Json(BadgeJson(reader));
+        return Results.Json(new Dictionary<string, object?>
+        {
+            ["id"] = badgeId, ["description"] = "", ["icon"] = "", ["link"] = null, ["rarity"] = null, ["details"] = null
+        });
     }
 
     /// <summary>

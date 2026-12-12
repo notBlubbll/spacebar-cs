@@ -46,6 +46,13 @@ public static class CdnAssetRoutes
         // The canonical Discord CDN path (cdn.discordapp.com/assets/content/<file>): clients address content
         // assets there, so this host must answer it too (same storage key, so the cache is shared).
         routes.MapGet("/assets/content/{file}", ContentAsset);
+        // Client bundle assets (icons, fonts, sounds) addressed at the origin. The instance does
+        // not ship them: proxy Discord's CDN once and cache, like the content assets above.
+        routes.MapGet("/assets/{file}", async (HttpContext ctx, string file) =>
+        {
+            if (!Regex.IsMatch(file, "^[0-9a-f]{16,64}\\.[a-z0-9]{2,6}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return MediaContent.NotFound(ctx);
+            return await UpstreamAsset(ctx, store, $"client-assets/{file}", $"{DiscordCdn(ctx)}/assets/{file}", file);
+        });
         routes.MapGet("/detectables/games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "games-v1.json")));
         routes.MapGet("/detectables/non-games-v1.json", (Func<HttpContext, Task<IResult>>)(ctx => Detectables(ctx, "non-games-v1.json")));
         routes.MapGet("/krisp_browser_models/{version}/{file}", async (HttpContext ctx, string version, string file) => {

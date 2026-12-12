@@ -20,7 +20,8 @@ public static partial class CommunityEndpoints
     {
         Route(api, "GET", "/games", ListGames);
         Route(api, "GET", "/games/autocomplete", AutocompleteGames);
-        Route(api, "GET", "/games/detectable", DetectableGames);
+        // The desktop client fetches the detectable list without a session during startup.
+        Route(api, "GET", "/games/detectable", DetectableGames, anonymous: true);
         Route(api, "GET", "/games/detectable/executables", GameExecutables, anonymous: true);
         // GET and DELETE /api/admin/games already live on AdminCommerce. These two are the rest of
         // discord-oss admin/games (CustomGame create and update). Do not register GET or DELETE again.
