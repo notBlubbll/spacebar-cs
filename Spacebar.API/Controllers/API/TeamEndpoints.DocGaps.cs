@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // discord-userdoccers pages/resources/team.mdx -- fills the routes documented at
-// https://docs.discord.food/resources/team that Spacebar did not serve, and re-registers the
-// documented shapes for the team routes whose native TeamEndpoints handlers answered differently.
+// https://docs.discord.food/resources/team that Spacebar did not serve, and serves the
+// documented shapes for the team routes whose native TeamEndpoints handlers answered
+// differently. Consolidated from Docs/TeamDocGaps.cs; registered from MapTeams.
 //
 // Routes added here (each handler cites its RouteHeader):
 //   POST   /teams/{team.id}/delete
@@ -16,7 +17,8 @@
 //   POST   /teams/{team.id}/companies
 //   POST   /teams/{team.id}/identity/verification
 //   GET    /teams/{team.id}/identity/verification
-// Routes re-registered with the documented shape (endpoint Order -1 wins over TeamEndpoints):
+// Documented shapes for routes the native controller also serves (the native registrations
+// were replaced, so a single template remains and no Order override is needed):
 //   GET    /teams                              member teams + include_payout_account_status
 //   GET    /teams/{team.id}                    include_payout_account_status + stripe_connect_account_id
 //   PATCH  /teams/{team.id}                    MFA, admins may edit, owner-only ownership transfer
@@ -39,20 +41,20 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class TeamDocGapsEndpoints
+internal static partial class TeamEndpoints
 {
     private const int MaxTeams = 30;
 
-    public static void Map(WebApplication app)
+    internal static void MapTeamDocGaps(WebApplication app)
     {
         var api = app.MapGroup("/api").AddEndpointFilter(InstanceEndpoints.RequireSession);
 
         // Re-registrations of native routes with the documented shape.
-        Override(api.MapGet("/teams", DocListTeams));
-        Override(api.MapGet("/teams/{teamId:long}", DocGetTeam));
-        Override(api.MapPatch("/teams/{teamId:long}", DocUpdateTeam));
-        Override(api.MapPost("/teams/{teamId:long}/members", DocAddMember));
-        Override(api.MapPatch("/teams/{teamId:long}/members/{userId:long}", DocUpdateMember));
+        api.MapGet("/teams", DocListTeams);
+        api.MapGet("/teams/{teamId:long}", DocGetTeam);
+        api.MapPatch("/teams/{teamId:long}", DocUpdateTeam);
+        api.MapPost("/teams/{teamId:long}/members", DocAddMember);
+        api.MapPatch("/teams/{teamId:long}/members/{userId:long}", DocUpdateMember);
 
         // Routes the native team controller did not serve.
         api.MapPost("/teams/{teamId:long}/delete", DocDeleteTeam);
@@ -69,9 +71,6 @@ public static class TeamDocGapsEndpoints
         api.MapGet("/teams/{teamId:long}/identity/verification", DocGetIdentityVerification);
     }
 
-    // 0 is the default endpoint order; -1 makes these handlers win the tie against TeamEndpoints.
-    private static void Override(RouteHandlerBuilder endpoint) =>
-        endpoint.Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
 
     // ---- request helpers ---------------------------------------------------------------------
 
@@ -111,7 +110,6 @@ public static class TeamDocGapsEndpoints
     private static IResult MissingAccess(HttpContext http) =>
         Results.Json(new { code = 50001, message = "Missing Access", request = SpacebarHttp.RequestLine(http.Request) }, statusCode: 403);
 
-    private static string Snow(long value) => value.ToString(CultureInfo.InvariantCulture);
 
     private static string? SnowOrNull(object? value) =>
         value is null ? null : Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);

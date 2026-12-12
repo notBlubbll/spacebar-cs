@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord API docs PR #598 "More slayer updates" (discord-userdoccers):
-//   pages/resources/game.mdx      Game Object fields and Game Media / Content Classification
-//   pages/resources/invite.mdx     Get Invite with_games query parameter
-//   pages/resources/discovery.mdx  Guild Profile games field
-//
-// The PR adds no routes; it extends the shapes of two existing ones:
-//   GET /api/invites/{code}?with_games=true   Community/Invites.cs + Docs/InviteDocGaps.cs
-//   GET /api/games/{game.id}                  Docs/GameDocGaps.cs
-//
-// This batch must not edit those controllers, so the middleware below runs each existing
-// handler and augments its JSON response (the same buffering pattern as Pr621DocGaps):
+// Documented shapes for discord-userdoccers PR #598 "More slayer updates" (game.mdx,
+// invite.mdx, discovery.mdx), consolidated from Docs/Pr598DocGaps.cs next to CommunityEndpoints
+// and registered from MapCommunity. The PR adds no routes; it extends two existing responses:
+//   GET /api/invites/{code}?with_games=true   Community/Invites.cs
+//   GET /api/games/{game.id}                  Docs/GameDocGaps.cs (GetGame)
+// The middleware below runs each existing handler and augments its JSON response:
 //   invites: profile.game_application_ids from dbo.guild_misc_profiles and the resolved
 //            profile.games partial game objects (id, name, icon_hash, media).
 //   games:   the documented Game Object fields the handler does not project yet: description,
@@ -28,9 +23,9 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class Pr598DocGapsEndpoints
+internal static class InviteGameDocs
 {
-    public static void Map(WebApplication app) => app.Use(Augment);
+    internal static void Map(WebApplication app) => app.Use(Augment);
 
     private static async Task Augment(HttpContext http, RequestDelegate next)
     {

@@ -9,7 +9,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class BadgeEndpoints
+public static partial class BadgeEndpoints
 {
     public static void MapBadges(this WebApplication app)
     {
@@ -32,6 +32,10 @@ public static class BadgeEndpoints
         admin.MapDelete("/{badgeId}", DeleteBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
         admin.MapPost("/{badgeId}/grant/{userId:long}", GrantBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
         admin.MapDelete("/{badgeId}/revoke/{userId:long}", RevokeBadge).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
+
+        // discord-userdoccers PR #581 user badges (BadgeEndpoints.DocGaps.cs). Registered after
+        // the legacy unconstrained /{userId}/badges route above.
+        MapBadgeDocGaps(app);
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Discord API docs PR 581 "document user badges" (discord-userdoccers pages/resources/user.mdx):
 //   GET /users/{user.id}/badges  Get User Badges
+// Consolidated from Docs/Pr581DocGaps.cs next to BadgeEndpoints and registered from MapBadges.
 //
 // Documented structures implemented here:
 //   User Badge Structure, User Badge Rarity, User Badge Tier Structure,
@@ -35,15 +36,15 @@ using System.Text.Json;
 
 namespace Spacebar.Server;
 
-public static class Pr581DocGapsEndpoints
+public static partial class BadgeEndpoints
 {
-    public static void Map(WebApplication app)
+    internal static void MapBadgeDocGaps(WebApplication app)
     {
-        app.MapGet("/api/users/{userId:long}/badges", GetUserBadges)
+        app.MapGet("/api/users/{userId:long}/badges", GetUserBadgesDoc)
             .AddEndpointFilter(InstanceEndpoints.RequireSession);
     }
 
-    private static async Task<IResult> GetUserBadges(long userId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
+    private static async Task<IResult> GetUserBadgesDoc(long userId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
     {
         long viewer = ClientCompatibility.UserId(http);
         bool self = viewer == userId;

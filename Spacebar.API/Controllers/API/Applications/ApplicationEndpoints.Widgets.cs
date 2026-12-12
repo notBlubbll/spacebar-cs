@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Widget resource gaps for discord-userdoccers pages/resources/widgets.mdx
-// (https://docs.discord.food/resources/widgets, master). Every RouteHeader of that page was
-// compared against this tree's route table:
+// (https://docs.discord.food/resources/widgets, master), consolidated from
+// Docs/WidgetsDocGaps.cs next to ApplicationEndpoints and registered from MapApplications.
+// Every RouteHeader of that page was compared against this tree's route table:
 //   PUT    /users/@me/widgets                                   already in Accounts/AccountEndpoints.cs
 //   GET    /users/@me/widgets/suggested-games                   already in Accounts/AccountEndpoints.cs
 //   GET    /users/{user.id}/application-identities              already in Applications/ApplicationsExtra.cs
@@ -9,7 +10,9 @@
 //   GET    /widget-configs/developer                            already in Community/ApplicationDirectory.cs
 //   GET    /applications/{application.id}/widget-configs        already in Applications/ApplicationsExtra.cs
 //   PATCH  /users/@me/application-identities/{application.id}/{external_user_id}/config
-//                                                              stubbed by Missing/UsersMissing.cs -> overridden here
+//                                                              was stubbed by Missing/UsersMissing.cs;
+//                                                              that stub and the MissingClientRoutes
+//                                                              pattern were removed and this file owns it
 // and the remaining endpoints are registered by this file:
 //   POST   /application-identities                             (OAuth2)
 //   GET    /applications/{application.id}/users/{user.id}/identities/{external_user_id}/profile (bot)
@@ -38,14 +41,6 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
 
-public static class WidgetsDocGapsEndpoints
-{
-    // Program.cs entry point. The handlers live on the ApplicationEndpoints partial below so
-    // they reuse its Request/Run session+bot+OAuth2 plumbing, AuthorizedApp/FindApp gates and
-    // GuildError mapping (same convention as ApplicationDocGaps.cs/GameInviteDocGaps.cs).
-    public static void Map(WebApplication app) => ApplicationEndpoints.MapWidgetDocGaps(app);
-}
-
 public static partial class ApplicationEndpoints
 {
     private static readonly HashSet<string> WidgetDocSurfaceTypes = new(StringComparer.Ordinal)
@@ -68,7 +63,7 @@ public static partial class ApplicationEndpoints
         ("widget_top_hero", "widget_top", "Widget Top Hero"),
     ];
 
-    public static void MapWidgetDocGaps(WebApplication app)
+    internal static void MapWidgetDocGaps(WebApplication app)
     {
         void Map(string method, string path, Func<Request, Task<IResult>> handler) =>
             app.MapMethods(path, [method], (Func<HttpContext, Task<IResult>>)(context => Run(context, handler)));
@@ -86,7 +81,7 @@ public static partial class ApplicationEndpoints
         // Missing/UsersMissing.cs answers the pattern with {}; Order -1 takes it over.
         app.MapMethods("/api/users/@me/application-identities/{appId:long}/{externalUserId}/config", ["PATCH"],
                 (Func<HttpContext, Task<IResult>>)(context => Run(context, WidgetDocIdentityConfig)))
-            .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
+            ;
         // https://docs.discord.food/resources/widgets#get-layout-definitions
         Map("GET", "/api/widget-configs/layout-definitions", WidgetDocLayoutDefinitions);
         // https://docs.discord.food/resources/widgets#create-application-widget-config

@@ -129,7 +129,6 @@ public static partial class MissingClientRoutes
         UsersJson("/api/users/@me/applications/{id}/entitlement-ticket", new { });
         UsersJson("/api/users/@me/applications/{id}/ticket", new { });
         UsersJson("/api/users/@me/applications/role-connections", System.Array.Empty<object>());
-        UsersJson("/api/users/@me/application-identities/{id}/{id2}/config", new { });
 
         // ---- agreements and consent -----------------------------------------------------------
         // USER_AGREEMENTS is a PATCH; the empty agreement list is the same for a read.

@@ -112,6 +112,47 @@ internal sealed class GatewayError(int code, string reason) : Exception(reason)
     public int Code { get; } = code;
 }
 
+// Doc-gap coverage note for pages/gateway/gateway-events.mdx, as changed by discord-userdoccers
+// PR #633 "Miscellaneous Additions" (consolidated from Docs/Pr633DocGaps.cs).
+//
+// The PR is docs-only: it adds index rows for Initial Guild, State Update, Presences Replace,
+// Lobby Member Connect, Lobby Member Disconnect, User Settings Proto Update and Voice State
+// Update Batch, and writes new sections for State Update, Presences Replace and Voice State
+// Update Batch. It adds no RouteHeader block and no HTTP route: every added item is a Gateway
+// dispatch, so no routes were mapped for it (same shape as the other helper-only doc gaps).
+//
+// Per-event status on this server:
+//
+//   USER_SETTINGS_PROTO_UPDATE - implemented.
+//     SettingsProtoEndpoints.cs (PATCH settings-proto and PATCH settings) publishes
+//     { settings: { proto, type }, json_settings: { proto, type }, partial: false } to every
+//     session of the user, and Accounts/UserSettings.cs (AnnounceSettings) does the same for the
+//     settings routes. The documented fields settings and partial are present; json_settings is
+//     an extra field.
+//
+//   VOICE_STATE_UPDATE_BATCH - skipped.
+//     Only the single VOICE_STATE_UPDATE is produced (Gateway/GatewayVoice.cs,
+//     Guilds/GuildMembers.cs, Media/StageVoice.cs, Media/StageInstances.cs,
+//     Community/ScheduledEventsEndpoints.cs). No producer emits the documented
+//     { voice_states: [...] } batch.
+//
+//   PRESENCES_REPLACE - skipped.
+//     Presence fan-out only sends PRESENCE_UPDATE (Gateway/SpacebarEvents.cs,
+//     PublishPresence/DeliverPresence). The documented post-outage bulk replace is not emitted.
+//
+//   INITIAL_GUILD - skipped.
+//     READY carries the guild list inline (Gateway/GatewayState.cs) and no dispatch named
+//     INITIAL_GUILD exists. initial_guild_id (client state) is not parsed anywhere.
+//
+//   STATE_UPDATE - skipped.
+//     Apex assignments are computed on demand and served in READY (Gateway/GatewayState.cs) and
+//     GET /api/apex/experiments (Community/AdminUsersAndConfig.cs, shared ApexExperiments). No
+//     STATE_UPDATE dispatch is emitted when assignments change; the docs mark it "Possibly sent".
+//
+//   LOBBY_MEMBER_CONNECT / LOBBY_MEMBER_DISCONNECT - skipped.
+//     Lobby membership changes emit LOBBY_MEMBER_ADD / LOBBY_MEMBER_UPDATE / LOBBY_MEMBER_REMOVE
+//     instead (Lobbies/LobbyEndpoints.cs).
+// 
 /// <summary>The event names of pages/gateway/gateway-events.mdx, as documented.</summary>
 public static class GatewayEventNames
 {

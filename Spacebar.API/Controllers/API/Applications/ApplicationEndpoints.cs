@@ -83,6 +83,8 @@ public static partial class ApplicationEndpoints
         MapApplicationsStoreAndRoleConnections(app);
         MapApplicationManagement(app);
         MapEntitlementDocGaps(app);
+        // pages/resources/widgets.mdx (ApplicationEndpoints.Widgets.cs).
+        MapWidgetDocGaps(app);
     }
 
     private sealed class Request(HttpContext http, SqlConnection connection, SqlTransaction transaction, long user, SpacebarSnowflake ids)

@@ -356,7 +356,6 @@ public static partial class MissingClientRoutes
         "/api/users/@me/age-verification/reset",
         "/api/users/@me/agreements",
         "/api/users/@me/app-store-consent/reinstate",
-        "/api/users/@me/application-identities/{id}/{id2}/config",
         "/api/users/@me/applications/{id}/entitlement-ticket",
         "/api/users/@me/applications/{id}/ticket",
         "/api/users/@me/applications/role-connections",

@@ -11,6 +11,9 @@ internal static class StubCosmetics
     // Literal responses from discord-oss 5ca66ac3. Keep null fields: their presence is part of the protocol.
     internal static void MapStubCosmetics(this WebApplication app)
     {
+        // Documented content-inventory routes for PR #621 (StubCosmetics.ContentInventory.cs).
+        // Middleware registered before the fixtures below: it replaces their answers at runtime.
+        ContentInventoryDocs.Map(app);
         var api = app.MapGroup("/api").AddEndpointFilter(InstanceEndpoints.RequireSession);
         void Fixture(string path, string json) => api.MapGet(path, () => Results.Content(json, "application/json"));
 

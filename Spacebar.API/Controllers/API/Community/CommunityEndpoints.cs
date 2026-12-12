@@ -16,6 +16,9 @@ public static partial class CommunityEndpoints
 
     public static void MapCommunity(this WebApplication app)
     {
+        // Documented invite/game shapes for PR #598 (InviteGameDocs.cs). Middleware, so it is
+        // registered before the route tables but only wraps the existing handlers.
+        InviteGameDocs.Map(app);
         DiscoveryIndexWorkerRegistration.Register(app);
         var api = app.MapGroup("/api");
         MapInvites(api);

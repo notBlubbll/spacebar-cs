@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord API docs: resources/content-inventory (pages/resources/content-inventory.mdx,
-// discord-userdoccers PR #621 "Redocument content inventory").
+// discord-userdoccers PR #621 "Redocument content inventory"
+// (pages/resources/content-inventory.mdx), consolidated from Docs/Pr621DocGaps.cs next to the
+// StubCosmetics fixture controller and registered from MapStubCosmetics.
 //
 // RouteHeader inventory on that page and where each route is served:
-//   GET    /content-inventory/users/@me                     this file (replaces the StubCosmetics fixture)
-//   GET    /content-inventory/users/{user.id}/outbox        this file (replaces the StubCosmetics fixture)
+//   GET    /content-inventory/users/@me                     this helper (replaces the StubCosmetics fixture)
+//   GET    /content-inventory/users/{user.id}/outbox        this helper (replaces the StubCosmetics fixture)
 //   DELETE /content-inventory/users/@me/outbox/entries/id/{content_inventory_entry.id}/history
-//                                                           this file (replaces the ApplicationsMissing stub)
-//   POST   /content-inventory/users/@me/spotify              this file (replaces the ApplicationsMissing stub)
+//                                                           this helper (replaces the ApplicationsMissing stub)
+//   POST   /content-inventory/users/@me/spotify              this helper (replaces the ApplicationsMissing stub)
 //   PATCH  /content-inventory/users/@me/applications/{application.id}
-//                                                           this file (replaces the ApplicationsMissing stub)
+//                                                           this helper (replaces the ApplicationsMissing stub)
 //   GET    /content-inventory/users/@me/similar-games/{game.id}
 //                                                           GifsAndBadges.cs computes similar_games;
-//                                                           this file adds the documented game_id field
+//                                                           this helper adds the documented game_id field
 //
 // Gateway event: CONTENT_INVENTORY_INBOX_STALE (refresh_after_ms?) is published to the user when
 // a Spotify entry makes the inbox stale.
@@ -24,9 +25,9 @@
 //   content_inventory_sharing:{user_id}:{application_id}
 //                                          the is_sharing flag of the application route
 //
-// Middleware rather than new route registrations: every documented route already has a handler in
-// another controller, and this batch must not edit those files. Middleware runs before endpoint
-// execution, so it replaces the fixed fixtures without touching them.
+// Middleware rather than new route registrations: every documented route already has a handler
+// elsewhere, and middleware runs before endpoint execution, so it replaces the fixed fixtures
+// without changing those files.
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -36,7 +37,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class Pr621DocGapsEndpoints
+internal static class ContentInventoryDocs
 {
     private const string InventoryKey = "content_inventory:";
     private const string OutboxKey = "content_inventory_outbox:";
@@ -45,7 +46,9 @@ public static class Pr621DocGapsEndpoints
     private static readonly HashSet<string> Features = new(StringComparer.Ordinal)
         { "inbox", "game_profile", "recent_activity", "overlay_invites", "admin" };
 
-    public static void Map(WebApplication app) => app.Use(ContentInventory);
+    // Registered from StubCosmetics.MapStubCosmetics; the middleware replaces the fixture
+    // answers for the documented content-inventory routes without owning the templates.
+    internal static void Map(WebApplication app) => app.Use(ContentInventory);
 
     private static async Task ContentInventory(HttpContext http, RequestDelegate next)
     {

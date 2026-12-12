@@ -276,9 +276,13 @@ public static partial class CommunityEndpoints
             """,("g",r.Guild),("ids",JsonSerializer.Serialize(ids))));
     }
 
+    // docs (discord-userdoccers PR #571, guild.mdx): GET /guilds/{guild.id}/prune/v2 requires BOTH
+    // MANAGE_GUILD and KICK_MEMBERS, returns a 204 empty response, and asynchronously fires the
+    // Guild Prune Update gateway event for the current user. Query: days? (1-30, default 7) and
+    // include_roles?. The deprecated GET/POST /guilds/{guild.id}/prune stay in Moderation.cs.
     private static async Task<IResult> PreviewPrune(Request r)
     {
-        await r.GuildPermission(r.Guild,Kick);
+        await r.GuildPermission(r.Guild,ManageGuild|Kick);
         var actor=(await ChannelAccess.GuildAsync(new GuildStore(r.Db,r.Tx,r.Ct),r.User,r.Guild))!;
         int days=int.TryParse(r.Query("days"),out int n)?Math.Clamp(n,1,30):7;
         var include_roles=(r.Query("include_roles")??"").Split(',',StringSplitOptions.RemoveEmptyEntries);
