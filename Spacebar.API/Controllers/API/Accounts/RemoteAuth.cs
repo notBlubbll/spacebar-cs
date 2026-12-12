@@ -139,6 +139,17 @@ public static partial class AccountEndpoints
     private static async Task RemoteAuthAccept(HttpContext http)
     {
         if (!http.WebSockets.IsWebSocketRequest) { http.Response.StatusCode = StatusCodes.Status400BadRequest; return; }
+        // remote-authentication/desktop.mdx: ?v= names the Gateway version (2 available, 1 discontinued).
+        // An absent version defaults to 2 for existing clients; anything else closes 4000.
+        var versions = http.Request.Query["v"];
+        if (versions.Count > 0 && !(versions.Count == 1 && versions[0] == "2"))
+        {
+            using var rejected = await http.WebSockets.AcceptWebSocketAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await rejected.CloseOutputAsync((WebSocketCloseStatus)4000, "Invalid version", deadline.Token); }
+            catch (Exception error) when (error is WebSocketException or OperationCanceledException) { }
+            return;
+        }
         using var ws = await http.WebSockets.AcceptWebSocketAsync();
         var origin = http.Request.Headers.Origin.ToString();
         if (origin.Length > 0 && origin != "null" &&

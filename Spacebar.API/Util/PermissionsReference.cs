@@ -1,24 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Docs-gap audit for pages/topics/permissions.mdx
-// (https://docs.discord.food/topics/permissions, discord-userdoccers master).
-//
-// The page defines no HTTP routes: it is the permission bit table, the base/overwrite
-// computation pseudocode, implicit permissions, thread inheritance, timeout/quarantine
-// masks, discoverable-guild lurker rules and permission syncing. There is therefore no
-// Program.cs mapping for this file; it adds the documented reference model and the
-// audit of the native server against it:
-//
-//   * PermissionsDoc     - every documented bit (0..53), the page's ^1^ MFA set, the
-//                          timeout/quarantine masks and a direct port of the page's
-//                          compute_base_permissions / compute_overwrites pseudocode;
-//   * PermissionsDocGaps - the deviations found in the native tree, each pinned to the
-//                          server file:line (and contract) that encodes it.
-//
-// Shared server files are owned by concurrent work, so no native constant is edited
-// here: the deviations are recorded and the corrected values live in PermissionsDoc.
-// Note: the page's USE_EXTERNAL_SOUNDS row repeats the bit-42 hex value by mistake
-// (0x0000040000000000) while naming "(1 << 45)"; 1 << 45 is used below, matching the
-// label and the server.
 using System.Globalization;
 
 namespace Spacebar.Server;

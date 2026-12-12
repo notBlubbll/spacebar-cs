@@ -57,10 +57,10 @@ public static partial class AccountEndpoints
             catch (AccountError e) { return e.Result; }
         });
         api.MapPost("/auth/password/validate", ValidatePasswordStrength);
-        api.MapPost("/auth/conditional/start", PasswordlessStart);
+        api.MapPost("/auth/conditional/start", PasswordlessStartOrCurrentSession);
         api.MapPost("/auth/conditional/finish", ConditionalFinish);
-        api.MapPost("/auth/passwordless/start", PasswordlessStart);
-        api.MapPost("/auth/handoff/exchange", ExchangeHandoff);
+        api.MapPost("/auth/passwordless/start", PasswordlessStartOrCurrentSession);
+        api.MapPost("/auth/handoff/exchange", ExchangeHandoffWithUser);
         api.MapPost("/auth/mfa/sms/send", SendLoginSms);
         api.MapPost("/auth/mfa/sms", CompleteSmsLogin);
         api.MapPost("/auth/appeal", SubmitAppeal);

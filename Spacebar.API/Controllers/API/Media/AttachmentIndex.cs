@@ -11,7 +11,7 @@ internal static class AttachmentIndex
     private const string Visible = "FROM dbo.attachments a JOIN dbo.messages m ON m.id=a.message_id AND m.channel_id=a.channel_id JOIN dbo.channels c ON c.id=a.channel_id WHERE (m.flags & 64)=0";
     internal static void Map(WebApplication app)
     {
-        app.MapPost("/api/attachments/refresh-urls", Refresh).AddEndpointFilter(MediaEndpoints.ErrorResult);
+        // POST /api/attachments/refresh-urls is owned by CloudUploads (MediaAttachments.cs).
         app.MapGet("/_spacebar/api/v1/channels/{channel:long}/attachments", List).AddEndpointFilter(MediaEndpoints.ErrorResult);
     }
 

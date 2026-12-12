@@ -79,6 +79,8 @@ public static partial class MissingClientRoutes
         // ---- captcha / prompts ---------------------------------------------------------------
         SafetyHandle("/api/captcha/decider", SafetyCaptchaDecider);
         SafetyHandle("/api/initiate-prompts", SafetyInitiatePrompts);
+        // The legacy V1 "dirt" API (pages/topics/reports.mdx): GET is the reason catalog, POST creates.
+        Extra("/api/report", LegacyReport);
     }
 
     // ------------------------------------------------------------------ shared plumbing
@@ -785,4 +787,99 @@ public static partial class MissingClientRoutes
             next_prompt_at = (string?)null
         });
     }
+
+    // ---- legacy V1 /report ----------------------------------------------------------------
+
+    private static readonly (int Reason, string Label, string Description)[] LegacyReportReasons =
+    [
+        (1, "Illegal Content", "Content that may violate the law."),
+        (2, "Spam or Phishing Links", "Fake links, invites to a server via bot, malicious links or attachments."),
+        (3, "Harassment", "Targeted abuse, threats, or bullying."),
+        (4, "Self Harm", "Content that encourages or depicts self-harm."),
+        (5, "NSFW Content", "Sexually explicit or otherwise not safe for work content.")
+    ];
+
+    private static async Task<IResult> LegacyReport(HttpContext http)
+    {
+        var user = await User(http);
+        if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
+        if (HttpMethods.IsGet(http.Request.Method)) return LegacyReportCatalog(http.Request);
+        if (!HttpMethods.IsPost(http.Request.Method))
+        {
+            http.Response.Headers.Allow = "GET, POST";
+            return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
+        }
+        return await LegacyReportCreate(http, user.Value);
+    }
+
+    private static IResult LegacyReportCatalog(HttpRequest request)
+    {
+        var query = request.Query;
+        long? userId = LegacyQueryId(query, "user_id");
+        long? messageId = LegacyQueryId(query, "message_id");
+        long? channelId = LegacyQueryId(query, "channel_id");
+        if (userId is null && (messageId is null || channelId is null))
+            return LegacyReportInvalid("Either channel_id and message_id, or user_id must be provided.");
+        return Results.Json(LegacyReportReasons.Select(reason => new { reason = reason.Reason, label = reason.Label, description = reason.Description }));
+    }
+
+    private static async Task<IResult> LegacyReportCreate(HttpContext http, long user)
+    {
+        JsonElement body;
+        try { body = await http.Request.ReadFromJsonAsync<JsonElement>(http.RequestAborted); }
+        catch (JsonException) { return LegacyReportInvalid("Expected a JSON object."); }
+        if (body.ValueKind != JsonValueKind.Object) return LegacyReportInvalid("Expected a JSON object.");
+
+        long? messageId = LegacyBodyId(body, "message_id");
+        long? channelId = LegacyBodyId(body, "channel_id");
+        long? userId = LegacyBodyId(body, "user_id");
+        string type;
+        var normalized = new JsonObject();
+        if (messageId is long message && channelId is long channel)
+        {
+            type = "message";
+            normalized["message_id"] = AccountSql.Id(message);
+            normalized["channel_id"] = AccountSql.Id(channel);
+        }
+        else if (userId is long target)
+        {
+            type = "user";
+            normalized["user_id"] = AccountSql.Id(target);
+        }
+        else return LegacyReportInvalid("Either channel_id and message_id, or user_id must be provided.");
+
+        // The stored reason is the label of the breadcrumb path, like a V3 submission.
+        int reason = body.TryGetProperty("reason", out var value) && value.TryGetInt32(out var id) ? id : 0;
+        normalized["breadcrumbs"] = new JsonArray(1, LegacyReportReasons.Any(x => x.Reason == reason) ? reason : 6);
+        return await ReportIntake.Create(http, type, LegacyReportMenu(), JsonSerializer.SerializeToElement(normalized),
+            http.RequestServices.GetRequiredService<SpacebarDatabase>(),
+            http.RequestServices.GetRequiredService<SpacebarSnowflake>(),
+            http.RequestServices.GetRequiredService<IConfiguration>(), http.RequestAborted);
+    }
+
+    // Minimal menu so ReportIntake's pathLabels can turn [1, reason] into the reason label.
+    private static JsonElement LegacyReportMenu()
+    {
+        var children = new JsonArray();
+        foreach (var (reason, label, _) in LegacyReportReasons) children.Add(new JsonArray(label, reason));
+        children.Add(new JsonArray("Other", 6));
+        return JsonSerializer.SerializeToElement(new JsonObject
+        {
+            ["root_node_id"] = 1,
+            ["nodes"] = new JsonObject { ["1"] = new JsonObject { ["children"] = children } }
+        });
+    }
+
+    private static long? LegacyQueryId(IQueryCollection query, string name) =>
+        query.TryGetValue(name, out var value) && long.TryParse(value.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+
+    private static long? LegacyBodyId(JsonElement body, string name)
+    {
+        if (!body.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String) return null;
+        var text = value.GetString();
+        return text is not null && long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+    }
+
+    private static IResult LegacyReportInvalid(string message) =>
+        Results.Json(new { code = 50035, message = "Invalid Form Body", errors = new { target = new { _errors = new[] { new { code = "BASE_TYPE_REQUIRED", message } } } } }, statusCode: 400);
 }

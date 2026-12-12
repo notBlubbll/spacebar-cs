@@ -109,6 +109,8 @@ public static class MediaEndpoints
         }
         MediaAttachments.MapApi(app.MapGroup("/api").AddEndpointFilter(ErrorResult), store);
         AttachmentIndex.Map(app);
+        // Cloud upload reservations/refresh/global delete (topics/cloud-uploads.mdx).
+        CloudUploads.Map(app);
         StageVoice.Map(app);
         VoiceEndpoint.Map(app);
     }

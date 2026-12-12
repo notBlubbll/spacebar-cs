@@ -136,7 +136,9 @@ public static partial class ApplicationEndpoints
             var fingerprint = http.Request.Cookies["__sb_sessid"] ?? http.Request.Headers["X-Fingerprint"].FirstOrDefault();
             var identity = await sessions.AuthenticateAsync(http.Request.Headers.Authorization, http.Connection.RemoteIpAddress?.ToString(), fingerprint is {Length: <= 256} ? fingerprint : null, ct);
             if (identity != null) user = identity.UserId;
-            else if (oauthScopes == null) return SpacebarHttp.Unauthenticated(http.Request);
+            // Endpoints the docs mark unauthenticated (e.g. Get RPC Application) opt out with AllowAnonymous.
+            else if (oauthScopes == null && http.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute>() == null)
+                return SpacebarHttp.Unauthenticated(http.Request);
         }
         try
         {

@@ -564,6 +564,9 @@ public static partial class MissingClientRoutes
             await GuildsSaveMeta(r, "products", meta);
             return Results.NoContent();
         }
+        // POST reserves a cloud upload for a guild product (topics/cloud-uploads.mdx).
+        if (HttpMethods.IsPost(r.Http.Request.Method))
+            return await CloudUploads.ReserveForGuild(r.Http, GuildsGuildId(r));
         var body = await GuildsOptionalBody(r);
         var item = body is JsonElement element ? JsonNode.Parse(element.GetRawText())!.AsObject() : new JsonObject();
         item["id"] ??= GuildInput.Snow(r.Next());

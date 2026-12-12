@@ -400,7 +400,10 @@ public static partial class MissingClientRoutes
         return Results.Json(new { id = Id(channel.Id), type, guild_id = channel.Guild is long g ? Id(g) : null });
     });
 
-    private static Task<IResult> CustomCallSounds(HttpContext http) => WithDb(http, async c =>
+    private static Task<IResult> CustomCallSounds(HttpContext http) =>
+        HttpMethods.IsPost(http.Request.Method) ? VoiceDocHandlers.CustomCallSound(http) : CustomCallSoundsShape(http);
+
+    private static Task<IResult> CustomCallSoundsShape(HttpContext http) => WithDb(http, async c =>
     {
         var channel = await RequireChannel(c, c.RouteId("id"));
         var body = await c.Body();
@@ -715,7 +718,10 @@ public static partial class MissingClientRoutes
         return Results.Json(new { threads = result, members = new object[0] });
     });
 
-    private static Task<IResult> MatchPublicKey(HttpContext http) => WithDb(http, async c =>
+    private static Task<IResult> MatchPublicKey(HttpContext http) =>
+        HttpMethods.IsPost(http.Request.Method) ? VoiceDocHandlers.MatchPublicKey(http) : MatchPublicKeyShape(http);
+
+    private static Task<IResult> MatchPublicKeyShape(HttpContext http) => WithDb(http, async c =>
     {
         long target = c.RouteId("id");
         var body = await c.Body();
@@ -736,7 +742,10 @@ public static partial class MissingClientRoutes
         });
     });
 
-    private static Task<IResult> VoicePublicKeys(HttpContext http) => WithDb(http, async c =>
+    private static Task<IResult> VoicePublicKeys(HttpContext http) =>
+        HttpMethods.IsPut(http.Request.Method) ? VoiceDocHandlers.UploadPublicKey(http) : VoicePublicKeysShape(http);
+
+    private static Task<IResult> VoicePublicKeysShape(HttpContext http) => WithDb(http, async c =>
     {
         var body = await c.Body();
         var keys = await c.Rows("""

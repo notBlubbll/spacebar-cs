@@ -55,7 +55,9 @@ public static partial class ApplicationEndpoints
         Map("PUT", App + "/proxy-config", ProxyConfig);
         Map("PATCH", App + "/proxy-config", ProxyConfig);
         Map("POST", App + "/proxy-config", ProxyConfig);
-        Map("GET", OAuth + "/applications/{appId:long}/rpc", RpcAppDetail);
+        // application.mdx Get RPC Application is unauthenticated (AllowAnonymous is honored by Run).
+        app.MapMethods(OAuth + "/applications/{appId:long}/rpc", ["GET"], (Func<HttpContext, Task<IResult>>)(context => Run(context, RpcAppDetail)))
+            .AllowAnonymous();
         Map("GET", OAuth + "/applications/{appId:long}/assets", ApplicationAssets);
         Map("POST", OAuth + "/applications/{appId:long}/assets", ApplicationAssets);
         Map("DELETE", OAuth + "/applications/{appId:long}/assets/{assetId}", ApplicationAssets);

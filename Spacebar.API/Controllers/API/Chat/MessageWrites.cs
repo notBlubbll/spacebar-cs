@@ -103,6 +103,13 @@ public static partial class ChatEndpoints
         data["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         data["user_id"] = Id(r.User);
         if (await Member(r,ch,r.User) is {} member) data["member"] = member;
+        // PR #648: TYPING_START carries the typing user's stored style object when set.
+        if (await r.Scalar("SELECT typing_indicator_style FROM dbo.users WHERE id=@u", ("@u", r.User)) is string stored
+            && !string.IsNullOrEmpty(stored))
+        {
+            try { data["typing_indicator_style"] = JsonNode.Parse(stored); }
+            catch (System.Text.Json.JsonException) { }
+        }
         r.Notify(ch,"TYPING_START",data);
         return Results.NoContent();
     }
