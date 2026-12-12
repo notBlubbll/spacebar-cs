@@ -183,6 +183,7 @@ app.MapWebhookDocGaps();
 app.MapStubCosmetics();
 StoreDocGapsEndpoints.Map(app);
 app.MapEmailPhoneVerification();
+PhoneVerificationDocGapsEndpoints.Map(app);
 EmailVerificationDocGapsEndpoints.Map(app);
 app.MapNotificationPrefs();
 NotificationCenterDocGapsEndpoints.Map(app);
