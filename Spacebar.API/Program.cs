@@ -153,7 +153,6 @@ app.MapMedia();
 VoiceConnectionsDocGapsEndpoints.Map(app);
 app.MapApplications();
 InteractionResponsesDocGapsEndpoints.Map(app);
-InteractionResponsesDocGapsEndpoints.Map(app);
 app.MapPreviews();
 app.MapExternalMedia();
 app.MapCdnAvatarMaintenance();
