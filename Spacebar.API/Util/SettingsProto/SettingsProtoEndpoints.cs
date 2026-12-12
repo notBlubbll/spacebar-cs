@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Adapted from spacebarchat/server fb69198a, api/routes/users/@me/settings-proto/{1,2}.ts.
+// Discord docs: resources/user-settings-proto (GET/PATCH /users/@me/settings-proto/{user_settings_proto_type}).
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ namespace Spacebar.Server;
 public static class SettingsProtoEndpoints
 {
     private const int MaxBytes = 10 * 1024 * 1024; // upstream BodyParser limit
+    private const int MaxSettingsChars = 5_242_880; // documented settings max length
     private const string ProtoContentType = "application/x-protobuf";
 
     /// <summary>Encode the existing user_settings column for READY. Identify omits both fields for SQL NULL.</summary>
@@ -36,6 +38,10 @@ public static class SettingsProtoEndpoints
             group.MapPatch(route, (HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct) =>
                 !json && IsProto(http.Request) ? PatchProto(http, database, events, schema, ct) : Patch(http, database, events, schema, json, ct));
         }
+        // Type 3 is TEST_SETTINGS, whose payload the docs leave unknown. Discord answers it
+        // with an empty document and never stores it (discord-oss .../settings-proto/3.ts).
+        group.MapGet("/3", () => Results.Ok(new { settings = "" }));
+        group.MapPatch("/3", () => Results.Ok(new { settings = "", out_of_date = false }));
     }
 
     private static async Task<IResult> Get(HttpContext http, SpacebarDatabase database, SettingsMessage schema, bool json, CancellationToken ct)
@@ -184,6 +190,8 @@ public static class SettingsProtoEndpoints
                 (version.ValueKind != JsonValueKind.Number || !version.TryGetDouble(out requiredVersion) ||
                  !double.IsFinite(requiredVersion) || requiredVersion != Math.Truncate(requiredVersion))) return Invalid(request);
             if (settings.ValueKind != (json ? JsonValueKind.Object : JsonValueKind.String)) return Invalid(request);
+            // The documented max applies to the base64 `settings` string, not the JSON form.
+            if (!json && settings.GetString()!.Length > MaxSettingsChars) return Invalid(request);
             change = json ? schema.FromJson(JsonObject.Create(settings)!) : schema.FromBinary(settings.GetString()!);
         }
         catch (BadHttpRequestException e) { return Results.Json(new { code = e.StatusCode, message = e.Message }, statusCode: e.StatusCode); }

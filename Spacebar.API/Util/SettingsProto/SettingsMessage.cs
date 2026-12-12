@@ -173,7 +173,11 @@ internal sealed class SettingsMessage(int type, MessageDescriptor descriptor, st
             json[name] = atomic ? Merge(json[name], value) : value?.DeepClone();
 
         var versions = json["versions"]?.AsObject() ?? new JsonObject();
-        if (change.Json["versions"] is JsonObject client) versions["clientVersion"] = client["clientVersion"]?.DeepClone() ?? JsonValue.Create(0);
+        // Non-atomic PATCH replaces the whole versions object (Object.assign), while atomic
+        // PATCH merges it (mergeDeep); both then normalize clientVersion to 0 when absent.
+        if (change.Json["versions"] is JsonObject client)
+            versions["clientVersion"] = client["clientVersion"]?.DeepClone()
+                ?? (atomic ? versions["clientVersion"]?.DeepClone() : null) ?? JsonValue.Create(0);
         var version = versions["dataVersion"]?.GetValue<uint>() ?? 0;
         if (version == uint.MaxValue) throw new FormatException("Settings dataVersion exceeds uint32.");
         versions["dataVersion"] = JsonValue.Create(version + 1);
