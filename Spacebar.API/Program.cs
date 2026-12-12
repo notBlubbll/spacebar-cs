@@ -170,6 +170,7 @@ Pr626DocGapsEndpoints.Map(app);
 app.MapStreamPreviews();
 VoiceDocGapsEndpoints.Map(app);
 app.MapGuildMiscExtra();
+Pr571DocGapsEndpoints.Map(app);
 AutoModerationDocGapsEndpoints.Map(app);
 app.MapExtras();
 app.MapDiscordSpec();
