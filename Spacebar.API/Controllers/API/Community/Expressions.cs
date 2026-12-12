@@ -25,7 +25,7 @@ public static partial class CommunityEndpoints
         Route(api,"GET","/emojis/{emoji_id:long}/source",EmojiSource);
         Route(api,"GET","/stickers/{sticker_id:long}",async r => JsonValue((await EfCommunityReads.StickerRows(EfCommunityReads.Bound(r.Db, r.Tx), r.Ct, id: r.Key("sticker_id"))).SingleOrDefault()));
         Route(api,"GET","/stickers/{sticker_id:long}/guild",StickerGuild);
-        Route(api,"GET","/sticker-packs",StickerPacks);
+        Route(api,"GET","/sticker-packs",StickerPacks, anonymous: true);
     }
     private static IResult JsonValue(object? value) => value is null ? Results.Text("null","application/json") : Results.Json(value);
     private const string EmojiFields = "SELECT e.id,e.name,e.roles,e.groups,e.guild_id,e.application_id,e.user_id,e.animated,e.available,e.managed,e.require_colons,(" + PartialUserJson +

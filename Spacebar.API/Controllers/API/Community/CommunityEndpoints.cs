@@ -31,7 +31,7 @@ public static partial class CommunityEndpoints
 
     private static void Route(RouteGroupBuilder api, string method, string path, Func<Request,Task<IResult>> handler, bool anonymous = false)
     {
-        api.MapMethods(path, [method], (Func<HttpContext,Task<IResult>>)(async http =>
+        var endpoint = api.MapMethods(path, [method], (Func<HttpContext,Task<IResult>>)(async http =>
         {
             var ct = http.RequestAborted;
             try
@@ -50,6 +50,9 @@ public static partial class CommunityEndpoints
             catch (InvalidDataException) { return Results.Json(new { code = 50035, message = "Invalid form data" }, statusCode: 400); }
             catch (SqlException e) when (e.Number is 1205 or 2601 or 2627) { return Results.Json(new { code = 0, message = "Conflicting community operation; retry" }, statusCode: 409); }
         }));
+        // The contract middleware applies the upstream OpenAPI auth requirement before the
+        // handler runs; mark the endpoint anonymous so it skips that check too.
+        if (anonymous) endpoint.WithMetadata(new Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute());
     }
 
     private sealed class Failure(int status, int code, string message) : Exception(message)

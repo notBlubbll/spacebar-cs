@@ -33,7 +33,10 @@ public static class ContractValidation
                 await next(http);
                 return;
             }
-            if (contract.RequiredAuth)
+            // Native endpoints may serve an upstream authenticated path without a session
+            // (sticker-pack catalogue, detectable-game executables); their anonymous flag
+            // is authoritative over the OpenAPI security requirement.
+            if (contract.RequiredAuth && http.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Authorization.IAllowAnonymous>() is null)
             {
                 var token = request.Headers.Authorization.ToString();
                 var identity = string.IsNullOrWhiteSpace(token) ? null : await http.RequestServices.GetRequiredService<SpacebarSessions>()
