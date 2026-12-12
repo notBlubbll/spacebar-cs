@@ -117,6 +117,7 @@ app.MapAuthHardening();
 app.MapUsernameAvailability();
 app.MapSettingsProto();
 app.MapGateway();
+UsingGatewayDocGapsEndpoints.Map(app);
 app.MapGuilds();
 GuildDocGapsEndpoints.Map(app);
 GuildTemplateDocGapsEndpoints.Map(app);
