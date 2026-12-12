@@ -90,6 +90,7 @@ Pr595DocGapsEndpoints.Map(app);
 PremiumReferralDocGapsEndpoints.Map(app);
 SubscriptionDocGapsEndpoints.Map(app);
         PaymentDocGapsEndpoints.Map(app);
+Pr577DocGapsEndpoints.Map(app);
 app.MapOldcordCompat();
 app.MapClientCompatibility();
 app.MapUserSafety();
