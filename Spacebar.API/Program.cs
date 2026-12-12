@@ -121,6 +121,7 @@ app.MapPublicSupport();
 app.MapTeams();
 TeamDocGapsEndpoints.Map(app);
 app.MapReports();
+ReportsDocGapsEndpoints.Map(app);
 app.MapAccounts();
 app.MapRemoteAuth();
 app.MapRemoteAuthGateway();
