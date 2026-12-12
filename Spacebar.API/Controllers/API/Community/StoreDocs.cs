@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Gap fill for pages/resources/store.mdx (https://docs.discord.food/resources/store),
-// the RouteHeader blocks of the store resource page. The native server already serves the
-// SKU/entitlement-backed subset (dbo.store_skus, dbo.entitlements, StoreCatalog,
-// ClientCompatibility and MissingClientRoutes); this file adds the documented routes that had
-// no registration at all and replaces the generic hub/fixture answers for the store routes
+// Store documentation gaps for https://docs.discord.food/resources/store
+// (pages/resources/store.mdx, RouteHeader blocks), consolidated from Docs/StoreDocGaps.cs into
+// Community/StoreDocs.cs next to StoreCatalog and registered from CommunityEndpoints.MapCommunity.
+// The native server already serves the SKU/entitlement-backed subset (dbo.store_skus,
+// dbo.entitlements, StoreCatalog, ClientCompatibility and MissingClientRoutes); this controller
+// owns the documented routes and replaced the generic hub/fixture answers for the store routes
 // whose documented shape differs.
 //
 // State that has no native table (store listings, store assets, storefronts, EULAs, publish
@@ -19,13 +20,12 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Spacebar.Server;
 
-public static class StoreDocGapsEndpoints
+internal static class StoreDocs
 {
     private const string StoreScope = "applications.store.update";
     private const string HdStreamingSku = "1285377810587979827";
@@ -42,32 +42,31 @@ public static class StoreDocGapsEndpoints
         Configuration = app.Configuration;
 
         // Application / SKU / listing management (session, bot token or OAuth2 store scope).
-        Route(app, "GET", "/api/applications/{applicationId}/skus", ApplicationSkus, oauthScope: StoreScope);
         Route(app, "POST", "/api/store/skus", CreateSku, oauthScope: StoreScope);
-        Route(app, "GET", "/api/store/skus/{skuId}", GetSku, overrides: true, oauthScope: StoreScope);
-        Route(app, "PATCH", "/api/store/skus/{skuId}", ModifySku, overrides: true, oauthScope: StoreScope);
-        Route(app, "GET", "/api/store/skus/{skuId}/listings", SkuListings, overrides: true, oauthScope: StoreScope);
+        Route(app, "GET", "/api/store/skus/{skuId}", GetSku, oauthScope: StoreScope);
+        Route(app, "PATCH", "/api/store/skus/{skuId}", ModifySku, oauthScope: StoreScope);
+        Route(app, "GET", "/api/store/skus/{skuId}/listings", SkuListings, oauthScope: StoreScope);
         Route(app, "POST", "/api/store/listings", CreateListing, oauthScope: StoreScope);
-        Route(app, "GET", "/api/store/listings/{listingId}", GetListing, overrides: true, oauthScope: StoreScope);
-        Route(app, "PATCH", "/api/store/listings/{listingId}", ModifyListing, overrides: true, oauthScope: StoreScope);
-        Route(app, "DELETE", "/api/store/listings/{listingId}", DeleteListing, overrides: true, oauthScope: StoreScope);
+        Route(app, "GET", "/api/store/listings/{listingId}", GetListing, oauthScope: StoreScope);
+        Route(app, "PATCH", "/api/store/listings/{listingId}", ModifyListing, oauthScope: StoreScope);
+        Route(app, "DELETE", "/api/store/listings/{listingId}", DeleteListing, oauthScope: StoreScope);
 
         // Published listings are public.
-        Route(app, "GET", "/api/store/published-listings/skus", PublishedListings, anonymous: true, overrides: true);
-        Route(app, "GET", "/api/store/published-listings/applications/{applicationId}", ApplicationListing, anonymous: true, overrides: true);
+        Route(app, "GET", "/api/store/published-listings/skus", PublishedListings, anonymous: true);
+        Route(app, "GET", "/api/store/published-listings/applications/{applicationId}", ApplicationListing, anonymous: true);
         Route(app, "GET", "/api/store/published-listings/applications", BulkApplicationListings, anonymous: true);
-        Route(app, "GET", "/api/store/published-listings/skus/{skuId}", SkuListing, anonymous: true, overrides: true);
+        Route(app, "GET", "/api/store/published-listings/skus/{skuId}", SkuListing, anonymous: true);
 
         // Subscription plans. The bulk route sits below the single-SKU override ({skuId} matches
         // the literal "subscription-plans" segment otherwise).
         Route(app, "GET", "/api/store/skus/{skuId}/plans", SkuPlans, oauthScope: StoreScope);
-        Route(app, "GET", "/api/store/published-listings/skus/{skuId}/subscription-plans", PublishedSkuPlans, anonymous: true, overrides: true);
-        Route(app, "GET", "/api/store/published-listings/skus/subscription-plans", BulkPublishedSkuPlans, anonymous: true, order: -2);
-        Route(app, "GET", "/api/subscription-plans/{planId}/subscription-group-listing", SubscriptionGroupListing, overrides: true);
+        Route(app, "GET", "/api/store/published-listings/skus/{skuId}/subscription-plans", PublishedSkuPlans, anonymous: true);
+        Route(app, "GET", "/api/store/published-listings/skus/subscription-plans", BulkPublishedSkuPlans, anonymous: true);
+        Route(app, "GET", "/api/subscription-plans/{planId}/subscription-group-listing", SubscriptionGroupListing);
 
         // Purchase preview / purchase.
-        Route(app, "GET", "/api/store/skus/{skuId}/purchase", PurchasePreview, overrides: true);
-        Route(app, "POST", "/api/store/skus/{skuId}/purchase", CreatePurchase, overrides: true);
+        Route(app, "GET", "/api/store/skus/{skuId}/purchase", PurchasePreview);
+        Route(app, "POST", "/api/store/skus/{skuId}/purchase", CreatePurchase);
 
         // Store assets.
         Route(app, "GET", "/api/store/applications/{applicationId}/assets", ListAssets, oauthScope: StoreScope);
@@ -75,14 +74,14 @@ public static class StoreDocGapsEndpoints
         Route(app, "DELETE", "/api/store/applications/{applicationId}/assets/{assetId}", DeleteAsset, oauthScope: StoreScope);
 
         // Price tiers, EULA, store layout and publish states.
-        Route(app, "GET", "/api/store/price-tiers", PriceTiers, overrides: true);
+        Route(app, "GET", "/api/store/price-tiers", PriceTiers);
         Route(app, "GET", "/api/store/price-tiers/{priceTier}", PriceTier);
-        Route(app, "GET", "/api/store/eulas/{eulaId}", GetEula, anonymous: true, overrides: true);
-        Route(app, "POST", "/api/store/eulas/{eulaId}", UpsertEula, overrides: true);
-        Route(app, "PUT", "/api/store/eulas/{eulaId}", UpsertEula, overrides: true);
-        Route(app, "PATCH", "/api/store/eulas/{eulaId}", UpsertEula, overrides: true);
-        Route(app, "DELETE", "/api/store/eulas/{eulaId}", DeleteEula, overrides: true);
-        Route(app, "GET", "/api/applications/{applicationId}/store-layout", StoreLayout, overrides: true);
+        Route(app, "GET", "/api/store/eulas/{eulaId}", GetEula, anonymous: true);
+        Route(app, "POST", "/api/store/eulas/{eulaId}", UpsertEula);
+        Route(app, "PUT", "/api/store/eulas/{eulaId}", UpsertEula);
+        Route(app, "PATCH", "/api/store/eulas/{eulaId}", UpsertEula);
+        Route(app, "DELETE", "/api/store/eulas/{eulaId}", DeleteEula);
+        Route(app, "GET", "/api/applications/{applicationId}/store-layout", StoreLayout);
         Route(app, "POST", "/api/applications/{applicationId}/storefront/publish", PublishStorefront);
 
         // Consumables.
@@ -93,11 +92,11 @@ public static class StoreDocGapsEndpoints
         Route(app, "POST", "/api/users/@me/consumable/confetti", ApplyConfetti);
 
         // Storefront.
-        Route(app, "GET", "/api/applications/storefront/interactions/premium-button/{listingId}", PremiumButton, overrides: true);
+        Route(app, "GET", "/api/applications/storefront/interactions/premium-button/{listingId}", PremiumButton);
         Route(app, "GET", "/api/storefront/collections/{collectionId}", StorefrontCollection);
         Route(app, "GET", "/api/storefront/products/{productId}", StorefrontProduct);
-        Route(app, "GET", "/api/storefront/products/sku/{skuId}", StorefrontProductSku, overrides: true);
-        Route(app, "GET", "/api/storefront/products/skus", StorefrontProducts, overrides: true);
+        Route(app, "GET", "/api/storefront/products/sku/{skuId}", StorefrontProductSku);
+        Route(app, "GET", "/api/storefront/products/skus", StorefrontProducts);
         Route(app, "GET", "/api/storefront/skus/prices", StorefrontSkuPrices);
 
         // Partner SDK (Social Layer).
@@ -106,27 +105,21 @@ public static class StoreDocGapsEndpoints
         Route(app, "GET", "/api/partner-sdk/applications/{applicationId}/storefront", GetStorefront);
         Route(app, "PUT", "/api/partner-sdk/applications/{applicationId}/storefront", PutStorefront);
         Route(app, "DELETE", "/api/partner-sdk/applications/{applicationId}/storefront", DeleteStorefront);
-        Route(app, "GET", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}", ApplicationSkuStorefront, overrides: true);
-        Route(app, "GET", "/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}", GuildSkuStorefront, overrides: true);
+        Route(app, "GET", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}", ApplicationSkuStorefront);
+        Route(app, "GET", "/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}", GuildSkuStorefront);
         Route(app, "POST", "/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}/eligibility", GuildSkuEligibility);
-        Route(app, "GET", "/api/partner-sdk/storefront-config", StorefrontConfig, overrides: true);
+        Route(app, "GET", "/api/partner-sdk/storefront-config", StorefrontConfig);
         Route(app, "GET", "/api/partner-sdk/storefront-eligibility", StorefrontEligibility);
-        Route(app, "POST", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}/eligibility", ApplicationSkuEligibility, overrides: true);
+        Route(app, "POST", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}/eligibility", ApplicationSkuEligibility);
     }
 
     // ---- plumbing ------------------------------------------------------------------------------
 
     private static void Route(WebApplication app, string method, string path,
-        Func<GuildRequest, Task<IResult>> handler, bool anonymous = false, bool overrides = false,
-        string? oauthScope = null, int? order = null)
+        Func<GuildRequest, Task<IResult>> handler, bool anonymous = false, string? oauthScope = null)
     {
-        var builder = app.MapMethods(path, [method],
+        app.MapMethods(path, [method],
             (Func<HttpContext, Task<IResult>>)(http => Run(http, handler, anonymous, oauthScope)));
-        // A lower Order wins endpoint selection over the generic MissingClientRoutes hub or a
-        // fixture registered for the same template (same approach as Docs/ChannelDocGaps.cs).
-        int? effective = order ?? (overrides ? -1 : (int?)null);
-        if (effective is int value)
-            builder.Add(endpoint => ((RouteEndpointBuilder)endpoint).Order = value);
     }
 
     private static async Task<IResult> Run(HttpContext http, Func<GuildRequest, Task<IResult>> handler,

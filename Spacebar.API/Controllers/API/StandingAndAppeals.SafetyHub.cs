@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord API docs: https://docs.discord.food/resources/safety-hub (pages/resources/safety-hub.mdx)
-//   GET  /api/safety-hub/@me                                        Get User Safety Hub
-//   POST /api/safety-hub/suspended/@me                              Get Suspended User Safety Hub          (anonymous, body token)
+// Safety Hub documentation gaps for https://docs.discord.food/resources/safety-hub
+// (pages/resources/safety-hub.mdx), consolidated from Docs/SafetyHubDocGaps.cs into
+// StandingAndAppeals, the controller that owns /api/safety-hub/@me.
+//   POST /api/safety-hub/suspended/@me                              Get Suspended User Safety Hub (anonymous, body token)
 //   PUT  /api/safety-hub/request-review/{classification.id}         Request Classification Review
 //   PUT  /api/safety-hub/suspended/request-review/{classification.id} Request Classification Review for Suspended User (anonymous, body token)
 //   POST /api/safety-hub/suspended/check-verification               Check Age Verification for Suspended User (anonymous, body token)
 //   POST /api/safety-hub/suspended/request-verification             Request Age Verification for Suspended User (anonymous, body token)
-//
-// GET /@me is already served by StandingAndAppeals.Standing with the documented object. The
-// suspended routes were served by the canary-client hub (Extras/MissingClientRoutes.cs with
-// Missing/SafetyMissing.cs) behind a normal session and with client-internal shapes; the docs
-// describe them as anonymous routes that carry a suspended-user token in the JSON body. They are
-// mapped here with Order -1, so the documented contract wins for the documented method while the
-// existing hub handlers keep every other method and non-numeric ids.
 //
 // The suspended-user token is the signed "appeal" ticket POST /auth/appeal returns to a
 // suspended/disabled account (SignedTicket purpose "appeal", claim uid) -- the same ticket the
@@ -25,59 +19,38 @@ using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-internal static class SafetyHubDocGapsEndpoints
+internal static partial class StandingAndAppeals
 {
-    public static void Map(WebApplication app)
-    {
-        // POST /safety-hub/suspended/@me is not registered elsewhere: StandingAndAppeals maps the
-        // authenticated GET of the same path.
-        app.MapPost("/api/safety-hub/suspended/@me", SuspendedHub);
-
-        Route(app, "PUT", "/api/safety-hub/request-review/{classificationId:long}", RequestReview, authenticated: true);
-        Route(app, "PUT", "/api/safety-hub/suspended/request-review/{classificationId:long}", SuspendedRequestReview);
-        Route(app, "POST", "/api/safety-hub/suspended/check-verification", CheckVerification);
-        Route(app, "POST", "/api/safety-hub/suspended/request-verification", RequestVerification);
-    }
-
-    private static void Route(WebApplication app, string method, string pattern, Delegate handler, bool authenticated = false)
-    {
-        var route = app.MapMethods(pattern, [method], handler);
-        if (authenticated) route.AddEndpointFilter(InstanceEndpoints.RequireSession);
-        // Lower Order than the all-method canary-client routes in MissingClientRoutes.
-        route.Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
-    }
-
     // ------------------------------------------------------------------ errors / body helpers
 
-    private static IResult Error(int status, int code, string message) => Results.Json(new { code, message }, statusCode: status);
+    private static IResult DocsError(int status, int code, string message) => Results.Json(new { code, message }, statusCode: status);
 
     // The anonymous suspended routes answer a bad or expired ticket the way Discord's anonymous
     // routes do: 401 with an empty code, never a session redirect.
-    private static IResult Unauthorized() => Error(401, 0, "401: Unauthorized");
+    private static IResult Unauthorized() => DocsError(401, 0, "401: Unauthorized");
 
-    private static IResult Field(string name, string code, string message) => Results.Json(new
+    private static IResult DocsField(string name, string code, string message) => Results.Json(new
     {
         code = 50035,
         message = "Invalid Form Body",
         errors = new Dictionary<string, object> { [name] = new { _errors = new[] { new { code, message } } } }
     }, statusCode: 400);
 
-    private static string? Text(JsonElement body, string name) =>
+    private static string? DocsText(JsonElement body, string name) =>
         body.ValueKind == JsonValueKind.Object && body.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString() : null;
 
-    private static long? Snowflake(JsonElement body, string name)
+    private static long? DocsSnowflake(JsonElement body, string name)
     {
-        var text = Text(body, name);
+        var text = DocsText(body, name);
         return text is { Length: > 0 and <= 20 } && long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
     }
 
-    private static JsonObject Parse(string? raw)
+    private static JsonObject DocsParse(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return new JsonObject();
         try { return JsonNode.Parse(raw) as JsonObject ?? new JsonObject(); }
@@ -85,12 +58,12 @@ internal static class SafetyHubDocGapsEndpoints
     }
 
     // Serialized read/modify/write of one key on users.data (same technique as SafetyMissing).
-    private static async Task<JsonObject> MutateState(SqlConnection db, long user, string key, Action<JsonObject> mutate, CancellationToken ct)
+    private static async Task<JsonObject> DocsMutateState(SqlConnection db, long user, string key, Action<JsonObject> mutate, CancellationToken ct)
     {
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         JsonObject data;
         await using (var read = AccountSql.Command(db, "SELECT data FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", user)))
-            data = Parse(await read.ExecuteScalarAsync(ct) as string);
+            data = DocsParse(await read.ExecuteScalarAsync(ct) as string);
         var state = data[key] is JsonObject existing ? (JsonObject)existing.DeepClone() : new JsonObject();
         mutate(state);
         data[key] = state;
@@ -101,9 +74,9 @@ internal static class SafetyHubDocGapsEndpoints
     }
 
     // Reads the suspended-user token (a signed "appeal" ticket) and resolves its uid claim.
-    private static async Task<long?> TicketUser(SqlConnection db, JsonElement body, CancellationToken ct)
+    private static async Task<long?> DocsTicketUser(SqlConnection db, JsonElement body, CancellationToken ct)
     {
-        var token = Text(body, "token");
+        var token = DocsText(body, "token");
         if (string.IsNullOrEmpty(token)) return null;
         var secret = await SignedTicket.Secret(db, null, "security_accountTicketKey", ct);
         var claims = SignedTicket.Read(secret, "appeal", token);
@@ -116,18 +89,18 @@ internal static class SafetyHubDocGapsEndpoints
 
     // ------------------------------------------------------------------ GET suspended safety hub
 
-    private static async Task<IResult> SuspendedHub(JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DocsSuspendedHub(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await TicketUser(db, body, ct) is not long user) return Unauthorized();
-        return await Hub(db, user, ct);
+        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        return await DocsHub(db, user, ct);
     }
 
-    private sealed record Violation(long Id, int Type, string Description, JsonElement Actions, DateTime Expires, JsonElement Flagged, int? AppealStatus);
+    private sealed record DocsViolation(long Id, int Type, string Description, JsonElement Actions, DateTime Expires, JsonElement Flagged, int? AppealStatus);
 
     // Same rule names as accountStanding.ts VIOLATION_TYPE_LABELS (StandingAndAppeals has the
     // authenticated copy; this file must not depend on that controller).
-    private static readonly Dictionary<int, string> ViolationLabels = new()
+    private static readonly Dictionary<int, string> DocsViolationLabels = new()
     {
         [1] = "Other", [100] = "Unsolicited adult content", [200] = "Non-consensual adult content", [210] = "Glorifying violence",
         [220] = "Hate speech", [230] = "Cracked accounts", [240] = "Illicit goods", [250] = "Social engineering", [280] = "Child safety",
@@ -136,13 +109,13 @@ internal static class SafetyHubDocGapsEndpoints
         [4010] = "Fraud", [5090] = "Self-harm", [5305] = "Doxxing", [5411] = "Underage user", [5440] = "Copyright infringement"
     };
 
-    private static JsonElement JsonArray(string text) => string.IsNullOrEmpty(text)
+    private static JsonElement DocsJsonArray(string text) => string.IsNullOrEmpty(text)
         ? JsonSerializer.SerializeToElement(Array.Empty<object>())
         : JsonSerializer.Deserialize<JsonElement>(text);
 
-    private static bool IsActive(Violation violation, DateTime now) => violation.Expires > now && violation.AppealStatus != AgeVerification.AppealClassificationInvalidated;
+    private static bool DocsIsActive(DocsViolation violation, DateTime now) => violation.Expires > now && violation.AppealStatus != AgeVerification.AppealClassificationInvalidated;
 
-    private static async Task<IResult> Hub(SqlConnection db, long user, CancellationToken ct)
+    private static async Task<IResult> DocsHub(SqlConnection db, long user, CancellationToken ct)
     {
         bool disabled; DateTime? suspendedUntil; int? overrideState; string username; DateTime? ageRestrictedUntil;
         await using (var cmd = AccountSql.Command(db, """
@@ -159,15 +132,15 @@ internal static class SafetyHubDocGapsEndpoints
             ageRestrictedUntil = reader.IsDBNull(4) ? null : AccountSql.Utc(reader.GetValue(4)).UtcDateTime;
         }
 
-        var violations = new List<Violation>();
+        var violations = new List<DocsViolation>();
         await using (var rows = AccountSql.Command(db, """
             SELECT id,classification_type,description,actions,expires_at,flagged_content,appeal_status FROM dbo.user_violations
             WHERE user_id=@id ORDER BY created_at DESC;
             """, null, ("id", user)))
         await using (var reader = await rows.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
-                violations.Add(new Violation(reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), JsonArray(reader.GetString(3)),
-                    AccountSql.Utc(reader.GetValue(4)).UtcDateTime, JsonArray(reader.GetString(5)), reader.IsDBNull(6) ? null : reader.GetInt32(6)));
+                violations.Add(new DocsViolation(reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), DocsJsonArray(reader.GetString(3)),
+                    AccountSql.Utc(reader.GetValue(4)).UtcDateTime, DocsJsonArray(reader.GetString(5)), reader.IsDBNull(6) ? null : reader.GetInt32(6)));
 
         string explainer;
         await using (var link = AccountSql.Command(db, "SELECT [value] FROM dbo.config WHERE [key]=N'general_tosPage';", null))
@@ -177,7 +150,7 @@ internal static class SafetyHubDocGapsEndpoints
         }
 
         var now = DateTime.UtcNow;
-        int active = violations.Count(v => IsActive(v, now));
+        int active = violations.Count(v => DocsIsActive(v, now));
         int automatic = disabled || (suspendedUntil.HasValue && suspendedUntil.Value > now) ? 500 : active switch { 0 => 100, 1 => 200, 2 => 300, _ => 400 };
         bool ageRestricted = ageRestrictedUntil is { } until && until > now;
         int state = ageRestricted ? 500 : overrideState ?? automatic;
@@ -186,7 +159,7 @@ internal static class SafetyHubDocGapsEndpoints
         {
             id = AccountSql.Id(v.Id),
             classification_type = v.Type,
-            description = ViolationLabels.GetValueOrDefault(v.Type, ViolationLabels[1]),
+            description = DocsViolationLabels.GetValueOrDefault(v.Type, DocsViolationLabels[1]),
             staff_message = v.Description,
             explainer_link = explainer,
             actions = v.Actions.ValueKind == JsonValueKind.Array
@@ -208,8 +181,8 @@ internal static class SafetyHubDocGapsEndpoints
             appeal_ingestion_type = v.Type == AgeVerification.ClassificationUnderage ? 1 : v.Type == 3030 ? 0 : 2
         }).ToList();
 
-        bool appealable = violations.Any(v => IsActive(v, now) && v.AppealStatus is null);
-        bool underage = violations.Any(v => IsActive(v, now) && v.Type == AgeVerification.ClassificationUnderage);
+        bool appealable = violations.Any(v => DocsIsActive(v, now) && v.AppealStatus is null);
+        bool underage = violations.Any(v => DocsIsActive(v, now) && v.Type == AgeVerification.ClassificationUnderage);
         var appealEligibility = new List<int>();
         if (appealable || underage) appealEligibility.Add(1); // DSA_ELIGIBLE
         if (appealable) appealEligibility.Add(2);             // IN_APP_ELIGIBLE
@@ -229,23 +202,23 @@ internal static class SafetyHubDocGapsEndpoints
 
     // ------------------------------------------------------------------ request-review
 
-    private static async Task<IResult> RequestReview(long classificationId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DocsRequestReview(long classificationId, JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         long user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
-        return await Appeal(db, user, classificationId, body, ct);
+        return await DocsAppeal(db, user, classificationId, body, ct);
     }
 
-    private static async Task<IResult> SuspendedRequestReview(long classificationId, JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DocsSuspendedRequestReview(long classificationId, JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await TicketUser(db, body, ct) is not long user) return Unauthorized();
-        return await Appeal(db, user, classificationId, body, ct);
+        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        return await DocsAppeal(db, user, classificationId, body, ct);
     }
 
     // The documented 200 body is { appeal_id }. There is no separate appeal table: an appeal is
     // stored on the violation row, so its appeal id is the classification id.
-    private static async Task<IResult> Appeal(SqlConnection db, long user, long classificationId, JsonElement body, CancellationToken ct)
+    private static async Task<IResult> DocsAppeal(SqlConnection db, long user, long classificationId, JsonElement body, CancellationToken ct)
     {
         int? signal = null;
         string? input = null;
@@ -253,23 +226,23 @@ internal static class SafetyHubDocGapsEndpoints
         {
             if (body.TryGetProperty("signal", out var signalElement) && signalElement.ValueKind == JsonValueKind.Number &&
                 signalElement.TryGetInt32(out var picked) && picked is >= 0 and <= 3) signal = picked;
-            input = Text(body, "user_input");
+            input = DocsText(body, "user_input");
         }
         // safety-hub.mdx: user_input is at most 1000 characters.
-        if (input is { Length: > 1000 }) return Field("user_input", "BASE_TYPE_BAD_LENGTH", "Enter 1 to 1000 characters.");
+        if (input is { Length: > 1000 }) return DocsField("user_input", "BASE_TYPE_BAD_LENGTH", "Enter 1 to 1000 characters.");
 
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         object? current;
         await using (var lookup = AccountSql.Command(db, "SELECT appeal_status FROM dbo.user_violations WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND user_id=@u;", tx, ("id", classificationId), ("u", user)))
             current = await lookup.ExecuteScalarAsync(ct);
         // No row -> null; a row whose appeal_status is NULL -> DBNull. Only the former is unknown.
-        if (current is null) return Error(404, 404, "Unknown violation");
-        if (current is not DBNull) return Error(400, 400, "This violation has already been appealed");
+        if (current is null) return DocsError(404, 404, "Unknown violation");
+        if (current is not DBNull) return DocsError(400, 400, "This violation has already been appealed");
         await using (var appeal = AccountSql.Command(db, """
             UPDATE dbo.user_violations SET appeal_status=1,appealed_at=SYSUTCDATETIME(),appeal_signal=@signal,appeal_user_input=@input
             WHERE id=@id AND user_id=@u AND appeal_status IS NULL;
             """, tx, ("id", classificationId), ("u", user), ("signal", signal), ("input", input)))
-            if (await appeal.ExecuteNonQueryAsync(ct) == 0) return Error(400, 400, "This violation has already been appealed");
+            if (await appeal.ExecuteNonQueryAsync(ct) == 0) return DocsError(400, 400, "This violation has already been appealed");
         await tx.CommitAsync(ct);
         return Results.Json(new { appeal_id = AccountSql.Id(classificationId) });
     }
@@ -278,10 +251,10 @@ internal static class SafetyHubDocGapsEndpoints
 
     // "Checks if the suspended user has verified their age." Success means the account is no
     // longer age-restricted and has no active underage classification left.
-    private static async Task<IResult> CheckVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DocsCheckVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await TicketUser(db, body, ct) is not long user) return Unauthorized();
+        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
         DateTime? ageUntil = null;
         await using (var cmd = AccountSql.Command(db, "SELECT age_restricted_until FROM dbo.users WHERE id=@id;", null, ("id", user)))
         {
@@ -302,11 +275,11 @@ internal static class SafetyHubDocGapsEndpoints
     // "Starts the age verification process using a third-party age verification provider."
     // No provider is configured here, so the request is persisted locally and the documented
     // K_ID shape is returned with a local webview path. Nothing is marked verified.
-    private static async Task<IResult> RequestVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> DocsRequestVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await TicketUser(db, body, ct) is not long user) return Unauthorized();
-        long? from = Snowflake(body, "from_classification_id");
+        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        long? from = DocsSnowflake(body, "from_classification_id");
         long? violation;
         await using (var cmd = AccountSql.Command(db, """
             SELECT TOP (1) id FROM dbo.user_violations
@@ -315,11 +288,11 @@ internal static class SafetyHubDocGapsEndpoints
             ORDER BY created_at DESC, id DESC;
             """, null, ("id", user), ("type", AgeVerification.ClassificationUnderage), ("invalidated", AgeVerification.AppealClassificationInvalidated), ("from", from)))
             violation = await cmd.ExecuteScalarAsync(ct) is long id ? id : null;
-        if (violation is not long violationId) return Error(404, 0, "Age review unavailable");
+        if (violation is not long violationId) return DocsError(404, 0, "Age review unavailable");
 
         var requestId = Guid.NewGuid().ToString();
         var requestedAt = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
-        await MutateState(db, user, "age_verification_request", stored =>
+        await DocsMutateState(db, user, "age_verification_request", stored =>
         {
             stored["status"] = "pending";
             stored["method"] = "k_id";

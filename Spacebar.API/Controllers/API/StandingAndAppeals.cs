@@ -14,7 +14,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-internal static class StandingAndAppeals
+internal static partial class StandingAndAppeals
 {
     private static IResult Error(int status, int code, string message) => Results.Json(new { code, message }, statusCode: status);
 
@@ -26,8 +26,15 @@ internal static class StandingAndAppeals
         app.MapAgeRoutes();
         var api = app.MapGroup("/api").AddEndpointFilter(InstanceEndpoints.RequireSession);
         api.MapGet("/safety-hub/@me", Standing);
+        // Anonymous suspended-user routes carry a signed appeal ticket in the body (docs
+        // safety-hub.mdx); they cannot sit inside the RequireSession group.
+        app.MapPost("/api/safety-hub/suspended/@me", DocsSuspendedHub);
+        app.MapPut("/api/safety-hub/suspended/request-review/{classificationId:long}", DocsSuspendedRequestReview);
+        app.MapPost("/api/safety-hub/suspended/check-verification", DocsCheckVerification);
+        app.MapPost("/api/safety-hub/suspended/request-verification", DocsRequestVerification);
         api.MapGet("/safety-hub/suspended/@me", Standing);
-        api.MapMethods("/safety-hub/request-review/{classificationId:long}", ["PUT", "POST"], RequestReview);
+        api.MapPut("/safety-hub/request-review/{classificationId:long}", DocsRequestReview);
+        api.MapPost("/safety-hub/request-review/{classificationId:long}", RequestReview);
         api.MapGet("/users/@me/consent", GetConsent);
         api.MapPost("/users/@me/consent", PostConsent);
         api.MapPost("/mfa/finish", MfaFinish);

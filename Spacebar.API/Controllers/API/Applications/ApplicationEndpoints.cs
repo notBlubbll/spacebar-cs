@@ -82,6 +82,7 @@ public static partial class ApplicationEndpoints
         Map("POST", App + "/reset", ResetClientSecret);
         MapApplicationsStoreAndRoleConnections(app);
         MapApplicationManagement(app);
+        MapEntitlementDocGaps(app);
     }
 
     private sealed class Request(HttpContext http, SqlConnection connection, SqlTransaction transaction, long user, SpacebarSnowflake ids)

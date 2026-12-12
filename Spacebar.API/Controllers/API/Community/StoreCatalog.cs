@@ -45,11 +45,11 @@ public static partial class CommunityEndpoints
         Route(api, "GET", "/collectibles-categories/v2", CollectibleCategoriesV2);
         Route(api, "GET", "/collectibles-shop", CollectibleShop);
         Route(api, "GET", "/collectibles-products/{sku_id}", CollectibleProduct);
+        Route(api, "GET", "/collectibles-shop-tab-layouts/{collectibles_shop_tab}", CollectibleShopTabLayout);
         Route(api, "GET", "/shop/search", ShopSearch);
         Route(api, "GET", "/storefront/collections", StorefrontCollections);
         Route(api, "GET", "/storefront/collections/applications", StorefrontApplications);
         Route(api, "GET", "/storefront/recommended-items", StorefrontRecommendedItems);
-        Route(api, "GET", "/store/published-listings/skus", PublishedListingSkus);
         Route(api, "GET", "/sticker-packs/{pack_id}", StickerPack, anonymous: true);
         MapApplicationDirectory(api);
         MapGifsAndBadges(api);
@@ -105,6 +105,18 @@ public static partial class CommunityEndpoints
             },
         };
         return shaped;
+    }
+
+    // collectibles.mdx (docs.discord.food pages/resources/collectibles): GET
+    // /collectibles-shop-tab-layouts/{collectibles_shop_tab}. The tab is one of home, catalog,
+    // orbs, avatar-decorations, profile-effects, nameplates, profile-frames, bundles, layout,
+    // collection-index or game-shops. The layout ids are not documented, so answer a stable
+    // slug of the tab that the client can key on. Moved from Docs/CollectiblesDocGaps.cs.
+    private static Task<IResult> CollectibleShopTabLayout(Request r)
+    {
+        var tab = (r.Http.Request.RouteValues["collectibles_shop_tab"]?.ToString() ?? "")
+            .Trim().ToLowerInvariant().Replace('-', '_');
+        return Task.FromResult(Results.Json(new { layout_id = tab.Length == 0 ? "collectibles_shop" : "collectibles_shop_" + tab }));
     }
 
     // collectibles-categories/index.ts: the category array alone.
@@ -396,15 +408,6 @@ public static partial class CommunityEndpoints
         return Results.Json(new { collections = page.Select(category => StorefrontOf(category, include)).ToArray(), total = listed.Count });
     }
 
-    // store/published-listings/skus.ts: the guild-powerups application returns its fixture listings;
-    // every other application_id (including none) returns []. The sibling /:sku_id route is not in this slice.
-    private static Task<IResult> PublishedListingSkus(Request r)
-    {
-        const string powerupsApplication = "1340102344645283891";
-        if (r.Query("application_id") == powerupsApplication)
-            return Task.FromResult(Results.Json(GuildPowerupListings(), PowerupListingJson));
-        return Task.FromResult(Results.Json(Array.Empty<object>()));
-    }
 
     // sticker-packs/#pack_id/index.ts: findStickerPack, else HTTPError("Unknown sticker pack", 404).
     // The entity's toJSON is the columns plus the ordered stickers (pack_upload is not a native column).

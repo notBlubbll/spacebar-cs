@@ -30,12 +30,18 @@ public static partial class AccountEndpoints
         {
             try { return await next(context); }
             catch (AccountError e) { return e.Result; }
+            catch (Microsoft.Data.SqlClient.SqlException e) when (e.Number == 1205)
+            {
+                return Results.Json(new { code = 0, message = "Concurrent update. Retry the request." }, statusCode: 409);
+            }
         });
         // Same session resolution as CommunityEndpoints.Route: the buyer is the Authorization bearer.
         api.MapPost("/virtual-currency/skus/{sku_id}/redeem", RedeemCollectible).AddEndpointFilter(InstanceEndpoints.RequireSession);
         var me = api.MapGroup("/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         me.MapPut("/claim-premium-collectibles-product", ClaimCollectible);
         me.MapGet("/collectibles-purchases", ListCollectiblePurchases);
+        // collectibles.mdx: PUT {category_id} -> owned products. Moved from Docs/CollectiblesDocGaps.cs.
+        me.MapPut("/claim-reward-category-product", ClaimRewardCategoryProduct);
         MapEntitlements(api);
     }
 
@@ -329,4 +335,45 @@ public static partial class AccountEndpoints
     }
 
     private static IResult UnknownSku() => Results.Json(new { code = 10027, message = "Unknown SKU" }, statusCode: 404);
+
+    // collectibles.mdx (docs.discord.food pages/resources/collectibles): PUT
+    // /users/@me/claim-reward-category-product with {category_id}. A reward category is a store
+    // category (pack) that hands out its products for free. The first claimable product the
+    // caller does not own yet is granted exactly like a premium claim (collection row plus a
+    // type-13 entitlement) and the owned products are returned. An unknown category is
+    // UNKNOWN_SKU (10027, 404), the same error claim-premium uses.
+    private static async Task<IResult> ClaimRewardCategoryProduct(JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("category_id", out var category)
+            || category.ValueKind != JsonValueKind.String || category.GetString() is not string categoryId)
+            return UnknownSku();
+        var user = ClientCompatibility.UserId(http);
+        await using var db = await database.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        var catalog = await LoadCollectibleCatalog(db, tx, http, ct);
+        var products = catalog.Values
+            .Where(product => product.GetValueOrDefault("category_sku_id") as string == categoryId)
+            .ToList();
+        if (products.Count == 0) return UnknownSku();
+        var owned = await OwnedCollectibles(db, tx, user, http, ct);
+        var ownedSkus = owned.Select(product => product.GetValueOrDefault("sku_id") as string)
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        // Bundles and variants groups are not projected by OwnedCollectibles, so claiming them
+        // again would mint a new entitlement on every call. Their members are claimable instead.
+        var reward = products
+            .Where(product => CollectibleType(product) is not (1000 or 2000))
+            .Where(product => !ownedSkus.Contains(product.GetValueOrDefault("sku_id") as string ?? ""))
+            .OrderBy(product => product.GetValueOrDefault("sku_id") as string, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (reward is not null)
+        {
+            var sku = (string)reward["sku_id"]!;
+            await GrantCollectible(db, tx, user, sku, catalog, http, ct);
+            await GrantEntitlement(db, tx, http.RequestServices.GetRequiredService<SpacebarSnowflake>(), user, sku,
+                reward, CollectiblesRedemptionApplication, EntitlementCollectible, ct);
+            owned = await OwnedCollectibles(db, tx, user, http, ct);
+        }
+        await tx.CommitAsync(ct);
+        return Results.Json(owned);
+    }
 }

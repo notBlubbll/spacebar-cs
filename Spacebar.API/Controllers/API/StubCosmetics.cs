@@ -21,10 +21,6 @@ internal static class StubCosmetics
         // (outbound-promotions.ts is a TODO returning []). There is no ad or promotion provider to
         // decision against upstream, so the deterministic local decision is the same null decision for
         // every caller: no quest is issued, no outbound code is minted, and nothing is charged.
-        Fixture("/quests/@me", """{"quests":[],"excluded_quests":[],"quest_enrollment_blocked_until":null,"quest_access_suspended_until":null}""");
-        Fixture("/quests/@me/claimed", """{"quests":[]}""");
-        Fixture("/quests/decision", """{"request_id":null,"quest":null,"creative":null,"ad_identifiers":null,"ad_context":null,"response_ttl_seconds":86400}""");
-        Fixture("/quests/get-decisions", """{"request_id":null,"decisions":[]}""");
         Fixture("/promotions", "[]");
         Fixture("/users/@me/outbound-promotions/codes", "[]");
         // /users/@me/entitlements and /guilds/{guild_id}/entitlements read the native
@@ -32,7 +28,6 @@ internal static class StubCosmetics
         Fixture("/users/@me/program-rewards", """{"rewards":[]}""");
         Fixture("/users/@me/survey", """{"survey":null}""");
         Fixture("/users/@me/custom-themes", """{"custom_themes":[]}""");
-        Fixture("/users/@me/referrals/eligibility", """{"referrals_remaining":0,"sent_user_ids":[],"refresh_at":null,"recipient_status":{},"has_eligible_friends":false}""");
         Fixture("/guilds/{guildId}/admin-server-eligibility", """{"eligible_for_admin_server":false}""");
         api.MapPost("/users/@me/meaningfully-online", () => Results.NoContent());
         api.MapPatch("/messages/explicit-media", () => Results.NoContent());
@@ -41,11 +36,7 @@ internal static class StubCosmetics
 
         // Other fixed empty states identified in the pinned route tree.
         Fixture("/storefront/promotions", """{"promotions":[]}""");
-        Fixture("/storefront/products/skus", """{"products":[]}""");
         Fixture("/collectibles-collection-sequenced-offers", """{"collection_id":null,"starts_at":null,"ends_at":null,"promotions":[]}""");
-        Fixture("/partner-sdk/storefront-config", """{"storefronts":[],"announcement_modal_config":null}""");
-        Fixture("/family-center/@me", """{"teen_audit_log":null,"linked_users":[],"users":[]}""");
-        Fixture("/users/@me/linked-users", """{"linked_users":[],"users":[]}""");
         Fixture("/users/@me/virtual-currency/balance", """{"balance":0}""");
         Fixture("/users/@me/virtual-currency/total-redeemed", """{"total_redeemed":0}""");
         Fixture("/guilds/{guildId}/top-games", """{"top_games":[]}""");

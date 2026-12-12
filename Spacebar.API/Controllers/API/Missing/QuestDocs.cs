@@ -1,37 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord API docs: https://docs.discord.food/resources/quests (pages/resources/quests.mdx,
-// discord-userdoccers master).
+// Quests documentation gaps for https://docs.discord.food/resources/quests
+// (pages/resources/quests.mdx, discord-userdoccers master), consolidated from
+// Docs/QuestsDocGaps.cs into Missing/QuestDocs.cs next to BillingMissing and registered from
+// MapMissingClientRoutes.
 //
 // The canary quest hub (Extras/MissingClientRoutes.cs with Missing/BillingMissing.cs) already
-// registers every nested quest pattern for all methods behind auth, and StubCosmetics maps four
-// fixed fixtures. This file replaces those stubs with the documented shapes, backed by
-// deterministic local quest data: this instance has no ad provider, so the catalog below is the
-// whole quest universe and nothing here contacts Discord's ad service.
+// registers every nested quest pattern for all methods behind auth, and StubCosmetics mapped four
+// fixed fixtures (now removed in favour of these handlers). This controller replaces those stubs
+// with the documented shapes, backed by deterministic local quest data: this instance has no ad
+// provider, so the catalog below is the whole quest universe and nothing contacts Discord's ad
+// service.
 //
-//   GET    /quests/@me                                    fixture override (Order -1)
-//   GET    /quests/@me/claimed                            fixture override
-//   GET    /quests/{quest.id}                             not registered anywhere before
-//   GET    /quests/{quest.id}/preview                     hub handler
-//   GET    /quests/decision                              fixture override
-//   GET    /quests/earned-decision                       hub handler
-//   GET    /quests/get-decisions                         fixture override
-//   GET    /quests/preview                               hub handler
-//   POST   /quests/{quest.id}/enroll                      hub handler
-//   POST   /quests/{quest.id}/claim-reward                hub handler
-//   POST   /quests/creatives/{ad_creative.id}/claim-reward hub handler
-//   GET    /quests/{quest.id}/reward-code                 hub handler
-//   POST   /quests/{quest.id}/heartbeat                   hub handler
-//   POST   /quests/{quest.id}/video-progress              hub handler
-//   POST   /quests/{quest.id}/console/start               hub handler
-//   POST   /quests/{quest.id}/console/stop                hub handler
-//   POST   /quests/{quest.id}/preview/complete            hub handler
-//   DELETE /quests/{quest.id}/preview/status              hub handler
-//   DELETE /quests/reset-recent-quest-completions         hub handler
-//   POST   /quests/{quest.id}/dismissible-content/{quest_content_type}/dismiss hub handler
-//   DELETE /quests/{quest.id}/preview/dismissibility      hub handler
-//
-// The four fixture routes keep their exact upstream JSON when no documented input or local state
-// applies, because Test/Spacebar.Server/contracts/activities_extras_contract.py pins them
+// The four former fixture routes keep their exact upstream JSON when no documented input or local
+// state applies, because Test/Spacebar.Server/contracts/activities_extras_contract.py pins them
 // (STORE-S02): @me lists only accepted quests (none for a fresh account) and decision/get-decisions
 // answer the empty decision when no placement is supplied. With a placement, or after a quest is
 // accepted, they answer real data instead.
@@ -47,11 +28,10 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Routing;
 
 namespace Spacebar.Server;
 
-public static class QuestsDocGapsEndpoints
+internal static class QuestDocs
 {
     // ------------------------------------------------------------------ quest catalog
 
@@ -155,12 +135,20 @@ public static class QuestsDocGapsEndpoints
         // routes (@me, decision, preview, ...) winning.
         app.MapGet("/api/quests/{id:long}", GetQuestConfig);
 
-        // StubCosmetics fixtures: duplicate templates are an AmbiguousMatchException unless the
-        // override has a lower Order (same pattern as EmojiDocGaps/CheckpointDocGaps).
-        Override(app, "GET", "/api/quests/@me", ListCurrentQuests);
-        Override(app, "GET", "/api/quests/@me/claimed", ListClaimedQuests);
-        Override(app, "GET", "/api/quests/decision", GetQuestPlacement);
-        Override(app, "GET", "/api/quests/get-decisions", GetQuestDecisions);
+        // The StubCosmetics fixtures for these four templates were removed, so they are now
+        // mapped once, here.
+        var api = app.MapGroup("/api/quests").AddEndpointFilter(InstanceEndpoints.RequireSession);
+        api.MapGet("/@me", ListCurrentQuests);
+        api.MapGet("/@me/claimed", ListClaimedQuests);
+        api.MapGet("/decision", GetQuestPlacement);
+        api.MapGet("/get-decisions", GetQuestDecisions);
+    }
+
+    // quests.mdx: GET /quests/{quest.id} (unauthenticated, "Quest must be currently active").
+    private static IResult GetQuestConfig(HttpContext http)
+    {
+        if (!TryActiveQuest(http, out var quest)) return UnknownQuest();
+        return Results.Json(QuestConfig(quest));
     }
 
     private static void MapHubHandlers()
@@ -183,22 +171,6 @@ public static class QuestsDocGapsEndpoints
         MissingClientRoutes.Handle("/api/quests/{id}/preview/dismissibility", ResetDismissibility);
     }
 
-    private static void Override(WebApplication app, string method, string pattern, Delegate handler) =>
-        app.MapMethods(pattern, [method], handler)
-            .AddEndpointFilter(InstanceEndpoints.RequireSession)
-            .Add(builder =>
-            {
-                if (builder is RouteEndpointBuilder endpoint) endpoint.Order = -1;
-            });
-
-    // ------------------------------------------------------------------ GET routes
-
-    // quests.mdx: GET /quests/{quest.id} (unauthenticated, "Quest must be currently active").
-    private static IResult GetQuestConfig(HttpContext http)
-    {
-        if (!TryActiveQuest(http, out var quest)) return UnknownQuest();
-        return Results.Json(QuestConfig(quest));
-    }
 
     // quests.mdx: GET /quests/{quest.id}/preview -> quest object (previewers only).
     private static async Task<IResult> GetQuestPreview(HttpContext http)

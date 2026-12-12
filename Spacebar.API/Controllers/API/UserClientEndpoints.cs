@@ -6,7 +6,7 @@ using Microsoft.Extensions.Caching.Memory;
 
 namespace Spacebar.Server;
 
-internal static class UserClientEndpoints
+internal static partial class UserClientEndpoints
 {
     internal static void AddCountryLookup(this IServiceCollection services)
     {
@@ -94,6 +94,7 @@ internal static class UserClientEndpoints
         users.MapMethods("/billing/payment-sources", ["GET", "POST"], () => new[] { example });
         users.MapMethods("/billing/payment-sources/{paymentSourceId}", ["GET", "PATCH"], () => single);
         users.MapDelete("/billing/payment-sources/{paymentSourceId}", () => Results.NoContent());
+        MapBillingDocRoutes(users);
     }
 }
 

@@ -59,14 +59,13 @@ public static partial class MissingClientRoutes
         // ---- safety-hub / safety-flows -------------------------------------------------------
         SafetyHandle("/api/safety-flows/resend/email/reverification/pincode", SafetyResendEmailPincode);
         SafetyHandle("/api/safety-flows/task", SafetyFlowTask);
-        SafetyHandle("/api/safety-hub/suspended/check-verification", SafetyCheckVerification);
-        SafetyHandle("/api/safety-hub/suspended/request-review/{id}", SafetySuspendedRequestReview);
-        SafetyHandle("/api/safety-hub/suspended/request-verification", SafetyRequestVerification);
 
         // ---- checkpoint ----------------------------------------------------------------------
         SafetyHandle("/api/checkpoint", SafetyCheckpoint);
         SafetyHandle("/api/checkpoint/complete", SafetyCheckpointComplete);
         SafetyHandle("/api/checkpoint/reset", SafetyCheckpointReset);
+        // docs.discord.food checkpoint.mdx: POST /checkpoint/loot -> 204. Not in Patterns.
+        Extra("/api/checkpoint/loot", SafetyCheckpointLootRoute);
 
         // ---- debug / debug-logs / private -----------------------------------------------------
         SafetyHandle("/api/debug-logs/{id}/{id2}", SafetyDebugLog);
@@ -447,7 +446,7 @@ public static partial class MissingClientRoutes
         long user = ClientCompatibility.UserId(http);
         await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
         if (HttpMethods.IsGet(http.Request.Method))
-            return Results.Json(SafetyCheckpoint(await SafetyReadState(db, user, "checkpoint", http.RequestAborted)));
+            return await SafetyCheckpointRecap(http, db, user, http.RequestAborted);
 
         var body = await SafetyBody(http);
         if (body.ValueKind != JsonValueKind.Object) return SafetyError(400, 50035, "Invalid Form Body");
@@ -502,92 +501,6 @@ public static partial class MissingClientRoutes
     }
 
     // ------------------------------------------------------------------ safety hub / flows
-
-    private static async Task<IResult> SafetyCheckVerification(HttpContext http)
-    {
-        long user = ClientCompatibility.UserId(http);
-        await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
-        await using var cmd = AccountSql.Command(db, """
-            SELECT u.disabled,u.age_restricted_until,s.suspended_until FROM dbo.users u
-            LEFT JOIN dbo.automod_user_state s ON s.user_id=u.id WHERE u.id=@id;
-            """, null, ("id", user));
-        await using var reader = await cmd.ExecuteReaderAsync(http.RequestAborted);
-        if (!await reader.ReadAsync(http.RequestAborted)) return Results.Unauthorized();
-        bool disabled = reader.GetBoolean(0);
-        DateTime? ageRestricted = reader.IsDBNull(1) ? null : AccountSql.Utc(reader.GetValue(1)).UtcDateTime;
-        DateTime? suspended = reader.IsDBNull(2) ? null : AccountSql.Utc(reader.GetValue(2)).UtcDateTime;
-        var now = DateTime.UtcNow;
-        bool ageBlocked = ageRestricted is { } age && age > now;
-        bool suspendedNow = disabled || suspended is { } until && until > now;
-        return Results.Json(new
-        {
-            verified = !ageBlocked && !suspendedNow,
-            suspended = suspendedNow,
-            age_restricted = ageBlocked,
-            disabled,
-            can_request_verification = ageBlocked,
-            can_request_review = suspendedNow,
-            methods = System.Array.Empty<object>(),
-            checked_at = SafetyIso(DateTimeOffset.UtcNow)
-        });
-    }
-
-    private static async Task<IResult> SafetyRequestVerification(HttpContext http)
-    {
-        long user = ClientCompatibility.UserId(http);
-        var body = await SafetyBody(http);
-        // Gravecord sends the AgeVerificationMethod enum as a number; the web client sends a name.
-        var method = SafetyField(body, "method")
-            ?? (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("method", out var numeric) && numeric.TryGetInt32(out var methodId)
-                ? methodId.ToString(CultureInfo.InvariantCulture) : null);
-        if (method is { Length: > 64 }) return SafetyError(400, 50035, "Invalid verification method");
-        var classification = SafetySnowflake(body, "from_classification_id");
-        var token = SafetyField(body, "token");
-        await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
-        var state = await SafetyMutateState(db, user, "age_verification_request", stored =>
-        {
-            stored["status"] = "pending";
-            stored["method"] = method ?? "email";
-            stored["from_classification_id"] = classification is long id ? AccountSql.Id(id) : null;
-            stored["has_token"] = token is not null;
-            stored["requested_at"] = SafetyIso(DateTimeOffset.UtcNow);
-        }, http.RequestAborted);
-        // unverified: the actual age-verification provider is external; this records the local request.
-        return Results.Json(new
-        {
-            status = SafetyText(state["status"]) ?? "pending",
-            method = SafetyText(state["method"]),
-            request_id = Guid.NewGuid().ToString("N"),
-            methods = System.Array.Empty<object>(),
-            can_check = true,
-            requested_at = SafetyText(state["requested_at"])
-        });
-    }
-
-    private static async Task<IResult> SafetySuspendedRequestReview(HttpContext http)
-    {
-        var idText = SafetyRoute(http, "id");
-        if (!long.TryParse(idText, NumberStyles.None, CultureInfo.InvariantCulture, out var classificationId))
-            return SafetyError(404, 404, "Unknown violation");
-        long user = ClientCompatibility.UserId(http);
-        var body = await SafetyBody(http);
-        int? signal = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("signal", out var s) && s.TryGetInt32(out var picked) && picked is >= 0 and <= 3 ? picked : null;
-        var input = SafetyTruncate(SafetyField(body, "user_input"), 2000);
-        await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
-        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, http.RequestAborted);
-        object? current;
-        await using (var lookup = AccountSql.Command(db, "SELECT appeal_status FROM dbo.user_violations WITH (UPDLOCK,HOLDLOCK) WHERE id=@id AND user_id=@u;", tx, ("id", classificationId), ("u", user)))
-            current = await lookup.ExecuteScalarAsync(http.RequestAborted);
-        if (current is null) return SafetyError(404, 404, "Unknown violation");
-        if (current is not DBNull) return SafetyError(400, 400, "This violation has already been appealed");
-        await using (var appeal = AccountSql.Command(db, """
-            UPDATE dbo.user_violations SET appeal_status=1,appealed_at=SYSUTCDATETIME(),appeal_signal=@signal,appeal_user_input=@input
-            WHERE id=@id AND user_id=@u AND appeal_status IS NULL;
-            """, tx, ("id", classificationId), ("u", user), ("signal", signal), ("input", input)))
-            if (await appeal.ExecuteNonQueryAsync(http.RequestAborted) == 0) return SafetyError(400, 400, "This violation has already been appealed");
-        await tx.CommitAsync(http.RequestAborted);
-        return Results.NoContent();
-    }
 
     private static async Task<IResult> SafetyFlowTask(HttpContext http)
     {

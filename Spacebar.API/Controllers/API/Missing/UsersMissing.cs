@@ -40,6 +40,12 @@ public static partial class MissingClientRoutes
 
     static partial void RegisterUsersMissing()
     {
+        RegisterUserBillingDocs();
+        RegisterSubscriptionDocs();
+        RegisterReferralDocs();
+        RegisterPr577Docs();
+        RegisterPr595Docs();
+        RegisterWishlistDocs();
         // ---- achievements --------------------------------------------------------------------
         // Gravecord orb_wallet.rs: GET list, POST claim, POST unread-ack; shop.rs reads
         // has_unread_new_achievement / has_unclaimed_achievements from unread-state.
@@ -106,13 +112,6 @@ public static partial class MissingClientRoutes
 
         // ---- premium --------------------------------------------------------------------------
         // Gravecord boost_cancel.rs / boost_uncancel.rs: POST with no body.
-        Handle("/api/users/@me/guilds/premium/subscription-slots/{id}/cancel", UsersAuth(http => GuildBoosts.SetCanceled(http, true)));
-        Handle("/api/users/@me/guilds/premium/subscription-slots/{id}/uncancel", UsersAuth(http => GuildBoosts.SetCanceled(http, false)));
-        UsersJson("/api/users/@me/guilds/premium/subscriptions/cooldown", new { });
-        UsersJson("/api/users/@me/premium-group/invites", System.Array.Empty<object>());
-        UsersByMethod("/api/users/@me/premium-group/invites/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersJson("/api/users/@me/premium-group/membership", new { });
         UsersJson("/api/users/@me/premium-usage", new { });
 
         // ---- gifts ----------------------------------------------------------------------------
@@ -204,24 +203,8 @@ public static partial class MissingClientRoutes
         // Method-correct empty shapes for the Gravecord call sites and the xHyroM method table.
         // These do not charge, refund or mutate a subscription; the contract records them as
         // unverified provider surfaces.
-        UsersOn("/api/users/@me/billing/subscriptions/{id}/eligible-users", "GET", () => Results.Json(System.Array.Empty<object>()));
-        UsersOn("/api/users/@me/billing/subscriptions/{id}/invites", "POST", () => Results.NoContent());
-        UsersOn("/api/users/@me/billing/subscriptions/{id}/members/{id2}/invite", "DELETE", () => Results.NoContent());
-        UsersOn("/api/users/@me/billing/subscriptions/{id}/members/{id2}", "DELETE", () => Results.NoContent());
-        UsersOn("/api/users/@me/billing/user-offer/redeem", "POST", () => Results.Json(new { }));
-        UsersByMethod("/api/users/@me/billing/subscriptions/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersOn("/api/users/@me/billing/subscriptions/{id}/preview", "PATCH", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/subscriptions/preview", "POST", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/payment-source-creation-context", "GET", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/payments/{id}/void", "POST", () => Results.NoContent());
         UsersOn("/api/users/@me/billing/stripe/payment-intents/payments/{id}", "GET", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/invoice", "POST", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/user-offer", "POST", () => Results.Json(new { }));
-        UsersOn("/api/users/@me/billing/user-offer/ack", "POST", () => Results.NoContent());
-        UsersOn("/api/users/@me/billing/paypal/billing-agreement-tokens", "POST", () => Results.Json(new { }));
         UsersOn("/api/users/@me/billing/eligible-application-subscription-guilds", "GET", () => Results.Json(System.Array.Empty<object>()));
-        UsersOn("/api/users/@me/billing/nitro-affinity", "GET", () => Results.Json(new { }));
 
         // ---- literal route shadowed by the native /relationships/{id} route -------------------
         // docs.discord.food: POST {user_ids, token} -> {failed_requests, successful_requests}.

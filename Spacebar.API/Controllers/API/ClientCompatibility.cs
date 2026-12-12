@@ -38,13 +38,7 @@ internal static class ClientCompatibility
         using var stream = typeof(ClientCompatibility).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.store.json")
             ?? throw new InvalidDataException("Missing upstream store fixtures.");
         var store = JsonSerializer.Deserialize<JsonElement>(stream);
-        api.MapGet("/store/published-listings/skus/{skuId}", () => store.GetProperty("skuListing"));
-        api.MapGet("/store/published-listings/applications/{applicationId}", () => store.GetProperty("applicationListing"));
         api.MapGet("/store/published-listings/applications/{applicationId}/subscription-plans", () => store.GetProperty("applicationPlans"));
-        // skus/#sku_id/subscription-plans.ts: res.sendStatus(404) for an unknown SKU, which is
-        // Express's text/plain "Not Found" body, not an empty response.
-        api.MapGet("/store/published-listings/skus/{skuId}/subscription-plans", (string skuId) =>
-            store.GetProperty("skuPlans").TryGetProperty(skuId, out var plans) ? Results.Ok(plans) : Results.Text("Not Found", statusCode: 404));
     }
 
     internal static readonly object AuthenticatedUser = new();

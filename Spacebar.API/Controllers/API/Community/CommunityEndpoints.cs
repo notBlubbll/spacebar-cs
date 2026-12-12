@@ -26,6 +26,8 @@ public static partial class CommunityEndpoints
         // Shop, application directory, GIF autocomplete and profile-badge detail
         // (StoreCatalog / ApplicationDirectory / GifsAndBadges). Same partial class.
         MapStoreDirectory(api);
+        // docs.discord.food store.mdx routes (Docs/StoreDocGaps.cs consolidated here).
+        StoreDocs.Map(app);
         ChatEndpoints.MapThreadRoutes(app);
     }
 

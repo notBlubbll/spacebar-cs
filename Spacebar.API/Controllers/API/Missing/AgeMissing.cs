@@ -41,7 +41,11 @@ public static partial class MissingClientRoutes
         Register("/api/age-verification/incode/interview", IncodeInterview);
 
         // family-center
-        Register("/api/family-center/@me/link-code", FamilyLinkCode);
+        Register("/api/family-center/@me/link-code", FamilyCenterLinkCode);
+        // docs.discord.food family-center.mdx overview and linked-users CRUD. Neither template is
+        // in the hub's generated pattern list, so Extra() maps them; each handler gates methods.
+        Extra("/api/family-center/@me", FamilyCenterOverviewRoute);
+        Extra("/api/users/@me/linked-users", FamilyCenterLinkedUsersRoute);
         Register("/api/family-center/{id}/consents", FamilyConsents);
         Register("/api/family-center/{id}/settings-and-consents", FamilySettingsAndConsents);
         Register("/api/family-center/{id}/settings-proto", FamilySettingsProto);
@@ -348,35 +352,6 @@ public static partial class MissingClientRoutes
 
     // ------------------------------------------------------------------ family center
 
-    private static async Task<IResult> FamilyLinkCode(HttpContext http, CancellationToken ct)
-    {
-        var user = await User(http);
-        if (user is not long userId) return SpacebarHttp.Unauthenticated(http.Request);
-        await using var db = await Database(http).OpenAsync(ct);
-        // GET is the documented method (gravecord refreshes it every 300s): return the active
-        // code, minting one when there is none. POST is accepted as an explicit refresh.
-        if (HttpMethods.IsGet(http.Request.Method) || HttpMethods.IsHead(http.Request.Method))
-        {
-            var active = (await Rows(db, "missing.family.code.", ct))
-                .Where(row => !Expired(row.Value) && row.Value.TryGetProperty("user_id", out var owner) && owner.GetString() == AccountSql.Id(userId))
-                .Select(row => row.Value).FirstOrDefault();
-            if (active.ValueKind == JsonValueKind.Object)
-                return Results.Json(new
-                {
-                    code = active.GetProperty("code").GetString(),
-                    expires_at = active.GetProperty("expires_at").GetString(),
-                });
-        }
-        var now = DateTime.UtcNow;
-        // Gravecord's LINK_CODE_TTL_SECS is 300 seconds.
-        var expires = now.AddMinutes(5);
-        var code = RandomNumberGenerator.GetString("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 8);
-        await SetRow(db, "missing.family.code." + code, new Dictionary<string, object?>
-        {
-            ["code"] = code, ["user_id"] = AccountSql.Id(userId), ["created_at"] = Iso(now), ["expires_at"] = Iso(expires),
-        }, ct);
-        return Results.Json(new { code, expires_at = Iso(expires) });
-    }
 
     private static async Task<IResult> FamilyConsents(HttpContext http, CancellationToken ct)
     {

@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord API docs: https://docs.discord.food/resources/checkpoint (pages/resources/checkpoint.mdx)
-//   GET  /api/checkpoint       Get Checkpoint
+// Checkpoint documentation gaps for https://docs.discord.food/resources/checkpoint
+// (pages/resources/checkpoint.mdx), consolidated from Docs/CheckpointDocGaps.cs into
+// Missing/SafetyMissing.cs's partial.
+//   GET  /api/checkpoint       Get Checkpoint (yearly recap)
 //   POST /api/checkpoint/loot  Claim Checkpoint Avatar Decoration -> 204, empty body
 //
-// The canary-client safety-checkpoint flow (Extras/MissingClientRoutes.cs with Missing/
-// SafetyMissing.cs) already owns /api/checkpoint for every method. This file maps the documented
-// GET with Order -1, so it wins for GET only while POST /api/checkpoint, POST /checkpoint/complete
-// and DELETE /checkpoint/reset stay with that flow. To keep the flow contract intact the GET
-// response carries the same state fields, read back from users.data.checkpoint exactly like
-// SafetyMissing does.
-//
-// The yearly recap is computed from local data. Message/emoji/guild/DM counters are real; voice
-// minutes and per-game sessions are not persisted anywhere in this schema, so those sections are
-// honest zeros/nulls with the documented field names instead of invented numbers.
+// The canary safety-checkpoint flow owns /api/checkpoint for every method; the GET branch now
+// answers the documented recap while POST /checkpoint, POST /checkpoint/complete and
+// DELETE /checkpoint/reset keep the safety-flow behavior. The recap's message/emoji/guild/DM
+// counters are real local data; voice minutes and per-game sessions are not persisted in this
+// schema, so those sections are honest zeros/nulls with the documented field names.
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -22,47 +19,34 @@ using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
 
-public static class CheckpointDocGapsEndpoints
+public static partial class MissingClientRoutes
 {
     // checkpoint.mdx example decoration: a snail avatar decoration (type 0 = avatar decoration).
     // Media lives under the collectibles-shop CDN path, like Community/StoreCatalog.cs.
-    private const string DecorationSku = "1440174638930853954";
-    private const string DecorationAsset = "a_523d7733d1b88cfbad5b082d062defc4";
-    private const string DecorationLabel = "A snail avatar decoration.";
+    private const string CheckpointDecorationSku = "1440174638930853954";
+    private const string CheckpointDecorationAsset = "a_523d7733d1b88cfbad5b082d062defc4";
+    private const string CheckpointDecorationLabel = "A snail avatar decoration.";
 
     // <:name:id> and <a:name:id> custom emoji tokens.
-    private static readonly Regex CustomEmoji = new("<(a?):([A-Za-z0-9_~]+):(\\d+)>", RegexOptions.CultureInvariant);
-
-    public static void Map(WebApplication app)
-    {
-        // Lower Order than the hub's all-method /api/checkpoint endpoint: GET resolves here,
-        // every other method keeps the safety flow.
-        app.MapGet("/api/checkpoint", GetCheckpoint)
-            .AddEndpointFilter(InstanceEndpoints.RequireSession)
-            .Add(builder => ((Microsoft.AspNetCore.Routing.RouteEndpointBuilder)builder).Order = -1);
-        app.MapPost("/api/checkpoint/loot", ClaimLoot)
-            .AddEndpointFilter(InstanceEndpoints.RequireSession);
-    }
+    private static readonly Regex CheckpointCustomEmoji = new("<(a?):([A-Za-z0-9_~]+):(\\d+)>", RegexOptions.CultureInvariant);
 
     // ------------------------------------------------------------------ GET /checkpoint
 
-    private static async Task<IResult> GetCheckpoint(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    private static async Task<IResult> SafetyCheckpointRecap(HttpContext http, SqlConnection db, long user, CancellationToken ct)
     {
-        var user = ClientCompatibility.UserId(http);
         var userId = AccountSql.Id(user);
-        await using var db = await database.OpenAsync(ct);
 
         // Calendar year of the recap, in UTC.
         var now = DateTime.UtcNow;
         var from = new DateTime(now.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var to = from.AddYears(1);
 
-        var (messageTotal, topMonth) = await MessageStats(db, user, from, to, ct);
-        var percentile = await MessagePercentile(db, messageTotal, from, to, ct);
-        var (emojiTotal, topEmojis) = await EmojiStats(db, user, userId, from, to, ct);
-        var (guildsJoined, topGuilds) = await GuildStats(db, user, from, to, ct);
-        var (sidekick, topUsers) = await DmStats(db, user, from, to, ct);
-        var games = await GameTotal(db, user, ct);
+        var (messageTotal, topMonth) = await CheckpointMessageStats(db, user, from, to, ct);
+        var percentile = await CheckpointMessagePercentile(db, messageTotal, from, to, ct);
+        var (emojiTotal, topEmojis) = await CheckpointEmojiStats(db, user, userId, from, to, ct);
+        var (guildsJoined, topGuilds) = await CheckpointGuildStats(db, user, from, to, ct);
+        var (sidekick, topUsers) = await CheckpointDmStats(db, user, from, to, ct);
+        var games = await CheckpointGameTotal(db, user, ct);
 
         // Deterministic activity score; the percentile is the message percentile because
         // cross-user emoji/voice/game history is not available.
@@ -71,7 +55,7 @@ public static class CheckpointDocGapsEndpoints
         var response = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["card_id"] = (int)(user % 10),
-            ["avatar_decoration"] = DecorationItem(),
+            ["avatar_decoration"] = CheckpointDecorationItem(),
             ["power_level"] = powerLevel,
             ["power_level_percentile"] = percentile,
             ["messages"] = new Dictionary<string, object?>
@@ -111,9 +95,9 @@ public static class CheckpointDocGapsEndpoints
         if (sidekick is not null) response["sidekick"] = sidekick;
 
         // The canary safety-checkpoint flow shares this path; keep its documented fields.
-        var flow = await CheckpointState(db, user, ct);
-        response["required"] = Flag(flow["required"]);
-        response["state"] = Text(flow["state"]) ?? "none";
+        var flow = await CheckpointFlowState(db, user, ct);
+        response["required"] = CheckpointFlag(flow["required"]);
+        response["state"] = CheckpointText(flow["state"]) ?? "none";
         response["step"] = flow["step"]?.DeepClone();
         response["steps"] = flow["steps"]?.DeepClone() ?? new JsonArray();
         response["token"] = flow["token"]?.DeepClone();
@@ -126,25 +110,25 @@ public static class CheckpointDocGapsEndpoints
 
     // The free checkpoint decoration: the documented example's snail, served like any other
     // collectible-shop avatar decoration (media endpoint, upstream fallback when not stored).
-    private static Dictionary<string, object?> DecorationItem()
+    private static Dictionary<string, object?> CheckpointDecorationItem()
     {
-        var hash = DecorationAsset.StartsWith("a_", StringComparison.Ordinal) ? DecorationAsset[2..] : DecorationAsset;
+        var hash = CheckpointDecorationAsset.StartsWith("a_", StringComparison.Ordinal) ? CheckpointDecorationAsset[2..] : CheckpointDecorationAsset;
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["type"] = 0,
-            ["id"] = DecorationSku,
-            ["sku_id"] = DecorationSku,
-            ["asset"] = DecorationAsset,
+            ["id"] = CheckpointDecorationSku,
+            ["sku_id"] = CheckpointDecorationSku,
+            ["asset"] = CheckpointDecorationAsset,
             ["assets"] = new Dictionary<string, object?>
             {
-                ["static_image_url"] = $"/media/v1/collectibles-shop/{DecorationSku}/static?v={hash}",
-                ["animated_image_url"] = $"/media/v1/collectibles-shop/{DecorationSku}/animated?v={hash}",
+                ["static_image_url"] = $"/media/v1/collectibles-shop/{CheckpointDecorationSku}/static?v={hash}",
+                ["animated_image_url"] = $"/media/v1/collectibles-shop/{CheckpointDecorationSku}/animated?v={hash}",
             },
-            ["label"] = DecorationLabel,
+            ["label"] = CheckpointDecorationLabel,
         };
     }
 
-    private static async Task<(long Total, object? TopMonth)> MessageStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
+    private static async Task<(long Total, object? TopMonth)> CheckpointMessageStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
     {
         long total;
         await using (var count = AccountSql.Command(db, """
@@ -174,7 +158,7 @@ public static class CheckpointDocGapsEndpoints
     }
 
     // Percentile rank of the user's message count among everyone who sent a message this year.
-    private static async Task<double?> MessagePercentile(SqlConnection db, long mine, DateTime from, DateTime to, CancellationToken ct)
+    private static async Task<double?> CheckpointMessagePercentile(SqlConnection db, long mine, DateTime from, DateTime to, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, """
             WITH per_user AS (
@@ -191,7 +175,7 @@ public static class CheckpointDocGapsEndpoints
         return users < 2 ? null : Math.Round(100.0 * below / users, 3);
     }
 
-    private sealed class EmojiTally
+    private sealed class CheckpointEmojiTally
     {
         public string? Id;
         public string Name = "";
@@ -199,9 +183,9 @@ public static class CheckpointDocGapsEndpoints
         public long Count;
     }
 
-    private static async Task<(long Total, object[] Top)> EmojiStats(SqlConnection db, long user, string userId, DateTime from, DateTime to, CancellationToken ct)
+    private static async Task<(long Total, object[] Top)> CheckpointEmojiStats(SqlConnection db, long user, string userId, DateTime from, DateTime to, CancellationToken ct)
     {
-        var tallies = new Dictionary<string, EmojiTally>(StringComparer.Ordinal);
+        var tallies = new Dictionary<string, CheckpointEmojiTally>(StringComparer.Ordinal);
 
         // Reactions the user added anywhere this year.
         await using (var reactions = AccountSql.Command(db, """
@@ -220,8 +204,8 @@ public static class CheckpointDocGapsEndpoints
                 foreach (var row in rows.OfType<JsonObject>())
                 {
                     if (row["emoji"] is not JsonObject emoji) continue;
-                    if (!HasUser(row["user_ids"], userId) && !HasUser(row["burst_user_ids"], userId)) continue;
-                    AddEmoji(tallies, Text(emoji["id"]), Text(emoji["name"]) ?? "?", Flag(emoji["animated"]));
+                    if (!CheckpointHasUser(row["user_ids"], userId) && !CheckpointHasUser(row["burst_user_ids"], userId)) continue;
+                    CheckpointAddEmoji(tallies, CheckpointText(emoji["id"]), CheckpointText(emoji["name"]) ?? "?", CheckpointFlag(emoji["animated"]));
                 }
             }
         }
@@ -236,10 +220,10 @@ public static class CheckpointDocGapsEndpoints
             while (await reader.ReadAsync(ct))
             {
                 if (reader.GetString(0) is not { Length: > 0 } content) continue;
-                foreach (Match match in CustomEmoji.Matches(content))
-                    AddEmoji(tallies, match.Groups[3].Value, match.Groups[2].Value, match.Groups[1].Value == "a");
+                foreach (Match match in CheckpointCustomEmoji.Matches(content))
+                    CheckpointAddEmoji(tallies, match.Groups[3].Value, match.Groups[2].Value, match.Groups[1].Value == "a");
                 foreach (var rune in content.EnumerateRunes())
-                    if (IsEmoji(rune)) AddEmoji(tallies, null, rune.ToString(), false);
+                    if (CheckpointIsEmoji(rune)) CheckpointAddEmoji(tallies, null, rune.ToString(), false);
             }
         }
 
@@ -252,16 +236,16 @@ public static class CheckpointDocGapsEndpoints
         return (tallies.Values.Sum(x => x.Count), top);
     }
 
-    private static void AddEmoji(Dictionary<string, EmojiTally> tallies, string? id, string name, bool animated)
+    private static void CheckpointAddEmoji(Dictionary<string, CheckpointEmojiTally> tallies, string? id, string name, bool animated)
     {
         var key = id is { Length: > 0 } ? "id:" + id : "name:" + name;
         if (!tallies.TryGetValue(key, out var tally))
-            tallies[key] = tally = new EmojiTally { Id = id is { Length: > 0 } ? id : null, Name = name, Animated = animated };
+            tallies[key] = tally = new CheckpointEmojiTally { Id = id is { Length: > 0 } ? id : null, Name = name, Animated = animated };
         tally.Count++;
     }
 
     // Heuristic Extended_Pictographic coverage; skin-tone modifiers are not separate emoji.
-    private static bool IsEmoji(Rune rune) => rune.Value switch
+    private static bool CheckpointIsEmoji(Rune rune) => rune.Value switch
     {
         >= 0x1F3FB and <= 0x1F3FF => false,
         >= 0x1F000 and <= 0x1FAFF => true,
@@ -271,7 +255,7 @@ public static class CheckpointDocGapsEndpoints
         _ => false,
     };
 
-    private static async Task<(long Joined, object[] Top)> GuildStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
+    private static async Task<(long Joined, object[] Top)> CheckpointGuildStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
     {
         long joined;
         await using (var count = AccountSql.Command(db, "SELECT COUNT(*) FROM dbo.members WHERE id=@user;", null, ("user", user)))
@@ -307,7 +291,7 @@ public static class CheckpointDocGapsEndpoints
         return (joined, guilds.ToArray());
     }
 
-    private static async Task<(object? Sidekick, object[] Users)> DmStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
+    private static async Task<(object? Sidekick, object[] Users)> CheckpointDmStats(SqlConnection db, long user, DateTime from, DateTime to, CancellationToken ct)
     {
         var channels = new Dictionary<long, long>();
         await using (var cmd = AccountSql.Command(db, """
@@ -343,7 +327,7 @@ public static class CheckpointDocGapsEndpoints
 
         var ranked = counts.OrderByDescending(x => x.Value).ThenBy(x => x.Key).Take(5).ToArray();
         if (ranked.Length == 0) return (null, []);
-        var users = await PartialUsers(db, ranked.Select(x => x.Key).ToArray(), ct);
+        var users = await CheckpointPartialUsers(db, ranked.Select(x => x.Key).ToArray(), ct);
         object? Sidekick() => new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["user"] = users.GetValueOrDefault(ranked[0].Key),
@@ -357,7 +341,7 @@ public static class CheckpointDocGapsEndpoints
     }
 
     // Partial user object (checkpoint user structure) for the DM partners.
-    private static async Task<Dictionary<long, Dictionary<string, object?>>> PartialUsers(SqlConnection db, long[] ids, CancellationToken ct)
+    private static async Task<Dictionary<long, Dictionary<string, object?>>> CheckpointPartialUsers(SqlConnection db, long[] ids, CancellationToken ct)
     {
         var users = new Dictionary<long, Dictionary<string, object?>>();
         if (ids.Length == 0) return users;
@@ -382,7 +366,7 @@ public static class CheckpointDocGapsEndpoints
 
     // user_activity_stats keeps only lifetime totals: the unique game count is the total, and
     // there is no per-application session table to project the applications array from.
-    private static async Task<long> GameTotal(SqlConnection db, long user, CancellationToken ct)
+    private static async Task<long> CheckpointGameTotal(SqlConnection db, long user, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, "SELECT unique_games FROM dbo.user_activity_stats WHERE user_id=@user;", null, ("user", user));
         var value = await cmd.ExecuteScalarAsync(ct);
@@ -390,7 +374,7 @@ public static class CheckpointDocGapsEndpoints
     }
 
     // users.data.checkpoint is the safety flow's state blob (Missing/SafetyMissing.cs).
-    private static async Task<JsonObject> CheckpointState(SqlConnection db, long user, CancellationToken ct)
+    private static async Task<JsonObject> CheckpointFlowState(SqlConnection db, long user, CancellationToken ct)
     {
         await using var cmd = AccountSql.Command(db, "SELECT data FROM dbo.users WHERE id=@user;", null, ("user", user));
         var raw = await cmd.ExecuteScalarAsync(ct) as string;
@@ -402,7 +386,7 @@ public static class CheckpointDocGapsEndpoints
 
     // ------------------------------------------------------------------ POST /checkpoint/loot
 
-    private static async Task<IResult> ClaimLoot(HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct)
+    private static async Task<IResult> SafetyCheckpointLoot(HttpContext http, SpacebarDatabase database, SpacebarEvents events, CancellationToken ct)
     {
         var user = ClientCompatibility.UserId(http);
         await using var db = await database.OpenAsync(ct);
@@ -412,22 +396,35 @@ public static class CheckpointDocGapsEndpoints
             SELECT @user, @sku, N'avatar_decoration'
             WHERE NOT EXISTS (SELECT 1 FROM dbo.user_collectibles WITH (UPDLOCK, HOLDLOCK)
                               WHERE user_id=@user AND sku_id=@sku);
-            """, tx, ("user", user), ("sku", DecorationSku));
+            """, tx, ("user", user), ("sku", CheckpointDecorationSku));
         var granted = await cmd.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
         if (granted > 0)
-            events.PublishToUser(user, "USER_COLLECTIBLES_UPDATE", new { sku_id = DecorationSku, type = "avatar_decoration" });
+            events.PublishToUser(user, "USER_COLLECTIBLES_UPDATE", new { sku_id = CheckpointDecorationSku, type = "avatar_decoration" });
         return Results.NoContent();
     }
 
     // ------------------------------------------------------------------ helpers
 
-    private static string? Text(JsonNode? node) =>
+    private static string? CheckpointText(JsonNode? node) =>
         node is JsonValue value ? (value.TryGetValue<string>(out var text) ? text : value.ToJsonString()) : null;
 
-    private static bool Flag(JsonNode? node) =>
+    private static bool CheckpointFlag(JsonNode? node) =>
         node is JsonValue value && value.TryGetValue<bool>(out var flag) && flag;
 
-    private static bool HasUser(JsonNode? node, string userId) =>
-        node is JsonArray array && array.Any(value => Text(value) == userId);
+    private static bool CheckpointHasUser(JsonNode? node, string userId) =>
+        node is JsonArray array && array.Any(value => CheckpointText(value) == userId);
+    // /api/checkpoint/loot is not in the hub's generated pattern list, so MapMissingClientRoutes
+    // maps it through Extra(), which has no auth gate of its own.
+    private static async Task<IResult> SafetyCheckpointLootRoute(HttpContext http)
+    {
+        if (!HttpMethods.IsPost(http.Request.Method)) return MissingShape(http, "/api/checkpoint/loot");
+        var user = await User(http);
+        if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
+        http.Items[ClientCompatibility.AuthenticatedUser] = user.Value;
+        return await SafetyCheckpointLoot(http,
+            http.RequestServices.GetRequiredService<SpacebarDatabase>(),
+            http.RequestServices.GetRequiredService<SpacebarEvents>(), http.RequestAborted);
+    }
+
 }

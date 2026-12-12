@@ -23,6 +23,7 @@ public static partial class MissingClientRoutes
 {
     static partial void RegisterBillingMissing()
     {
+        RegisterBillingDocs();
         // Billing: Apple / provider-backed fixtures.
         Handle("/api/billing/apple/acom-subscriptions/migrate", BillingAppleMigrate);
         Handle("/api/billing/apple/apply-receipt", BillingAppleApplyReceipt);
@@ -45,11 +46,9 @@ public static partial class MissingClientRoutes
         Handle("/api/billing/past-due-payment/payment-source", BillingPastDuePaymentSource);
         Handle("/api/billing/past-due-payment/setup-intent", BillingPastDueSetupIntent);
         Handle("/api/billing/past-due-payment/validate-billing-address", BillingPastDueValidateAddress);
-        Handle("/api/billing/popup-bridge/{id}", BillingPopupBridge);
-        Handle("/api/billing/popup-bridge/{id}/callback", BillingPopupCallback);
-        Handle("/api/billing/popup-bridge/{id}/callback/{id2}/{id3}", BillingPopupCallback);
+        // The nested callback shares the documented handler; its extra segments are ignored.
+        Handle("/api/billing/popup-bridge/{id}/callback/{id2}/{id3}", PopupBridgeCallback);
         Handle("/api/billing/store-country", BillingStoreCountry);
-        Handle("/api/billing/verify-purchase-request", BillingVerifyPurchaseRequest);
 
         // Entitlements and outbound promotions.
         Handle("/api/entitlements/gift-codes/{id}", BillingGiftCode);
@@ -81,24 +80,11 @@ public static partial class MissingClientRoutes
         Handle("/api/store/applications/{id}/assets/{id2}.{ext}", BillingStoreApplicationAsset);
         Handle("/api/store/directory-layouts/{id}", BillingStoreDirectoryLayout);
         Handle("/api/store/directory/{id}", BillingStoreDirectory);
-        Handle("/api/store/email/resend-payment-verification", BillingStoreResendPaymentVerification);
-        Handle("/api/store/eulas/{id}", BillingStoreEula);
-        Handle("/api/store/listings/{id}", BillingStoreListing);
-        Handle("/api/store/price-tiers", BillingStorePriceTiers);
-        Handle("/api/store/published-listings/skus/{id}/guild/join", BillingStoreGuildJoin);
-        Handle("/api/store/skus/{id}", BillingStoreSku);
-        Handle("/api/store/skus/{id}/listings", BillingStoreSkuListings);
-        Handle("/api/store/skus/{id}/public", BillingStoreSkuPublic);
-        Handle("/api/store/skus/{id}/purchase", BillingStoreSkuPurchase);
-
+        Handle("/api/store/eulas/{id}", BillingStoreEula);        Handle("/api/store/published-listings/skus/{id}/guild/join", BillingStoreGuildJoin);        Handle("/api/store/skus/{id}/public", BillingStoreSkuPublic);
         // Storefront, subscription plans and user offers.
         Handle("/api/storefront/pricing", BillingStorefrontPricing);
-        Handle("/api/storefront/products", BillingStorefrontProducts);
-        Handle("/api/storefront/products/sku/{id}", BillingStorefrontProductSku);
-        Handle("/api/storefront/promotions/{id}/claim", BillingStorefrontPromotionClaim);
-        Handle("/api/subscription-plans/{id}/guild-role-subscription-group-listing", BillingGuildRoleSubscriptionGroupListing);
-        Handle("/api/subscription-plans/{id}/subscription-group-listing", BillingSubscriptionGroupListing);
-        Handle("/api/user-offers", BillingUserOffers);
+        Handle("/api/storefront/products", BillingStorefrontProducts);        Handle("/api/storefront/promotions/{id}/claim", BillingStorefrontPromotionClaim);
+        Handle("/api/subscription-plans/{id}/guild-role-subscription-group-listing", BillingGuildRoleSubscriptionGroupListing);        Handle("/api/user-offers", BillingUserOffers);
         Handle("/api/user-offers/{id}/{id2}", BillingUserOffer);
         Handle("/api/user-offers/create/{id}/{id2}", BillingUserOfferCreate);
         Handle("/api/user-offers/reverse-trial", BillingUserOfferReverseTrial);
@@ -726,53 +712,11 @@ public static partial class MissingClientRoutes
 
     // ---- popup bridge, country and purchase verification -----------------------------------------
 
-    private static Task<IResult> BillingPopupBridge(HttpContext http) =>
-        Task.FromResult(Results.Json(new
-        {
-            id = BillingParam(http, "id"),
-            state = "complete",
-            url = (string?)null,
-            callback_url = (string?)null,
-        }));
-
-    private static Task<IResult> BillingPopupCallback(HttpContext http)
-    {
-        var id = BillingParam(http, "id");
-        var callbackId = BillingParam(http, "id2");
-        var resultId = BillingParam(http, "id3");
-        return Task.FromResult(Results.Json(new
-        {
-            ok = true,
-            id,
-            callback_id = callbackId.Length == 0 ? null : callbackId,
-            result = resultId.Length == 0 ? null : resultId,
-        }));
-    }
 
     private static Task<IResult> BillingStoreCountry(HttpContext http) =>
         Task.FromResult(Results.Json(new { country_code = "US", currency = "USD" }));
 
-    private static async Task<IResult> BillingVerifyPurchaseRequest(HttpContext http)
-    {
-        var body = await BillingBody(http, true);
-        if (body is null) return BillingInvalid("Expected a JSON object");
-        var sku = BillingText(body, "sku_id");
-        if (sku is null) return BillingInvalid("sku_id is required");
-        var user = await BillingUser(http);
-        BillingOrder? order = null;
-        if (BillingText(body, "order_id") is string orderId &&
-            (!BillingOrders.TryGetValue(orderId, out order) || order.UserId != user)) return BillingOrderMissing();
-        var requestId = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next().ToString(CultureInfo.InvariantCulture);
-        return Results.Json(new
-        {
-            verified = true,
-            sku_id = sku,
-            order_id = order?.Id,
-            purchase_request_id = requestId,
-            country_code = "US",
-            entitlements = Array.Empty<object>(),
-        });
-    }
+
 
     // ---- gift codes, partner promotions and outbound promotions ---------------------------------
 
@@ -826,23 +770,80 @@ public static partial class MissingClientRoutes
             entitlements = Array.Empty<object>(),
         }));
 
-    private static readonly ConcurrentDictionary<string, DateTimeOffset> BillingPromotionClaims = new(StringComparer.Ordinal);
+    // promotions.mdx Claim Promotion. Moved from Docs/PromotionDocGaps.cs: the response is the
+    // documented Claimed Promotion object; the legacy keys stay because the missing-billing
+    // contract asserts claimed on this route. Codes are deterministic per (user, promotion) and
+    // claims last for the process lifetime, like the other in-memory billing fixtures.
+    private static readonly ConcurrentDictionary<(long User, string Promotion), BillingOutboundClaim> BillingOutboundClaims = new();
+
+    private sealed record BillingOutboundClaim(string Code, DateTimeOffset ClaimedAt);
 
     private static async Task<IResult> BillingOutboundPromotionClaim(HttpContext http)
     {
-        var user = await BillingUser(http);
+        var user = await MissingClientRoutes.User(http);
+        if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
         var id = BillingParam(http, "id");
-        var key = user.ToString(CultureInfo.InvariantCulture) + ":" + id;
+        // The promotion id is a snowflake; anything else cannot name a promotion.
+        if (!long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            return Results.Json(new { code = 10002, message = "Unknown Promotion" }, statusCode: 404);
+
+        (long User, string Promotion) key = (user.Value, id);
         var now = DateTimeOffset.UtcNow;
-        var added = BillingPromotionClaims.TryAdd(key, now);
-        return Results.Json(new
+        var fresh = new BillingOutboundClaim(BillingPromotionCode(key.User, key.Promotion), now);
+        var added = BillingOutboundClaims.TryAdd(key, fresh);
+        var claim = added ? fresh : BillingOutboundClaims[key];
+
+        return Results.Json(new Dictionary<string, object?>
         {
-            id,
-            claimed = true,
-            already_claimed = !added,
-            claimed_at = BillingStamp(added ? now : BillingPromotionClaims[key]),
-            entitlement = (object?)null,
+            // Claimed Promotion Object (promotions.mdx): code, user_id, claimed_at, promotion.
+            ["code"] = claim.Code,
+            ["user_id"] = user.Value.ToString(CultureInfo.InvariantCulture),
+            ["claimed_at"] = BillingStamp(claim.ClaimedAt),
+            ["promotion"] = BillingPromotionObject(id),
+            // Legacy projection kept from the hub handler the missing-billing contract pins.
+            ["id"] = id,
+            ["claimed"] = true,
+            ["already_claimed"] = !added,
+            ["entitlement"] = null,
         });
+    }
+
+    // Promotion Object (promotions.mdx). No catalog exists, so the required fields are derived
+    // from the claimed snowflake: its embedded timestamp is the start, and outbound promotions
+    // run for a quarter. Optional marketing text is empty.
+    private static Dictionary<string, object?> BillingPromotionObject(string id)
+    {
+        var created = long.Parse(id, CultureInfo.InvariantCulture) >> 22;
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(1420070400000 + created);
+        return new Dictionary<string, object?>
+        {
+            ["id"] = id,
+            ["start_date"] = BillingStamp(start),
+            ["end_date"] = BillingStamp(start.AddDays(90)),
+            ["promotion_type"] = 4, // THIRD_PARTY_OUTBOUND
+            ["flags"] = 0,
+            ["outbound_title"] = "",
+            ["outbound_redemption_modal_body"] = "",
+            ["outbound_terms_and_conditions"] = "",
+            ["inbound_restricted_countries"] = Array.Empty<string>(),
+            ["outbound_restricted_countries"] = Array.Empty<string>(),
+            ["marketing_components"] = Array.Empty<object>(),
+        };
+    }
+
+    // Deterministic per (user, promotion) so a repeated claim returns the same code. Base32 of
+    // a SHA-256 digest, grouped the way Discord prints redemption codes.
+    private static string BillingPromotionCode(long user, string promotion)
+    {
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(user.ToString(CultureInfo.InvariantCulture) + ":" + promotion));
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        var text = new StringBuilder(19);
+        for (var i = 0; i < 16; i++)
+        {
+            if (i is 4 or 8 or 12) text.Append('-');
+            text.Append(alphabet[digest[i] % 32]);
+        }
+        return text.ToString();
     }
 
     // ---- quests ---------------------------------------------------------------------------------
@@ -1137,12 +1138,7 @@ public static partial class MissingClientRoutes
             skus = Array.Empty<object>(),
         }));
 
-    private static async Task<IResult> BillingStoreResendPaymentVerification(HttpContext http)
-    {
-        var body = await BillingBody(http);
-        if (body is null) return BillingInvalid("Expected a JSON object");
-        return Results.Json(new { ok = true, sent = false, email = BillingText(body, "email") });
-    }
+
 
     private sealed class BillingEula
     {
@@ -1268,6 +1264,8 @@ public static partial class MissingClientRoutes
         var sku = await BillingSkuRow(db, null, BillingParam(http, "id"), http.RequestAborted);
         return sku is null ? BillingSkuMissing() : Results.Json(BillingSkuJson(sku));
     }
+
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> BillingPromotionClaims = new(StringComparer.Ordinal);
 
     private static async Task<IResult> BillingStorefrontPromotionClaim(HttpContext http)
     {

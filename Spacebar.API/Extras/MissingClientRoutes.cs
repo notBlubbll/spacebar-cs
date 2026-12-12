@@ -46,11 +46,9 @@ public static partial class MissingClientRoutes
         "/api/applications/{id}/branches/{id2}/builds/live",
         "/api/applications/{id}/branches/{id2}/storage",
         "/api/applications/{id}/payment-payout-groups",
-        "/api/applications/{id}/store-layout",
         "/api/applications/{id}/subscription-group-listings/{id2}",
         "/api/applications/{id}/trusted-links/check",
         "/api/applications/non-games/detectable",
-        "/api/applications/storefront/interactions/premium-button/{id}",
         "/api/applications/trending/global",
         "/api/auth/login/generated-user/{id}",
         "/api/auth/revert",
@@ -267,12 +265,9 @@ public static partial class MissingClientRoutes
         "/api/outbound-promotions/{id}/claim",
         "/api/partner-sdk/applications/{id}/application-storefront",
         "/api/partner-sdk/applications/{id}/storefront/{id2}/preview",
-        "/api/partner-sdk/applications/{id}/storefront/skus/{id2}",
-        "/api/partner-sdk/applications/{id}/storefront/skus/{id2}/eligibility",
         "/api/partner-sdk/applications/{id}/storefronts/preview",
         "/api/partner-sdk/guilds/{id}/application-storefront",
         "/api/partner-sdk/guilds/{id}/application-storefront/announcement",
-        "/api/partner-sdk/guilds/{id}/application-storefront/skus/{id2}",
         "/api/partner-sdk/storefront-launch-announcement",
         "/api/partners/apply",
         "/api/partners/connections",
@@ -313,9 +308,6 @@ public static partial class MissingClientRoutes
         "/api/roles/{id}/icons/{id2}.png",
         "/api/safety-flows/resend/email/reverification/pincode",
         "/api/safety-flows/task",
-        "/api/safety-hub/suspended/check-verification",
-        "/api/safety-hub/suspended/request-review/{id}",
-        "/api/safety-hub/suspended/request-verification",
         "/api/soundboard-sounds/{id}",
         "/api/soundboard-sounds/catalog",
         "/api/sso",
@@ -325,21 +317,13 @@ public static partial class MissingClientRoutes
         "/api/store/directory-layouts/{id}",
         "/api/store/directory/{id}",
         "/api/store/email/resend-payment-verification",
-        "/api/store/eulas/{id}",
-        "/api/store/listings/{id}",
-        "/api/store/price-tiers",
         "/api/store/published-listings/skus/{id}/guild/join",
-        "/api/store/skus/{id}",
-        "/api/store/skus/{id}/listings",
         "/api/store/skus/{id}/public",
-        "/api/store/skus/{id}/purchase",
         "/api/storefront/pricing",
         "/api/storefront/products",
-        "/api/storefront/products/sku/{id}",
         "/api/storefront/promotions/{id}/claim",
         "/api/streams/{id}/stream",
         "/api/subscription-plans/{id}/guild-role-subscription-group-listing",
-        "/api/subscription-plans/{id}/subscription-group-listing",
         "/api/surveys/{id}/session",
         "/api/surveys/{id}/session/submit",
         "/api/templates/{id}/{id2}",
@@ -514,6 +498,11 @@ public static partial class MissingClientRoutes
         RegisterPartnerMissing();
         RegisterMiscMissing();
         foreach (var pattern in Patterns) MapDefault(app, pattern);
+        // Quests documentation controller (Docs/QuestsDocGaps.cs consolidated here).
+        QuestDocs.Map(app);
+        // UsersMissing.Subscriptions: the native controller maps only GET on this template.
+        app.MapPost("/api/users/@me/billing/subscriptions", SubscriptionDocCreateSubscription)
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
         foreach (var (pattern, handler) in ExtraHandlers)
             app.MapMethods(pattern, ["GET", "POST", "PUT", "PATCH", "DELETE"], handler);
     }

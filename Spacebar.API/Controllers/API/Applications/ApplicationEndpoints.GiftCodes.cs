@@ -1,28 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Discord docs parity: pages/resources/entitlement.mdx
-// (https://docs.discord.food/resources/entitlement, discord-userdoccers master).
-//
-// RouteHeader blocks already served elsewhere (not re-registered here):
-//   GET    /users/@me/entitlements                              Community/Entitlements.cs
-//   GET    /users/@me/entitlements/gifts                        Community/Entitlements.cs
-//   GET    /guilds/{guild.id}/entitlements                      Community/Entitlements.cs
-//   GET    /applications/{application.id}/entitlements          Applications/ApplicationMonetization.cs
-//   GET    /users/@me/applications/{application.id}/entitlements Community/Entitlements.cs
-//   GET    /applications/{application.id}/entitlements/{entitlement.id}
-//   POST   /applications/{application.id}/entitlements
-//   POST   /applications/{application.id}/entitlements/{entitlement.id}/consume
-//   DELETE /applications/{application.id}/entitlements/{entitlement.id}
-//                                                               Applications/ApplicationStoreAndRoleConnections.cs
-//
-// This file fills the remaining documented routes:
-//   GET    /entitlements/gift-codes/{gift_code.code}             (unauthenticated)
-//   POST   /entitlements/gift-codes/{gift_code.code}/redeem
-//   GET    /users/@me/entitlements/gift-codes
-//   POST   /users/@me/entitlements/gift-codes
-//   DELETE /users/@me/entitlements/gift-codes/{gift_code.code}
-//   GET    /applications/{application.id}/gift-code-batches
-//   POST   /applications/{application.id}/gift-code-batches
-//   GET    /applications/{application.id}/gift-code-batches/{gift_code_batch.id}  (CSV)
+// Entitlement gift-code routes from docs.discord.food pages/resources/entitlement.mdx
+// (discord-userdoccers master). Consolidated from Docs/EntitlementDocGaps.cs into the
+// ApplicationEndpoints partials that already own the application/entitlement surface.
 //
 // dbo.store_skus / dbo.entitlements (0073) hold SKUs and grants but there is no gift-code table,
 // so the gift-code ledger is process-local, like the billing orders in Missing/BillingMissing.cs.
@@ -44,11 +23,6 @@ using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
 namespace Spacebar.Server;
-
-public static class EntitlementDocGapsEndpoints
-{
-    public static void Map(WebApplication app) => ApplicationEndpoints.MapEntitlementDocGaps(app);
-}
 
 public static partial class ApplicationEndpoints
 {

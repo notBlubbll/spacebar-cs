@@ -42,14 +42,9 @@ public static partial class MissingClientRoutes
         Handle("/api/layouts/{id}/{id2}", PartnerStore.LayoutRoute);
         // partner SDK storefront (unverified provider surface)
         Handle("/api/partner-sdk/applications/{id}/application-storefront", PartnerStore.ApplicationStorefront);
-        Handle("/api/partner-sdk/applications/{id}/storefront/{id2}/preview", PartnerStore.ApplicationStorefrontPreview);
-        Handle("/api/partner-sdk/applications/{id}/storefront/skus/{id2}", PartnerStore.ApplicationStorefrontSku);
-        Handle("/api/partner-sdk/applications/{id}/storefront/skus/{id2}/eligibility", PartnerStore.ApplicationStorefrontSkuEligibility);
-        Handle("/api/partner-sdk/applications/{id}/storefronts/preview", PartnerStore.ApplicationStorefrontsPreview);
+        Handle("/api/partner-sdk/applications/{id}/storefront/{id2}/preview", PartnerStore.ApplicationStorefrontPreview);        Handle("/api/partner-sdk/applications/{id}/storefronts/preview", PartnerStore.ApplicationStorefrontsPreview);
         Handle("/api/partner-sdk/guilds/{id}/application-storefront", PartnerStore.GuildStorefront);
-        Handle("/api/partner-sdk/guilds/{id}/application-storefront/announcement", PartnerStore.GuildStorefrontAnnouncement);
-        Handle("/api/partner-sdk/guilds/{id}/application-storefront/skus/{id2}", PartnerStore.GuildStorefrontSku);
-        Handle("/api/partner-sdk/storefront-launch-announcement", PartnerStore.StorefrontLaunchAnnouncement);
+        Handle("/api/partner-sdk/guilds/{id}/application-storefront/announcement", PartnerStore.GuildStorefrontAnnouncement);        Handle("/api/partner-sdk/storefront-launch-announcement", PartnerStore.StorefrontLaunchAnnouncement);
         // partners
         Handle("/api/partners/apply", PartnerStore.PartnersApply);
         Handle("/api/partners/connections", PartnerStore.PartnersConnections);

@@ -34,11 +34,9 @@ public static partial class MissingClientRoutes
         ApplicationsHandle("/api/applications/{id}/branches/{id2}/builds/live", ApplicationsApplicationLiveBuild);
         ApplicationsHandle("/api/applications/{id}/branches/{id2}/storage", ApplicationsApplicationBranchStorage);
         ApplicationsHandle("/api/applications/{id}/payment-payout-groups", ApplicationsApplicationPaymentPayoutGroups);
-        ApplicationsHandle("/api/applications/{id}/store-layout", ApplicationsApplicationStoreLayout);
         ApplicationsHandle("/api/applications/{id}/subscription-group-listings/{id2}", ApplicationsApplicationSubscriptionGroupListing);
         ApplicationsHandle("/api/applications/{id}/trusted-links/check", ApplicationsApplicationTrustedLinksCheck);
         ApplicationsHandle("/api/applications/non-games/detectable", ApplicationsNonGameDetectable);
-        ApplicationsHandle("/api/applications/storefront/interactions/premium-button/{id}", ApplicationsPremiumButtonInteraction);
         ApplicationsHandle("/api/applications/trending/global", ApplicationsTrending);
         ApplicationsHandle("/api/branches", ApplicationsBranchesIndex);
         ApplicationsHandle("/api/clips/autoclips/game-capabilities/{id}", ApplicationsAutoclipGameCapabilities);
