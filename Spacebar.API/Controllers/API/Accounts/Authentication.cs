@@ -711,13 +711,14 @@ public static partial class AccountEndpoints
 
     // ---- POST /auth/handoff/exchange: add the documented partial `user` -----------------------
 
-    private static async Task<IResult> ExchangeHandoffWithUser(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, CancellationToken ct)
+    private static async Task<IResult> ExchangeHandoffWithUser(JsonElement? body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, CancellationToken ct)
     {
-        var result = await ExchangeHandoff(body, http, database, sessions, ct);
+        var handoffBody = body ?? JsonSerializer.SerializeToElement(new { });
+        var result = await ExchangeHandoff(handoffBody, http, database, sessions, ct);
         // Invalid, replayed and wrong-key exchanges keep their documented error body.
         if (result is not IValueHttpResult { Value: { } value }) return result;
         if (JsonSerializer.SerializeToNode(value, value.GetType()) is not JsonObject json || json["token"] is null) return result;
-        var token = Text(body, "handoff_token", 256);
+        var token = Text(handoffBody, "handoff_token", 256);
         if (token is null || !long.TryParse(token.Split('.')[0], NumberStyles.None, CultureInfo.InvariantCulture, out long user) || user <= 0)
             return result;
         await using var db = await database.OpenAsync(ct);
@@ -744,7 +745,7 @@ public static partial class AccountEndpoints
     // ({phone, verification_required, registered, token}); the documented part that was missing is
     // that a verification code is really created (and sent when an SMS transport is configured).
 
-    internal static async Task<IResult> RegisterPhoneGap(JsonElement body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
+    internal static async Task<IResult> RegisterPhoneGap(JsonElement? body, HttpContext http, SpacebarDatabase database, IConfiguration config, CancellationToken ct)
     {
         var raw = Text(body, "phone", 32);
         if (raw is null) throw Field("phone", "BASE_TYPE_REQUIRED", "This field is required.");
@@ -766,7 +767,7 @@ public static partial class AccountEndpoints
     // token resolves to an account the address is still recorded on it. The response keeps the
     // native {authorized, ip} shape (missing_misc_contract.py) instead of the documented 204.
 
-    internal static async Task<IResult> AuthorizeIpGap(JsonElement body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    internal static async Task<IResult> AuthorizeIpGap(JsonElement? body, HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         var token = Text(body, "token", 4096);
         if (token is null) throw Field("token", "BASE_TYPE_REQUIRED", "This field is required.");
@@ -810,7 +811,7 @@ public static partial class AccountEndpoints
     // the password-reset link token is a one-time proof of email ownership, so consuming it
     // issues a session instead of a password change (the documented one_time_login method).
 
-    internal static async Task<IResult> OneTimeLoginGap(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct)
+    internal static async Task<IResult> OneTimeLoginGap(JsonElement? body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct)
     {
         var token = Text(body, "ticket", 4096) ?? Text(body, "token", 4096);
         if (token is null) throw Field("ticket", "BASE_TYPE_REQUIRED", "This field is required.");

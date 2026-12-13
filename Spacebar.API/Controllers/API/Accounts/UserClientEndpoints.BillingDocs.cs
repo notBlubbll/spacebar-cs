@@ -14,7 +14,9 @@ internal static partial class UserClientEndpoints
     {
         // docs: POST {billing_address} -> {token}. The token is what Create Payment Source echoes
         // back as billing_address_token; nothing is sent to a validator.
-        users.MapPost("/billing/payment-sources/validate-billing-address", ValidateBillingAddress);
+        // Explicit delegate cast: a bare method group binds to RequestDelegate, which discards
+        // the Task<IResult> and answers 200 with an empty body (ASP0016).
+        users.MapPost("/billing/payment-sources/validate-billing-address", (Func<HttpContext, Task<IResult>>)ValidateBillingAddress);
     }
 
     private static async Task<IResult> ValidateBillingAddress(HttpContext http)

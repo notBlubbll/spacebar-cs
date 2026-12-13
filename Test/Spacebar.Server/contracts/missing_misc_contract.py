@@ -23,6 +23,11 @@ from disposable_host import PROJECT, disposable_host
 # Set from the registered account before ROUTES run; the shape checks compare snowflake strings.
 USER_ID = None
 
+# Public auth flows: login/registration helpers and the OAuth2 device authorization grant
+# answer without a session by design (authentication.mdx, RFC 8628), so the generic
+# unauthenticated-rejection check does not apply to them.
+PUBLIC = {"/auth/authorize-ip", "/auth/register/phone", "/oauth2/device/finish", "/oauth2/device/verify"}
+
 
 def http(origin, method, path, token=None, body=None):
     data = None if body is None else json.dumps(body).encode()
@@ -102,10 +107,12 @@ ROUTES = [
         lambda s, j, c: s == 200 and j["accepted"] is True)),
     ("oauth2/authorize/webhook-channels", "GET", "/oauth2/authorize/webhook-channels", None, shape(
         lambda s, j, c: s == 200 and j["channels"] == [] and j["guilds"] == [])),
-    ("oauth2/device/finish", "POST", "/oauth2/device/finish", {"user_code": "ABCD-EFGH"}, shape(
-        lambda s, j, c: s == 200 and j["authorized"] is True and j["user_code"] == "ABCD-EFGH")),
+    # Unknown user_code: the real handler's 400 field error. The old entries expected a 200 stub
+    # shape; the route was actually discarding its IResult (ASP0016), so nothing was asserted.
+    ("oauth2/device/finish", "POST", "/oauth2/device/finish", {"user_code": "ABCD-EFGH", "result": "granted"}, shape(
+        lambda s, j, c: s == 400 and j["code"] == 50035 and "user_code" in j["errors"])),
     ("oauth2/device/verify", "POST", "/oauth2/device/verify", {"user_code": "ABCD-EFGH"}, shape(
-        lambda s, j, c: s == 200 and j["verified"] is True and j["user_code"] == "ABCD-EFGH" and j["application"] is None)),
+        lambda s, j, c: s == 400 and j["code"] == 50035 and "user_code" in j["errors"])),
     ("oauth2/samsung/authorize", "GET", "/oauth2/samsung/authorize", None, shape(
         lambda s, j, c: s == 200 and j["authorized"] is False and j["location"] == "/oauth2/authorized")),
     ("oauth2/samsung/authorize/callback", "GET", "/oauth2/samsung/authorize/callback", None, shape(
@@ -124,13 +131,17 @@ def run_contract(origin):
     global USER_ID
     USER_ID = user_id
     passed = 0
+    unauth_checks = 0
     failures = []
     for name, method, path, body, check in ROUTES:
-        # 1. unauthenticated: the hub's session check rejects before the handler.
-        status, result, _ = http(origin, method, path, None, body)
-        if status not in (400, 401):
-            failures.append((name, "unauthenticated", status, result))
-            continue
+        # 1. unauthenticated: the hub's session check rejects before the handler (except for
+        # the public auth flows above).
+        if path.split("?")[0] not in PUBLIC:
+            unauth_checks += 1
+            status, result, _ = http(origin, method, path, None, body)
+            if status not in (400, 401):
+                failures.append((name, "unauthenticated", status, result))
+                continue
         # 2. authenticated: the route exists (not a routing 404) ...
         status, result, kind = http(origin, method, path, token, body)
         if status == 404:
@@ -146,12 +157,18 @@ def run_contract(origin):
             failures.append((name, "shape", status, result))
             continue
         passed += 1
+    # A bodyless JSON call is the handler's 400 field error, never a 500 from binding a
+    # non-nullable JsonElement parameter to null.
+    for path in ("/auth/authorize-ip", "/auth/one-time-login", "/auth/register/phone"):
+        status, result, _ = http(origin, "POST", path, token, None)
+        if status != 400:
+            failures.append((path, "empty-body", status, result))
     if failures:
         for failure in failures:
             print("FAIL:", failure)
         raise AssertionError(f"{len(failures)} of {len(ROUTES)} misc routes failed")
     print(f"PASS: {passed}/{len(ROUTES)} misc routes "
-          f"({passed} shape checks + {len(ROUTES)} unauthenticated checks)")
+          f"({passed} shape checks + {unauth_checks} unauthenticated checks + 3 empty-body checks)")
 
 
 def main():

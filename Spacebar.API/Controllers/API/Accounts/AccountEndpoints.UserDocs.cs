@@ -155,7 +155,9 @@ public static partial class AccountEndpoints
 
             // rigel me.rs extras: owned applications, favorite GIF URL resolution, sudo MFA methods.
             api.MapGet("/users/@me/applications", ListOwnedApplications).AddEndpointFilter(InstanceEndpoints.RequireSession);
-            api.MapPost("/users/@me/favorite-gifs/resolve", ResolveFavoriteGifs).AddEndpointFilter(InstanceEndpoints.RequireSession);
+            // Explicit delegate cast: a bare method group binds to RequestDelegate, which
+            // discards the Task<IResult> and answers 200 with an empty body (ASP0016).
+            api.MapPost("/users/@me/favorite-gifs/resolve", (Func<HttpContext, Task<IResult>>)ResolveFavoriteGifs).AddEndpointFilter(InstanceEndpoints.RequireSession);
             api.MapGet("/users/@me/sudo/mfa-methods", SudoMfaMethods).AddEndpointFilter(InstanceEndpoints.RequireSession);
 
             // user.mdx Modify Current User Account (OAuth2 account.global_name.update upstream; the

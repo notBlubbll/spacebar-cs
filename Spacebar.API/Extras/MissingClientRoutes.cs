@@ -493,7 +493,9 @@ public static partial class MissingClientRoutes
         // Quests documentation controller (Docs/QuestsDocGaps.cs consolidated here).
         QuestDocs.Map(app);
         // UsersMissing.Subscriptions: the native controller maps only GET on this template.
-        app.MapPost("/api/users/@me/billing/subscriptions", SubscriptionDocCreateSubscription)
+        // Explicit delegate cast: a bare method group binds to RequestDelegate, which discards
+        // the Task<IResult> and answers 200 with an empty body (ASP0016).
+        app.MapPost("/api/users/@me/billing/subscriptions", (Func<HttpContext, Task<IResult>>)SubscriptionDocCreateSubscription)
             .AddEndpointFilter(InstanceEndpoints.RequireSession);
         foreach (var (pattern, handler) in ExtraHandlers)
             app.MapMethods(pattern, ["GET", "POST", "PUT", "PATCH", "DELETE"], handler);
