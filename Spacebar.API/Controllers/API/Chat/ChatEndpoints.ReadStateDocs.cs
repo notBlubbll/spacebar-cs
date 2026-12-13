@@ -26,11 +26,9 @@
 // with ack_type from read-state.mdx's Read State Type table (0 CHANNEL, 1 GUILD_EVENT,
 // 2 NOTIFICATION_CENTER, 3 GUILD_HOME, 4 GUILD_ONBOARDING_QUESTION, 5 MESSAGE_REQUESTS).
 //
-// Schema limit: dbo.read_states.channel_id is a foreign key to dbo.channels(id)
-// (0001_schema.sql:894), so a non-channel resource id (a guild id for the guild feature types,
-// the user id for the user feature types) cannot be persisted unless a channel row shares the
-// id. Those acks are still accepted and their gateway events are still dispatched; only the row
-// write is skipped in that case (SaveFeatureReadState).
+// Non-channel resource ids persist in dbo.read_states.resource_id (migration
+// 0088_read_state_resources.sql); channel_id stays filled for channel rows so the existing FK and
+// channel index remain valid.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -206,7 +204,9 @@ public static partial class ChatEndpoints
             }
             else if (version is not null && version != 2)
                 throw Unsupported("This read state type/version");
-            await r.Execute("DELETE FROM dbo.read_states WHERE channel_id=@c AND user_id=@u AND read_state_type=@t",
+            await r.Execute(type == 0
+                    ? "DELETE FROM dbo.read_states WHERE channel_id=@c AND user_id=@u AND read_state_type=@t"
+                    : "DELETE FROM dbo.read_states WHERE resource_id=@c AND user_id=@u AND read_state_type=@t",
                 ("@c", resource), ("@u", r.User), ("@t", type));
             return Results.NoContent();
         }
@@ -229,21 +229,20 @@ public static partial class ChatEndpoints
             version = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
-        // Non-channel read states share dbo.read_states with channel ones, whose channel_id column
-        // is FK-bound to dbo.channels(id). Write only when the resource id names a channel row; the
-        // caller's ack still succeeds and dispatches its gateway event either way.
+        // Non-channel read states keep their resource id in resource_id; channel rows also fill
+        // channel_id so the channel FK stays satisfied.
         private static async Task<int> SaveFeatureReadState(Request r, long resource, int type, long entity)
         {
-            if (await r.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c", ("@c", resource)) is null) return 0;
+            long? channel = await r.Scalar("SELECT 1 FROM dbo.channels WHERE id=@c", ("@c", resource)) is null ? null : resource;
             return await r.Execute("""
                 UPDATE dbo.read_states WITH (UPDLOCK,HOLDLOCK) SET
                     last_acked_id=@e,
                     badge_count=0,
-                    read_state_type=@t
-                WHERE channel_id=@c AND user_id=@u;
-                IF @@ROWCOUNT=0 INSERT dbo.read_states(id,user_id,channel_id,last_acked_id,mention_count,read_state_type,badge_count,flags)
-                    VALUES(@id,@u,@c,@e,0,@t,0,0);
-                """, ("@id", r.Next()), ("@c", resource), ("@u", r.User), ("@e", entity), ("@t", type));
+                    channel_id=@ch
+                WHERE resource_id=@c AND user_id=@u AND read_state_type=@t;
+                IF @@ROWCOUNT=0 INSERT dbo.read_states(id,user_id,channel_id,resource_id,last_acked_id,mention_count,read_state_type,badge_count,flags)
+                    VALUES(@id,@u,@ch,@c,@e,0,@t,0,0);
+                """, ("@id", r.Next()), ("@c", resource), ("@ch", channel), ("@u", r.User), ("@e", entity), ("@t", type));
         }
     }
 }

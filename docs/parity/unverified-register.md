@@ -9,6 +9,16 @@
 
 None. Every item is closed, stale/documented, or blocked for external/deployment reasons.
 
+## 2026-12-13 sweep
+
+- Message create now persists `interaction`, `interaction_metadata`, `application_id`, `activity`,
+  `username` and `avatar_url`; `thread_name` + `applied_tags` create the forum/media thread and
+  starter through the normal thread handler.
+- Interaction attachment options (type 11) and the `attachments` input resolve against uploads.
+- Non-channel read states persist in `dbo.read_states.resource_id` (migration 0088); the channel FK
+  and unique index are filtered so NULL channel ids coexist.
+- Partner SDK external auth now verifies OIDC (issuer discovery + JWKS), Apple, Epic, Unity, PSN
+  JWTs and Steam session tickets; only live credentials/endpoints remain external.
 ## Methodology
 
 This register is the single index of every `unverified:` note left by the parity sweeps. It was

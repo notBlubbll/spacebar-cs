@@ -19,6 +19,9 @@ code that supports it.
   uses `CREATE_GUILD_EXPRESSIONS` with the `MANAGE_EMOJIS_AND_STICKERS` + MFA fallback, space-widget
   hydration applies the publish gate, and the new-member routes answer 404 `10007` for non-members.
 - Also added `/favicon.ico`, a bare `/bad-hash-delta` empty delta, and a JSON-object path descriptor alias.
+- Message create accepts interaction envelopes/avatars/forum titles and tags, interaction attachment
+  options resolve, non-channel read states persist (migration 0088), and partner external auth
+  verifies OIDC/Apple/Epic/Unity/PSN JWTs and Steam tickets.
 ## Summary
 
 Marker sweep of every `.cs` under `Spacebar.API` (excluding `obj/`, `bin/`) for

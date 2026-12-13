@@ -3,12 +3,12 @@
 // Native storage lives in dbo.partner_provisional_accounts, dbo.partner_tokens and
 // dbo.partner_moderation_metadata (Sql/0076_partner_sdk.sql).
 //
-// unverified: external identity-provider token validation (OIDC, Steam, Epic, Unity, Apple,
-// PlayStation) needs that provider's network endpoint/JWKS, which this host does not have.
-// DISCORD_BOT_ISSUED_ACCESS_TOKEN is checked locally against this server's own session and
-// OAuth2 credentials; the other auth types are refused rather than trusted blindly.
+// External identity-provider tokens are verified against the provider's JWKS/introspection
+// endpoint (OIDC discovery, Apple, Epic, Unity, PSN) or the Steam Web API; a provider without a
+// reachable endpoint or configured key is refused instead of trusted blindly.
 using System.Data;
 using System.Globalization;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -194,12 +194,136 @@ internal static class PartnerSdkEndpoints
 
     private sealed record ExternalIdentity(string ExternalUserId, long? UserId);
 
+    private static readonly HttpClient ExternalHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly Dictionary<string, (JsonElement Jwks, DateTimeOffset Until)> JwksCache = new(StringComparer.Ordinal);
+    private static readonly object JwksGate = new();
+
+    private sealed record JwtParts(string SigningInput, string Signature, JsonElement Header, JsonElement Payload);
+
+    private static byte[] Base64Url(string value)
+    {
+        string padded = value.Replace('-', '+').Replace('_', '/');
+        return Convert.FromBase64String(padded.PadRight(padded.Length + (4 - padded.Length % 4) % 4, '='));
+    }
+
+    private static JwtParts? ParseJwt(string token)
+    {
+        var parts = token.Split('.');
+        if (parts.Length != 3) return null;
+        try
+        {
+            using var header = JsonDocument.Parse(Base64Url(parts[0]));
+            using var payload = JsonDocument.Parse(Base64Url(parts[1]));
+            return new JwtParts(parts[0] + "." + parts[1], parts[2], header.RootElement.Clone(), payload.RootElement.Clone());
+        }
+        catch (Exception error) when (error is FormatException or JsonException) { return null; }
+    }
+
+    private static async Task<JsonElement?> JwksAsync(string url, CancellationToken ct)
+    {
+        lock (JwksGate)
+            if (JwksCache.TryGetValue(url, out var cached) && cached.Until > DateTimeOffset.UtcNow) return cached.Jwks;
+        try
+        {
+            using var response = await ExternalHttp.GetAsync(url, ct);
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            var jwks = document.RootElement.Clone();
+            lock (JwksGate) JwksCache[url] = (jwks, DateTimeOffset.UtcNow.AddHours(1));
+            return jwks;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException) { return null; }
+    }
+
+    private static bool VerifySignature(JwtParts jwt, JsonElement jwks)
+    {
+        string? kid = jwt.Header.TryGetProperty("kid", out var kidValue) ? kidValue.GetString() : null;
+        string alg = jwt.Header.TryGetProperty("alg", out var algValue) ? algValue.GetString() ?? "" : "";
+        byte[] data = Encoding.ASCII.GetBytes(jwt.SigningInput);
+        byte[] signature = Base64Url(jwt.Signature);
+        if (!jwks.TryGetProperty("keys", out var keys) || keys.ValueKind != JsonValueKind.Array) return false;
+        foreach (var key in keys.EnumerateArray())
+        {
+            if (kid is not null && key.TryGetProperty("kid", out var keyKid) && keyKid.GetString() != kid) continue;
+            string type = key.TryGetProperty("kty", out var kty) ? kty.GetString() ?? "" : "";
+            if (type == "RSA" && alg.StartsWith("RS", StringComparison.Ordinal))
+            {
+                using var rsa = RSA.Create();
+                rsa.ImportParameters(new RSAParameters
+                {
+                    Modulus = Base64Url(key.GetProperty("n").GetString()!),
+                    Exponent = Base64Url(key.GetProperty("e").GetString()!),
+                });
+                if (rsa.VerifyData(data, signature, alg == "RS256" ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, RSASignaturePadding.Pkcs1)) return true;
+            }
+            else if (type == "EC" && alg.StartsWith("ES", StringComparison.Ordinal))
+            {
+                using var ec = ECDsa.Create(new ECParameters
+                {
+                    Curve = key.GetProperty("crv").GetString() == "P-384" ? ECCurve.NamedCurves.nistP384 : ECCurve.NamedCurves.nistP256,
+                    Q = new ECPoint { X = Base64Url(key.GetProperty("x").GetString()!), Y = Base64Url(key.GetProperty("y").GetString()!) },
+                });
+                if (ec.VerifyData(data, signature, alg == "ES256" ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static string? Claim(JsonElement payload, string name) =>
+        payload.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static bool AudienceMatches(JsonElement payload, string audience)
+    {
+        if (!payload.TryGetProperty("aud", out var value)) return false;
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString() == audience,
+            JsonValueKind.Array => value.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.String && item.GetString() == audience),
+            _ => false,
+        };
+    }
+
+    private static async Task<string?> VerifyJwtAsync(string token, string jwksUrl, string? expectedIssuer, string? audience, CancellationToken ct)
+    {
+        var jwt = ParseJwt(token);
+        if (jwt is null) return null;
+        if (!jwt.Payload.TryGetProperty("exp", out var exp) || exp.ValueKind != JsonValueKind.Number || exp.GetInt64() <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return null;
+        string? issuer = Claim(jwt.Payload, "iss");
+        if (expectedIssuer is not null && issuer != expectedIssuer) return null;
+        if (audience is { Length: > 0 } && !AudienceMatches(jwt.Payload, audience)) return null;
+        var jwks = await JwksAsync(jwksUrl, ct);
+        if (jwks is null || !VerifySignature(jwt, jwks.Value)) return null;
+        return Claim(jwt.Payload, "sub") is { Length: > 0 } subject ? subject : null;
+    }
+
     private static async Task<(ExternalIdentity? Identity, IResult? Error)> ValidateExternalAuth(HttpContext http,
         SqlConnection db, SpacebarSessions sessions, string authType, string token, CancellationToken ct)
     {
         if (authType != "DISCORD_BOT_ISSUED_ACCESS_TOKEN")
-            // unverified: the provider's token introspection/JWKS call is not reachable from this host.
-            return (null, Error(http.Request, 401, 40001, $"External auth type {authType} cannot be verified by this instance"));
+        {
+            var config = http.RequestServices.GetRequiredService<IConfiguration>();
+            string? subject = authType switch
+            {
+                "OIDC" => await VerifyOidc(token, config, ct),
+                "APPLE_ID_TOKEN" => await VerifyJwtAsync(token, "https://appleid.apple.com/auth/keys", "https://appleid.apple.com",
+                    config["Spacebar:PartnerSdk:AppleClientId"], ct),
+                "EPIC_ONLINE_SERVICES_ID_TOKEN" => await VerifyJwtAsync(token,
+                    "https://api.epicgames.dev/epic/oauth/v2/.well-known/jwks.json", "https://api.epicgames.dev/epic/oauth/v2",
+                    config["Spacebar:PartnerSdk:EpicClientId"], ct),
+                "UNITY_SERVICES_ID_TOKEN" => await VerifyJwtAsync(token,
+                    "https://player-auth.services.api.unity.com/.well-known/jwks.json", "https://player-auth.services.api.unity.com",
+                    config["Spacebar:PartnerSdk:UnityProjectId"], ct),
+                "PLAYSTATION_NETWORK_ID_TOKEN" => await VerifyJwtAsync(token,
+                    "https://ca.account.sony.com/api/authz/v3/oauth/jwks.json", "https://ca.account.sony.com/api/authz/v3",
+                    config["Spacebar:PartnerSdk:PsnClientId"], ct),
+                "STEAM_SESSION_TICKET" => await VerifySteamTicket(token, config, ct),
+                "EPIC_ONLINE_SERVICES_ACCESS_TOKEN" => await VerifyEpicAccessToken(token, config, ct),
+                _ => null,
+            };
+            if (subject is null)
+                return (null, Error(http.Request, 401, 40001, $"External auth type {authType} cannot be verified by this instance"));
+            return (new ExternalIdentity(authType.ToLowerInvariant() + ":" + subject, null), null);
+        }
 
         long? userId = await sessions.FindUserAsync(token, ct);
         if (userId is null)
@@ -211,6 +335,66 @@ internal static class PartnerSdkEndpoints
         }
         if (userId is not long resolved) return (null, Error(http.Request, 401, 40001, "Invalid external auth token"));
         return (new ExternalIdentity("discord:" + resolved.ToString(CultureInfo.InvariantCulture), resolved), null);
+    }
+
+    // OIDC: the token's issuer supplies the discovery document/JWKS. Issuer and audience can be
+    // pinned with Spacebar:PartnerSdk:OidcIssuer / OidcAudience.
+    private static async Task<string?> VerifyOidc(string token, IConfiguration config, CancellationToken ct)
+    {
+        var jwt = ParseJwt(token);
+        string? issuer = jwt is null ? null : Claim(jwt.Payload, "iss");
+        if (issuer is null || !issuer.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return null;
+        string pinned = config["Spacebar:PartnerSdk:OidcIssuer"] ?? issuer;
+        if (!string.Equals(pinned.TrimEnd('/'), issuer.TrimEnd('/'), StringComparison.Ordinal)) return null;
+        JsonElement? discovery;
+        try
+        {
+            using var response = await ExternalHttp.GetAsync(issuer.TrimEnd('/') + "/.well-known/openid-configuration", ct);
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            discovery = document.RootElement.Clone();
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException) { return null; }
+        string? jwks = discovery?.TryGetProperty("jwks_uri", out var uri) == true ? uri.GetString() : null;
+        if (jwks is null) return null;
+        return await VerifyJwtAsync(token, jwks, issuer, config["Spacebar:PartnerSdk:OidcAudience"], ct);
+    }
+
+    // Steam session tickets are validated through the Web API with the instance's publisher key.
+    private static async Task<string?> VerifySteamTicket(string ticket, IConfiguration config, CancellationToken ct)
+    {
+        string? key = config["Spacebar:PartnerSdk:SteamWebApiKey"];
+        if (string.IsNullOrEmpty(key)) return null;
+        string appId = config["Spacebar:PartnerSdk:SteamAppId"] ?? "0";
+        string url = "https://api.steampowered.com/ISteamUserAuth/AuthenticateUserTicket/v1/?key=" +
+            Uri.EscapeDataString(key) + "&appid=" + Uri.EscapeDataString(appId) + "&ticket=" + Uri.EscapeDataString(ticket);
+        try
+        {
+            using var response = await ExternalHttp.GetAsync(url, ct);
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!document.RootElement.TryGetProperty("response", out var envelope) || !envelope.TryGetProperty("params", out var parameters)) return null;
+            return parameters.TryGetProperty("steamid", out var steamId) ? steamId.GetString() : null;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException) { return null; }
+    }
+
+    // Epic access tokens are opaque; introspection needs the EOS client credentials.
+    private static async Task<string?> VerifyEpicAccessToken(string token, IConfiguration config, CancellationToken ct)
+    {
+        string? clientId = config["Spacebar:PartnerSdk:EpicClientId"];
+        string? clientSecret = config["Spacebar:PartnerSdk:EpicClientSecret"];
+        if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret)) return null;
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.epicgames.dev/epic/oauth/v2/userInfo");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        try
+        {
+            using var response = await ExternalHttp.SendAsync(request, ct);
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            return document.RootElement.TryGetProperty("sub", out var sub) ? sub.GetString() : null;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException) { return null; }
     }
 
     // ---- storage --------------------------------------------------------------------------

@@ -13,10 +13,9 @@ public static partial class ChatEndpoints
     // fb69198a src/api/util/handlers/Message.ts and routes/channels/#channel_id/messages/{index,#message_id/index,bulk-delete}.ts.
     private static void CheckMessageFeatures(JsonObject body, bool edit)
     {
-        foreach (var key in new[] { "interaction", "interaction_metadata", "file", "thread_name", "avatar_url" })
-            if (body[key] != null) throw Unsupported(key);
+        // JSON file parts remain unsupported; interaction envelopes, avatars and forum tags persist.
+        if (body["file"] != null) throw Unsupported("file");
         if (edit && body["poll"] != null) throw Invalid("A poll cannot be added during an edit");
-        if (ArrayField(body,"applied_tags").Count > 0 || edit && body.ContainsKey("applied_tags")) throw Unsupported("applied_tags changes");
         if (edit && body["message_reference"] != null) throw Invalid("A message reference cannot be changed");
         if (body["allowed_mentions"] is not (null or JsonObject)) throw Invalid("allowed_mentions must be an object");
     }
@@ -33,6 +32,14 @@ public static partial class ChatEndpoints
         }
         return embeds;
     }
+    private static JsonObject ForumStarterBody(JsonObject body)
+    {
+        var starter = new JsonObject();
+        foreach (var key in new[] { "content", "embeds", "embed", "components", "sticker_ids", "allowed_mentions", "poll", "attachments", "tts", "flags", "message_reference", "nonce" })
+            if (body[key] is { } value) starter[key] = value.DeepClone();
+        return starter;
+    }
+
     private static List<long> StickerIds(JsonObject body) => ArrayField(body,"sticker_ids").Select(x => Snowflake(x?.ToString(),"sticker_ids")).Distinct().ToList();
     private static void ValidateContent(Request r, string content, bool hasMedia)
     {
@@ -120,9 +127,21 @@ public static partial class ChatEndpoints
         await r.Require(ch,ch.IsThread ? ThreadSend : Send);
         var body = await r.Body();
         if (ch.Locked) throw new ChatError(403,160005,"Thread is locked");
-        // Upstream Channel.isWritable: category, forum, media and directory cannot receive
-        // messages; stage/voice/news/store/text/threads/DMs can.
-        if (ch.Type is 4 or 14 or 15 or 16) throw new ChatError(400,0,$"Cannot send messages to channel of type {ch.Type}");
+        // Upstream Channel.isWritable: category, forum, media and directory cannot receive plain
+        // messages; stage/voice/news/store/text/threads/DMs can. A forum/media post carries
+        // thread_name and creates the thread instead.
+        if (ch.Type is 4 or 14) throw new ChatError(400,0,$"Cannot send messages to channel of type {ch.Type}");
+        if (ch.Type is 15 or 16)
+        {
+            if (body["thread_name"] is not JsonValue) throw new ChatError(400,0,$"Cannot send messages to channel of type {ch.Type}");
+            var forum = new JsonObject
+            {
+                ["name"] = body["thread_name"]!.DeepClone(),
+                ["applied_tags"] = body["applied_tags"]?.DeepClone() ?? new JsonArray(),
+                ["message"] = ForumStarterBody(body),
+            };
+            return await CreateThreadCore(r, forum, fromMessage: false);
+        }
         // Intentional native extra (CHAT-S03): PUT /channels/{channelId}/messages/{messageId} is
         // registered in ChatEndpoints.MapChat as a staff-gated backfill. discord-oss e9d908f3 has
         // no handler for it, but the documented OpenAPI and both route inventories list the PUT
@@ -270,7 +289,10 @@ public static partial class ChatEndpoints
             """,("@m",id),("@c",ch.Id),("@g",ch.Guild),("@u",r.User),("@member",ch.Guild != null ? r.User : (long?)null),
             ("@content",content),("@date",date),("@tts",tts),("@embeds",embeds.ToJsonString()),("@nonce",nonce),
             ("@type",parent == null || forward ? 0 : 19),("@flags",flags),("@reference",reference?.ToJsonString()),("@parent",parent),("@poll",poll?.ToJsonString()),
-            ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()),("@encrypted",envelope));
+            ("@components",components.ToJsonString()),("@snapshots",snapshots.ToJsonString()),("@encrypted",envelope),
+    ("@interaction",body["interaction"]?.ToJsonString()),("@interactionMeta",body["interaction_metadata"]?.ToJsonString()),
+    ("@application",long.TryParse(body["interaction_metadata"]?["application_id"]?.ToString(), out long interactionApp) ? interactionApp : (long?)null),
+    ("@activity",body["activity"]?.ToJsonString()),("@username",body["username"]?.ToString()),("@avatar",body["avatar_url"]?.ToString()));
         if (ch.IsThread) await JoinThread(r,ch);
         if (ch.Dm) { await ReopenDms(r,ch); await MarkDirectMessageStarted(r,ch); }
         if (ch.Type == 1) await RecordDmSent(r,ch);

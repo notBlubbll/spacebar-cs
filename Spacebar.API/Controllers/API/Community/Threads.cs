@@ -66,6 +66,12 @@ public static partial class ChatEndpoints
 
     private static async Task<IResult> CreateThread(Request r, bool fromMessage)
     {
+        var data = await r.Body();
+        return await CreateThreadCore(r, data, fromMessage);
+    }
+
+    private static async Task<IResult> CreateThreadCore(Request r, JsonObject data, bool fromMessage)
+    {
         var parent = await ThreadParent(r);
         var guild = parent.Guild!.Value;
         bool forum = parent.Type is 15 or 16;
@@ -73,7 +79,6 @@ public static partial class ChatEndpoints
         // message); every other parent checks CREATE_PRIVATE_THREADS or CREATE_PUBLIC_THREADS once
         // the thread type is resolved (the default type is private).
         if (forum) await r.Require(parent, Send);
-        var data = await r.Body();
         string name = Text(data, "name")?.Trim() ?? "";
         if (name.Length is < 1 or > 100 || name.Any(char.IsControl)) throw Invalid("Invalid thread name");
 
