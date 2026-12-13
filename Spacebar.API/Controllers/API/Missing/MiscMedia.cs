@@ -46,6 +46,15 @@ public static partial class MissingClientRoutes
         return await MediaContent.Serve(http, file);
     }
 
+    // /api/users/{id}/video-filter-assets/{asset}/{hash}.{ext}: the stored filter asset.
+    private static async Task<IResult> ApiVideoFilterAsset(HttpContext http)
+    {
+        string file = http.Request.RouteValues["id3"] + "." + http.Request.RouteValues["ext"];
+        var stored = await MiscMediaStore(http).OpenAsync(
+            $"video-filter-assets/{http.Request.RouteValues["id"]}/{http.Request.RouteValues["id2"]}/{file}", false, http.RequestAborted);
+        return await MediaContent.Serve(http, stored);
+    }
+
     // /api/users/{id}/banners/{hash}.{ext}: the user's banner object.
     private static async Task<IResult> ApiUserBanner(HttpContext http)
     {

@@ -500,7 +500,13 @@ internal static class PhoneVerificationDocs
             string? current;
             await using (var read = AccountSql.Command(db, "SELECT phone FROM dbo.users WHERE id=@id;", null, ("id", userId)))
                 current = await read.ExecuteScalarAsync(ct) as string;
-            if (current is null) return Field("phone", "PHONE_NUMBER_INVALID", "Invalid phone number.");
+            if (current is null)
+            {
+                // No phone yet: reverify doubles as the first send when a number is supplied.
+                if (phoneText is null) return Field("phone", "PHONE_NUMBER_INVALID", "Invalid phone number.");
+                await SendCode(db, NormalizePhone(phoneText), userId, config, ct);
+                return Results.NoContent();
+            }
 
             if (phoneText is not null)
             {

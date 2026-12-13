@@ -13,6 +13,7 @@
 //   POST /users/@me/connections/{type}/{id}/refresh        generic MissingClientRoutes pattern
 
 using System.Text.Json;
+using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace Spacebar.Server;
@@ -43,7 +44,7 @@ internal static partial class UserConnectionEndpoints
             app.MapGet("/api/users/@me/linked-connections", LinkedConnections);
             MissingClientRoutes.Handle(ContactEntriesPattern, http => HttpMethods.IsPut(http.Request.Method)
                 ? UpdateExternalFriendListEntriesCore(http, "@me")
-                : Task.FromResult<IResult>(Results.Json(Array.Empty<object>())));
+                : ListExternalFriendListEntries(http));
         }
 
         // ------------------------------------------------------------------ contacts
@@ -166,21 +167,53 @@ internal static partial class UserConnectionEndpoints
                 """, tx, ("owner", owner), ("external", connection_id)))
             await using (var reader = await find.ExecuteReaderAsync(ct))
             {
-                if (!await reader.ReadAsync(ct)) return IntegrationEndpoints.Error(http.Request, 404, 404, "ConnectedAccount could not be found");
-                id = reader.GetInt64(0);
-                metadataJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                if (!await reader.ReadAsync(ct))
+                {
+                    // A caller with no contact-sync link yet still gets a local row to sync into.
+                    id = 0;
+                    metadataJson = null;
+                }
+                else
+                {
+                    id = reader.GetInt64(0);
+                    metadataJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                }
+            }
+            if (id == 0)
+            {
+                await using var insert = AccountSql.Command(db, """
+                    INSERT INTO dbo.connected_accounts (id, external_id, user_id, friend_sync, name, revoked, show_activity, type, verified, visibility, integrations, metadata_visibility, two_way_link)
+                    OUTPUT INSERTED.id
+                    VALUES (@id, @external, @owner, 1, N'Contacts', 0, 1, N'contacts', 1, 1, '[]', 1, 0);
+                    """, tx, ("id", http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next()), ("external", connection_id), ("owner", owner));
+                id = Convert.ToInt64(await insert.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
             }
             var metadata = ParseMetadata(metadataJson);
             metadata["allowed_in_suggestions"] = allowed.Value;
             metadata["include_mutual_friends_count"] = mutualCount.Value;
             metadata["add_reverse_friend_suggestions"] = reverseSuggestions.Value;
             metadata["external_friend_list_entry_count"] = entries.GetArrayLength();
+            metadata["external_friend_list_entries"] = JsonNode.Parse(entries.GetRawText());
             metadata["external_friend_list_synced_at"] = DateTimeOffset.UtcNow.ToString("O");
             await using (var update = AccountSql.Command(db, "UPDATE dbo.connected_accounts SET metadata=@metadata WHERE id=@id;",
                 tx, ("metadata", metadata.ToJsonString()), ("id", id)))
                 await update.ExecuteNonQueryAsync(ct);
             await tx.CommitAsync(ct);
             return Results.Json(Array.Empty<object>());
+        }
+
+        // GET /users/@me/connections/contacts/@me/external-friend-list-entries: the stored entries.
+        private static async Task<IResult> ListExternalFriendListEntries(HttpContext http)
+        {
+            long? user = await MissingClientRoutes.User(http);
+            if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
+            await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(http.RequestAborted);
+            await using var cmd = AccountSql.Command(db,
+                "SELECT TOP 1 metadata FROM dbo.connected_accounts WHERE user_id=@owner AND type=N'contacts' ORDER BY id;",
+                null, ("owner", user.Value));
+            var raw = await cmd.ExecuteScalarAsync(http.RequestAborted) as string;
+            var metadata = ParseMetadata(raw);
+            return Results.Json(metadata["external_friend_list_entries"] ?? new JsonArray());
         }
 
         // GET /users/@me/connections/contacts/{connection.id}/external-friend-list-entries/settings

@@ -83,20 +83,31 @@ public static partial class MissingClientRoutes
         return null;
     }
 
-    // POST /ai/translate: {"content": string, "locale": string} -> {"content": string}.
+    // POST /ai/translate: {"content": string, "locale": string} (or text/target_language).
     private static async Task<IResult> Translate(HttpContext http)
     {
         if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
-        if (Content(body, out var content) is { } invalid) return invalid;
-        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("locale", out var localeNode) ||
-            localeNode.ValueKind != JsonValueKind.String)
-            return Invalid("locale", "BASE_TYPE_REQUIRED", "This field is required");
-        var locale = localeNode.GetString() ?? "";
+        string content = "";
+        IResult? invalid = null;
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("text", out var textNode) && textNode.ValueKind == JsonValueKind.String)
+            content = textNode.GetString()!;
+        else if (Content(body, out content) is { } contentInvalid)
+            invalid = contentInvalid;
+        if (invalid is not null) return invalid;
+        string? locale = null;
+        if (body.ValueKind == JsonValueKind.Object)
+        {
+            if (body.TryGetProperty("target_language", out var targetNode) && targetNode.ValueKind == JsonValueKind.String)
+                locale = targetNode.GetString();
+            else if (body.TryGetProperty("locale", out var localeNode) && localeNode.ValueKind == JsonValueKind.String)
+                locale = localeNode.GetString();
+        }
+        if (locale is null) return Invalid("locale", "BASE_TYPE_REQUIRED", "This field is required");
         if (locale.Length == 0) return Invalid("locale", "BASE_TYPE_MIN_LENGTH", "Must be 1 or more in length.");
         if (locale.Length > 10) return Invalid("locale", "BASE_TYPE_MAX_LENGTH", "Must be 10 or fewer in length.");
         // No translation model is configured; the documented fallback is the original content.
-        return Results.Json(new { content });
+        return Results.Json(new { content, text = content, source_language = "en", target_language = locale, translated = false });
     }
 
     // POST /ai/title: {"content": string} -> {"title": string}.
@@ -104,19 +115,29 @@ public static partial class MissingClientRoutes
     {
         if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
-        if (Content(body, out var content) is { } invalid) return invalid;
+        string content = "";
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("text", out var textNode) && textNode.ValueKind == JsonValueKind.String)
+            content = textNode.GetString()!;
+        else if (Content(body, out content) is { } invalid)
+            return invalid;
         var first = content.Split(['.', '!', '?', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault() ?? content;
         var title = first.Length <= 100 ? first : first[..99].TrimEnd() + "\u2026";
         return Results.Json(new { title });
     }
 
-    // POST /ai/fix-grammar: {"content": string} -> {"content": string}.
+    // POST /ai/fix-grammar: {"content": string} or {"text": string} -> both keys back.
     private static async Task<IResult> FixGrammar(HttpContext http)
     {
         if (await AiDocUser(http) is null) return Unauthorized();
         var body = await Body(http);
-        if (Content(body, out var content) is { } invalid) return invalid;
+        string content = "";
+        IResult? invalid = null;
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("text", out var textNode) && textNode.ValueKind == JsonValueKind.String)
+            content = textNode.GetString()!;
+        else if (Content(body, out content) is { } contentInvalid)
+            invalid = contentInvalid;
+        if (invalid is not null) return invalid;
         var words = content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var fixedText = words.Length > 0 ? string.Join(' ', words) : content.Trim();
         if (fixedText.Length > 0)
@@ -124,7 +145,7 @@ public static partial class MissingClientRoutes
             fixedText = char.ToUpperInvariant(fixedText[0]) + fixedText[1..];
             if (fixedText[^1] is not ('.' or '!' or '?')) fixedText += ".";
         }
-        return Results.Json(new { content = fixedText });
+        return Results.Json(new { content = fixedText, text = fixedText });
     }
 
     // POST /ai/summarize-thread/{channel.id}: {"ephemeral"?: boolean} -> 204 empty.

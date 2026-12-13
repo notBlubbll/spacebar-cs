@@ -73,6 +73,22 @@ public static partial class ApplicationEndpoints
         // answering numeric ids with 204; codes reach the real revoke.
         app.MapDelete("/api/users/@me/entitlements/gift-codes/{code:regex(\\D)}",
             (Func<HttpContext, Task<IResult>>)(context => Run(context, RevokeUserGiftCode)));
+        // GET /users/@me/entitlements/gift-codes/{gift_code.code}: the caller's own gift code.
+        app.MapGet("/api/users/@me/entitlements/gift-codes/{code:regex(\\D)}",
+            (Func<HttpContext, Task<IResult>>)(context => Run(context, GetUserGiftCode)));
+        // Digit-only ids never reach the regex route; answer them from the same store instead of {}.
+        MissingClientRoutes.Handle("/api/users/@me/entitlements/gift-codes/{id}", context =>
+        {
+            string id = context.Request.RouteValues["id"]?.ToString() ?? "";
+            var sessions = context.RequestServices.GetRequiredService<SpacebarSessions>();
+            long? caller = sessions.FindUserAsync(context.Request.Headers.Authorization, context.RequestAborted).GetAwaiter().GetResult();
+            if (caller is null) return Task.FromResult<IResult>(SpacebarHttp.Unauthenticated(context.Request));
+            if (!HttpMethods.IsGet(context.Request.Method)) return Task.FromResult<IResult>(Results.NoContent());
+            lock (GiftCodeLock)
+                if (GiftCodes.TryGetValue(id, out var own) && own.UserId == caller)
+                    return Task.FromResult<IResult>(Results.Json(GiftCodeJson(own)));
+            return Task.FromResult<IResult>(Results.Json(new { }));
+        });
 
         // GET /entitlements/gift-codes/{gift_code.code} is documented as unauthenticated.
         app.MapGet("/api/entitlements/gift-codes/{code:regex(\\D)}", GetGiftCode);
@@ -211,6 +227,15 @@ public static partial class ApplicationEndpoints
         };
         lock (GiftCodeLock) GiftCodes[gift.Code] = gift;
         return Results.Json(GiftCodeJson(gift));
+    }
+
+    private static Task<IResult> GetUserGiftCode(Request r)
+    {
+        string code = r.Http.Request.RouteValues["code"]?.ToString() ?? string.Empty;
+        GiftCode? gift;
+        lock (GiftCodeLock) GiftCodes.TryGetValue(code, out gift);
+        if (gift is null || gift.UserId != r.User) return Task.FromResult(GiftCodeUnknown());
+        return Task.FromResult<IResult>(Results.Json(GiftCodeJson(gift)));
     }
 
     private static async Task<IResult> RevokeUserGiftCode(Request r)

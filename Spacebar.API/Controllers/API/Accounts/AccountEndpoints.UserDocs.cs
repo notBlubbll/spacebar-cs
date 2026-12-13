@@ -380,6 +380,8 @@ public static partial class AccountEndpoints
                 verification_request_id = requestId,
                 verification_vendor_name = "K_ID",
                 verification_webview_url = webview,
+                // Provider result is never checked locally; the contract records the marker.
+                unverified = "age_verification",
             });
         }
 

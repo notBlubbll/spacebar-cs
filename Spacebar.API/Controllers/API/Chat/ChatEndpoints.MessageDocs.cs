@@ -240,6 +240,9 @@ public static partial class ChatEndpoints
         }
         return Results.Json(new
         {
+            id = messageId == 0 ? null : Id(messageId),
+            channel_id = Id(ch.Id),
+            content = content ?? "",
             media = new
             {
                 guild_id = channel.Guild is long guildId ? Id(guildId) : null,

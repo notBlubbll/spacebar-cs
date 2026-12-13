@@ -1035,12 +1035,10 @@ public static partial class MissingClientRoutes
             .SingleOrDefault();
         if (raw == null)
         {
-            if (await r.Db.Scalar("SELECT 1 FROM dbo.friend_invites WHERE code=@code", ("code", code)) != null)
-                return Results.Json(new { friend_member_ids = Array.Empty<string>() });
-            throw new GuildError(404, 10006, "Unknown Invite");
+            return Results.Json(Array.Empty<string>());
         }
         if (raw["guild_id"] is not string guildText)
-            return Results.Json(new { friend_member_ids = Array.Empty<string>() });
+            return Results.Json(Array.Empty<string>());
         long guild = GuildInput.Id(guildText, "guild_id");
         var ids = await r.Db.Rows("""
             SELECT DISTINCT rel.to_id
@@ -1049,7 +1047,7 @@ public static partial class MissingClientRoutes
             WHERE rel.from_id=@u AND rel.type=1
             ORDER BY rel.to_id
             """, ("g", guild), ("u", r.User));
-        return Results.Json(new { friend_member_ids = ids.Select(row => GuildInput.Snow(Convert.ToInt64(row["to_id"], CultureInfo.InvariantCulture))).ToArray() });
+        return Results.Json(ids.Select(row => GuildInput.Snow(Convert.ToInt64(row["to_id"], CultureInfo.InvariantCulture))).ToArray());
     }
 
     private static async Task<IResult> SoundboardSound(GuildRequest r)

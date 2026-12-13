@@ -65,28 +65,17 @@ public static partial class MissingClientRoutes
         // ---- achievements --------------------------------------------------------------------
         // Gravecord orb_wallet.rs: GET list, POST claim, POST unread-ack; shop.rs reads
         // has_unread_new_achievement / has_unclaimed_achievements from unread-state.
-        UsersJson("/api/users/@me/achievements/list", new
-        {
-            achievements = System.Array.Empty<object>(),
-            claimed_achievements = System.Array.Empty<object>()
-        });
-        UsersNoContent("/api/users/@me/achievements/{id}/claim");
-        UsersNoContent("/api/users/@me/achievements/unread-ack");
-        UsersJson("/api/users/@me/achievements/unread-state", new
-        {
-            has_unread_new_achievement = false,
-            has_unclaimed_achievements = false
-        });
+        Handle("/api/users/@me/achievements/list", AchievementList);
+        Handle("/api/users/@me/achievements/{id}/claim", http => AchievementClaim(http, (string)http.Request.RouteValues["id"]!));
+        Handle("/api/users/@me/achievements/unread-ack", AchievementUnreadAck);
+        Handle("/api/users/@me/achievements/unread-state", AchievementUnreadState);
 
         // ---- library --------------------------------------------------------------------------
         // Gravecord library.rs: PATCH /library/{app}/{branch} writes {flags}; LIBRARY_APPLICATION_DELETE
         // is the DELETE on the application, installed is a POST.
-        UsersByMethod("/api/users/@me/library/{id}", method =>
-            HttpMethods.IsDelete(method) ? Results.NoContent() : Results.Json(new { }));
-        UsersByMethod("/api/users/@me/library/{id}/{id2}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersByMethod("/api/users/@me/library/{id}/{id2}/installed", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { installed = false }) : Results.NoContent());
+        Handle("/api/users/@me/library/{id}", http => LibraryEntry(http, (string)http.Request.RouteValues["id"]!, null));
+        Handle("/api/users/@me/library/{id}/{id2}", http => LibraryEntry(http, (string)http.Request.RouteValues["id"]!, (string)http.Request.RouteValues["id2"]!));
+        Handle("/api/users/@me/library/{id}/{id2}/installed", http => LibraryInstalled(http, (string)http.Request.RouteValues["id"]!, (string)http.Request.RouteValues["id2"]!));
 
         // ---- video-filter assets --------------------------------------------------------------
         // Gravecord voice_camera/background.rs lists type-0 background assets.
@@ -102,19 +91,16 @@ public static partial class MissingClientRoutes
         UsersJson("/api/users/@me/affinities/v2/users", System.Array.Empty<object>());
 
         // ---- notification settings ------------------------------------------------------------
-        UsersJson("/api/users/@me/notification-settings/declarative", new { });
-        UsersJson("/api/users/@me/notification-settings/muted-games", System.Array.Empty<object>());
-        UsersByMethod("/api/users/@me/notification-settings/muted-games/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersByMethod("/api/users/@me/notification-settings/snapshots", method =>
-            HttpMethods.IsGet(method) ? Results.Json(System.Array.Empty<object>()) : Results.NoContent());
-        UsersByMethod("/api/users/@me/notification-settings/snapshots/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersNoContent("/api/users/@me/notification-settings/snapshots/{id}/restore-guilds");
+        Handle("/api/users/@me/notification-settings/declarative", NotificationDeclarative);
+        Handle("/api/users/@me/notification-settings/muted-games", MutedGames);
+        Handle("/api/users/@me/notification-settings/muted-games/{id}", http => MutedGameById(http, (string)http.Request.RouteValues["id"]!));
+        Handle("/api/users/@me/notification-settings/snapshots", NotificationSnapshots);
+        Handle("/api/users/@me/notification-settings/snapshots/{id}", http => NotificationSnapshotById(http, (string)http.Request.RouteValues["id"]!));
+        Handle("/api/users/@me/notification-settings/snapshots/{id}/restore-guilds", http => NotificationSnapshotRestore(http, (string)http.Request.RouteValues["id"]!));
 
         // ---- game notification settings -------------------------------------------------------
-        UsersJson("/api/users/@me/settings/game-notifications", new { });
-        UsersJson("/api/users/@me/settings/game-notifications/overrides", new { overrides = System.Array.Empty<object>() });
+        Handle("/api/users/@me/settings/game-notifications", GameNotifications);
+        Handle("/api/users/@me/settings/game-notifications/overrides", GameNotificationOverrides);
 
         // ---- guild member DM upsell -----------------------------------------------------------
         // Gravecord chat_notices.rs sends POST with no body.
@@ -131,15 +117,15 @@ public static partial class MissingClientRoutes
         // has POST. A GET stays an empty object.
         UsersByMethod("/api/users/@me/entitlements/gift-codes/{id}", method =>
             HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersJson("/api/users/@me/gift-code-deliveries", System.Array.Empty<object>());
+        Handle("/api/users/@me/gift-code-deliveries", GiftCodeDeliveries);
         UsersJson("/api/users/@me/gift-intent-dismissals", System.Array.Empty<object>());
         UsersNoContent("/api/users/@me/gift-intents/dismiss");
         UsersJson("/api/users/@me/valid-collectibles-gift-recipient", new { });
         UsersJson("/api/users/@me/valid-collectibles-gift-recipients-batch", new { users = System.Array.Empty<object>() });
 
         // ---- application tickets and identities -----------------------------------------------
-        UsersJson("/api/users/@me/applications/{id}/entitlement-ticket", new { });
-        UsersJson("/api/users/@me/applications/{id}/ticket", new { });
+        Handle("/api/users/@me/applications/{id}/entitlement-ticket", http => ApplicationTicket(http, "entitlement"));
+        Handle("/api/users/@me/applications/{id}/ticket", http => ApplicationTicket(http, "ticket"));
         UsersJson("/api/users/@me/applications/role-connections", System.Array.Empty<object>());
 
         // ---- agreements and consent -----------------------------------------------------------
@@ -153,19 +139,19 @@ public static partial class MissingClientRoutes
 
         // ---- perks, activities and badges -----------------------------------------------------
         UsersNoContent("/api/users/@me/activate-perk-demo/{id}");
-        UsersNoContent("/api/users/@me/badges/{id}/acknowledge");
-        UsersJson("/api/users/@me/perks-demos", System.Array.Empty<object>());
+        Handle("/api/users/@me/badges/{id}/acknowledge", http => BadgeAcknowledge(http, (string)http.Request.RouteValues["id"]!));
+        Handle("/api/users/@me/perks-demos", PerksDemos);
 
         // ---- surveys --------------------------------------------------------------------------
         // Gravecord research_survey.rs: GET the embedded survey, POST responses/action.
-        UsersJson("/api/users/@me/embedded-survey/{id}", new { });
+        Handle("/api/users/@me/embedded-survey/{id}", EmbeddedSurvey);
         UsersNoContent("/api/users/@me/embedded-survey/action");
         UsersNoContent("/api/users/@me/embedded-surveys/{id}/responses");
         UsersNoContent("/api/users/@me/survey/{id}/seen");
 
         // ---- rewards, games and wishlists -----------------------------------------------------
         UsersNoContent("/api/users/@me/tenure-reward/sync");
-        UsersJson("/api/users/@me/unclaimed-games", System.Array.Empty<object>());
+        Handle("/api/users/@me/unclaimed-games", UnclaimedGames);
         // Wishlist routes are owned by UsersMissing.Wishlists (real rows); the hub stubs below
         // used to shadow them with empty shapes.
 
@@ -173,8 +159,8 @@ public static partial class MissingClientRoutes
         // Gravecord nitro_trials_picker.rs: POST {index,limit,search_query} for eligible users.
         UsersJson("/api/referrals/{id}", new { });
         UsersJson("/api/users/@me/referrals/eligible-users", System.Array.Empty<object>());
-        UsersJson("/api/users/@me/partner-perks/{id}", new { });
-        UsersJson("/api/users/@me/partner-perks/{id}/activation-status", new { });
+        Handle("/api/users/@me/partner-perks/{id}", PartnerPerk);
+        Handle("/api/users/@me/partner-perks/{id}/activation-status", PartnerPerkStatus);
         UsersJson("/api/users/@me/contextual-referral-upsell-dismissals", System.Array.Empty<object>());
         UsersJson("/api/user-offer-ids", System.Array.Empty<object>());
 
@@ -185,10 +171,10 @@ public static partial class MissingClientRoutes
         // ---- unfurler and game servers --------------------------------------------------------
         // /unfurler/embed-urls is served by Previews/PreviewEndpoints.UnfurlDocs.cs.
         // Gravecord shop/game_servers.rs: GET the server and region lists, POST wake.
-        UsersJson("/api/users/@me/game-server-regions", System.Array.Empty<object>());
-        UsersJson("/api/users/@me/game-servers", System.Array.Empty<object>());
-        UsersJson("/api/users/@me/game-servers/{id}", new { });
-        UsersNoContent("/api/users/@me/game-servers/{id}/wake");
+        Handle("/api/users/@me/game-server-regions", GameServerRegionsList);
+        Handle("/api/users/@me/game-servers", GameServers);
+        Handle("/api/users/@me/game-servers/{id}", http => GameServerById(http, (string)http.Request.RouteValues["id"]!));
+        Handle("/api/users/@me/game-servers/{id}/wake", http => GameServerById(http, (string)http.Request.RouteValues["id"]!));
 
         // ---- age verification -----------------------------------------------------------------
         // Gravecord age_verification_modal.rs resets with POST; the check stays provider-shaped.

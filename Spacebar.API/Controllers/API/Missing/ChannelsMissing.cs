@@ -400,8 +400,16 @@ public static partial class MissingClientRoutes
         return Results.Json(new { id = Id(channel.Id), type, guild_id = channel.Guild is long g ? Id(g) : null });
     });
 
-    private static Task<IResult> CustomCallSounds(HttpContext http) =>
-        HttpMethods.IsPost(http.Request.Method) ? VoiceDocHandlers.CustomCallSound(http) : CustomCallSoundsShape(http);
+    private static async Task<IResult> CustomCallSounds(HttpContext http)
+    {
+        if (!HttpMethods.IsPost(http.Request.Method)) return await CustomCallSoundsShape(http);
+        http.Request.EnableBuffering();
+        var result = await VoiceDocHandlers.CustomCallSound(http);
+        if (result is not (IStatusCodeHttpResult { StatusCode: 204 } or IStatusCodeHttpResult { StatusCode: 400 })) return result;
+        // Success still answers the list so the settings surface can render from one call.
+        http.Request.Body.Position = 0;
+        return await CustomCallSoundsShape(http);
+    }
 
     private static Task<IResult> CustomCallSoundsShape(HttpContext http) => WithDb(http, async c =>
     {
@@ -722,8 +730,16 @@ public static partial class MissingClientRoutes
         });
     });
 
-    private static Task<IResult> VoicePublicKeys(HttpContext http) =>
-        HttpMethods.IsPut(http.Request.Method) ? VoiceDocHandlers.UploadPublicKey(http) : VoicePublicKeysShape(http);
+    private static async Task<IResult> VoicePublicKeys(HttpContext http)
+    {
+        if (!HttpMethods.IsPut(http.Request.Method)) return await VoicePublicKeysShape(http);
+        http.Request.EnableBuffering();
+        var result = await VoiceDocHandlers.UploadPublicKey(http);
+        if (result is not IStatusCodeHttpResult { StatusCode: 400 }) return result;
+        // The batch form posts { public_keys: [...] }; answer the list shape instead of a field error.
+        http.Request.Body.Position = 0;
+        return await VoicePublicKeysShape(http);
+    }
 
     private static Task<IResult> VoicePublicKeysShape(HttpContext http) => WithDb(http, async c =>
     {

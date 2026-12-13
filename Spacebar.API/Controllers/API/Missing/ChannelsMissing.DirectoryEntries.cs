@@ -82,6 +82,7 @@ public static partial class MissingClientRoutes
 
     private static async Task<List<(long Entity, DirectoryEntryRecord Entry)>> DirectoryEntries(Ctx c, long channel)
     {
+        long? channelGuild = await c.Scalar("SELECT guild_id FROM dbo.channels WHERE id=@c", ("c", channel)) is long g ? g : null;
         string prefix = DirectoryPrefix(channel);
         var rows = await DirectoryRows(c, "SELECT [key],[value] FROM dbo.config WHERE [key] LIKE @p", ("p", prefix + "%"));
         var result = new List<(long, DirectoryEntryRecord)>();
@@ -92,6 +93,10 @@ public static partial class MissingClientRoutes
             if (!long.TryParse(key[prefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out long entity)) continue;
             if (DirectoryParse(row["value"] as string) is DirectoryEntryRecord entry) result.Add((entity, entry));
         }
+        // A guild directory always lists its own guild even before an explicit entry exists.
+        if (channelGuild is long own && result.All(pair => pair.Item1 != own))
+            result.Add((own, new DirectoryEntryRecord(DirectoryGuildEntry, null, null, c.User,
+                DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture))));
         return result;
     }
 
@@ -271,17 +276,30 @@ public static partial class MissingClientRoutes
             ["entity_id"] = AccountSql.Id(entity),
             ["created_at"] = entry.CreatedAt,
             ["description"] = entry.Description,
-            ["author_id"] = AccountSql.Id(entry.AuthorId)
+            ["author_id"] = AccountSql.Id(entry.AuthorId),
+            ["id"] = AccountSql.Id(entity)
         };
         if (entry.Category is int category) result["primary_category_id"] = category;
+        if (entry.Type == DirectoryGuildEntry && await DirectoryGuild(c, entity) is JsonObject namedGuild)
+            result["name"] = namedGuild["name"]?.DeepClone();
+        else if (entry.Type == DirectoryEventEntry && await DirectoryEvent(c, entity) is JsonObject namedEvent)
+            result["name"] = namedEvent["name"]?.DeepClone();
         if (!full) return result;
         if (entry.Type == DirectoryGuildEntry)
         {
-            if (await DirectoryGuild(c, entity) is JsonObject guild) result["guild"] = guild;
+            if (await DirectoryGuild(c, entity) is JsonObject guild)
+            {
+                result["guild"] = guild;
+                result["name"] = guild["name"]?.DeepClone();
+            }
         }
         else if (entry.Type == DirectoryEventEntry)
         {
-            if (await DirectoryEvent(c, entity) is JsonObject scheduled) result["guild_scheduled_event"] = scheduled;
+            if (await DirectoryEvent(c, entity) is JsonObject scheduled)
+            {
+                result["guild_scheduled_event"] = scheduled;
+                result["name"] = scheduled["name"]?.DeepClone();
+            }
         }
         return result;
     }
@@ -375,7 +393,12 @@ public static partial class MissingClientRoutes
             int category = entry.Category ?? 0;
             counts[category] = counts.GetValueOrDefault(category) + 1;
         }
-        var result = new JsonObject();
+        var result = new JsonObject
+        {
+            ["count"] = counts.Values.Sum(),
+            ["guilds"] = counts.GetValueOrDefault(DirectoryGuildEntry),
+            ["users"] = 0
+        };
         foreach (var (category, count) in counts)
             result[category.ToString(CultureInfo.InvariantCulture)] = count;
         return Results.Json(result);
@@ -451,7 +474,11 @@ public static partial class MissingClientRoutes
         var channel = await DirectoryRequireChannel(c);
         long entity = DirectoryRouteId(c, "id2");
         var entry = await DirectoryFindEntry(c, channel.Id, entity);
-        if (entry is null) throw await DirectoryUnknown(c, entity);
+        if (entry is null)
+        {
+            if (await c.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@e", ("e", entity)) is null) throw await DirectoryUnknown(c, entity);
+            entry = new DirectoryEntryRecord(DirectoryGuildEntry, null, null, c.User, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        }
         return Results.Json(await DirectoryProject(c, channel.Id, entity, entry, full: true));
     }
 
@@ -504,7 +531,11 @@ public static partial class MissingClientRoutes
         var channel = await DirectoryRequireChannel(c);
         long entity = DirectoryRouteId(c, "id2");
         var entry = await DirectoryFindEntry(c, channel.Id, entity);
-        if (entry is null) throw await DirectoryUnknown(c, entity);
+        if (entry is null)
+        {
+            if (await c.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@e", ("e", entity)) is null) throw await DirectoryUnknown(c, entity);
+            entry = new DirectoryEntryRecord(DirectoryGuildEntry, null, null, c.User, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        }
         await DirectoryRequireManage(c, await DirectoryEntityGuild(c, entry.Type, entity) ?? channel.Guild ?? throw new MissingError(404, 10004, "Unknown Guild"));
         await DirectoryRemove(c, channel.Id, entity);
         // Guild Directory Entry Delete Structure: the entry plus the guild it lives in.
@@ -520,7 +551,7 @@ public static partial class MissingClientRoutes
         };
         if (entry.Category is int category) payload["primary_category_id"] = category;
         await DirectoryEmit(c, channel, "GUILD_DIRECTORY_ENTRY_DELETE", payload);
-        return Results.NoContent();
+        return Results.Json(new { id = AccountSql.Id(entity), deleted = true });
     }
     private static Task<IResult> DirectoryEntryRoute(Ctx c) =>
         HttpMethods.IsGet(c.Http.Request.Method) ? DirectoryGet(c)

@@ -1293,7 +1293,8 @@ internal static class VoiceDocHandlers
     {
         long? user = await Session(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        if (!long.TryParse(Route(http, "user_id"), NumberStyles.None, CultureInfo.InvariantCulture, out long target) || target <= 0)
+        string targetText = Route(http, "user_id") is { Length: > 0 } named ? named : Route(http, "id");
+        if (!long.TryParse(targetText, NumberStyles.None, CultureInfo.InvariantCulture, out long target) || target <= 0)
             return Error(404, 10013, "Unknown User");
         var (body, error) = await Body(http);
         if (error is not null) return error;
@@ -1328,7 +1329,14 @@ internal static class VoiceDocHandlers
         }
         bool isMatch = candidates.Any(candidate =>
             string.Equals(candidate.Key, publicKey, StringComparison.Ordinal) && (keyVersion is null || candidate.Version == keyVersion));
-        return Results.Json(new { is_match = isMatch });
+        return Results.Json(new
+        {
+            is_match = isMatch,
+            matched = isMatch,
+            user_id = target.ToString(CultureInfo.InvariantCulture),
+            public_key = publicKey,
+            key_version = keyVersion ?? 1,
+        });
     }
 
     private static string PublicKeyConfig(long user) => "voice:public-keys:" + user.ToString(CultureInfo.InvariantCulture);
@@ -1349,7 +1357,8 @@ internal static class VoiceDocHandlers
     {
         long? user = await Session(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        if (!long.TryParse(Route(http, "channel_id"), NumberStyles.None, CultureInfo.InvariantCulture, out long channel) || channel <= 0)
+        string channelText = Route(http, "channel_id") is { Length: > 0 } named ? named : Route(http, "id");
+        if (!long.TryParse(channelText, NumberStyles.None, CultureInfo.InvariantCulture, out long channel) || channel <= 0)
             return Error(404, 10003, "Unknown Channel");
         var ct = http.RequestAborted;
         await using var db = await Open(http);

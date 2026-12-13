@@ -22,11 +22,59 @@ public static partial class MissingClientRoutes
         Handle("/api/auth/revert", Revert);
         Handle("/api/auth/sessions/debug/notifications", MiscSync(SessionDebugNotifications));
 
+        // ---- billing, age signals, connections ------------------------------------------------
+        Handle("/api/users/@me/billing/history", BillingHistory);
+        Handle("/api/users/@me/billing/wallet/{id}/information", WalletInformation);
+        Handle("/api/users/@me/billing/stripe/payment-intents/{id}", PaymentIntent);
+        Handle("/api/users/@me/billing/stripe/payment-intents/payments/{id}", PaymentIntent);
+        Handle("/api/users/@me/billing/campaign-context", CampaignContext);
+        Handle("/api/users/@me/billing/user-offer/trigger", OfferTrigger);
+        Handle("/api/users/@me/connections/{id}/{id2}/refresh", ConnectionRefresh);
+        Handle("/api/users/@me/age-signal", http => AgeSignal(http, "signal"));
+        Handle("/api/users/@me/age-signal/attest-key", http => AgeSignal(http, "attest-key"));
+        Handle("/api/users/@me/age-signal/challenge", http => AgeSignal(http, "challenge"));
+        Handle("/api/users/@me/age-verification/check", AgeVerificationCheck);
+        Handle("/api/users/@me/age-verification/reset", AgeVerificationReset);
+        Handle("/api/users/@me/app-store-consent/reinstate", AppStoreConsentReinstate);
+        Handle("/api/users/@me/background-sync", BackgroundSync);
+        Handle("/api/users/@me/billing/adyen/payment-methods", AdyenPaymentMethods);
+        Handle("/api/users/@me/billing/apple/trial-offer-signature", AppleTrialOfferSignature);
+        Handle("/api/users/@me/billing/subscriptions/{id}/reactivation-offers/{id2}/redeem", ReactivationOfferRedeem);
+        Handle("/api/users/@me/billing/subscriptions/{id}/reward-eligibility", SubscriptionRewardEligibility);
+        Handle("/api/users/@me/billing/subscriptions/{id}/rewards", SubscriptionRewards);
+        Handle("/api/users/@me/connections/{id}/link-dispatch-auth-callback", LinkDispatchAuthCallback);
+        Handle("/api/users/@me/contextual-referral-upsell-dismissals", ContextualReferralDismissals);
+        Handle("/api/users/@me/embedded-survey/action", EmbeddedSurveyAction);
+        Handle("/api/users/@me/embedded-surveys/{id}/responses", EmbeddedSurveyResponses);
+        Handle("/api/users/@me/gift-intent-dismissals", GiftIntentDismissals);
+        Handle("/api/users/@me/gift-intents/dismiss", GiftIntentDismiss);
+        Handle("/api/users/@me/gravity-attachments-upload", GravityAttachmentUpload);
+        Handle("/api/users/@me/gravity-icymi", GravityIcymi);
+        Handle("/api/users/@me/gravity-icymi-legacy", GravityIcymi);
+        Handle("/api/users/@me/guilds/{id}/member/ack-dm-upsell-settings", AckDmUpsellSettings);
+        Handle("/api/users/@me/mfa/totp/enable/resend", TotpResend);
+        Handle("/api/users/@me/mfa/totp/enable/verify", TotpVerify);
+        Handle("/api/users/@me/applications/role-connections", RoleConnections);
+        Handle("/api/users/@me/survey/{id}/seen", SurveySeen);
+        Handle("/api/users/@me/tenure-reward/sync", TenureRewardSync);
+        Handle("/api/users/@me/activate-perk-demo/{id}", ActivatePerkDemo);
+        Handle("/api/users/@me/valid-collectibles-gift-recipient", ValidGiftRecipient);
+        Handle("/api/users/@me/valid-collectibles-gift-recipients-batch", ValidGiftRecipientsBatch);
+        Handle("/api/phone-verifications/validate-support-ticket", ValidateSupportTicket);
+        Handle("/api/connections/{id}/link-dispatch-auth-callback", LinkDispatchAuthCallback);
+        Handle("/api/friend-finder/find-friends", FindFriends);
+        Handle("/api/user-offer-ids", UserOfferIds);
+        Handle("/api/users/@me/affinities/v2/channels", ChannelAffinities);
+        Handle("/api/users/@me/affinities/v2/users", UserAffinities);
+        Handle("/api/users/@me/billing/eligible-application-subscription-guilds", EligibleSubscriptionGuilds);
+        Handle("/api/users/@me/widgets/clips/upload", WidgetClipUpload);
+
         // ---- avatars --------------------------------------------------------------------------
         Handle("/api/avatars/{id}/archived/{id2}/{id3}.{ext}", ArchivedAvatar);
         Handle("/api/avatar-decoration-presets/{id}.{ext}", ApiAvatarDecoration);
         Handle("/api/badge-icons/{id}.png", ApiBadgeIcon);
         Handle("/api/users/{id}/banners/{id2}.{ext}", ApiUserBanner);
+        Handle("/api/users/{id}/video-filter-assets/{id2}/{id3}.{ext}", ApiVideoFilterAsset);
 
         // ---- gif providers --------------------------------------------------------------------
         Handle("/api/giphy", http => GifProviderShape(http, "giphy"));

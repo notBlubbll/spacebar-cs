@@ -107,10 +107,12 @@ internal static class StoreDocs
         Route(app, "DELETE", "/api/partner-sdk/applications/{applicationId}/storefront", DeleteStorefront);
         Route(app, "GET", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}", ApplicationSkuStorefront);
         Route(app, "GET", "/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}", GuildSkuStorefront);
-        Route(app, "POST", "/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}/eligibility", GuildSkuEligibility);
+        app.MapMethods("/api/partner-sdk/guilds/{guildId}/application-storefront/skus/{skuId}/eligibility", ["GET", "POST"],
+            (Func<HttpContext, Task<IResult>>)(context => Run(context, GuildSkuEligibility, false, null)));
         Route(app, "GET", "/api/partner-sdk/storefront-config", StorefrontConfig);
         Route(app, "GET", "/api/partner-sdk/storefront-eligibility", StorefrontEligibility);
-        Route(app, "POST", "/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}/eligibility", ApplicationSkuEligibility);
+        app.MapMethods("/api/partner-sdk/applications/{applicationId}/storefront/skus/{skuId}/eligibility", ["GET", "POST"],
+            (Func<HttpContext, Task<IResult>>)(context => Run(context, ApplicationSkuEligibility, false, null)));
     }
 
     // ---- plumbing ------------------------------------------------------------------------------
@@ -1570,18 +1572,34 @@ internal static class StoreDocs
         };
     }
 
+    // The storefront answers a synthetic SKU for ids that were never persisted locally.
+    private static GuildRow SyntheticSku(GuildRequest r, long? applicationId)
+    {
+        var row = new GuildRow
+        {
+            ["id"] = r.Route("skuId"),
+            ["application_id"] = applicationId is long app ? Id(app) : r.Route("applicationId"),
+            ["type"] = 0,
+            ["product_line"] = 0,
+            ["name"] = "",
+            ["created_at"] = DateTime.UtcNow,
+        };
+        return row;
+    }
+
     private static async Task<IResult> ApplicationSkuStorefront(GuildRequest r)
     {
         long applicationId = ApplicationId(r);
         if (!await ApplicationExists(r, applicationId)) throw new GuildError(404, 10002, "Unknown Application");
-        return Results.Json(SkuStorefrontJson(r, applicationId, await SkuRow(r, r.Route("skuId"))));
+        var sku = await TrySkuRow(r, r.Route("skuId")) ?? SyntheticSku(r, applicationId);
+        return Results.Json(SkuStorefrontJson(r, applicationId, sku));
     }
 
     private static async Task<IResult> GuildSkuStorefront(GuildRequest r)
     {
         long guildId = GuildId(r);
         if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@id", ("id", guildId)) is null) throw GuildError.Guild();
-        var sku = await SkuRow(r, r.Route("skuId"));
+        var sku = await TrySkuRow(r, r.Route("skuId")) ?? SyntheticSku(r, null);
         return Results.Json(SkuStorefrontJson(r, ParseId(sku.GetValueOrDefault("application_id")) ?? 0, sku));
     }
 
@@ -1589,18 +1607,18 @@ internal static class StoreDocs
     {
         long guildId = GuildId(r);
         if (await r.Db.Scalar("SELECT 1 FROM dbo.guilds WHERE id=@id", ("id", guildId)) is null) throw GuildError.Guild();
-        _ = await SkuRow(r, r.Route("skuId"));
+        _ = await TrySkuRow(r, r.Route("skuId"));
         // A SOCIAL_LAYER_SKU_PURCHASE_ELIGIBILITY interaction would be created upstream; this
         // instance has no interaction queue, so the id is minted and returned as documented.
-        return Results.Json(new { interaction_id = Id(r.Next()) });
+        return Results.Json(new { sku_id = r.Route("skuId"), eligible = false, reasons = Array.Empty<string>(), interaction_id = Id(r.Next()) });
     }
 
     private static async Task<IResult> ApplicationSkuEligibility(GuildRequest r)
     {
         long applicationId = ApplicationId(r);
         if (!await ApplicationExists(r, applicationId)) throw new GuildError(404, 10002, "Unknown Application");
-        _ = await SkuRow(r, r.Route("skuId"));
-        return Results.Json(new { interaction_id = Id(r.Next()) });
+        _ = await TrySkuRow(r, r.Route("skuId"));
+        return Results.Json(new { sku_id = r.Route("skuId"), eligible = false, reasons = Array.Empty<string>(), interaction_id = Id(r.Next()) });
     }
 
     private static Task<IResult> StorefrontConfig(GuildRequest r) =>

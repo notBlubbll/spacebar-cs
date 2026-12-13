@@ -202,9 +202,16 @@ public static partial class AccountEndpoints
         private static async Task<IResult> SnapshotById(HttpContext http)
         {
             if (await Caller(http) is not long user) return SpacebarHttp.Unauthenticated(http.Request);
-            if (!HttpMethods.IsDelete(http.Request.Method))
-                return HttpMethods.IsGet(http.Request.Method) ? Results.Json(new { }) : Results.NoContent();
             var id = http.Request.RouteValues["id"]?.ToString() ?? "";
+            if (HttpMethods.IsGet(http.Request.Method))
+            {
+                var databaseRead = http.RequestServices.GetRequiredService<SpacebarDatabase>();
+                await using var readDb = await databaseRead.OpenAsync(http.RequestAborted);
+                var current = await ReadPreferences(readDb, null, user, http.RequestAborted);
+                var asset = FindAsset(current, id);
+                return asset is null ? Error(404, 0, "Unknown Video Filter Asset") : Results.Json(AssetObject(asset));
+            }
+            if (!HttpMethods.IsDelete(http.Request.Method)) return Results.NoContent();
             var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
             var ct = http.RequestAborted;
             await using var db = await database.OpenAsync(ct);
@@ -399,10 +406,16 @@ public static partial class AccountEndpoints
         private static async Task<IResult> VideoFilterAssetById(HttpContext http)
         {
             if (await Caller(http) is not long user) return SpacebarHttp.Unauthenticated(http.Request);
-            if (!HttpMethods.IsDelete(http.Request.Method))
-                return HttpMethods.IsGet(http.Request.Method) ? Results.Json(new { }) : Results.NoContent();
             var id = http.Request.RouteValues["id"]?.ToString() ?? "";
             var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
+            if (HttpMethods.IsGet(http.Request.Method))
+            {
+                await using var readDb = await database.OpenAsync(http.RequestAborted);
+                var current = await ReadPreferences(readDb, null, user, http.RequestAborted);
+                var found = FindAsset(current, id);
+                return found is null ? Error(404, 0, "Unknown Video Filter Asset") : Results.Json(AssetObject(found));
+            }
+            if (!HttpMethods.IsDelete(http.Request.Method)) return Results.NoContent();
             var ct = http.RequestAborted;
             await using var db = await database.OpenAsync(ct);
             await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
