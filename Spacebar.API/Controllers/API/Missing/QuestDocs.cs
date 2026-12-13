@@ -365,10 +365,14 @@ internal static class QuestDocs
             EnsureProgress(state, quest, now);
         }
         PublishStatus(http, user.Value, quest, state);
-        var enrolled = new Dictionary<string, object?>(StatusJson(user.Value, quest, state))
+        var status = StatusJson(user.Value, quest, state);
+        var enrolled = new Dictionary<string, object?>(status)
         {
             ["enrolled"] = true,
             ["enrolled_at"] = Stamp(state.EnrolledAt ?? DateTimeOffset.UtcNow),
+            // The native client refreshes its quest bar from the accepted quest object.
+            ["quest"] = QuestJson(quest, user.Value),
+            ["user_status"] = status,
         };
         return Results.Json(enrolled);
     }

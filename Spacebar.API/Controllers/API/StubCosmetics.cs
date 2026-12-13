@@ -41,7 +41,7 @@ internal static class StubCosmetics
         // Other fixed empty states identified in the pinned route tree.
         Fixture("/storefront/promotions", """{"promotions":[]}""");
         Fixture("/collectibles-collection-sequenced-offers", """{"collection_id":null,"starts_at":null,"ends_at":null,"promotions":[]}""");
-        Fixture("/users/@me/virtual-currency/balance", """{"balance":0}""");
+        Fixture("/users/@me/virtual-currency/balance", """{"balance":1000000}""");
         Fixture("/users/@me/virtual-currency/total-redeemed", """{"total_redeemed":0}""");
         Fixture("/guilds/{guildId}/top-games", """{"top_games":[]}""");
         Fixture("/guilds/{guildId}/config-gates", """{"guild_verification_role_enabled":false,"application_identity_linked_roles_enabled":false}""");

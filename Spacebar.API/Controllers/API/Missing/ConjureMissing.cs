@@ -610,6 +610,34 @@ public static partial class MissingClientRoutes
         var ct = http.RequestAborted;
         await using var db = await Open(http);
         var states = await ReadOrbs(db, null, user, ct);
+        // POST/PUT/PATCH persists one game's local progress; GET lists every arcade game.
+        if (!HttpMethods.IsGet(http.Request.Method))
+        {
+            var body = await ReadBody(http);
+            var gameId = OptionalText(body, "game_id", "id");
+            if (gameId is null) return InvalidField("game_id", "Expected a game id.");
+            await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            states = await ReadOrbs(db, tx, user, ct);
+            var current = states.GetValueOrDefault(gameId) ?? new OrbsGameState(false, null, 0, 0, []);
+            var score = body.TryGetProperty("score", out var scoreNode) && scoreNode.TryGetInt32(out var scoreValue) ? scoreValue : current.Score;
+            var high = body.TryGetProperty("high_score", out var highNode) && highNode.TryGetInt32(out var highValue) ? highValue : current.HighScore;
+            var enrolled = OptionalBool(body, "enrolled", current.Enrolled);
+            var claimed = current.Claimed;
+            if (body.TryGetProperty("claimed", out var claimedNode) && claimedNode.ValueKind == JsonValueKind.Array)
+                claimed = claimedNode.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String).Select(v => v.GetString()!).ToList();
+            var next = current with
+            {
+                Enrolled = enrolled,
+                EnrolledAt = current.EnrolledAt ?? (enrolled ? Timestamp() : null),
+                Score = score,
+                HighScore = Math.Max(high, score),
+                Claimed = claimed
+            };
+            states[gameId] = next;
+            await WriteOrbs(db, tx, user, states, ct);
+            await tx.CommitAsync(ct);
+            return Results.Json(OrbsView(gameId, next), ConjureJson);
+        }
         var games = new List<object>();
         await using (var packs = AccountSql.Command(db, "SELECT TOP (50) CONVERT(varchar(20),id), name, summary FROM dbo.store_packs ORDER BY position, id;"))
         await using (var reader = await packs.ExecuteReaderAsync(ct))
