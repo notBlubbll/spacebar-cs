@@ -24,6 +24,9 @@ public static partial class MissingClientRoutes
 
         // ---- avatars --------------------------------------------------------------------------
         Handle("/api/avatars/{id}/archived/{id2}/{id3}.{ext}", ArchivedAvatar);
+        Handle("/api/avatar-decoration-presets/{id}.{ext}", ApiAvatarDecoration);
+        Handle("/api/badge-icons/{id}.png", ApiBadgeIcon);
+        Handle("/api/users/{id}/banners/{id2}.{ext}", ApiUserBanner);
 
         // ---- gif providers --------------------------------------------------------------------
         Handle("/api/giphy", http => GifProviderShape(http, "giphy"));
