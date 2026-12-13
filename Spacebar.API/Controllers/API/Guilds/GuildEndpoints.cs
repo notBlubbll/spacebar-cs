@@ -84,7 +84,7 @@ public static partial class GuildEndpoints
     // discord-oss Guild.applyBoostPerks (@AfterLoad): a loaded guild carries the boost feature set and a
     // premium_features summary. The tier/count defaults are persisted by Guild.createGuild, not invented here.
     private static readonly string[] GuildPowerupFeatures = ["ENHANCED_ROLE_COLORS", "GUILD_TAGS", "GUILD_TAGS_BADGE_PACK_PETS", "GUILD_TAGS_BADGE_PACK_FLEX", "GUILD_TAGS_BADGE_PACK_PLANT", "GUILD_TAGS_BADGE_PACK_CREEPY_CRAWLIES", "GUILD_THEME"];
-    private static readonly string[] GuildBoostFeatures = ["ANIMATED_BANNER", "ANIMATED_ICON", "BANNER", "INVITE_SPLASH", "ROLE_ICONS", "VANITY_URL", "PREMIUM_TIER_3_OVERRIDE", .. GuildPowerupFeatures];
+    private static readonly string[] GuildBoostFeatures = ["ANIMATED_BANNER", "ANIMATED_ICON", "BANNER", "INVITE_SPLASH", "ROLE_ICONS", "VANITY_URL"];
 
     private static void ApplyBoostPerks(GuildRow guild)
     {

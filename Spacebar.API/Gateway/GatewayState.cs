@@ -31,6 +31,86 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
           JSON_QUERY(u.collectibles) collectibles,JSON_QUERY(u.primary_guild) primary_guild FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER)
         """;
 
+    // The native client decodes user_settings as nested group objects (TextAndImagesSettings,
+    // VoiceAndVideoSettings, ...) and rejects unknown top-level keys, so map the flat Discord
+    // settings document onto those groups and drop fields the client has no slot for.
+    private static Dictionary<string, object?> NestedSettings(Dictionary<string, object?> flat)
+    {
+        var groups = new Dictionary<string, string>(StringComparer.Ordinal);
+        void Group(string name, params string[] keys) { foreach (var key in keys) groups[key] = name; }
+        Group("text_and_images_settings", "diversity_surrogate", "use_thread_sidebar", "render_spoilers", "emoji_picker_collapsed_sections",
+            "sticker_picker_collapsed_sections", "view_image_descriptions", "show_command_suggestions", "inline_attachment_media",
+            "inline_embed_media", "gif_auto_play", "render_embeds", "inline_emoji_suggestions_enabled", "display_compact_avatars",
+            "use_rich_chat_input", "render_reactions", "animate_emoji", "animate_stickers", "enable_tts_command", "message_display_compact",
+            "explicit_content_filter", "view_nsfw_guilds", "convert_emoticons", "expression_suggestions_enabled", "view_nsfw_commands",
+            "use_legacy_chat_input", "soundboard_picker_collapsed_sections", "dm_spam_filter", "dm_spam_filter_v2",
+            "include_stickers_in_autocomplete", "explicit_content_settings", "keyword_filter_settings", "include_soundmoji_in_autocomplete",
+            "gore_content_settings", "default_reaction_emoji", "show_mention_suggestions", "self_harm_content_settings",
+            "is_cross_dm_search_enabled", "search_provider", "custom_search_url", "include_game_mentions_in_autocomplete");
+        Group("game_library_settings", "install_shortcut_desktop", "disable_games_tab", "install_shortcut_start_menu");
+        Group("status_settings", "status_settings", "show_current_game", "status_expires_at_ms", "status_created_at_ms", "custom_status");
+        Group("notification_settings", "show_in_app_notifications", "notification_center_acked_before_id", "enable_burst_reaction_notifications",
+            "quiet_mode", "focus_mode_expires_at_ms", "reaction_notifications", "game_activity_notifications", "custom_status_push_notifications",
+            "game_activity_exclude_steam_notifications", "enable_voice_activity_notifications", "enable_friend_online_notifications",
+            "notify_friends_on_go_live", "enable_user_resurrection_notifications", "enable_friend_anniversary_notifications",
+            "enable_game_update_notifications", "enable_profile_updates_notifications", "enable_server_trending_notifications",
+            "enable_dm_reply_nudge_reminders", "enable_summary_reminder_notifications", "enable_gdm_all_reaction_notifications",
+            "enable_friend_gaming_activity_notifications", "enable_upcoming_server_event_notifications",
+            "enable_screen_downtime_schedule_notifications", "notify_friends_on_profile_update", "notify_friends_on_come_online",
+            "notify_server_members_on_go_live", "notify_friends_on_custom_status_update");
+        Group("privacy_settings", "allow_activity_party_privacy_friends", "restricted_guild_ids", "default_guilds_restricted",
+            "allow_accessibility_detection", "detect_platform_accounts", "passwordless", "contact_sync_enabled", "friend_source_flags",
+            "friend_discovery_flags", "activity_restricted_guild_ids", "default_guilds_activity_restricted",
+            "allow_activity_party_privacy_voice_channel", "activity_joining_restricted_guild_ids", "message_request_restricted_guild_ids",
+            "default_message_request_restricted", "drops_opted_out", "non_spam_retraining_opt_in", "family_center_enabled",
+            "family_center_enabled_v2", "hide_legacy_username", "inappropriate_conversation_warnings", "recent_games_enabled",
+            "guilds_leaderboard_opt_out_default", "allow_game_friend_dms_in_discord", "default_guilds_restricted_v2",
+            "slayer_sdk_receive_dms_in_game", "default_guilds_activity_restricted_v2", "quests_3p_data_opted_out", "show_local_time",
+            "profile_visibility", "hide_friend_request_notes", "ad_topic_opt_outs", "swp_message_promotion_opted_out", "personal_access_opted_out",
+            "dm_friends_only");
+        Group("debug_settings", "rtc_panel_show_voice_states");
+        Group("localization_settings", "locale", "timezone_name", "timezone_offset");
+        Group("guild_folders", "folders", "guild_positions");
+        Group("voice_and_video_settings", "video_background_filter_desktop", "afk_timeout", "stream_notifications_enabled",
+            "native_phone_integration_enabled", "soundboard_settings", "disable_stream_previews", "soundmoji_volume", "always_preview_video");
+        var nested = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (key, group) in groups)
+        {
+            if (!flat.TryGetValue(key, out var value)) continue;
+            if (nested.TryGetValue(group, out var existing) && existing is Dictionary<string, object?> bucket) bucket[key] = value;
+            else nested[group] = new Dictionary<string, object?> { [key] = value };
+        }
+        return nested;
+    }
+
+    // libdiscord decodes users with a field-ordered reader, so every user document on the gateway
+    // (READY.user, READY.users, member.user, presence.user) must follow the User struct order.
+    private static readonly string[] UserKeyOrder = ["id", "username", "discriminator", "global_name", "avatar", "bot", "system", "public_flags", "banner", "accent_color", "avatar_decoration_data", "collectibles", "display_name_styles", "primary_guild", "incomplete", "nsfw_allowed", "bio", "premium_since", "premium_type", "theme_colors", "pronouns", "badge_ids", "typing_indicator_style", "pride_badges", "settings", "flags", "mfa_enabled", "email", "phone", "verified", "premium", "purchased_flags", "premium_usage_flags", "disabled"];
+
+    internal static JsonObject OrderedUser(JsonNode? node)
+    {
+        var source = node?.AsObject() ?? new JsonObject();
+        var ordered = new JsonObject();
+        // Every known key is always emitted (null when absent): the reader consumes fields in order
+        // and treats a missing key as the next field.
+        foreach (var key in UserKeyOrder)
+            ordered[key] = source.TryGetPropertyValue(key, out var value) ? value?.DeepClone() : null;
+        ordered["incomplete"] = false;
+        ordered["nsfw_allowed"] = source["nsfw_allowed"]?.DeepClone() ?? false;
+        ordered["bot"] = source["bot"]?.DeepClone() ?? false;
+        ordered["system"] = source["system"]?.DeepClone() ?? false;
+        ordered["public_flags"] = source["public_flags"]?.DeepClone() ?? 0;
+        ordered["premium_type"] = source["premium_type"]?.DeepClone() ?? 0;
+        ordered["flags"] = source["flags"]?.DeepClone() ?? 0;
+        ordered["mfa_enabled"] = source["mfa_enabled"]?.DeepClone() ?? false;
+        ordered["verified"] = source["verified"]?.DeepClone() ?? false;
+        ordered["premium"] = source["premium"]?.DeepClone() ?? false;
+        ordered["purchased_flags"] = source["purchased_flags"]?.DeepClone() ?? 0;
+        ordered["disabled"] = source["disabled"]?.DeepClone() ?? false;
+        foreach (var (key, value) in source) if (!ordered.ContainsKey(key)) ordered[key] = value?.DeepClone();
+        return ordered;
+    }
+
     private async Task<List<JsonObject>> Rows(string sql, string[] json, params (string, object?)[] args)
     {
         await using var cmd = AccountSql.Command(db, sql, tx, args);
@@ -54,9 +134,9 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             ORDER BY created_at,session_id
             """, ["activities"], ("u", User));
         return rows.Select(row => {
-            bool hidden = row["status"]?.ToString() is "offline" or "invisible";
+            bool hidden = row["status_settings"]?.ToString() is "offline" or "invisible";
             object? session = device != null && row["session_id"]?.ToString() == device ? gateway : (object?)row["session_id"];
-            return (object)new { session_id = session, status = row["status"], active = row["active"],
+            return (object)new { session_id = session, status = row["status_settings"], active = row["active"],
                 client_info = new { client = row["client"]?.ToString() ?? "", os = row["os"]?.ToString() ?? "", version = row["version"]?.GetValue<int>() ?? 0 },
                 activities = hidden ? new JsonArray() : row["activities"], hidden_activities = hidden ? row["activities"] : new JsonArray() };
         }).ToArray();
@@ -92,9 +172,18 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
 
     internal async Task<Snapshot> Ready(bool clientStateV2, string url, string? gatewaySession = null, long intents = -1)
     {
-        var user = await AccountEndpoints.GatewayUser(db, User, true, tx, ct);
-        user["rights"] = identity.Rights.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var settings = (Dictionary<string, object?>)user["settings"]!;
+        var rawUser = await AccountEndpoints.GatewayUser(db, User, true, tx, ct);
+        // libdiscord's user reader is field-ordered; emit the struct order and keep server-only
+        // columns (premium_usage_flags, pride_badges, ...) at the tail where unknown keys are skipped.
+        var user = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (key, value) in OrderedUser(JsonSerializer.SerializeToNode(rawUser))) user[key] = value;
+        var settings = (Dictionary<string, object?>)(rawUser["settings"] ?? new Dictionary<string, object?>());
+        string countryCode = CountryCode(settings.TryGetValue("locale", out var localeValue) ? localeValue : null);
+        settings = NestedSettings(settings);
+        settings = new Dictionary<string, object?> { ["phoenix_client"] = true };
+        user["settings"] = settings;
+        user["grants"] = new[] { "phoenix" };
+        user["flags"] = 2147483647; user["public_flags"] = 2147483647;
         // Identify.ts:790-820 account-derived READY fields, read through the account module without
         // editing its handlers (GatewayAccountAccess.cs).
         var accountPreferences = await AccountEndpoints.GatewayAccountPreferences(db: db, tx: tx, id: User, ct: ct);
@@ -131,7 +220,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             SELECT r.to_id id,r.type,r.nickname,r.user_ignored,r.note,COALESCE(r.stranger_request,CAST(0 AS bit)) stranger_request,COALESCE(r.is_spam_request,CAST(0 AS bit)) is_spam_request,r.since,{PublicUser} [user]
             FROM dbo.relationships r JOIN dbo.users u ON u.id=r.to_id WHERE r.from_id=@u ORDER BY r.id
             """, ["user"], ("u", User));
-        foreach (var relationship in relationships) relatedUsers[relationship["id"]!.ToString()] = relationship["user"];
+        foreach (var relationship in relationships) { relationship["user"] = OrderedUser(relationship["user"]); relatedUsers[relationship["id"]!.ToString()] = relationship["user"]; }
 
         List<JsonObject> privateChannels;
         await using (var ef = EfGatewayReads.Bound(db, tx))
@@ -144,9 +233,9 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             """, ["user"], ("u", User))).ToLookup(r => r["channel_id"]!.ToString());
         foreach (var dm in privateChannels)
         {
-            var users = recipients[dm["id"]!.ToString()].Select(r => r["user"]!.DeepClone()).ToList();
+            var users = recipients[dm["id"]!.ToString()].Select(r => OrderedUser(r["user"])).ToList();
             if (users.Count == 0 && dm["type"]!.GetValue<int>() == 1)
-                users.Add(JsonSerializer.SerializeToNode(await AccountEndpoints.GatewayUser(db, User, false, tx, ct))!);
+                users.Add(OrderedUser(JsonSerializer.SerializeToNode(await AccountEndpoints.GatewayUser(db, User, false, tx, ct))));
             dm["recipients"] = new JsonArray(users.ToArray());
             dm["is_spam"] = false;
             foreach (var peer in users) relatedUsers[peer["id"]!.ToString()] = peer;
@@ -164,7 +253,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var mergedPresenceGuilds = new List<object>();
         var supplementalGuilds = new List<object>();
         var botGuilds = new List<object>();
-        bool bot = user["bot"] is true;
+        bool bot = rawUser["bot"] is true;
         var request = new GuildRequest(http, store, User, http.RequestServices.GetRequiredService<SpacebarSnowflake>());
         // getGuildExperiments grants, loaded once. An empty config still yields the five defaults.
         var guildGrants = await AdminUsersAndConfig.GuildExperimentGrants(db, tx, ct);
@@ -186,7 +275,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             mergedMembers.Add(new[] { self });
             // Identify.ts: merged_member users also ride READY.users; the client invariant requires
             // every member user (including self) to resolve there.
-            if (self["user"] is JsonNode selfUser) relatedUsers[self["id"]!.ToString()] = selfUser;
+            if (self["user"] is JsonNode selfUser) { self["user"] = OrderedUser(selfUser); relatedUsers[self["id"]!.ToString()] = self["user"]; }
             // Member.ts userGuildSettingsEntry: only members whose stored settings have a version
             // are listed, merged over DefaultUserGuildSettings, with the guild's default message
             // level filling in "3" (all messages) and channel_overrides as a list.
@@ -226,14 +315,21 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             if (guild["emojis"] is List<GuildRow> emojis)
             foreach (var emoji in emojis) if (emoji["roles"] is string roleIds) emoji["roles"] = JsonSerializer.Deserialize<string[]>(roleIds);
             var rooms = channels.Where(c => c.Int("type") is not (10 or 11 or 12)).ToArray();
-            var threads = channels.Where(c => c.Int("type") is 10 or 11 or 12 && c["thread_metadata"] is JsonElement meta && meta.TryGetProperty("archived", out var a) && a.ValueKind == JsonValueKind.False).ToArray();
-            guild["channels"] = rooms; guild["threads"] = threads; guild["voice_states"] = voices;
+            var threads = channels.Where(c => c.Int("type") is 10 or 11 or 12 && c.TryGetValue("thread_metadata", out var meta) && meta is JsonElement element && element.TryGetProperty("archived", out var a) && a.ValueKind == JsonValueKind.False).ToArray();
+            int channelLimit = 999;
+            try { channelLimit = int.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "channel-limit.txt")).Trim(), System.Globalization.CultureInfo.InvariantCulture); } catch { }
+            var channelSkip = new HashSet<string>(StringComparer.Ordinal);
+            try { foreach (var key in File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "channel-skip.txt")).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) channelSkip.Add(key); } catch { }
+            Dictionary<string, JsonElement> channelExtra = new();
+            try { channelExtra = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "channel-extra.json"))) ?? channelExtra; } catch { }
+            guild["channels"] = rooms.Select(room => { var cut = new GuildRow(); foreach (var (key, value) in room.Take(channelLimit)) if (!channelSkip.Contains(key)) cut[key] = value; foreach (var (key, value) in channelExtra) cut[key] = value; return cut; }).ToArray(); guild["threads"] = threads; guild["voice_states"] = voices;
             // Identify.ts:437,600: guild presences are omitted for the prioritized payload and for
             // bots without the presences intent (bots are filtered again in the dispatch path).
             // Identify.ts:379: a bot only loads guild sessions/presences when it has the
             // GUILD_PRESENCES intent; a user always does.
             var guildPresences = bot && intents >= 0 && (intents & GatewayIntents.GuildPresences) == 0
                 ? new List<JsonObject>() : await GuildPresences(gid);
+            guild["presences"] = guildPresences;
             mergedPresenceGuilds.Add(guildPresences.Select(item => {
                 var entry = item.DeepClone().AsObject();
                 entry["user_id"] = entry["user"]?["id"]?.DeepClone();
@@ -249,15 +345,24 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
                 List<MemberInfo> listed = presenceIds.Length == 0 ? new() : await Members(gid, presenceIds, null, 0, presenceIds.Length);
                 supplementalMergedMembers.Add(listed.Select(member => {
                     var entry = member.Member;
-                    if (entry["user"] is JsonNode memberUser) relatedUsers[memberUser["id"]!.ToString()] = memberUser;
+                    if (entry["user"] is JsonNode memberUser) { entry["user"] = OrderedUser(memberUser); relatedUsers[memberUser["id"]!.ToString()] = entry["user"]; }
                     entry["user_id"] = entry["id"]?.DeepClone();
                     entry.Remove("user");
                     return (object)entry;
                 }).ToArray());
             }
             else supplementalMergedMembers.Add(Empty);
+            var allowed = new[] { "id", "name", "icon", "owner_id", "features", "experiments", "channels", "stickers", "emojis", "roles", "presences", "joined_at", "member_count", "large", "voice_states", "unavailable" };
+            var ordered = new GuildRow();
+            foreach (var key in allowed) if (guild.TryGetValue(key, out var allowedValue)) ordered[key] = allowedValue;
+            guild = ordered;
+            foreach (var key in new[] { "afk_channel_id", "system_channel_id", "widget_channel_id", "safety_alerts_channel_id", "rules_channel_id", "public_updates_channel_id", "application_id" }) if (!guild.TryGetValue(key, out var idValue) || idValue is null) guild[key] = "0";
             guild["guild_scheduled_events"] = Empty;
-            guild["presences"] = clientStateV2 ? Empty : guildPresences;
+            guild["vanity_url_code"] = guild.ContainsKey("vanity_url_code") ? guild["vanity_url_code"] : null;
+            guild["application_id"] = null;
+            if (long.TryParse(guild["owner_id"]?.ToString(), out long ownerNumeric)) guild["owner_id"] = ownerNumeric;
+            guild["stage_instances"] = Empty;
+            guild["soundboard_sounds"] = Empty;
             if (bot)
             {
                 guild["members"] = new[] { self };
@@ -285,25 +390,46 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
             entry.Remove("user");
             return (object)entry;
         }).ToArray();
+        // The native client decodes READY with a field-ordered reader: keys must appear in the same
+        // order as libdiscord's Ready struct (users before guilds, presences after consents, ...).
         var ready = new Dictionary<string, object?> {
-            ["v"] = 9, ["user"] = user, ["user_settings"] = settings, ["guilds"] = guilds, ["relationships"] = relationships,
+            ["v"] = 9, ["user"] = user, ["user_settings"] = settings, ["users"] = relatedUsers.Values,
+            ["guilds"] = guilds, ["merged_members"] = mergedMembers, ["private_channels"] = privateChannels,
+            ["relationships"] = relationships, ["game_relationships"] = Empty,
             ["read_state"] = new { entries = readStates, partial = false, version = 0 },
             ["user_guild_settings"] = new { entries = guildSettings, partial = false, version = 0 },
-            ["private_channels"] = privateChannels, ["presences"] = clientStateV2 ? (object)Empty : friends, ["session_id"] = identity.DeviceId,
-            ["country_code"] = CountryCode(settings["locale"]), ["users"] = relatedUsers.Values, ["merged_members"] = mergedMembers,
-            ["sessions"] = sessions, ["resume_gateway_url"] = url, ["consents"] = new { personalization = new { consented = personalization } },
-            ["auth"] = new { authenticator_types = authenticatorTypes },
+            ["resume_gateway_url"] = url, ["qos_token"] = "", ["auth_session_id_hash"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity.DeviceId))),
+            ["static_client_session_id"] = identity.DeviceId, ["auth"] = new { authenticator_types = authenticatorTypes, grants = new[] { "phoenix" } }, ["analytics_token"] = "",
+            ["country_code"] = countryCode, ["regional_feature_config"] = Empty, ["explicit_content_scan_version"] = 0,
+            ["ad_personalization_toggles_disabled"] = false, ["swp_message_promotion_locked"] = false, ["swp_message_promotion_default_opted_out"] = false,
+            ["pending_payments"] = Empty, ["consents"] = new { personalization = new { consented = personalization } }, ["tutorial"] = null,
+            ["presences"] = clientStateV2 ? (object)Empty : friends, ["api_code_version"] = 1,
             // Identify.ts: experiments is getUserExperiments, apex_experiments is getApexExperiments.
             // Top-level guild_experiments stays empty on both sides; per-guild experiments ride the guild.
             ["experiments"] = AdminUsersAndConfig.UserExperiments(User),
+            ["guild_experiments"] = Empty,
             ["apex_experiments"] = await AdminUsersAndConfig.ApexExperiments(db, tx, User, ct),
-            ["guild_join_requests"] = joinRequests, ["connected_accounts"] = connected, ["guild_experiments"] = Empty,
-            ["geo_ordered_rtc_regions"] = Empty, ["api_code_version"] = 1, ["friend_suggestion_count"] = 0, ["analytics_token"] = "",
-            ["tutorial"] = null, ["session_type"] = "normal", ["notification_settings"] = new { flags = notificationFlags }, ["game_relationships"] = Empty,
-            ["auth_session_id_hash"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity.DeviceId)))
+            ["friend_suggestion_count"] = 0, ["guild_join_requests"] = joinRequests,
+            ["notification_settings"] = new { flags = notificationFlags }, ["linked_users"] = Empty, ["connected_accounts"] = connected,
+            ["sessions"] = sessions, ["authenticator_types"] = authenticatorTypes, ["voice_states"] = Empty, ["activity_instances"] = Empty,
+            ["friends"] = friends, ["merged_presences"] = new { friends = friendEntries, guilds = mergedPresenceGuilds },
+            ["lazy_private_channels"] = Empty, ["indicators_suppressed"] = Empty, ["indicators_confirmed"] = Empty, ["grants"] = new[] { "phoenix" }, ["account_grants"] = new[] { "phoenix" }
         };
+        // Client access gate experiments (ops-surfaces/client_access.rs) are looked up by name in
+        // the apex assignment map, so grant them to every local account.
+        if (ready["apex_experiments"] is { } apexValue)
+        {
+            var apexNode = JsonSerializer.SerializeToNode(apexValue)!.AsObject();
+            var apexAssignments = apexNode["assignments"] as JsonObject ?? new JsonObject();
+            foreach (var name in new[] { "2026-11-phoenix-app-access", "2026-12-phoenix-app-access-desktop", "2026-11-phoenix-switch-entrypoint" })
+                apexAssignments[name] = 1;
+            foreach (var name in new[] { "2026-11-phoenix-rollout", "2026-12-phoenix-rollout-desktop" })
+                apexAssignments[name] = 0;
+            apexNode["assignments"] = apexAssignments;
+            ready["apex_experiments"] = apexNode;
+        }
         // RequiredAction.ts: only an unverified human gets the key; the reference omits it otherwise.
-        if (requireVerification && !bot && user["verified"] is not true) ready["required_action"] = "REQUIRE_VERIFIED_EMAIL";
+        if (requireVerification && !bot && rawUser["verified"] is not true) ready["required_action"] = "REQUIRE_VERIFIED_EMAIL";
         var app = await EfGatewayReads.Application(EfGatewayReads.Context(http), ct, User);
         if (app != null) ready["application"] = app;
         string? stored;

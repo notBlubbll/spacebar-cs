@@ -83,7 +83,7 @@ internal sealed partial class GatewayState
     private static JsonObject PublicPresence(JsonObject row)
     {
         string status = row["status"]?.ToString() switch { "online" => "online", "dnd" => "dnd", "idle" => "idle", _ => "offline" };
-        return new() { ["user"] = row["user"]!.DeepClone(), ["status"] = status,
+        return new() { ["user"] = GatewayState.OrderedUser(row["user"]), ["status"] = status,
             ["activities"] = status == "offline" ? new JsonArray() : row["activities"]?.DeepClone() ?? new JsonArray(),
             ["client_status"] = status == "offline" ? new JsonObject() : row["client_status"]?.DeepClone() ?? new JsonObject() };
     }

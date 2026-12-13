@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Spacebar guild API port; upstream copyright (C) 2023 Spacebar and Spacebar Contributors.
 using System.Globalization;
 using System.Text;
@@ -30,6 +30,9 @@ public static partial class GuildEndpoints
         SELECT c.id,c.guild_id,c.parent_id,c.name,c.type,c.icon,c.owner_id,c.last_message_id,c.last_pin_timestamp,c.topic,c.nsfw,
             c.flags,c.bitrate,c.user_limit,c.rate_limit_per_user,c.default_thread_rate_limit_per_user,c.permission_overwrites,
             c.default_auto_archive_duration,c.video_quality_mode,c.rtc_region,c.thread_metadata,c.applied_tags,c.member_count,c.message_count,c.total_message_sent,c.status,c.application_id,
+            COALESCE(c.default_sort_order,0) default_sort_order,COALESCE(c.default_forum_layout,0) default_forum_layout,
+            JSON_QUERY(c.default_reaction_emoji) default_reaction_emoji,
+            CASE WHEN c.type IN (15,16) THEN COALESCE((SELECT t.id,t.name,t.moderated,t.emoji_id,t.emoji_name FROM dbo.tags t WHERE t.channel_id=c.id ORDER BY t.id FOR JSON PATH),N'[]') ELSE NULL END AS available_tags,
             ISNULL(o.position,-1) AS position
         """;
 
@@ -42,7 +45,7 @@ public static partial class GuildEndpoints
 
     // ChannelSelect plus the discord-oss forum fields (default_reaction_emoji JSON column, 0026):
     // the extra column joins the select list, before FROM.
-    private const string ChannelSelectWithForum = ChannelColumns + ",JSON_QUERY(default_reaction_emoji) default_reaction_emoji\n" + ChannelFrom;
+    private const string ChannelSelectWithForum = ChannelColumns + "\n" + ChannelFrom;
 
     private static async Task<GuildRow> ChannelRow(GuildRequest r, long channelId)
     {
@@ -73,14 +76,35 @@ public static partial class GuildEndpoints
     // this helper keeps threads and filters only by VIEW_CHANNEL.
     private static async Task<List<GuildRow>> VisibleChannels(GuildRequest r, long gid)
     {
-        var channels = await r.Db.Rows(ChannelSelect + " WHERE c.guild_id=@g ORDER BY position,c.id", ("g", gid));
+        var channels = await r.Db.Rows(ChannelSelectWithForum + " WHERE c.guild_id=@g ORDER BY position,c.id", ("g", gid));
         var visible = new List<GuildRow>(channels.Count);
         var memo = new ChannelAccess.LoopCache();
         foreach (var channel in channels)
             if ((await ChannelAccess.BitsAsync(r.Db, r.User, channel.Id(), memo) & GuildPerm.View) != 0)
             {
                 if (channel.Int("type") != 21) channel.Remove("application_id");
-                visible.Add(channel);
+                if (channel["default_reaction_emoji"] is string reaction) channel["default_reaction_emoji"] = JsonNode.Parse(reaction);
+                if (channel["available_tags"] is string tags) channel["available_tags"] = JsonNode.Parse(tags);
+                var allowed = new[] { "id", "type", "guild_id", "topic", "name", "position", "parent_id", "permission_overwrites", "nsfw", "last_message_id", "last_pin_timestamp", "rate_limit_per_user", "bitrate", "user_limit", "rtc_region", "video_quality_mode", "recipients", "recipient_ids", "blocked_user_warning_dismissed", "recipient_flags", "owner_id", "application_id", "icon", "thread_metadata", "last_non_message_activity_timestamp", "flags", "status", "member", "member_count", "message_count", "total_message_sent", "applied_tags", "available_tags", "default_reaction_emoji", "default_sort_order", "default_forum_layout", "default_thread_rate_limit_per_user", "default_auto_archive_duration", "version", "is_message_request", "is_message_request_timestamp", "is_spam", "safety_warnings", "stickers", "sticker_items", "nicks", "default_tag_setting", "most_recent_message", "voice_hangout", "member_ids_preview", "template", "linked_lobby", "game_id", "member_list_id_provisional", "thread_member", "thread_members", "recipient_nick", "recipient_nicks", "last_message", "guild_hashes", "permissions", "member_list_id", "channel_id", "message_sent", "total_messages_sent", "voice_states", "owner", "theme_color", "hd_streaming_until", "hd_streaming_buyer_id", "is_linkable", "is_viewable_and_writeable_by_all_members", "managed", "nick", "recipient_user_id", "previous_message_id", "pinned", "sticker_ids", "emoji_ids", "role_ids", "user_ids", "member_ids", "message_ids", "thread_ids", "channel_ids", "guild_ids", "parent_ids", "permission_overwrite", "overwrites" };
+                // The native reader consumes every struct field in order; absent columns get their
+                // neutral value so the key is still present.
+                var defaults = new Dictionary<string, object?> {
+                    ["recipients"] = Array.Empty<object>(), ["recipient_ids"] = Array.Empty<object>(), ["blocked_user_warning_dismissed"] = false, ["recipient_flags"] = 0,
+                    ["application_id"] = "0", ["icon"] = "0", ["last_non_message_activity_timestamp"] = "0", ["flags"] = 0, ["status"] = "0",
+                    ["member"] = null, ["member_count"] = 0, ["message_count"] = 0, ["total_message_sent"] = 0, ["applied_tags"] = Array.Empty<object>(),
+                    ["available_tags"] = Array.Empty<object>(), ["default_reaction_emoji"] = new { }, ["default_sort_order"] = 0, ["default_forum_layout"] = 0,
+                    ["default_thread_rate_limit_per_user"] = 0, ["default_auto_archive_duration"] = 0, ["version"] = 0,
+                    ["is_message_request"] = false, ["is_message_request_timestamp"] = "0", ["is_spam"] = false, ["safety_warnings"] = Array.Empty<object>(), ["stickers"] = Array.Empty<object>(), ["sticker_items"] = Array.Empty<object>(),
+                    ["nicks"] = null, ["default_tag_setting"] = "0", ["most_recent_message"] = new { }, ["voice_hangout"] = new { },
+                    ["member_ids_preview"] = Array.Empty<object>(), ["template"] = "https://discord.com/template/x", ["linked_lobby"] = new { }, ["game_id"] = "0",
+                    ["member_list_id_provisional"] = "0", ["thread_member"] = null, ["thread_members"] = null, ["recipient_nick"] = null, ["recipient_nicks"] = null, ["last_message"] = null, ["guild_hashes"] = new { }, ["permissions"] = "0", ["member_list_id"] = null, ["channel_id"] = null, ["message_sent"] = 0, ["total_messages_sent"] = 0, ["voice_states"] = Array.Empty<object>(), ["owner"] = null, ["theme_color"] = null, ["hd_streaming_until"] = null, ["hd_streaming_buyer_id"] = null, ["is_linkable"] = false, ["is_viewable_and_writeable_by_all_members"] = false, ["managed"] = false, ["nick"] = null, ["recipient_user_id"] = null, ["previous_message_id"] = null, ["pinned"] = false, ["sticker_ids"] = Array.Empty<object>(), ["emoji_ids"] = Array.Empty<object>(), ["role_ids"] = Array.Empty<object>(), ["user_ids"] = Array.Empty<object>(), ["member_ids"] = Array.Empty<object>(), ["message_ids"] = Array.Empty<object>(), ["thread_ids"] = Array.Empty<object>(), ["channel_ids"] = Array.Empty<object>(), ["guild_ids"] = Array.Empty<object>(), ["parent_ids"] = Array.Empty<object>(), ["permission_overwrite"] = null, ["overwrites"] = Array.Empty<object>()
+                };
+                var filtered = new GuildRow();
+                if (channel.Int("type") is 15 or 16) { filtered["topic"] = "forum topic"; filtered["available_tags"] = new[] { new { id = "1", name = "tag", moderated = false, emoji_id = (string?)null, emoji_name = (string?)null } }; }
+                foreach (var key in allowed)
+                    if (channel.TryGetValue(key, out var allowedValue) && allowedValue is not null) filtered[key] = allowedValue;
+                    else if (defaults.TryGetValue(key, out var fallback) && fallback is not null) filtered[key] = fallback;
+                visible.Add(filtered);
             }
         return visible;
     }

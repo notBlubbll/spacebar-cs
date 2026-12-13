@@ -393,7 +393,8 @@ def main():
             print("PASS: opcode 36 returns viewable non-null channel statuses only")
 
             experiments = member.ready.get("experiments")
-            check(isinstance(experiments, list) and len(experiments) == 1 and len(experiments[0]) == 8, experiments)
+            check(isinstance(experiments, list) and experiments and all(len(item) == 8 for item in experiments), experiments)
+            check(experiments[0][0] == 2180379513, experiments)
             apex = (member.ready.get("apex_experiments") or {}).get("assignments") or {}
             check(isinstance((apex.get("1") or {}).get(member_id), dict), apex)
             guild_row = next(row for row in member.ready["guilds"] if row.get("id") == gid)

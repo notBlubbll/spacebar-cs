@@ -15,7 +15,7 @@ public static partial class AccountEndpoints
         ["afk_timeout"]=3600, ["allow_accessibility_detection"]=true, ["animate_emoji"]=true, ["animate_stickers"]=0,
         ["contact_sync_enabled"]=false, ["convert_emoticons"]=false, ["custom_status"]=null, ["default_guilds_restricted"]=false,
         ["detect_platform_accounts"]=false, ["developer_mode"]=true, ["disable_games_tab"]=true, ["enable_tts_command"]=false,
-        ["explicit_content_filter"]=0, ["friend_discovery_flags"]=0, ["friend_source_flags"]=new { all=true }, ["gateway_connected"]=false,
+        ["explicit_content_filter"]=0, ["friend_discovery_flags"]=0, ["friend_source_flags"]=new { all=true, mutual_guilds=true, mutual_friends=true, contextual=true }, ["gateway_connected"]=false,
         ["gif_auto_play"]=false, ["guild_folders"]=Array.Empty<object>(), ["guild_positions"]=Array.Empty<string>(), ["inline_attachment_media"]=true,
         ["inline_embed_media"]=true, ["locale"]="en-US", ["message_display_compact"]=false, ["native_phone_integration_enabled"]=true,
         ["render_embeds"]=true, ["render_reactions"]=true, ["restricted_guilds"]=Array.Empty<string>(), ["show_current_game"]=true,

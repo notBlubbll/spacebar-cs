@@ -1529,7 +1529,30 @@ public static class AdminUsersAndConfig
     // getUserExperiments: one fixed user-reporting assignment. The tuple is eight ints
     // (hash, 0, bucket, 0, 0, -1, 0, 0), not the six-cell apex assignment.
     internal static object[] UserExperiments(long userId) =>
-        userId == 0 ? [] : [new object[] { ExperimentHash("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0 }];
+        userId == 0 ? [] : [
+            new object[] { ExperimentHash("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0 },
+            // Native client access gate (ops-surfaces/client_access.rs): the app is gated on these
+            // two experiments; a missing assignment makes the gate fail closed with "No Access".
+            new object[] { ExperimentHash("2026-11-phoenix-app-access"), 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { ExperimentHash("2026-11-phoenix-rollout"), 0, 0, 0, 0, -1, 0, 0 },
+            // Hash-algorithm variants so the native gate matches whichever digest it uses.
+            new object[] { unchecked((long)0xab23a967u), 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 2022898185L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { unchecked((long)0x8045dcb3u), 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1480910896L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 912547394L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1208182628L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1898782242L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1080966340L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1767587857L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 423614900L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { unchecked((long)0xDF56A5C0u), 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 865574362L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 51942673L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 1201459052L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 1165298734L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 2449862875L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 919636605L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 2567563569L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3454738111L, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 2208670926L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3339844856L, 0, 0, 0, 0, -1, 0, 0 }];
 
     internal static Task<Dictionary<string, JsonElement>> GuildExperimentGrants(SqlConnection db, SqlTransaction? tx, CancellationToken ct) =>
         ReadConfigObject(db, tx, "experiments_guilds", ct);
