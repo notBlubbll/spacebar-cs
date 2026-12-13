@@ -94,21 +94,10 @@ public static partial class BadgeEndpoints
             string id = (string)row["id"]!;
             bool owned = ownedIds.Contains(id);
             if (!self && (!owned || hidden.Contains(id))) continue;
-            int rarity = rarityOverrides.TryGetValue(id, out int overridden) ? overridden
-                : row["rarity"] is int stored ? stored : 1;
-            var badge = new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["badge_id"] = BadgeId(id),
-                ["name"] = row["description"],
-                ["rarity"] = Math.Clamp(rarity, 1, 5),
-                ["simple_icon_url"] = settings.Cdn.TrimEnd('/') + "/badge-icons/" + row["icon"] + ".png",
-                ["is_earnable"] = false,
-                ["owned"] = owned,
-                ["tiers"] = Array.Empty<object>(),
-                ["progress"] = Array.Empty<object>(),
-            };
-            if (row["details"] is string details) badge["description"] = details;
-            badges.Add(badge);
+            // Same full Badge shape as the single-badge route: the client decodes every entry.
+            var projected = new Dictionary<string, object?>(row);
+            if (rarityOverrides.TryGetValue(id, out int overridden)) projected["rarity"] = overridden;
+            badges.Add(BadgeRowJson(projected, id, owned, hidden.Contains(id), settings));
         }
         return Results.Json(new { badges });
     }
@@ -178,8 +167,9 @@ public static partial class BadgeEndpoints
 
     private static Dictionary<string, object?> BadgeRowJson(Dictionary<string, object?> row, string badgeId, bool owned, bool hidden, InstanceSettings settings)
     {
-        string iconUrl = settings.Cdn.TrimEnd('/') + "/badge-icons/" + row["icon"] + ".png";
-        object badgeKey = long.TryParse(badgeId, NumberStyles.None, CultureInfo.InvariantCulture, out long numeric) ? numeric : badgeId;
+        string iconUrl = settings.PublicOrigin.TrimEnd('/') + "/badge-icons/" + row["icon"] + ".png";
+        // The client model decodes badge_id as a 32-bit number; every directory id is numeric.
+        object badgeKey = int.TryParse(badgeId, NumberStyles.None, CultureInfo.InvariantCulture, out int numeric) ? numeric : badgeId;
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["badge_id"] = badgeKey,
@@ -188,12 +178,28 @@ public static partial class BadgeEndpoints
             ["rarity"] = Math.Clamp(row["rarity"] is int stored ? stored : 1, 1, 5),
             ["simple_icon_url"] = iconUrl,
             ["simple_icon_raster_url"] = iconUrl,
-            ["is_earnable"] = false,
+            ["complex_icon_static_url"] = null,
+            ["complex_icon_animated_url"] = null,
+            ["requirements"] = Array.Empty<object>(),
             ["owned"] = owned,
             ["hidden"] = hidden,
+            ["milestone_text"] = null,
+            ["current"] = 0,
+            ["floor"] = 0,
+            ["progress_helper_text"] = null,
+            ["is_earnable"] = false,
+            ["obtained_at"] = null,
+            ["tier_obtained_at"] = null,
             ["current_tier"] = null,
+            ["next_tier"] = null,
             ["tiers"] = Array.Empty<object>(),
             ["progress"] = Array.Empty<object>(),
+            ["info_label"] = null,
+            ["stats"] = null,
+            ["leveling_instructions"] = null,
+            ["has_updates"] = false,
+            ["previous_acked_tier"] = null,
+            ["auto_unhidden"] = false,
         };
     }
 

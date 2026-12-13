@@ -209,7 +209,9 @@ public static partial class AccountEndpoints
             badgeId = await existing.ExecuteScalarAsync(ct) as string;
         if (badgeId is null)
         {
-            badgeId = AccountSql.Id(http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next());
+            // The badge directory encodes badge_id as a 32-bit number, so the Orbs badge keeps
+            // upstream's fixed directory id instead of a snowflake.
+            badgeId = "16";
             await using var create = AccountSql.Command(db, """
                 INSERT INTO dbo.badges (id, description, icon) VALUES (@id, N'Orbs Apprentice', @icon);
                 """, tx, ("id", badgeId), ("icon", OrbsApprenticeIcon));

@@ -465,7 +465,7 @@ public static partial class AccountEndpoints
         var settings = await ReadSettings(db,id,tx,ct);
         await tx.CommitAsync(ct);
         // login.ts returns exactly user_id, token and user_settings (no full settings object).
-        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] }, grants = AccountGrants, rpc_tokens = Array.Empty<object>() });
     }
 
     // ---- login attempt counters / lockout (discord-oss instanceAutomod.ts assertLoginNotLocked,
@@ -631,7 +631,7 @@ public static partial class AccountEndpoints
         var settings = await ReadSettings(db,id,tx,ct);
         await tx.CommitAsync(ct);
         // mfa/#authenticator_type.ts: the completion response shares the login shape.
-        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] } });
+        return Results.Json(new { user_id = AccountSql.Id(id), token, user_settings = new { locale = settings["locale"], theme = settings["theme"] }, grants = AccountGrants, rpc_tokens = Array.Empty<object>() });
     }
 
     internal static bool ValidTotp(string? secret, string code, long unixSeconds)
@@ -660,6 +660,10 @@ public static partial class AccountEndpoints
 {
     // ---- documented "already authenticated" bootstrap responses -------------------------------
 
+    // Client account grants (accounts.ts): Phoenix's access gate needs the integrated storage
+    // grant to unlock the new client.
+    private static readonly string[] AccountGrants = ["com.discord.libdiscord.storage.integrated"];
+
     // The token the caller presented, as the client sent it.
     private static string? PresentedToken(HttpContext http)
     {
@@ -677,7 +681,9 @@ public static partial class AccountEndpoints
         {
             user_id = AccountSql.Id(userId),
             token = PresentedToken(http),
-            user_settings = new { locale = settings["locale"], theme = settings["theme"] }
+            user_settings = new { locale = settings["locale"], theme = settings["theme"] },
+            grants = AccountGrants,
+            rpc_tokens = Array.Empty<object>()
         });
     }
 

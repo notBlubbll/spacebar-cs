@@ -134,7 +134,7 @@ public static class PrideFlagsEndpoints
     private static IResult GetCatalog(HttpContext http, InstanceSettings settings)
     {
         http.Response.Headers.CacheControl = "public, max-age=300";
-        var cdn = (settings.Cdn ?? "").TrimEnd('/');
+        var cdn = (settings.PublicOrigin ?? "").TrimEnd('/');
         return Results.Json(new
         {
             max_selections = Catalog.Length,
@@ -159,7 +159,7 @@ public static class PrideFlagsEndpoints
         var flagsJson = await EfProtocolReads.PrideBadges(EfProtocolReads.Context(http), userId, ct);
         var flags = JsonSerializer.Deserialize<string[]>(flagsJson) ?? [];
 
-        var cdn = (settings.Cdn ?? "").TrimEnd('/');
+        var cdn = (settings.PublicOrigin ?? "").TrimEnd('/');
         return Results.Json(new
         {
             flags,

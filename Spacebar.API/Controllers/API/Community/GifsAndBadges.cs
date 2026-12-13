@@ -101,7 +101,7 @@ public static partial class CommunityEndpoints
             if (keys.Length > 0)
             {
                 var row = (await r.Rows("SELECT id,description,icon,link FROM dbo.badges WHERE id=@id", ("id", wanted))).SingleOrDefault();
-                if (row != null) badge = CustomBadge(row, hidden.Contains(wanted), r.Http.RequestServices.GetRequiredService<InstanceSettings>().Cdn);
+                if (row != null) badge = CustomBadge(row, hidden.Contains(wanted), r.Http.RequestServices.GetRequiredService<InstanceSettings>().PublicOrigin);
             }
         }
         var instance = r.Http.RequestServices.GetRequiredService<InstanceSettings>().Name;
