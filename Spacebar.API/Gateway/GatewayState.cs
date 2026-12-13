@@ -128,7 +128,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         var relatedUsers = new Dictionary<string, JsonNode?>();
         // The relationship and peer rows embed a FOR JSON public-user document, which stays raw.
         var relationships = await Rows($"""
-            SELECT r.to_id id,r.type,r.nickname,r.user_ignored,r.note,r.stranger_request,r.is_spam_request,r.since,{PublicUser} [user]
+            SELECT r.to_id id,r.type,r.nickname,r.user_ignored,r.note,COALESCE(r.stranger_request,CAST(0 AS bit)) stranger_request,COALESCE(r.is_spam_request,CAST(0 AS bit)) is_spam_request,r.since,{PublicUser} [user]
             FROM dbo.relationships r JOIN dbo.users u ON u.id=r.to_id WHERE r.from_id=@u ORDER BY r.id
             """, ["user"], ("u", User));
         foreach (var relationship in relationships) relatedUsers[relationship["id"]!.ToString()] = relationship["user"];

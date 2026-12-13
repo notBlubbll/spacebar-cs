@@ -33,7 +33,7 @@ public static partial class AccountEndpoints
     private static async Task<List<Dictionary<string,object?>>> RelationshipRows(SqlConnection db,long self,long? target,SqlTransaction? tx,CancellationToken ct)
     {
         await using var cmd=AccountSql.Command(db,"""
-            SELECT r.to_id AS id,r.type,r.nickname,r.note,r.since,r.user_ignored,r.stranger_request,r.is_spam_request,
+            SELECT r.to_id AS id,r.type,r.nickname,r.note,r.since,r.user_ignored,COALESCE(r.stranger_request,CAST(0 AS bit)) stranger_request,COALESCE(r.is_spam_request,CAST(0 AS bit)) is_spam_request,
               u.username,u.avatar,u.discriminator,JSON_VALUE(u.data,'$.global_name') AS global_name,u.public_flags,u.bot,u.system,
               u.accent_color,u.banner,u.avatar_decoration_data,u.collectibles,u.display_name_styles,u.typing_indicator_style,
               u.primary_guild,u.pride_badges

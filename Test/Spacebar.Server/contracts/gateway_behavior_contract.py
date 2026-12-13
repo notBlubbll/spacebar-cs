@@ -705,11 +705,15 @@ def main():
             with connect(origin.replace("http:", "ws:") + f"/gateway?v=9&encoding={encoding}&compress={compression}",
                          compression=None, max_size=2 ** 22) as ws:
                 inflater = zlib.decompressobj() if compression == "zlib-stream" else None
+                # The server owns one zstd stream per connection and flushes after every send
+                # (GatewayCodec), so frames are not independently complete: keep one incremental
+                # decompressor, like the client's streaming decoder.
+                unzstd = zstd.ZstdDecompressor() if compression == "zstd-stream" else None
                 deflater = zlib.compressobj() if compression == "zlib-stream" else None
 
                 def translate(raw):
                     if compression == "zlib-stream": raw = inflater.decompress(raw)
-                    elif compression == "zstd-stream": raw = zstd.decompress(raw)
+                    elif compression == "zstd-stream": raw = unzstd.decompress(raw)
                     return unpack(raw) if encoding == "etf" else json.loads(raw)
 
                 def emit(payload):

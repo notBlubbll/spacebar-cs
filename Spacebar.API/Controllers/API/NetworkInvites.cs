@@ -243,7 +243,7 @@ internal static class FriendInviteEndpoints
         await using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            SELECT r.to_id AS id,r.type,r.nickname,r.note,r.since,r.user_ignored,r.stranger_request,r.is_spam_request,
+            SELECT r.to_id AS id,r.type,r.nickname,r.note,r.since,r.user_ignored,COALESCE(r.stranger_request,CAST(0 AS bit)) stranger_request,COALESCE(r.is_spam_request,CAST(0 AS bit)) is_spam_request,
               u.username,u.avatar,u.discriminator,u.public_flags,u.bot,u.system,u.accent_color,u.banner,u.avatar_decoration_data
             FROM dbo.relationships r JOIN dbo.users u ON u.id=r.to_id WHERE r.from_id=@from AND r.to_id=@to
             """;
