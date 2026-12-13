@@ -6,6 +6,7 @@
 // that need a payment, AI, ads, phone, captcha or age-verification provider return a
 // deliberately empty shape and are recorded as unverified in
 // Test/Spacebar.Server/contracts/missing_users_contract.py.
+using System.Globalization;
 using System.Text.Json;
 
 namespace Spacebar.Server;
@@ -37,6 +38,21 @@ public static partial class MissingClientRoutes
     /// <summary>Method-aware handler; a null answer falls back to the hub default.</summary>
     private static void UsersByMethod(string pattern, Func<string, IResult?> action) =>
         Handle(pattern, UsersAuth(http => Task.FromResult(action(http.Request.Method) ?? MissingShape(http, pattern))));
+
+    private static async Task<IResult> RemoveMemberRoleConnection(HttpContext http)
+    {
+        if (!long.TryParse(http.Request.RouteValues["id"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long guildId) ||
+            !long.TryParse(http.Request.RouteValues["id2"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long roleId))
+            return Results.BadRequest(new { code = 50035, message = "Invalid Form Body" });
+        long userId = (await User(http))!.Value;
+        var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();
+        await using var db = await database.OpenAsync(http.RequestAborted);
+        await using var cmd = AccountSql.Command(db,
+            "DELETE mr FROM dbo.member_roles mr JOIN dbo.members m ON m.[index]=mr.[index] WHERE m.guild_id=@g AND m.id=@u AND mr.role_id=@r AND EXISTS(SELECT 1 FROM dbo.roles ro WHERE ro.id=@r AND ro.guild_id=@g);",
+            null, ("g", guildId), ("u", userId), ("r", roleId));
+        await cmd.ExecuteNonQueryAsync(http.RequestAborted);
+        return Results.NoContent();
+    }
 
     static partial void RegisterUsersMissing()
     {
@@ -103,6 +119,8 @@ public static partial class MissingClientRoutes
         // ---- guild member DM upsell -----------------------------------------------------------
         // Gravecord chat_notices.rs sends POST with no body.
         UsersJson("/api/users/@me/guilds/{id}/member/ack-dm-upsell-settings", new { });
+        // Gravecord popout_roles.rs: DELETE unassigns a linked role from the member.
+        Handle("/api/users/@me/guilds/{id}/member/role-connections/{id2}", UsersAuth(RemoveMemberRoleConnection));
 
         // ---- premium --------------------------------------------------------------------------
         // Gravecord boost_cancel.rs / boost_uncancel.rs: POST with no body.

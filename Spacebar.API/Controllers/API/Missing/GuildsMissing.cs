@@ -33,6 +33,7 @@ public static partial class MissingClientRoutes
             "/api/guilds/{id}/creator-monetization/ownership-transfer/onboarding",
             "/api/guilds/{id}/creator-monetization/remove-monetization",
         }) Handle(pattern, http => GuildsScoped(http, MonetizationAction));
+        Handle("/api/guilds/{id}/creator-monetization/eligibility", http => GuildsScoped(http, MonetizationEligibility));
         Handle("/api/guilds/{id}/creator-monetization/requirements", http => GuildsScoped(http, MonetizationRequirements));
         Handle("/api/guilds/{id}/creator-monetization/restrictions", http => GuildsScoped(http, MonetizationRestrictions));
         Handle("/api/guilds/{id}/creator-monetization/marketing/onboarding", http => GuildsScoped(http, MarketingOnboarding));
@@ -51,6 +52,7 @@ public static partial class MissingClientRoutes
         Handle("/api/guilds/{id}/skus/{id2}", http => GuildsScoped(http, PowerupToggle));
 
         // Products --------------------------------------------------------------
+        Handle("/api/guilds/{id}/product-listings", http => GuildsScoped(http, ProductListings));
         Handle("/api/guilds/{id}/products/attachments", http => GuildsScoped(http, ProductAttachments));
         Handle("/api/guilds/{id}/products/listings/{id2}", http => GuildsScoped(http, ProductListing));
         Handle("/api/guilds/{id}/products/listings/{id2}/attachments/{id3}/download", http => GuildsScoped(http, ProductAttachmentDownload));
@@ -64,6 +66,7 @@ public static partial class MissingClientRoutes
         Handle("/api/guilds/{id}/role-subscriptions/templates", http => GuildsScoped(http, RoleSubscriptionTemplates));
 
         // Linked role connections ----------------------------------------------
+        Handle("/api/guilds/{id}/roles/{id2}/connections", http => GuildsScoped(http, RoleConnectionAssign));
         Handle("/api/guilds/{id}/roles/{id2}/connections/assign", http => GuildsScoped(http, RoleConnectionAssign));
         Handle("/api/guilds/{id}/roles/{id2}/connections/eligibility", http => GuildsScoped(http, RoleConnectionEligibility));
         Handle("/api/guilds/{id}/roles/{id2}/connections/unassign", http => GuildsScoped(http, RoleConnectionUnassign));
@@ -77,6 +80,8 @@ public static partial class MissingClientRoutes
         Handle("/api/guilds/{id}/voice-hangout/recent-images", http => GuildsScoped(http, VoiceHangoutRecentImages));
 
         // Remaining guild-scoped routes ----------------------------------------
+        Handle("/api/guilds/{id}/discoverable-content", http => GuildsScoped(http, DiscoverableContent));
+        Handle("/api/guilds/{id}/discoverable-content/summaries/{id2}/remove", http => GuildsScoped(http, RemoveDiscoverableSummary));
         Handle("/api/guilds/{id}/directory-entries/broadcast", http => GuildsScoped(http, DirectoryBroadcast));
         Handle("/api/guilds/{id}/entitlements/{id2}", http => GuildsScoped(http, GuildEntitlement));
         Handle("/api/guilds/{id}/game-servers/{id2}/wake", http => GuildsScoped(http, GameServerWake));
@@ -378,6 +383,30 @@ public static partial class MissingClientRoutes
         });
     }
 
+    private static async Task<IResult> MonetizationEligibility(GuildRequest r)
+    {
+        var guild = await GuildsRequireGuild(r);
+        await r.Authority(GuildsGuildId(r));
+        int mfa = GuildsInt(guild, "mfa_level", 0);
+        int members = GuildsInt(guild, "member_count", 0);
+        const int minimumSize = 7;
+        return Results.Json(new
+        {
+            guild_id = GuildInput.Snow(GuildsGuildId(r)),
+            no_recent_violations = true,
+            minimum_owner_age_in_years = 13,
+            meets_owner_age_requirement = true,
+            minimum_size = minimumSize,
+            has_sufficient_members = members >= minimumSize,
+            minimum_age_in_days = 14,
+            meets_server_age_requirement = true,
+            weekly_communicators = true,
+            has_member_retention = true,
+            not_nsfw = GuildsInt(guild, "nsfw_level", 0) == 0,
+            has_enabled_2fa = mfa != 0,
+        });
+    }
+
     private static async Task<IResult> MonetizationAction(GuildRequest r)
     {
         await r.Authority(GuildsGuildId(r), GuildPerm.Guild);
@@ -409,6 +438,52 @@ public static partial class MissingClientRoutes
         if (created) meta["marketing"] = marketing;
         await GuildsSaveMeta(r, "creator-monetization", meta);
         return Results.Json(marketing);
+    }
+
+    private static JsonObject DiscoverableDefault() => new()
+    {
+        ["channel_summaries"] = new JsonObject { ["enabled"] = false, ["channels"] = new JsonArray() },
+        ["channel_messages"] = new JsonObject { ["enabled"] = false, ["channels"] = new JsonArray() },
+    };
+
+    private static async Task<IResult> DiscoverableContent(GuildRequest r)
+    {
+        await r.Authority(GuildsGuildId(r));
+        var meta = await GuildsMeta(r, "discoverable-content");
+        var content = meta["content"] as JsonObject ?? DiscoverableDefault();
+        if (HttpMethods.IsGet(r.Http.Request.Method) || HttpMethods.IsHead(r.Http.Request.Method))
+            return Results.Json(content);
+        if (!HttpMethods.IsPatch(r.Http.Request.Method) && !HttpMethods.IsPut(r.Http.Request.Method))
+            return Results.StatusCode(405);
+        var body = await r.Body();
+        foreach (string feature in new[] { "channel_summaries", "channel_messages" })
+        {
+            if (!body.TryGetProperty(feature, out var value) || value.ValueKind != JsonValueKind.Object) continue;
+            var target = GuildsObject(content, feature);
+            GuildsMerge(target, value);
+            if (target["channels"] is not JsonArray) target["channels"] = new JsonArray();
+        }
+        meta["content"] = content;
+        await GuildsSaveMeta(r, "discoverable-content", meta);
+        return Results.Json(content);
+    }
+
+    private static async Task<IResult> RemoveDiscoverableSummary(GuildRequest r)
+    {
+        await r.Authority(GuildsGuildId(r));
+        string id = r.Route("id2");
+        var meta = await GuildsMeta(r, "discoverable-content");
+        var content = meta["content"] as JsonObject ?? DiscoverableDefault();
+        int removed = 0;
+        foreach (string feature in new[] { "channel_summaries", "channel_messages" })
+        {
+            if (GuildsObject(content, feature)["channels"] is not JsonArray channels) continue;
+            for (int i = channels.Count - 1; i >= 0; i--)
+                if (channels[i]?.ToString() == id) { channels.RemoveAt(i); removed++; }
+        }
+        meta["content"] = content;
+        await GuildsSaveMeta(r, "discoverable-content", meta);
+        return Results.Json(new { removed, summary_id = id, channel_summaries = content["channel_summaries"], channel_messages = content["channel_messages"] });
     }
 
     // -----------------------------------------------------------------------------
@@ -592,6 +667,23 @@ public static partial class MissingClientRoutes
                 ["published"] = false, ["sku_id"] = null, ["role_id"] = null, ["attachments"] = new JsonArray()
             }));
         return Results.Json(await GuildsUpsertObject(r, "products", "listings", id, () => new JsonObject { ["id"] = id, ["guild_id"] = GuildInput.Snow(GuildsGuildId(r)) }));
+    }
+
+    private static async Task<IResult> ProductListings(GuildRequest r)
+    {
+        await r.Authority(GuildsGuildId(r), GuildPerm.Guild);
+        var meta = await GuildsMeta(r, "products");
+        bool publishedOnly = r.Http.Request.Query["published_only"].ToString() is "true" or "1";
+        var result = new JsonArray();
+        if (meta["listings"] is JsonObject listings)
+            foreach (var (_, node) in listings)
+            {
+                if (node is not JsonObject listing) continue;
+                bool published = listing["published"] is JsonValue value && value.TryGetValue<bool>(out bool flag) && flag;
+                if (publishedOnly && !published) continue;
+                result.Add(listing.DeepClone());
+            }
+        return Results.Json(result);
     }
 
     private static async Task<IResult> ProductAttachmentDownload(GuildRequest r)

@@ -49,6 +49,7 @@ public static partial class MissingClientRoutes
         Handle("/api/conjure/project-limit", ConjureProjectLimitHandler);
         Handle("/api/conjure/projects", ConjureProjectsHandler);
         Handle("/api/conjure/projects/{id}", ConjureProjectHandler);
+        Handle("/api/conjure/projects/{id}/install-scope", ConjureInstallScope);
         Handle("/api/conjure/projects/{id}/preview-dm", http => ConjureProjectActionHandler(http, "preview-dm"));
         Handle("/api/conjure/projects/{id}/publish", http => ConjureProjectActionHandler(http, "publish"));
         Handle("/api/conjure/projects/{id}/publish-preview", http => ConjureProjectActionHandler(http, "publish-preview"));
@@ -392,6 +393,27 @@ public static partial class MissingClientRoutes
         await WriteProjects(db, tx, user, list, ct);
         await tx.CommitAsync(ct);
         return Results.Json(updated, ConjureJson);
+    }
+
+    private static async Task<IResult> ConjureInstallScope(HttpContext http)
+    {
+        if (!TrySnowflake(http, "id", out var id)) return InvalidField("project_id", "Expected a snowflake id.");
+        var user = await CurrentUser(http);
+        var ct = http.RequestAborted;
+        await using var db = await Open(http);
+        var projects = await ReadProjects(db, null, user, ct);
+        if (IndexOf(projects, id) < 0) return UnknownProject();
+        var body = await ReadBody(http);
+        if (body.ValueKind != JsonValueKind.Object) return InvalidField("body", "Expected a JSON object.");
+        string? scope = OptionalText(body, "install_scope");
+        if (scope is null) return InvalidField("install_scope", "Expected a non-empty string.");
+        string? guild = OptionalText(body, "guild_id");
+        if (guild is not null && !long.TryParse(guild, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            return InvalidField("guild_id", "Expected a snowflake id.");
+        if (scope == "guild" && guild is null) return InvalidField("guild_id", "This field is required.");
+        string key = "conjure_install_scope:" + AccountSql.Id(user) + ":" + AccountSql.Id(id);
+        await WriteConfig(db, null, key, JsonSerializer.Serialize(new { install_scope = scope, guild_id = guild }, ConjureJson), ct);
+        return Results.Json(new { project_id = AccountSql.Id(id), install_scope = scope, guild_id = guild });
     }
 
     private static async Task<IResult> ConjureProjectLimitHandler(HttpContext http)
