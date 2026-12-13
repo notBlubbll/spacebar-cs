@@ -279,9 +279,12 @@ internal static class EfGatewayReads
 
     // Read-state entries (was SELECT channel_id id,channel_id,last_message_id,last_pin_timestamp,
     // mention_count FROM dbo.read_states WHERE user_id=@u). No ordering, matching the raw query.
+    // Feature read states (read_state_type != CHANNEL) have no channel_id and are not channel
+    // read states: READY's read_state entries are keyed by channel, and a NULL channel_id both
+    // breaks the non-nullable client shape and used to throw SqlNullValueException here.
     internal static async Task<List<JsonObject>> ReadStates(SpacebarDbContext ctx, CancellationToken ct, long userId)
     {
-        var rows = await ctx.ReadStates.AsNoTracking().Where(r => r.UserId == userId)
+        var rows = await ctx.ReadStates.AsNoTracking().Where(r => r.UserId == userId && r.ChannelId != null)
             .Select(r => new { r.ChannelId, r.LastMessageId, r.LastPinTimestamp, r.MentionCount }).ToListAsync(ct);
         return rows.Select(r => Node([],
             ("id", (object?)r.ChannelId), ("channel_id", (object?)r.ChannelId),
