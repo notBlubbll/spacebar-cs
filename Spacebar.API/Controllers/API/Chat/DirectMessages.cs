@@ -180,7 +180,7 @@ public static partial class ChatEndpoints
         {
             var ch = new Channel(id,null,group ? 3 : 1,group ? r.User : null,false,0);
             if (group) foreach (var u in recipients) r.NotifyUser(u,"CHANNEL_CREATE",WithoutRecipient(dto,u),ch);
-            else r.NotifyUser(r.User,"CHANNEL_CREATE",dto,ch);
+            else r.NotifyUser(r.User,"CHANNEL_CREATE",WithoutRecipient(dto,r.User),ch);
         }
         // discord-oss createDMChannel returns excludedRecipients([creator]) unless there is no
         // other recipient at all (note-to-self keeps the full DTO).

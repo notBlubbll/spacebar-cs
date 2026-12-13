@@ -166,17 +166,8 @@ public static partial class MissingClientRoutes
         // ---- rewards, games and wishlists -----------------------------------------------------
         UsersNoContent("/api/users/@me/tenure-reward/sync");
         UsersJson("/api/users/@me/unclaimed-games", System.Array.Empty<object>());
-        // Gravecord shop/data.rs: POST {sku_id} to the wishlist, DELETE an item.
-        UsersByMethod("/api/users/@me/wishlist/items", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { items = System.Array.Empty<object>() })
-            : HttpMethods.IsPost(method) ? Results.Json(new { items = System.Array.Empty<object>() })
-            : HttpMethods.IsDelete(method) ? Results.NoContent() : null);
-        UsersByMethod("/api/users/@me/wishlists/{id}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { items = System.Array.Empty<object>() }) : Results.NoContent());
-        UsersByMethod("/api/users/@me/wishlists/{id}/items/{id2}", method =>
-            HttpMethods.IsGet(method) ? Results.Json(new { }) : Results.NoContent());
-        UsersJson("/api/wishlists/{id}", new { });
-        UsersJson("/api/wishlist/gift-recommendations", new { recommendations = System.Array.Empty<object>() });
+        // Wishlist routes are owned by UsersMissing.Wishlists (real rows); the hub stubs below
+        // used to shadow them with empty shapes.
 
         // ---- referrals, offers and partner perks ----------------------------------------------
         // Gravecord nitro_trials_picker.rs: POST {index,limit,search_query} for eligible users.

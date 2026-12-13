@@ -37,6 +37,8 @@ public static partial class AccountEndpoints
         });
         // Same session resolution as CommunityEndpoints.Route: the buyer is the Authorization bearer.
         api.MapPost("/virtual-currency/skus/{sku_id}/redeem", RedeemCollectible).AddEndpointFilter(InstanceEndpoints.RequireSession);
+        // Shop item modal "Claim with Orbs" posts the product claim directly.
+        api.MapPost("/collectibles-products/{sku_id}/claim", RedeemCollectible).AddEndpointFilter(InstanceEndpoints.RequireSession);
         var me = api.MapGroup("/users/@me").AddEndpointFilter(InstanceEndpoints.RequireSession);
         me.MapPut("/claim-premium-collectibles-product", ClaimCollectible);
         me.MapGet("/collectibles-purchases", ListCollectiblePurchases);
