@@ -210,7 +210,7 @@ def run_contract(origin, datasource):
 
     # ---- orders ------------------------------------------------------------------------------
     order = probe("POST", "/billing/orders", BATCH[6], {"sku_id": SKU, "amount": 500, "currency": "usd"},
-                  lambda b: b["status"] == "open" and b["amount"] == 500 and len(b["line_items"]) == 1)
+                  lambda b: b["status"] == 1 and b["amount"] == 500 and len(b["line_items"]) == 1)
     order_id = order["id"]
     item_id = order["line_items"][0]["id"]
     probe("GET", f"/billing/orders/{order_id}", BATCH[7], None, lambda b: b["id"] == order_id)
@@ -221,8 +221,8 @@ def run_contract(origin, datasource):
     probe("GET", f"/billing/orders/{order_id}/entitlements", BATCH[10],
           None, lambda b: len(b) == 1 and b[0]["id"] == signed["entitlement_ids"][0])
     probe("POST", f"/billing/orders/{order_id}/cancel-signing", BATCH[8],
-          None, lambda b: b["signature"] is None and b["status"] == "open" and b["entitlement_ids"] == [])
-    probe("POST", f"/billing/orders/{order_id}/discard", BATCH[9], None, lambda b: b["status"] == "discarded")
+          None, lambda b: b["signature"] is None and b["status"] == 1 and b["entitlement_ids"] == [])
+    probe("POST", f"/billing/orders/{order_id}/discard", BATCH[9], None, lambda b: b["status"] == 3)
     status, _, listed = http(origin, "GET", "/billing/orders", owner)
     assert status == 200 and any(row["id"] == order_id for row in listed["orders"]), listed
     checks += 1

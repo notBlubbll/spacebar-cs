@@ -365,11 +365,19 @@ public static partial class MissingClientRoutes
         public int PurchaseType { get; set; } = 1;
     }
 
+    // Order v2 status (client module 26279.Re): the checkout reads status as a number, 2 = signed.
+    private const int BillingStatusDraft = 1;
+    private const int BillingStatusSigned = 2;
+    private const int BillingStatusDiscarded = 3;
+    private const int BillingStatusSigningInProgress = 4;
+    private const int BillingStatusSigningFailed = 5;
+    private const int BillingStatusCanceled = 6;
+
     private sealed class BillingOrder
     {
         public required string Id { get; init; }
         public required long UserId { get; init; }
-        public string Status { get; set; } = "open";
+        public int Status { get; set; } = BillingStatusDraft;
         public string Currency { get; set; } = "discord_orb";
         public long Amount { get; set; }
         public string? PaymentSourceId { get; set; }
@@ -604,7 +612,7 @@ public static partial class MissingClientRoutes
         lock (order)
         {
             order.Signature = null;
-            order.Status = "open";
+            order.Status = BillingStatusDraft;
             order.UpdatedAt = DateTimeOffset.UtcNow;
         }
         return Results.Json(BillingOrderJson(order));
@@ -619,7 +627,7 @@ public static partial class MissingClientRoutes
         lock (order)
         {
             order.Signature = null;
-            order.Status = "discarded";
+            order.Status = BillingStatusDiscarded;
             order.Revision++;
             order.UpdatedAt = DateTimeOffset.UtcNow;
         }
@@ -644,7 +652,7 @@ public static partial class MissingClientRoutes
         if (order is null) return BillingOrderMissing();
         lock (order)
         {
-            if (order.Status is "discarded" or "canceled")
+            if (order.Status is BillingStatusDiscarded or BillingStatusCanceled)
                 return Results.Json(new { code = 50035, message = "Order cannot be signed" }, statusCode: 400);
             if (order.Signature is not null) return Results.Json(BillingSignResponse(order, null));
         }
@@ -685,7 +693,7 @@ public static partial class MissingClientRoutes
         lock (order)
         {
             order.Signature = signature;
-            order.Status = "signed";
+            order.Status = BillingStatusSigned;
             order.Revision++;
             order.UpdatedAt = signedAt;
             foreach (var entitlement in granted)
