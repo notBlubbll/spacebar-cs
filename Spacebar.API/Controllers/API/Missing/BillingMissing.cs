@@ -239,6 +239,7 @@ public static partial class MissingClientRoutes
     private static async Task<IResult> BillingAppleMigrate(HttpContext http)
     {
         var body = await BillingBody(http);
+        try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "orderbody.log"), (body?.GetRawText() ?? "null") + "\n"); } catch (Exception e) { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "orderbody.err"), e.ToString()); }
         if (body is null) return BillingInvalid("Expected a JSON object");
         return Results.Json(new { migrated = false, subscriptions = Array.Empty<object>() });
     }
@@ -361,6 +362,7 @@ public static partial class MissingClientRoutes
         public int Quantity { get; set; } = 1;
         public long Amount { get; set; }
         public string? Description { get; set; }
+        public int PurchaseType { get; set; } = 1;
     }
 
     private sealed class BillingOrder
@@ -368,11 +370,14 @@ public static partial class MissingClientRoutes
         public required string Id { get; init; }
         public required long UserId { get; init; }
         public string Status { get; set; } = "open";
-        public string Currency { get; set; } = "usd";
+        public string Currency { get; set; } = "discord_orb";
         public long Amount { get; set; }
         public string? PaymentSourceId { get; set; }
         public string? SubscriptionPlanId { get; set; }
         public string? Signature { get; set; }
+        public int Revision { get; set; }
+        public int PurchaseType { get; set; } = 1;
+        public int? PaymentGateway { get; set; }
         public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
         public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
         public Dictionary<string, BillingLineItem> Items { get; } = new(StringComparer.Ordinal);
@@ -381,12 +386,33 @@ public static partial class MissingClientRoutes
 
     private static readonly ConcurrentDictionary<string, BillingOrder> BillingOrders = new(StringComparer.Ordinal);
 
+    // The checkout's Order model reads order_line_items (types-models billing.rs); the same rows
+    // are mirrored under line_items for the older shape, with the invoice fields the UI renders.
     private static Dictionary<string, object?> BillingLineItemJson(BillingLineItem item) => new()
     {
         ["id"] = item.Id,
+        ["ref_order_line_item_id"] = item.Id,
         ["sku_id"] = item.SkuId,
         ["quantity"] = item.Quantity,
         ["amount"] = item.Amount,
+        ["unit_price"] = item.Amount,
+        ["currency"] = "usd",
+        ["subtotal"] = item.Amount,
+        ["tax"] = 0,
+        ["tax_inclusive"] = true,
+        ["total"] = item.Amount,
+        ["discounts"] = Array.Empty<object>(),
+        ["orbs_reward"] = 0,
+        ["purchase_type"] = item.PurchaseType,
+        ["subscription_plan_id"] = (string?)null,
+        ["sku"] = new Dictionary<string, object?>
+        {
+            ["id"] = item.SkuId,
+            ["name"] = item.Description ?? item.SkuId,
+            ["flags"] = 4,
+            ["external_purchase_url"] = null,
+            ["application"] = null,
+        },
         ["description"] = item.Description,
     };
 
@@ -402,7 +428,20 @@ public static partial class MissingClientRoutes
             ["payment_source_id"] = order.PaymentSourceId,
             ["subscription_plan_id"] = order.SubscriptionPlanId,
             ["signature"] = order.Signature,
+            ["revision"] = order.Revision,
+            ["purchase_type"] = order.PurchaseType,
+            ["billing_facet"] = order.PaymentGateway is int gateway
+                ? new Dictionary<string, object?> { ["payment_gateway"] = gateway }
+                : new Dictionary<string, object?>(),
+            ["checkout_context"] = (object?)null,
+            ["error"] = (object?)null,
+            ["unsatisfied_constraints"] = Array.Empty<object>(),
+            ["promotions_facet"] = new Dictionary<string, object?>(),
+            ["external_gateway_facet"] = new Dictionary<string, object?>(),
+            ["location_facet"] = new Dictionary<string, object?>(),
+            ["gifting_facet"] = new Dictionary<string, object?>(),
             ["line_items"] = order.Items.Values.OrderBy(item => item.Id, StringComparer.Ordinal).Select(BillingLineItemJson).ToArray(),
+            ["order_line_items"] = order.Items.Values.OrderBy(item => item.Id, StringComparer.Ordinal).Select(BillingLineItemJson).ToArray(),
             ["entitlement_ids"] = order.EntitlementIds.ToArray(),
             ["created_at"] = BillingStamp(order.CreatedAt),
             ["updated_at"] = BillingStamp(order.UpdatedAt),
@@ -414,7 +453,7 @@ public static partial class MissingClientRoutes
 
     private static IResult BillingOrderMissing() => BillingNotFound(10004, "Unknown Order");
 
-    private static void BillingAddItem(HttpContext http, BillingOrder order, string sku, int quantity, long amount, string? description)
+    private static void BillingAddItem(HttpContext http, BillingOrder order, string sku, int quantity, long amount, string? description, int purchaseType = 1)
     {
         var id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next().ToString(CultureInfo.InvariantCulture);
         order.Items[id] = new BillingLineItem
@@ -424,11 +463,13 @@ public static partial class MissingClientRoutes
             Quantity = Math.Max(1, quantity),
             Amount = amount,
             Description = description,
+            PurchaseType = purchaseType,
         };
     }
 
     private static async Task<IResult> BillingOrdersRoute(HttpContext http)
     {
+        Console.WriteLine("BILLINGCREATE " + http.Request.Method + " " + (http.Request.ContentLength ?? -1));
         var user = await BillingUser(http);
         if (HttpMethods.IsGet(http.Request.Method))
         {
@@ -439,6 +480,7 @@ public static partial class MissingClientRoutes
         if (!HttpMethods.IsPost(http.Request.Method)) return Results.Json(new { });
 
         var body = await BillingBody(http);
+        try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "orderbody.log"), (body?.GetRawText() ?? "null") + "\n"); } catch (Exception e) { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "orderbody.err"), e.ToString()); }
         if (body is null) return BillingInvalid("Expected a JSON object");
         var order = new BillingOrder
         {
@@ -447,14 +489,25 @@ public static partial class MissingClientRoutes
             Amount = BillingLong(body, "amount", 0),
             PaymentSourceId = BillingText(body, "payment_source_id"),
             SubscriptionPlanId = BillingText(body, "subscription_plan_id"),
+            // The checkout's order store patches by revision: a create answers expected_revision + 1.
+            Revision = BillingInt(body, "expected_revision", 0) + 1,
+            PurchaseType = BillingInt(body, "purchase_type", 1),
         };
+        if (body is JsonElement facets && facets.TryGetProperty("billing_facet", out var facet)
+            && facet.ValueKind == JsonValueKind.Object && facet.TryGetProperty("payment_gateway", out var gatewayValue)
+            && gatewayValue.ValueKind == JsonValueKind.Number && gatewayValue.TryGetInt32(out var gatewayId))
+            order.PaymentGateway = gatewayId;
         if (BillingText(body, "currency") is string currency) order.Currency = currency.Length > 8 ? currency[..8] : currency;
         if (BillingText(body, "sku_id") is string sku)
             BillingAddItem(http, order, sku, BillingInt(body, "quantity", 1), BillingLong(body, "unit_amount", 0), BillingText(body, "description"));
-        if (body is JsonElement obj && obj.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
-            foreach (var item in items.EnumerateArray())
-                if (item.ValueKind == JsonValueKind.Object && BillingText(item, "sku_id") is string itemSku)
-                    BillingAddItem(http, order, itemSku, BillingInt(item, "quantity", 1), BillingLong(item, "amount", 0), BillingText(item, "description"));
+        if (body is JsonElement obj)
+            foreach (var key in new[] { "items", "line_items", "order_line_items" })
+                if (obj.TryGetProperty(key, out var items) && items.ValueKind == JsonValueKind.Array)
+                    foreach (var item in items.EnumerateArray())
+                        if (item.ValueKind == JsonValueKind.Object && BillingText(item, "sku_id") is string itemSku)
+                            BillingAddItem(http, order, itemSku, BillingInt(item, "quantity", 1),
+                                BillingLong(item, "amount", BillingLong(item, "unit_price", 0)), BillingText(item, "description"),
+                                BillingInt(item, "purchase_type", 1));
         BillingOrders[order.Id] = order;
         return Results.Json(BillingOrderJson(order));
     }
@@ -567,6 +620,7 @@ public static partial class MissingClientRoutes
         {
             order.Signature = null;
             order.Status = "discarded";
+            order.Revision++;
             order.UpdatedAt = DateTimeOffset.UtcNow;
         }
         return Results.Json(BillingOrderJson(order));
@@ -592,20 +646,14 @@ public static partial class MissingClientRoutes
         {
             if (order.Status is "discarded" or "canceled")
                 return Results.Json(new { code = 50035, message = "Order cannot be signed" }, statusCode: 400);
-            if (order.Signature is not null)
-                return Results.Json(new
-                {
-                    order_id = order.Id,
-                    signature = order.Signature,
-                    signed_at = BillingStamp(order.UpdatedAt),
-                    entitlement_ids = order.EntitlementIds.ToArray(),
-                });
+            if (order.Signature is not null) return Results.Json(BillingSignResponse(order, null));
         }
 
         var ct = http.RequestAborted;
         var signedAt = DateTimeOffset.UtcNow;
         var signature = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(order.Id + ":" + signedAt.ToUnixTimeMilliseconds())));
         var granted = new List<Dictionary<string, object?>>();
+        Dictionary<string, Dictionary<string, object?>>? catalog = null;
         await using (var db = await BillingOpen(http))
         await using (var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct))
         {
@@ -613,6 +661,14 @@ public static partial class MissingClientRoutes
             lock (order) items = order.Items.Values.ToArray();
             foreach (var item in items)
             {
+                // Orbs shop products live in the collectibles catalog (store_packs/store_items), not
+                // in dbo.store_skus, and grant exactly like the collectible claim route.
+                catalog ??= await AccountEndpoints.LoadCollectibleCatalog(db, tx, http, ct);
+                if (catalog.ContainsKey(item.SkuId))
+                {
+                    granted.AddRange(await AccountEndpoints.GrantOrbsLine(db, tx, user, item.SkuId, catalog, http, ct));
+                    continue;
+                }
                 var sku = await BillingSkuRow(db, tx, item.SkuId, ct);
                 if (sku is null) continue;
                 var product = new Dictionary<string, object?>
@@ -630,17 +686,56 @@ public static partial class MissingClientRoutes
         {
             order.Signature = signature;
             order.Status = "signed";
+            order.Revision++;
             order.UpdatedAt = signedAt;
             foreach (var entitlement in granted)
                 if (entitlement.GetValueOrDefault("id") is string id) order.EntitlementIds.Add(id);
         }
-        return Results.Json(new
+        // The checkout UI subscribes to the entitlement bus only after the sign response is parsed,
+        // so the dispatch is delayed slightly; the response itself also carries the entitlement ids.
+        var events = http.RequestServices.GetRequiredService<SpacebarEvents>();
+        var payloads = new List<Dictionary<string, object?>>();
+        foreach (var entitlement in granted)
         {
-            order_id = order.Id,
-            signature,
-            signed_at = BillingStamp(signedAt),
-            entitlement_ids = granted.Select(entitlement => entitlement.GetValueOrDefault("id")).ToArray(),
+            var skuId = entitlement.GetValueOrDefault("sku_id") as string;
+            Dictionary<string, object?>? product = null;
+            if (skuId is not null && catalog is not null) catalog.TryGetValue(skuId, out product);
+            payloads.Add(new Dictionary<string, object?>(entitlement)
+            {
+                // The client's entitlement model names the type field kind; both are sent.
+                ["kind"] = entitlement.GetValueOrDefault("type"),
+                ["source_type"] = 12,
+                ["sku"] = skuId is null ? null : new Dictionary<string, object?>
+                {
+                    ["id"] = skuId,
+                    ["name"] = product?.GetValueOrDefault("name") as string ?? skuId,
+                    ["flags"] = 4,
+                    ["external_purchase_url"] = null,
+                    ["application"] = null,
+                },
+                ["subscription_plan"] = null,
+            });
+        }
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(400);
+            // The checkout's wallet step waits for the balance event as well as the entitlements.
+            events.PublishToUser(user, "VIRTUAL_CURRENCY_BALANCE_UPDATE", new { balance = 1000000 });
+            foreach (var payload in payloads) events.PublishToUser(user, "ENTITLEMENT_CREATE", payload);
         });
+        return Results.Json(BillingSignResponse(order, granted));
+    }
+
+    // Sign response: the checkout reads the order from a nested envelope, while older paths read
+    // the flattened order; both shapes are present so either decoder works.
+    private static Dictionary<string, object?> BillingSignResponse(BillingOrder order, IEnumerable<Dictionary<string, object?>>? granted)
+    {
+        var json = BillingOrderJson(order);
+        json["order"] = BillingOrderJson(order);
+        json["entitlements"] = granted?.ToArray() ?? Array.Empty<object>();
+        json["payment_id"] = null;
+        json["adyen_redirect_url"] = null;
+        return json;
     }
 
     // ---- past-due payment fixtures --------------------------------------------------------------

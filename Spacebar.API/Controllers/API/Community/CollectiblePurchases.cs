@@ -86,6 +86,20 @@ public static partial class AccountEndpoints
         return Results.Json(list);
     }
 
+    // BillingSignOrder: an orbs checkout line for a shop product grants the product exactly like
+    // RedeemCollectible (type-12 entitlements). Unknown or app SKUs are handled by the billing path.
+    internal static async Task<List<Dictionary<string, object?>>> GrantOrbsLine(SqlConnection db, SqlTransaction tx,
+        long user, string skuId, Dictionary<string, Dictionary<string, object?>> catalog, HttpContext http, CancellationToken ct)
+    {
+        var entitlements = new List<Dictionary<string, object?>>();
+        if (!catalog.TryGetValue(skuId, out var product)) return entitlements;
+        var snowflakes = http.RequestServices.GetRequiredService<SpacebarSnowflake>();
+        foreach (var grantedSku in await GrantCollectible(db, tx, user, skuId, catalog, http, ct))
+            entitlements.Add(await GrantEntitlement(db, tx, snowflakes, user, grantedSku, catalog[grantedSku],
+                CollectiblesRedemptionApplication, EntitlementVirtualCurrencyRedemption, ct));
+        return entitlements;
+    }
+
     private static async Task<IResult> ListCollectiblePurchases(HttpContext http, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
@@ -215,7 +229,7 @@ public static partial class AccountEndpoints
     // The grant index is the shop's merged index: mirrored builtin products (hidden packs included,
     // matching Collectibles.product over the full index) plus custom packs overriding a colliding
     // sku. Custom rows come from the database; the mirror is the embedded asset snapshot.
-    private static async Task<Dictionary<string, Dictionary<string, object?>>> LoadCollectibleCatalog(SqlConnection db, SqlTransaction? tx, HttpContext http, CancellationToken ct)
+    internal static async Task<Dictionary<string, Dictionary<string, object?>>> LoadCollectibleCatalog(SqlConnection db, SqlTransaction? tx, HttpContext http, CancellationToken ct)
     {
         var custom = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
         var packs = await CollectibleRows(db, tx, """
