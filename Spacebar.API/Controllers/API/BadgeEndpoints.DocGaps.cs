@@ -110,7 +110,7 @@ public static partial class BadgeEndpoints
             if (row["details"] is string details) badge["description"] = details;
             badges.Add(badge);
         }
-        return Results.Json(badges);
+        return Results.Json(new { badges });
     }
 
     private static IResult UnknownUser() => Results.Json(new { code = 10013, message = "Unknown user" }, statusCode: 404);
