@@ -68,9 +68,15 @@ public static partial class PreviewEndpoints
     {
         if (await Session(http) is null) return SpacebarHttp.Unauthenticated(http.Request);
         JsonObject body;
-        try { body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject ?? new JsonObject(); }
-        catch (JsonException) { return InvalidBody(); }
-        if (body["urls"] is not JsonArray urls || urls.Count > 4)
+        if (http.Request.ContentLength is null or 0) body = new JsonObject();
+        else
+        {
+            try { body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject ?? new JsonObject(); }
+            catch (JsonException) { return InvalidBody(); }
+        }
+        if (body["urls"] is not JsonArray urls)
+            return Results.Json(Array.Empty<object>());
+        if (urls.Count > 4)
             return Results.Json(new { code = 50035, message = "urls must be an array of at most 4 strings" }, statusCode: 400);
         var policy = await PreviewPolicy.LoadAsync(
             http.RequestServices.GetRequiredService<IConfiguration>(),

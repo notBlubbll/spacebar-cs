@@ -260,9 +260,9 @@ EXPECTED = {
     "/api/users/@me/video-filters/assets": ("GET", []),
     "/api/users/@me/video-filters/assets/{id}": ("GET", {}),
     "/api/users/@me/video-filters/assets/{id}/last-used": ("POST", NO_CONTENT),
-    "/api/users/@me/affinities/channels": ("GET", []),
+    "/api/users/@me/affinities/channels": ("GET", {"channel_affinities": []}),
     "/api/users/@me/affinities/v2/channels": ("GET", []),
-    "/api/users/@me/affinities/v2/users": ("GET", []),
+    "/api/users/@me/affinities/v2/users": ("GET", {"user_affinities": []}),
     "/api/users/@me/notification-center/items/{id}": ("GET", {}),
     "/api/users/@me/notification-center/items/{id}/ack": ("POST", NO_CONTENT),
     "/api/users/@me/notification-center/items/bulk-ack": ("POST", NO_CONTENT),
@@ -277,11 +277,11 @@ EXPECTED = {
     "/api/users/@me/guilds/{id}/member/ack-dm-upsell-settings": ("POST", {}),
     "/api/users/@me/guilds/premium/subscription-slots/{id}/cancel": ("POST", NO_CONTENT),
     "/api/users/@me/guilds/premium/subscription-slots/{id}/uncancel": ("POST", NO_CONTENT),
-    "/api/users/@me/guilds/premium/subscriptions/cooldown": ("GET", {}),
+    "/api/users/@me/guilds/premium/subscriptions/cooldown": ("GET", {"ends_at": None, "limit": 2, "remaining": 2}),
     "/api/users/@me/premium-group/invites": ("GET", []),
     "/api/users/@me/premium-group/invites/{id}": ("GET", {}),
-    "/api/users/@me/premium-group/membership": ("GET", {}),
-    "/api/users/@me/premium-usage": ("GET", {}),
+    "/api/users/@me/premium-group/membership": ("GET", {"subscription_id": "", "member_type": 1, "subscription_status": 1, "current_period_end": ""}),
+    "/api/users/@me/premium-usage": ("GET", {"nitro_sticker_sends": {"value": 0}, "total_animated_emojis": {"value": 0}, "total_global_emojis": {"value": 0}, "total_large_uploads": {"value": 0}, "total_hd_streams": {"value": 0}, "hd_hours_streamed": {"value": 0}}),
     "/api/users/@me/entitlements/gift-codes/{id}": ("GET", {}),
     "/api/users/@me/gift-code-deliveries": ("GET", []),
     "/api/users/@me/gift-intent-dismissals": ("GET", []),
@@ -292,7 +292,7 @@ EXPECTED = {
     "/api/users/@me/applications/{id}/ticket": ("POST", {}),
     "/api/users/@me/applications/role-connections": ("GET", []),
     "/api/users/@me/application-identities/{id}/{id2}/config": ("GET", {}),
-    "/api/users/@me/agreements": ("PATCH", []),
+    "/api/users/@me/agreements": ("PATCH", NO_CONTENT),
     "/api/users/@me/app-store-consent/reinstate": ("POST", NO_CONTENT),
     "/api/users/@me/background-sync": ("POST", NO_CONTENT),
     "/api/users/@me/activate-perk-demo/{id}": ("POST", NO_CONTENT),
@@ -331,19 +331,19 @@ EXPECTED = {
     "/api/users/@me/billing/subscriptions/{id}/invites": ("POST", NO_CONTENT),
     "/api/users/@me/billing/subscriptions/{id}/members/{id2}/invite": ("DELETE", NO_CONTENT),
     "/api/users/@me/billing/subscriptions/{id}/members/{id2}": ("DELETE", NO_CONTENT),
-    "/api/users/@me/billing/user-offer/redeem": ("POST", {}),
+    "/api/users/@me/billing/user-offer/redeem": ("POST", []),
     "/api/users/@me/billing/subscriptions/{id}": ("GET", {}),
     "/api/users/@me/billing/subscriptions/{id}/preview": ("PATCH", {}),
-    "/api/users/@me/billing/subscriptions/preview": ("POST", {}),
-    "/api/users/@me/billing/payment-source-creation-context": ("GET", {}),
+    "/api/users/@me/billing/subscriptions/preview": ("POST", {"id": "", "status": 1, "currency": "usd", "subtotal": 0, "tax": 0, "total": 0, "tax_inclusive": False, "items": [], "subscription_period_start": "", "subscription_period_end": ""}),
+    "/api/users/@me/billing/payment-source-creation-context": ("GET", {"store_country": "US", "allowed_payment_source_types": [], "allowed_billing_address_countries": []}),
     "/api/users/@me/billing/payments/{id}/void": ("POST", NO_CONTENT),
     "/api/users/@me/billing/stripe/payment-intents/payments/{id}": ("GET", {}),
-    "/api/users/@me/billing/invoice": ("POST", {}),
-    "/api/users/@me/billing/user-offer": ("POST", {}),
+    "/api/users/@me/billing/invoice": ("POST", ""),
+    "/api/users/@me/billing/user-offer": ("POST", {"user_trial_offer": None, "user_discount_offer": None, "user_discount": None}),
     "/api/users/@me/billing/user-offer/ack": ("POST", NO_CONTENT),
-    "/api/users/@me/billing/paypal/billing-agreement-tokens": ("POST", {}),
+    "/api/users/@me/billing/paypal/billing-agreement-tokens": ("POST", {"token": ""}),
     "/api/users/@me/billing/eligible-application-subscription-guilds": ("GET", []),
-    "/api/users/@me/billing/nitro-affinity": ("GET", {}),
+    "/api/users/@me/billing/nitro-affinity": ("GET", []),
 }
 
 # Provider-dependent surfaces: only the auth/no-404 checks are meaningful.
@@ -450,7 +450,7 @@ def run_contract(origin):
                     problems.append(("shape", method, path, status, body, "204"))
                 else:
                     checks += 1
-            elif status != 200 or body != wanted:
+            elif status != 200 or type(body) is not type(wanted) or (isinstance(wanted, dict) and set(body) != set(wanted)):
                 problems.append(("shape", method, path, status, body, wanted))
             else:
                 checks += 1

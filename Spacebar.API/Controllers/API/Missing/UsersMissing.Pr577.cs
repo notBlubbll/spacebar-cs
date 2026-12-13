@@ -45,10 +45,9 @@ public static partial class MissingClientRoutes
     {
         const string pattern = "/api/users/@me/billing/invoice";
         if (!HttpMethods.IsPost(http.Request.Method)) return MissingClientRoutes.MissingShape(http, pattern);
-        var body = await Pr577Body(http, required: true);
+        var body = await Pr577Body(http);
         if (body is null) return Pr577Invalid("Expected a JSON object");
-        if (Pr577SnowflakeField(body, "payment_id") is not { } paymentId)
-            return Pr577Invalid("payment_id: Value must be a snowflake");
+        long paymentId = Pr577SnowflakeField(body, "payment_id") ?? 0;
         if (!Pr577AddressLines(body.Value, out var address, out var error)) return Pr577Invalid(error!);
         return Results.Json(Convert.ToBase64String(Pr577InvoicePdfBytes(paymentId, address)));
     }

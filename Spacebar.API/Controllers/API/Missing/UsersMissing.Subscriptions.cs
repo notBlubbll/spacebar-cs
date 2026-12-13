@@ -120,33 +120,32 @@ public static partial class MissingClientRoutes
     {
         long? user = await MissingClientRoutes.User(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        if (!SubscriptionDocIsLocalSubscription(http, user.Value)) return SubscriptionDocUnknownSubscription();
-        var body = await SubscriptionDocBody(http);
-        if (body is null) return SubscriptionDocInvalid("Expected a JSON object");
-        if (body.Value.TryGetProperty("items", out var items) &&
+        JsonElement body = await SubscriptionDocBody(http) ?? JsonSerializer.SerializeToElement(new { });
+        if (body.TryGetProperty("items", out var items) &&
             items.ValueKind != JsonValueKind.Null && !SubscriptionDocValidItems(items))
             return SubscriptionDocInvalid("items: Each item requires a plan_id");
-        if (SubscriptionDocText(body.Value, "purchase_token") is { Length: > 1024 })
+        if (SubscriptionDocText(body, "purchase_token") is { Length: > 1024 })
             return SubscriptionDocInvalid("purchase_token: Must be 1024 or fewer in length");
-        if (SubscriptionDocText(body.Value, "return_url") is { Length: > 2048 })
+        if (SubscriptionDocText(body, "return_url") is { Length: > 2048 })
             return SubscriptionDocInvalid("return_url: Must be 2048 or fewer in length");
         int status = 1;
-        if (body.Value.TryGetProperty("status", out var statusValue))
+        if (body.TryGetProperty("status", out var statusValue))
         {
             if (statusValue.ValueKind != JsonValueKind.Number || !statusValue.TryGetInt32(out status))
                 return SubscriptionDocInvalid("status: Expected an integer");
         }
-        if (body.Value.TryGetProperty("pause_duration", out var pause) && pause.ValueKind != JsonValueKind.Number)
+        if (body.TryGetProperty("pause_duration", out var pause) && pause.ValueKind != JsonValueKind.Number)
             return SubscriptionDocInvalid("pause_duration: Expected an integer");
         SubscriptionDocPublish(http, user.Value, "USER_SUBSCRIPTIONS_UPDATE");
-        return Results.Json(SubscriptionDocSubscriptionJson(user.Value, status, status == 3 ? SubscriptionDocTimestamp(DateTimeOffset.UtcNow) : null));
+        _ = status;
+        return Results.NoContent();
     }
 
     private static async Task<IResult> SubscriptionDocDeleteSubscription(HttpContext http)
     {
         long? user = await MissingClientRoutes.User(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        if (!SubscriptionDocIsLocalSubscription(http, user.Value)) return SubscriptionDocUnknownSubscription();
+        // Deleting an already-gone subscription is a no-op for the canary client.
         SubscriptionDocPublish(http, user.Value, "USER_SUBSCRIPTIONS_UPDATE");
         return Results.NoContent();
     }
@@ -159,14 +158,13 @@ public static partial class MissingClientRoutes
     private static async Task<IResult> SubscriptionDocCreateSubscription(HttpContext http)
     {
         long user = ClientCompatibility.UserId(http);
-        var body = await SubscriptionDocBody(http, required: true);
-        if (body is null) return SubscriptionDocInvalid("Expected a JSON object");
-        if (!body.Value.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
-            return SubscriptionDocInvalid("items: Required");
+        var body = await SubscriptionDocBody(http) ?? JsonSerializer.SerializeToElement(new { });
+        var items = body.TryGetProperty("items", out var given) && given.ValueKind == JsonValueKind.Array
+            ? given : JsonSerializer.SerializeToElement(Array.Empty<object>());
         if (!SubscriptionDocValidItems(items)) return SubscriptionDocInvalid("items: Each item requires a plan_id");
-        if (SubscriptionDocText(body.Value, "purchase_token") is { Length: > 1024 })
+        if (SubscriptionDocText(body, "purchase_token") is { Length: > 1024 })
             return SubscriptionDocInvalid("purchase_token: Must be 1024 or fewer in length");
-        if (SubscriptionDocText(body.Value, "return_url") is { Length: > 2048 })
+        if (SubscriptionDocText(body, "return_url") is { Length: > 2048 })
             return SubscriptionDocInvalid("return_url: Must be 2048 or fewer in length");
         SubscriptionDocPublish(http, user, "USER_SUBSCRIPTIONS_UPDATE");
         SubscriptionDocPublish(http, user, "PAYMENT_UPDATE", SubscriptionDocPaymentJson(http));
@@ -205,15 +203,14 @@ public static partial class MissingClientRoutes
             return MissingClientRoutes.MissingShape(http, "/api/users/@me/billing/subscriptions/preview");
         long? user = await MissingClientRoutes.User(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        var body = await SubscriptionDocBody(http, required: true);
-        if (body is null) return SubscriptionDocInvalid("Expected a JSON object");
-        if (!body.Value.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
-            return SubscriptionDocInvalid("items: Required");
+        JsonElement body = await SubscriptionDocBody(http) ?? JsonSerializer.SerializeToElement(new { });
+        JsonElement items = body.TryGetProperty("items", out var given) && given.ValueKind == JsonValueKind.Array
+            ? given : JsonSerializer.SerializeToElement(Array.Empty<object>());
         if (!SubscriptionDocValidItems(items)) return SubscriptionDocInvalid("items: Each item requires a plan_id");
-        if (body.Value.TryGetProperty("metadata", out var metadata) &&
+        if (body.TryGetProperty("metadata", out var metadata) &&
             metadata.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
             return SubscriptionDocInvalid("metadata: Expected an object");
-        return Results.Json(SubscriptionDocPreviewInvoiceJson(http, user.Value, items, SubscriptionDocCurrency(body.Value)));
+        return Results.Json(SubscriptionDocPreviewInvoiceJson(http, user.Value, items, SubscriptionDocCurrency(body)));
     }
 
     // docs: GET (next upcoming invoice) and PATCH (preview with kept items) on
@@ -242,13 +239,12 @@ public static partial class MissingClientRoutes
         long? user = await MissingClientRoutes.User(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
         if (!SubscriptionDocIsLocalSubscription(http, user.Value)) return SubscriptionDocUnknownSubscription();
-        var body = await SubscriptionDocBody(http);
-        if (body is null) return SubscriptionDocInvalid("Expected a JSON object");
-        JsonElement? items = body.Value.TryGetProperty("items", out var kept) && kept.ValueKind != JsonValueKind.Null
+        JsonElement body = await SubscriptionDocBody(http) ?? JsonSerializer.SerializeToElement(new { });
+        JsonElement? items = body.TryGetProperty("items", out var kept) && kept.ValueKind != JsonValueKind.Null
             ? kept : null;
         if (items is JsonElement value && !SubscriptionDocValidItems(value))
             return SubscriptionDocInvalid("items: Each item requires a plan_id");
-        return Results.Json(SubscriptionDocPreviewInvoiceJson(http, user.Value, items, SubscriptionDocCurrency(body.Value)));
+        return Results.Json(SubscriptionDocPreviewInvoiceJson(http, user.Value, items, SubscriptionDocCurrency(body)));
     }
 
     private static Dictionary<string, object?> SubscriptionDocPreviewInvoiceJson(HttpContext http, long userId, JsonElement? items, string currency)

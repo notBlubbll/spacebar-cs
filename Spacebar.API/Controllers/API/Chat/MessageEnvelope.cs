@@ -58,7 +58,14 @@ internal static class MessageEnvelope
         // accepted in an encrypted channel instead of failing with 90002. An edit that omits the
         // field keeps the stored envelope (MessageWrites only writes the column when the body
         // includes it).
-        if (!body.ContainsKey("encrypted")) return null;
+        if (!body.ContainsKey("encrypted"))
+        {
+            // discord-oss applyE2eeToMessage refuses a plaintext create once the channel is encrypted.
+            if (channelEncrypted && !editing
+                && body["content"] is JsonValue plain && plain.TryGetValue<string>(out var plainText) && !string.IsNullOrWhiteSpace(plainText))
+                throw new ChatEndpoints.ChatError(400, 90002, "E2EE_REQUIRED");
+            return null;
+        }
         var node = body["encrypted"];
         if (node is null || node.GetValueKind() == JsonValueKind.Null) return null;
         if (!channelEncrypted) throw new ChatEndpoints.ChatError(400, 90005, "E2EE_NOT_ENABLED");

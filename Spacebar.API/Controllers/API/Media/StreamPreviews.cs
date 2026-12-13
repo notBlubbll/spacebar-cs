@@ -18,10 +18,10 @@ internal static class StreamPreviewEndpoints
         {
             var routes = app.MapGroup(prefix);
             routes.AddEndpointFilter(InstanceEndpoints.RequireSession);
-            routes.MapPost("/notify", (HttpContext http) => VoiceDocHandlers.NotifyStream(http));
-            routes.MapGet("/preview", (HttpContext http, string stream_key) => Get(http, stream_key, cache));
-            routes.MapPost("/preview", (HttpContext http, string stream_key) => Upload(http, stream_key, cache));
-            routes.MapPost("/preview/video", (HttpContext http) => VoiceDocHandlers.UploadVideoPreview(http));
+            routes.MapPost("/notify", (Func<HttpContext, Task<IResult>>)(http => VoiceDocHandlers.NotifyStream(http)));
+            routes.MapGet("/preview", (Func<HttpContext, string, Task<IResult>>)((http, stream_key) => Get(http, stream_key, cache)));
+            routes.MapPost("/preview", (Func<HttpContext, string, Task<IResult>>)((http, stream_key) => Upload(http, stream_key, cache)));
+            routes.MapPost("/preview/video", (Func<HttpContext, Task<IResult>>)(http => VoiceDocHandlers.UploadVideoPreview(http)));
         }
         _ = cache.Sweep(app.Services, app.Lifetime.ApplicationStopping);
     }

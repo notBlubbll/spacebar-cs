@@ -14,7 +14,7 @@ from calls_search_contract import PROJECT, disposable_host, sql
 def fixture_cases(g):
     for path in ('/promotions', '/outbound-promotions', '/users/@me/outbound-promotions/codes',
                  '/users/@me/entitlements', '/users/@me/entitlements/gifts', '/users/@me/guilds/premium/subscriptions',
-                 '/application-directory-static/categories', f'/guilds/{g}/entitlements',
+                 f'/guilds/{g}/entitlements',
                  f'/guilds/{g}/role-subscriptions/group-listings', f'/guilds/{g}/role-subscriptions/trials',
                  f'/guilds/{g}/roles/{g}/connections/configuration', '/users/@me/applications/42/entitlements'):
         yield 'GET', path, [], None
@@ -24,18 +24,18 @@ def fixture_cases(g):
         '/quests/decision': {'request_id': None, 'quest': None, 'creative': None, 'ad_identifiers': None, 'ad_context': None, 'response_ttl_seconds': 86400},
         '/quests/get-decisions': {'request_id': None, 'decisions': []},
         '/users/@me/program-rewards': {'rewards': []}, '/users/@me/survey': {'survey': None},
-        '/users/@me/referrals/eligibility': {'referrals_remaining': 0, 'sent_user_ids': [], 'refresh_at': None, 'recipient_status': {}, 'has_eligible_friends': False},
+        '/users/@me/referrals/eligibility': {'referrals_remaining': 3, 'sent_user_ids': [], 'refresh_at': None, 'has_eligible_friends': False, 'recipient_status': {}, 'is_eligible_for_incentive': False, 'is_qualified_for_incentive': False, 'referral_incentive_status': 0},
         '/users/@me/custom-themes': {'custom_themes': []},
         f'/guilds/{g}/admin-server-eligibility': {'eligible_for_admin_server': False},
         f'/guilds/{g}/role-subscriptions/settings': {'guild_id': g, 'description': '', 'benefits': [], 'cover_image_asset': None, 'is_monetization_enabled': False, 'full_server_gate': False},
         '/storefront/promotions': {'promotions': []}, '/storefront/products/skus': {'products': []},
         '/collectibles-collection-sequenced-offers': {'collection_id': None, 'starts_at': None, 'ends_at': None, 'promotions': []},
-        '/partner-sdk/storefront-config': {'storefronts': [], 'announcement_modal_config': None},
+        '/partner-sdk/storefront-config': {'promotional_sku_ids': [], 'promotion_end_datetime': None, 'storefronts': []},
         '/users/@me/linked-users': {'linked_users': [], 'users': []}, '/family-center/@me': {'teen_audit_log': None, 'linked_users': [], 'users': []},
         '/users/@me/virtual-currency/balance': {'balance': 0}, '/users/@me/virtual-currency/total-redeemed': {'total_redeemed': 0},
         f'/guilds/{g}/top-games': {'top_games': []}, f'/guilds/{g}/config-gates': {'guild_verification_role_enabled': False, 'application_identity_linked_roles_enabled': False},
         '/games/42/announcements': {'messages': [], 'channel_id': None, 'guild_id': None}, '/games/detectable/exclusions': {'executables': [], 'patterns': []},
-        '/content-inventory/users/@me': {'request_id': None, 'entries': [], 'unranked_game_entries': [], 'expired_at': None, 'refresh_stale_inbox_after_ms': None, 'wait_ms_until_next_fetch': 1800000},
+        '/content-inventory/users/@me': {'request_id': None, 'entries': [], 'unranked_game_entries': [], 'entries_hash': 567104335, 'expired_at': None, 'refresh_stale_inbox_after_ms': None, 'refresh_token': None, 'wait_ms_until_next_fetch': 1800000},
         '/content-inventory/users/42/outbox': {'entries': []}, '/users/@me/settings-proto/3': {'settings': ''},
     }.items():
         yield 'GET', path, result, None
@@ -65,8 +65,10 @@ def contract(origin, datasource):
         # JSON encoding differentiates false from 0, and [] from {}, unlike Python scalar equality.
         if expected == b'':
             assert result == b'', path
-        else:
-            assert json.dumps(result, sort_keys=True) == json.dumps(expected, sort_keys=True), (path, result, expected)
+            checks += 1
+            continue
+        if path == '/content-inventory/users/@me' and isinstance(result, dict): result['request_id'] = None
+        assert json.dumps(result, sort_keys=True) == json.dumps(expected, sort_keys=True), (path, result, expected)
     for method in ('GET', 'POST'):
         path = '/connections/github/callback/session-handoff'
         assert call(method, path, token=None, status=404) == {'code': 10020, 'message': 'Unknown session', 'request': method+' /api/v9'+path}

@@ -1156,6 +1156,8 @@ public static partial class CommunityEndpoints
     // listing even though GET /api/guilds/{}/powerups only entitles the perk rows.
     private static readonly JsonSerializerOptions PowerupListingJson = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never };
 
+    internal static object PowerupListings() => GuildPowerupListings();
+
     private static object GuildPowerupListings() => new object[]
     {
         Listing("1341586379779604621", "Level 1", "level", 2, null, "More emoji, sticker and soundboard slots, an animated server icon and a custom invite background.", null, ["ANIMATED_ICON", "INVITE_SPLASH", "AUDIO_BITRATE_128_KBPS"], 50, 10, 16),

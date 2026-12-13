@@ -473,11 +473,22 @@ internal static class PhoneVerificationDocs
     // must match the stored number) texts a code; after /phone-verifications/verify returns a token,
     // the retry carries phone_token + password (and no phone). Fires USER_UPDATE and the optional
     // USER_REQUIRED_ACTION_UPDATE.
-    private static async Task<IResult> ReverifyPhone(JsonElement body, HttpContext http, SpacebarDatabase database,
+    private static async Task<IResult> ReverifyPhone(HttpContext http, SpacebarDatabase database,
         IConfiguration config, CancellationToken ct)
     {
         try
         {
+            JsonElement body;
+            if (http.Request.ContentLength is null or 0) body = JsonSerializer.SerializeToElement(new { });
+            else
+            {
+                try
+                {
+                    using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
+                    body = doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : JsonSerializer.SerializeToElement(new { });
+                }
+                catch (JsonException) { body = JsonSerializer.SerializeToElement(new { }); }
+            }
             var userId = ClientCompatibility.UserId(http);
             var phoneText = Text(body, "phone", 32);
             var token = Text(body, "phone_token", 512);

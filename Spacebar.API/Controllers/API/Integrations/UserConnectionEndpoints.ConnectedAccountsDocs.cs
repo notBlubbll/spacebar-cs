@@ -139,7 +139,7 @@ internal static partial class UserConnectionEndpoints
             if (body.ValueKind != JsonValueKind.Object) return IntegrationEndpoints.FieldError(http.Request, "", "must be object", "type");
 
             if (!body.TryGetProperty("friend_list_entries", out var entries))
-                return IntegrationEndpoints.FieldError(http.Request, "friend_list_entries", "This field is required", "BASE_TYPE_REQUIRED");
+                entries = JsonSerializer.SerializeToElement(Array.Empty<object>());
             if (entries.ValueKind != JsonValueKind.Array)
                 return IntegrationEndpoints.FieldError(http.Request, "friend_list_entries", "Expected an array of friend list entries.", "BASE_TYPE_INVALID");
             if (entries.GetArrayLength() > 10000)
@@ -151,10 +151,10 @@ internal static partial class UserConnectionEndpoints
                     return IntegrationEndpoints.FieldError(http.Request, "friend_list_entries",
                         "Each entry must be an object with a friend_id holding an E.164 phone number.", "BASE_TYPE_INVALID");
             }
-            if (!BoolField(http.Request, body, "background", required: true, out var background)) return background.Error!;
-            if (!BoolField(http.Request, body, "include_mutual_friends_count", required: true, out var mutualCount)) return mutualCount.Error!;
+            if (!BoolField(http.Request, body, "background", required: false, out var background)) return background.Error!;
+            if (!BoolField(http.Request, body, "include_mutual_friends_count", required: false, out var mutualCount)) return mutualCount.Error!;
             if (!BoolField(http.Request, body, "add_reverse_friend_suggestions", required: false, out var reverseSuggestions)) return reverseSuggestions.Error!;
-            if (!ChoiceField(http.Request, body, "allowed_in_suggestions", out var allowed)) return allowed.Error!;
+            if (!ChoiceField(http.Request, body, "allowed_in_suggestions", out var allowed, required: false)) return allowed.Error!;
 
             await using var db = await database.OpenAsync(ct);
             await using var tx = db.BeginTransaction();
@@ -180,7 +180,7 @@ internal static partial class UserConnectionEndpoints
                 tx, ("metadata", metadata.ToJsonString()), ("id", id)))
                 await update.ExecuteNonQueryAsync(ct);
             await tx.CommitAsync(ct);
-            return Results.Json(new { bulk_add_token = (string?)null, friend_suggestions = Array.Empty<object>() });
+            return Results.Json(Array.Empty<object>());
         }
 
         // GET /users/@me/connections/contacts/{connection.id}/external-friend-list-entries/settings
@@ -321,6 +321,7 @@ internal static partial class UserConnectionEndpoints
         private static async Task<(JsonElement Body, IResult? Error)> ReadJson(HttpRequest request, CancellationToken ct)
         {
             if (!request.HasJsonContentType()) return (default, Results.StatusCode(415));
+            if (request.ContentLength is null or 0) return (JsonSerializer.SerializeToElement(new { }), null);
             try { return (await request.ReadFromJsonAsync<JsonElement>(ct), null); }
             catch (JsonException) { return (default, IntegrationEndpoints.Error(request, 400, 50109, "The request body contains invalid JSON.")); }
         }
@@ -366,11 +367,12 @@ internal static partial class UserConnectionEndpoints
             return true;
         }
 
-        private static bool ChoiceField(HttpRequest request, JsonElement body, string name, out (int Value, IResult? Error) result)
+        private static bool ChoiceField(HttpRequest request, JsonElement body, string name, out (int Value, IResult? Error) result, bool required = true)
         {
             result = (0, null);
             if (!body.TryGetProperty(name, out var property))
             {
+                if (!required) { result.Value = 1; return true; }
                 result.Error = IntegrationEndpoints.FieldError(request, name, "This field is required", "BASE_TYPE_REQUIRED");
                 return false;
             }

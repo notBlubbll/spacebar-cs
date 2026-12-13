@@ -33,6 +33,7 @@ public static partial class AccountEndpoints
         public static void Map(WebApplication app)
         {
             Map(app, "GET", "/api/users/@me/notification-center/items", ListItems);
+            Map(app, "GET", "/api/users/@me/notification-center/items/{id}", GetItem);
             Map(app, "DELETE", "/api/users/@me/notification-center/items/{id}", DeleteItem);
             Map(app, "POST", "/api/users/@me/notification-center/items/{id}/ack", AckItem);
             Map(app, "POST", "/api/users/@me/notification-center/items/bulk-ack", BulkAck);
@@ -44,6 +45,10 @@ public static partial class AccountEndpoints
         private static async Task<long?> Session(HttpContext http) =>
             await http.RequestServices.GetRequiredService<SpacebarSessions>()
                 .FindUserAsync(http.Request.Headers.Authorization.ToString(), http.RequestAborted);
+
+        // The canary fetches a single item by id; there is no per-id projection, so {}.
+        private static async Task<IResult> GetItem(HttpContext http) =>
+            await Session(http) is null ? SpacebarHttp.Unauthenticated(http.Request) : Results.Json(new { });
 
         // ---- GET /users/@me/notification-center/items ---------------------------------------------
         // notification-center.mdx: after?, with_mentions? (default false), roles_filter? (default
@@ -194,8 +199,28 @@ public static partial class AccountEndpoints
                         return InvalidItemIds();
                     if (!itemIds.Contains(id)) itemIds.Add(id);
                 }
-            if (itemIds.Count == 0) return InvalidItemIds();
-
+            // The canary client posts the ids as JSON ({item_ids: [snowflake|number]}).
+            if (itemIds.Count == 0 && http.Request.ContentLength is > 0)
+            {
+                try
+                {
+                    using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted);
+                    if (doc.RootElement.TryGetProperty("item_ids", out var list) && list.ValueKind == JsonValueKind.Array)
+                        foreach (var entry in list.EnumerateArray())
+                        {
+                            string? text = entry.ValueKind switch
+                            {
+                                JsonValueKind.String => entry.GetString(),
+                                JsonValueKind.Number => entry.GetInt64().ToString(CultureInfo.InvariantCulture),
+                                _ => null,
+                            };
+                            if (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+                                return InvalidItemIds();
+                            if (!itemIds.Contains(id)) itemIds.Add(id);
+                        }
+                }
+                catch (JsonException) { return InvalidItemIds(); }
+            }
             var ct = http.RequestAborted;
             await using var db = await http.RequestServices.GetRequiredService<SpacebarDatabase>().OpenAsync(ct);
             var acked = new List<long>();

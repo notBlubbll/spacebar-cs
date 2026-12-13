@@ -476,12 +476,12 @@ def run_contract(origin, datasource):
     # games, so every id here deterministically answers []. Themed scoring needs the live
     # https://discord.com/api/v10/games/detectable list behind Spacebar:externalRequests:discordGames.
     _, games = call("GET", "/content-inventory/users/@me/similar-games/900000000000000001", owner)
-    assert games == {"similar_games": []}
+    assert games == {"game_id": "900000000000000001", "similar_games": []}
     checks += 1
     _, games_mobile = call("GET", "/content-inventory/users/@me/similar-games/900000000000000002", owner)
-    assert games_mobile == {"similar_games": []}
+    assert games_mobile == {"game_id": "900000000000000002", "similar_games": []}
     _, games_unknown = call("GET", "/content-inventory/users/@me/similar-games/999999999999999999", owner)
-    assert games_unknown == {"similar_games": []}
+    assert games_unknown == {"game_id": "999999999999999999", "similar_games": []}
     _, games_again = call("GET", "/content-inventory/users/@me/similar-games/900000000000000001", owner)
     assert games_again == games
     checks += 1

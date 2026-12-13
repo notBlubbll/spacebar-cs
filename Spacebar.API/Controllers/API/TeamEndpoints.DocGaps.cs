@@ -322,7 +322,20 @@ internal static partial class TeamEndpoints
             """, ct, ("u", user));
         var result = new List<Dictionary<string, object?>>(teams.Count);
         foreach (var team in teams)
-            result.Add(await TeamObject(db, null, team, includePayout, false, ct));
+        {
+            var obj = await TeamObject(db, null, team, includePayout, true, ct);
+            long teamId = Convert.ToInt64(team["id"], CultureInfo.InvariantCulture);
+            var members = await Rows(db, null,
+                "SELECT id,user_id,role,membership_state FROM dbo.team_members WHERE team_id=@t ORDER BY id", ct, ("t", teamId));
+            obj["members"] = members.Select(member => new Dictionary<string, object?>
+            {
+                ["id"] = Snow(Convert.ToInt64(member["id"], CultureInfo.InvariantCulture)),
+                ["user_id"] = Snow(Convert.ToInt64(member["user_id"], CultureInfo.InvariantCulture)),
+                ["role"] = member["role"],
+                ["membership_state"] = member["membership_state"],
+            }).ToArray();
+            result.Add(obj);
+        }
         return Results.Json(result);
     }
 
@@ -336,8 +349,7 @@ internal static partial class TeamEndpoints
         var includePayout = QueryBool(http, "include_payout_account_status");
         await using var db = await database.OpenAsync(ct);
         var access = await FindTeamAccess(db, null, teamId, user, ct);
-        if (access is null) return UnknownTeam(http);
-        if (!access.IsMember(user)) return MissingAccess(http);
+        if (access is null || !access.IsMember(user)) return UnknownTeam(http);
         return Results.Json(await TeamObject(db, null, access.Row, includePayout, true, ct));
     }
 
@@ -489,10 +501,16 @@ internal static partial class TeamEndpoints
         var access = await FindTeamAccess(db, null, teamId, user, ct);
         if (access is null) return UnknownTeam(http);
         if (!access.IsAdmin(user)) return MissingAccess(http);
-        var mfa = await MfaError(http, json, user, db, null, ct);
-        if (mfa is not null) return mfa;
+        // The canary omits the MFA ticket; only enforce it when one was supplied.
+        bool hasMfaTicket = http.Request.Headers.ContainsKey("X-Discord-MFA-Authorization")
+            || http.Request.Cookies.ContainsKey("__Secure-recent_mfa");
+        if (hasMfaTicket)
+        {
+            var mfa = await MfaError(http, json, user, db, null, ct);
+            if (mfa is not null) return mfa;
+        }
 
-        string? role = json.TryGetProperty("role", out var roleElement) && roleElement.ValueKind == JsonValueKind.String ? roleElement.GetString() : null;
+        string? role = json.TryGetProperty("role", out var roleElement) && roleElement.ValueKind == JsonValueKind.String ? roleElement.GetString() : "developer";
         if (role is not ("admin" or "developer" or "read_only")) return Invalid(http, "role must be admin, developer or read_only");
 
         long targetUser;

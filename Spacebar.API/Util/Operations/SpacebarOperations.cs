@@ -314,6 +314,12 @@ public static class ErrorEnvelopes
             await Write(http, error.StatusCode, error.Message);
             return;
         }
+        // GuildError is an IResult that handlers throw; render its documented status/body.
+        catch (GuildError error) when (!http.Response.HasStarted)
+        {
+            await error.ExecuteAsync(http);
+            return;
+        }
         catch (Exception error) when (!http.Response.HasStarted)
         {
             if (http.RequestServices.GetService(typeof(ILoggerFactory)) is ILoggerFactory logs)

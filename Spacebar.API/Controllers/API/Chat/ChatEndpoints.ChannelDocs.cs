@@ -28,6 +28,9 @@ public static partial class ChatEndpoints
         // method the client uses, so there is exactly one registration.
         app.MapPost("/api/users/@me/channels/group-dm-shell",
             (Func<HttpContext, Task<IResult>>)GroupDmShellEntry);
+        // The canary reads the shell with GET before posting; there is no stored shell, so {}.
+        app.MapGet("/api/users/@me/channels/group-dm-shell", () => Results.Json(new { }))
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
         app.MapGet("/api/channels/{channelId:long}/linked-accounts",
             (Func<HttpContext, Task<IResult>>)LinkedAccountsEntry);
     }

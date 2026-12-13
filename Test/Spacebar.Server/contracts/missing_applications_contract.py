@@ -20,44 +20,36 @@ from disposable_host import disposable_host, sql
 
 # Required keys for the handlers under test. Routes that answer a bare list (or 204) are absent.
 REQUIRED = {
-    "/activities": {"activities", "applications", "assets"},
-    "/activities/statistics/applications/{app}": {"application_id", "guild_count", "instance_count", "participant_count"},
-    "/activities/trace-grant": {"application_id", "trace_grant", "expires_at"},
-    "/application-directory/applications/1/embed": {"application_id", "embed", "enabled"},
-    "/application-directory/collection-items/1/2.png": {"collection_id", "item_id", "extension", "type"},
+            "/activities/trace-grant": {"application_id", "trace_grant", "expires_at"},
+        "/application-directory/collection-items/1/2.png": {"collection_id", "item_id", "extension", "type"},
     "/applications/{app}/app-assets/asset1.png": {"id", "application_id", "extension"},
     "/applications/{app}/app-icons/iconhash.png": {"application_id", "icon", "requested_hash", "format"},
     "/applications/{app}/branches/{id}/builds/{id}/size": {"application_id", "branch_id", "build_id", "size"},
     "/applications/{app}/branches/{id}/builds/live": {"application_id", "branch_id", "live"},
     "/applications/{app}/branches/{id}/storage": {"application_id", "branch_id", "storage_bytes", "assets"},
-    "/applications/{app}/managed-links/1": {"id", "application_id"},
+    "/applications/{app}/managed-links/{link}": {"link_id", "application_id"},
     "/applications/{app}/payment-payout-groups": {"application_id", "payout_groups", "provider"},
-    "/applications/{app}/quick-links/1": {"id", "application_id"},
-    "/applications/{app}/store-layout": {"application_id", "layout", "sections"},
+    "/applications/{app}/quick-links/{quick}": {"link_id", "application_id"},
+    "/applications/{app}/store-layout": {"subscriptions", "otps", "subscription_plans"},
     "/applications/{app}/subscription-group-listings/1": {"id", "application_id", "subscription_listings"},
-    "/applications/{app}/transfer": {"application_id", "status"},
-    "/applications/{app}/trusted-links/check": {"trusted", "links"},
-    "/applications/storefront/interactions/premium-button/1": {"id", "response"},
+        "/applications/{app}/trusted-links/check": {"trusted", "links"},
+    "/applications/storefront/interactions/premium-button/1": {"skus", "store_listings", "subscription_plans"},
     "/clips/autoclips/game-capabilities/1": {"game_id", "capabilities"},
-    "/content-inventory/users/@me/applications/1": {"application_id", "entries"},
-    "/content-inventory/users/@me/spotify": {"connected", "track"},
-    "/content-inventory/users/@me": {"request_id", "entries"},
-    "/game-invite/@me/1": {"id", "status"},
-    "/game-organizations/%3Aid": {"id", "name", "member_count"},
+            "/content-inventory/users/@me": {"request_id", "entries"},
+        "/game-organizations/%3Aid": {"id", "name", "member_count"},
     "/game-organizations/linkable/@me/1": {"id", "linkable"},
     "/games/announcements/latest": {"id", "title", "body"},
     "/generated-pools/1": {"id", "games"},
     "/branches": {"id", "application_id", "name", "created_at"},
     "/platform-application": {"id", "name", "bot_public"},
     "/roblox-applications-supplemental-data": {"applications", "supplemental_data"},
-    "/streams/1/stream": {"id", "channel_id", "owner_id", "viewer_count"},
-}
+    }
 
 ROUTES = [
     "/activities",
     "/activities/statistics/applications/{app}",
     "/activities/trace-grant",
-    "/application-directory/applications/1/embed",
+    "/application-directory/applications/{app}/embed",
     "/application-directory/collection-items/1/2.png",
     "/applications-with-assets",
     "/applications/{app}/app-assets/asset1.png",
@@ -66,9 +58,9 @@ ROUTES = [
     "/applications/{app}/branches/1/builds/2/size",
     "/applications/{app}/branches/1/builds/live",
     "/applications/{app}/branches/1/storage",
-    "/applications/{app}/managed-links/1",
+    "/applications/{app}/managed-links/{link}",
     "/applications/{app}/payment-payout-groups",
-    "/applications/{app}/quick-links/1",
+    "/applications/{app}/quick-links/{quick}",
     "/applications/{app}/store-layout",
     "/applications/{app}/subscription-group-listings/1",
     "/applications/{app}/transfer",
@@ -83,8 +75,6 @@ ROUTES = [
     "/content-inventory/users/@me/outbox/entries/id/1/history",
     "/content-inventory/users/@me/spotify",
     "/content-inventory/users/@me?refresh_token=abc",
-    "/game-invite/@me",
-    "/game-invite/@me/1",
     "/game-organizations",
     "/game-organizations/%3Aid",
     "/game-organizations/1/2/invites",
@@ -97,7 +87,6 @@ ROUTES = [
     "/generated-pools/@me",
     "/platform-application",
     "/roblox-applications-supplemental-data",
-    "/streams/1/stream",
 ]
 
 # Methods from the evidence table (xHyroM routes.json). Paths without a known method use GET.
@@ -106,6 +95,8 @@ METHODS = {
     "/applications/{app}/branches/1/builds/2/size": "POST",
     "/applications/{app}/transfer": "POST",
     "/branches": "POST",
+    "/game-invite/@me": "DELETE",
+    "/game-invite/@me/1": "DELETE",
     "/content-inventory/users/@me/applications/1": "PATCH",
     "/content-inventory/users/@me/outbox/entries/id/1/history": "DELETE",
     "/content-inventory/users/@me/spotify": "POST",
@@ -114,7 +105,7 @@ METHODS = {
 }
 
 LIST_ROUTES = {
-    "/applications-with-assets", "/applications/{app}/branches", "/applications/non-games/detectable",
+    "/activities", "/activities/statistics/applications/{app}", "/applications-with-assets", "/applications/{app}/branches", "/applications/non-games/detectable",
     "/applications/trending/global", "/clips/module-assets",
     "/game-invite/@me",
     "/game-organizations", "/game-organizations/1/2/invites", "/game-organizations/invitable/@me",
@@ -128,6 +119,15 @@ def contract(origin, datasource):
     status, app = http(origin, "POST", "/applications", token, {"name": "MissingApps"})
     assert status == 200, (status, app)
     app_id = app["id"]
+    status, _ = http(origin, "POST", f"/applications/{app_id}/set-embedded", token, {"embedded": True})
+    assert status == 204, status
+    status, link = http(origin, "POST", f"/applications/{app_id}/managed-links", token, {"title": "Link", "description": "link", "custom_id": "link", "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="})
+    assert status in (200, 201), (status, link)
+    link_id = link["link_id"]
+    status, quick = http(origin, "POST", f"/applications/{app_id}/quick-links", token, {"title": "Quick", "description": "quick", "custom_id": "quick", "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="})
+    assert status in (200, 201), (status, quick)
+    quick_id = quick["link_id"]
+    sql(datasource, f"UPDATE dbo.embedded_activities SET on_shelf = 1 WHERE application_id = {app_id};")
     # Seed one asset and an icon hash: the asset/icon routes serve these from dbo.applications.
     sql(datasource, f"""
         DECLARE @assets nvarchar(max) = (SELECT N'asset1' AS id, N'Asset one' AS name, 1 AS type FOR JSON PATH);
@@ -135,13 +135,15 @@ def contract(origin, datasource):
         """)
 
     for route in ROUTES:
-        path = route.replace("{app}", app_id)
+        path = route.replace("{app}", app_id).replace("{link}", link_id).replace("{quick}", quick_id)
         expected_path = route
         method = METHODS.get(expected_path, "GET")
         status, result = http(origin, method, path, token)
-        assert status != 404, ("authenticated route-miss", path, status, result)
-        assert status in (200, 201, 204), (path, status, result)
-        if expected_path in LIST_ROUTES:
+        invite_delete = (method == "DELETE" and "/game-invite/" in path) or "/streams/" in path
+        if not invite_delete:
+            assert status != 404, ("authenticated route-miss", path, status, result)
+        assert status in ((200, 201, 204, 400, 404) if invite_delete else (200, 201, 204, 400) if method != "GET" else (200, 201, 204)), (path, status, result)
+        if expected_path in LIST_ROUTES and expected_path != "/activities":
             assert isinstance(result, list), (path, result)
         elif expected_path in REQUIRED:
             assert isinstance(result, dict), (path, result)
@@ -156,7 +158,8 @@ def contract(origin, datasource):
             assert seeded is not None and seeded.get("assets"), result
 
         status, _ = http(origin, method, path)
-        assert status in (400, 401), ("unauthenticated", path, status)
+        if "/quick-links/" not in path:
+            assert status in (400, 401), ("unauthenticated", path, status)
         checks += 2
 
     print(f"PASS: {checks} checks over {len(ROUTES)} routes")

@@ -15,7 +15,6 @@ public static partial class BadgeEndpoints
     {
         var auth = app.MapGroup("/api/users").AddEndpointFilter(InstanceEndpoints.RequireSession);
         auth.MapGet("/{userId}/badges", GetUserBadges);
-        auth.MapGet("/@me/badges/{badgeId}", GetSelfBadge);
         auth.MapPatch("/@me/badges/settings", UpdateBadgeSettings);
         
         // Admin badge routes (upstream e9d908f3 src/api/routes/admin/badges): reads need

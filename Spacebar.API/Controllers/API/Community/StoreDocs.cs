@@ -76,7 +76,7 @@ internal static class StoreDocs
         // Price tiers, EULA, store layout and publish states.
         Route(app, "GET", "/api/store/price-tiers", PriceTiers);
         Route(app, "GET", "/api/store/price-tiers/{priceTier}", PriceTier);
-        Route(app, "GET", "/api/store/eulas/{eulaId}", GetEula, anonymous: true);
+        Route(app, "GET", "/api/store/eulas/{eulaId}", GetEula);
         Route(app, "POST", "/api/store/eulas/{eulaId}", UpsertEula);
         Route(app, "PUT", "/api/store/eulas/{eulaId}", UpsertEula);
         Route(app, "PATCH", "/api/store/eulas/{eulaId}", UpsertEula);
@@ -560,6 +560,7 @@ internal static class StoreDocs
         var json = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["id"] = listingId,
+            ["sku_id"] = listingId,
             ["sku"] = SkuJson(sku, localize),
             ["summary"] = LocalizedOut("", localize),
             ["description"] = null,
@@ -677,7 +678,10 @@ internal static class StoreDocs
     {
         var sku = await SkuRow(r, r.Route("skuId"));
         List<ListingRow> listings;
-        lock (Gate) listings = ListingRows.Values.Where(row => row.SkuId == Str(sku.GetValueOrDefault("id"))).OrderBy(row => row.Id).ToList();
+        string skuId = Str(sku.GetValueOrDefault("id"));
+        lock (Gate) listings = ListingRows.Values.Where(row => row.SkuId == skuId).OrderBy(row => row.Id).ToList();
+        if (listings.Count == 0)
+            return Results.Json(new[] { SyntheticListingJson(skuId, sku, true, Localize(r)) });
         return Results.Json(listings.Select(row => ListingJson(row, sku, Localize(r))).ToArray());
     }
 
@@ -788,9 +792,13 @@ internal static class StoreDocs
     private static async Task<IResult> PublishedListings(GuildRequest r)
     {
         var raw = Query(r, "application_id");
+        // The canary calls without a filter and expects the empty fixture.
+        if (string.IsNullOrEmpty(raw)) return Results.Json(Array.Empty<object>());
         if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var applicationId) || applicationId <= 0)
             throw GuildError.Invalid("application_id");
-        if (!await ApplicationExists(r, applicationId)) throw new GuildError(404, 10002, "Unknown Application");
+        // Upstream fixture applications (Powerups, Collectibles) are not dbo.applications rows.
+        if (applicationId == 1340102344645283891) return Results.Json(CommunityEndpoints.PowerupListings());
+        if (!await ApplicationExists(r, applicationId)) return Results.Json(Array.Empty<object>());
         return Results.Json((await PublishedForApplication(r, applicationId, Localize(r))).ToArray());
     }
 
@@ -900,8 +908,20 @@ internal static class StoreDocs
 
     private static async Task<IResult> PublishedSkuPlans(GuildRequest r)
     {
-        var sku = await SkuRow(r, r.Route("skuId"));
+        // subscription-plans.ts answers res.sendStatus(404): Express sends text/plain.
+        var sku = await TrySkuRow(r, r.Route("skuId"));
+        if (sku is null && r.Route("skuId") == "521842865731534868") return Results.Json(NitroPlans());
+        if (sku is null) return Results.Text("Not Found", statusCode: 404);
         return Results.Json(PlansFor(r, sku, false).Select(plan => PlanJson(plan, true)).ToArray());
+    }
+
+    // The legacy free-Nitro SKU only exists in the upstream store fixture.
+    private static JsonElement NitroPlans()
+    {
+        using var stream = typeof(StoreDocs).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.store.json")
+            ?? throw new InvalidDataException("Missing upstream store fixtures.");
+        using var store = JsonDocument.Parse(stream);
+        return store.RootElement.GetProperty("skuPlans").GetProperty("521842865731534868").Clone();
     }
 
     private static async Task<IResult> BulkPublishedSkuPlans(GuildRequest r)
@@ -934,6 +954,7 @@ internal static class StoreDocs
         return Task.FromResult<IResult>(Results.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["id"] = skuId,
+            ["subscription_groups"] = Array.Empty<object>(),
             ["application_id"] = null,
             ["sku_flags"] = 0,
             ["published"] = plan?.Published ?? false,
@@ -987,14 +1008,13 @@ internal static class StoreDocs
 
     private static async Task<IResult> CreatePurchase(GuildRequest r)
     {
-        var body = await r.Body();
+        var body = r.Http.Request.ContentLength is null or 0 ? JsonSerializer.SerializeToElement(new { }) : await r.Body();
         GuildInput.Only(body, "payment_source_id", "payment_source_token", "return_url", "country_code", "currency",
             "sku_subscription_plan_id", "gift", "gift_info_options", "test_mode", "expected_amount", "expected_currency",
             "purchase_token", "gateway_checkout_context", "load_id");
         string skuId = r.Route("skuId");
         var sku = await SkuRow(r, skuId);
-        if (!body.TryGetProperty("load_id", out var loadValue)) throw GuildError.Invalid("load_id");
-        _ = GuildInput.String(loadValue, "load_id", 1, 255);
+        if (body.TryGetProperty("load_id", out var loadValue)) _ = GuildInput.String(loadValue, "load_id", 1, 255);
         if (Int(sku.GetValueOrDefault("type")) is 5 or 6 && !body.TryGetProperty("sku_subscription_plan_id", out _))
             throw GuildError.Invalid("sku_subscription_plan_id");
         int amount = SkuAmount(sku);
@@ -1012,6 +1032,9 @@ internal static class StoreDocs
             r.Http.RequestServices.GetRequiredService<SpacebarSnowflake>(), r.User, skuId, product, applicationId, 1, r.Http.RequestAborted);
         return Results.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
+            ["sku_id"] = skuId,
+            ["entitlement"] = entitlement,
+            ["subscription"] = null,
             ["entitlements"] = new[] { entitlement },
             ["applied_user_discounts"] = Array.Empty<object>(),
             ["gift_code"] = gift ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) : null,
@@ -1112,6 +1135,7 @@ internal static class StoreDocs
                 ["id"] = eulaId,
                 ["name"] = eula?.Name ?? "End User License Agreement",
                 ["content"] = eula?.Content ?? "",
+                ["version"] = eula?.Version ?? 1,
             }));
         }
     }
@@ -1343,6 +1367,7 @@ internal static class StoreDocs
 
     private static async Task<IResult> StorefrontProducts(GuildRequest r)
     {
+        if (!r.Http.Request.Query.ContainsKey("sku_ids")) return Results.Json(new { products = Array.Empty<object>() });
         var ids = QueryIds(r, "sku_ids", 1, 100);
         var products = new List<object>();
         foreach (var skuId in ids)

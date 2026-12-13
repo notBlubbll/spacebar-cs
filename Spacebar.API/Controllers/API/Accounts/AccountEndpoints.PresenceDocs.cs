@@ -73,6 +73,7 @@ public static partial class AccountEndpoints
 
         private static async Task<JsonElement> Body(HttpContext http)
         {
+            if (http.Request.ContentLength is null or 0) return JsonSerializer.SerializeToElement(new { });
             try
             {
                 using var document = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted);
@@ -748,8 +749,9 @@ public static partial class AccountEndpoints
         {
             if (await Caller(http) is not long me) return SpacebarHttp.Unauthenticated(http.Request);
             var body = await Body(http);
-            var subscriptions = Property(body, "subscriptions");
-            if (subscriptions.ValueKind != JsonValueKind.Array || subscriptions.GetArrayLength() is < 1 or > 100)
+            if (!body.TryGetProperty("subscriptions", out var subscriptions) || subscriptions.ValueKind == JsonValueKind.Null)
+                return Results.NoContent();
+            if (subscriptions.ValueKind != JsonValueKind.Array || subscriptions.GetArrayLength() > 100)
                 throw GuildError.Invalid("subscriptions");
             foreach (var subscription in subscriptions.EnumerateArray())
             {

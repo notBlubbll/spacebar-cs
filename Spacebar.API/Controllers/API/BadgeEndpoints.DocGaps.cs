@@ -42,6 +42,14 @@ public static partial class BadgeEndpoints
     {
         app.MapGet("/api/users/{userId:long}/badges", GetUserBadgesDoc)
             .AddEndpointFilter(InstanceEndpoints.RequireSession);
+        // Single badge: the legacy handler answers an empty placeholder, these serve the documented
+        // User Badge structure (account-age badge id 18 is the tenure badge).
+        app.MapGet("/api/users/@me/badges/{badgeId}", SelfBadgeDoc)
+            .AddEndpointFilter(InstanceEndpoints.RequireSession)
+            .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
+        app.MapGet("/api/users/{userId:long}/badges/{badgeId}", UserBadgeDoc)
+            .AddEndpointFilter(InstanceEndpoints.RequireSession)
+            .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
     }
 
     private static async Task<IResult> GetUserBadgesDoc(long userId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
@@ -101,7 +109,114 @@ public static partial class BadgeEndpoints
         return Results.Json(badges);
     }
 
-    private static IResult UnknownUser() => Results.Json(new { code = 10013, message = "Unknown User" }, statusCode: 404);
+    private static IResult UnknownUser() => Results.Json(new { code = 10013, message = "Unknown user" }, statusCode: 404);
+    private static IResult UnknownBadge() => Results.Json(new { code = 0, message = "Unknown badge" }, statusCode: 404);
+
+    private static readonly int[] TenureDays = [0, 365, 730, 1095, 1460, 1825, 2190, 2555, 2920, 3650];
+    private static readonly string[] TenureNames = ["none", "one_year", "two_years", "three_years", "four_years", "five_years", "six_years", "seven_years", "eight_years", "ten_years"];
+
+    private static async Task<IResult> SelfBadgeDoc(string badgeId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
+    {
+        long viewer = ClientCompatibility.UserId(http);
+        await using var db = await database.OpenAsync(ct);
+        string? idsJson = null, preferences = null;
+        DateTime createdAt = DateTime.UtcNow;
+        await using (var cmd = AccountSql.Command(db, "SELECT badge_ids, account_preferences, created_at FROM dbo.users WHERE id=@id;", null, ("id", viewer)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return UnknownUser();
+            idsJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+            preferences = reader.IsDBNull(1) ? null : reader.GetString(1);
+            createdAt = reader.GetDateTime(2);
+        }
+        var owned = StringArray(idsJson);
+        bool hidden = HiddenBadges(preferences).Contains(badgeId);
+        if (badgeId is "18" or "account_age") return Results.Json(TenureBadge(createdAt, owned.Contains("18") || owned.Contains("account_age"), hidden, self: true));
+        var catalog = await Catalog(db, ct);
+        if (catalog.FirstOrDefault(row => (string)row["id"]! == badgeId) is not { } row) return UnknownBadge();
+        return Results.Json(BadgeRowJson(row, badgeId, owned.Contains(badgeId), hidden, settings));
+    }
+
+    private static async Task<IResult> UserBadgeDoc(long userId, string badgeId, HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct)
+    {
+        long viewer = ClientCompatibility.UserId(http);
+        await using var db = await database.OpenAsync(ct);
+        string? idsJson = null, preferences = null;
+        DateTime createdAt = DateTime.UtcNow;
+        await using (var cmd = AccountSql.Command(db, "SELECT badge_ids, account_preferences, created_at FROM dbo.users WHERE id=@id;", null, ("id", userId)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return UnknownUser();
+            idsJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+            preferences = reader.IsDBNull(1) ? null : reader.GetString(1);
+            createdAt = reader.GetDateTime(2);
+        }
+        var owned = StringArray(idsJson);
+        bool hidden = HiddenBadges(preferences).Contains(badgeId);
+        bool tenure = badgeId is "18" or "account_age";
+        // Tenure badges become visible to others once the account is a month old.
+        if (viewer != userId && hidden) return UnknownBadge();
+        if (viewer != userId && !tenure && !owned.Contains(badgeId)) return UnknownBadge();
+        if (tenure)
+        {
+            if (viewer != userId && (DateTime.UtcNow - createdAt).TotalDays < 30) return UnknownBadge();
+            return Results.Json(TenureBadge(createdAt, owned.Contains("18") || owned.Contains("account_age"), hidden, viewer == userId));
+        }
+        var catalog = await Catalog(db, ct);
+        if (catalog.FirstOrDefault(row => (string)row["id"]! == badgeId) is not { } row) return UnknownBadge();
+        return Results.Json(BadgeRowJson(row, badgeId, owned.Contains(badgeId), hidden, settings));
+    }
+
+    private static Dictionary<string, object?> BadgeRowJson(Dictionary<string, object?> row, string badgeId, bool owned, bool hidden, InstanceSettings settings)
+    {
+        string iconUrl = settings.Cdn.TrimEnd('/') + "/badge-icons/" + row["icon"] + ".png";
+        object badgeKey = long.TryParse(badgeId, NumberStyles.None, CultureInfo.InvariantCulture, out long numeric) ? numeric : badgeId;
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["badge_id"] = badgeKey,
+            ["name"] = row["description"],
+            ["description"] = row["details"] ?? row["description"],
+            ["rarity"] = Math.Clamp(row["rarity"] is int stored ? stored : 1, 1, 5),
+            ["simple_icon_url"] = iconUrl,
+            ["simple_icon_raster_url"] = iconUrl,
+            ["is_earnable"] = false,
+            ["owned"] = owned,
+            ["hidden"] = hidden,
+            ["current_tier"] = null,
+            ["tiers"] = Array.Empty<object>(),
+            ["progress"] = Array.Empty<object>(),
+        };
+    }
+
+    private static Dictionary<string, object?> TenureBadge(DateTime createdAt, bool owned, bool hidden, bool self)
+    {
+        int days = Math.Max(0, (int)(DateTime.UtcNow - createdAt).TotalDays);
+        owned |= days >= 30;
+        int tier = 0;
+        for (int i = 0; i < TenureDays.Length; i++) if (days >= TenureDays[i]) tier = i;
+        string? next = tier + 1 < TenureDays.Length ? TenureNames[tier + 1] : null;
+        var tiers = TenureDays.Select((value, index) => (object)new Dictionary<string, object?>
+        {
+            ["tier"] = TenureNames[index],
+            ["requirement"] = new { unit = "days", value },
+        }).ToArray();
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["badge_id"] = 18,
+            ["name"] = "Account Age",
+            ["description"] = "Member for a while",
+            ["rarity"] = 1,
+            ["simple_icon_url"] = null,
+            ["is_earnable"] = true,
+            ["owned"] = owned,
+            ["hidden"] = hidden,
+            ["current_tier"] = tier > 0 ? TenureNames[tier] : null,
+            ["next_tier"] = next,
+            ["info_label"] = days < 30 ? "Less than a month" : days < 365 ? "Less than a year" : "Tenured",
+            ["tiers"] = tiers,
+            ["progress"] = self ? new object[] { new { unit = "days", value = days } } : null,
+        };
+    }
 
     private static async Task<List<Dictionary<string, object?>>> Catalog(Microsoft.Data.SqlClient.SqlConnection db, CancellationToken ct)
     {

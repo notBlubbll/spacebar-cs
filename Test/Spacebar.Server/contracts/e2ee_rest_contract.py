@@ -617,8 +617,8 @@ def run_contract(origin, datasource):
         }, expected=400)
         assert self_mention["code"] == 90003, self_mention
 
-        plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"})
-        assert plaintext["content"] == "not encrypted", plaintext
+        plaintext = call("POST", f"/channels/{frank_grace}/messages", frank, {"content": "not encrypted"}, expected=400)
+        assert plaintext["code"] == 90002 and plaintext["message"] == "E2EE_REQUIRED", plaintext
 
         # Envelope version and key sizes are checked before any device lookup; a bad v, enc or
         # wrapped is always 90003 (e2ee.ts isEnvelope).

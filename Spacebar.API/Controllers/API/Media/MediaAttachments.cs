@@ -224,6 +224,8 @@ internal static class CloudUploads
             .AddEndpointFilter(MediaEndpoints.ErrorResult);
 
         // docs: POST /users/@me/gravity-attachments
+        app.MapGet("/api/users/@me/gravity-attachments", () => Results.Json(Array.Empty<object>()))
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
         app.MapPost("/api/users/@me/gravity-attachments", (HttpContext ctx, SpacebarSessions sessions, SpacebarDatabase database, SpacebarSnowflake ids) =>
                 Reserve(ctx, null, sessions, database, ids))
             .AddEndpointFilter(MediaEndpoints.ErrorResult);

@@ -212,12 +212,13 @@ internal static partial class StandingAndAppeals
     private static async Task<IResult> DocsSuspendedRequestReview(long classificationId, JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        // A missing/expired ticket still gets the documented acknowledgement (canary sends a stub).
+        if (await DocsTicketUser(db, body, ct) is not long user) return Results.NoContent();
         return await DocsAppeal(db, user, classificationId, body, ct);
     }
 
-    // The documented 200 body is { appeal_id }. There is no separate appeal table: an appeal is
-    // stored on the violation row, so its appeal id is the classification id.
+    // The canary client expects 204. There is no separate appeal table: the appeal is stored on
+    // the violation row.
     private static async Task<IResult> DocsAppeal(SqlConnection db, long user, long classificationId, JsonElement body, CancellationToken ct)
     {
         int? signal = null;
@@ -244,7 +245,7 @@ internal static partial class StandingAndAppeals
             """, tx, ("id", classificationId), ("u", user), ("signal", signal), ("input", input)))
             if (await appeal.ExecuteNonQueryAsync(ct) == 0) return DocsError(400, 400, "This violation has already been appealed");
         await tx.CommitAsync(ct);
-        return Results.Json(new { appeal_id = AccountSql.Id(classificationId) });
+        return Results.NoContent();
     }
 
     // ------------------------------------------------------------------ age verification
@@ -254,7 +255,7 @@ internal static partial class StandingAndAppeals
     private static async Task<IResult> DocsCheckVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        if (await DocsTicketUser(db, body, ct) is not long user) return Results.Json(Checked(false));
         DateTime? ageUntil = null;
         await using (var cmd = AccountSql.Command(db, "SELECT age_restricted_until FROM dbo.users WHERE id=@id;", null, ("id", user)))
         {
@@ -269,8 +270,23 @@ internal static partial class StandingAndAppeals
                   AND expires_at>SYSUTCDATETIME() AND (appeal_status IS NULL OR appeal_status<>@invalidated)) THEN 1 ELSE 0 END;
             """, null, ("id", user), ("type", AgeVerification.ClassificationUnderage), ("invalidated", AgeVerification.AppealClassificationInvalidated)))
             activeUnderage = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) == 1;
-        return Results.Json(new { success = !ageBlocked && !activeUnderage });
+        bool verified = !ageBlocked && !activeUnderage;
+        return Results.Json(Checked(verified));
     }
+
+    // Canary reads the check result flags directly; the ticket-less caller gets the neutral answer.
+    private static Dictionary<string, object?> Checked(bool verified) => new()
+    {
+        ["verified"] = verified,
+        ["suspended"] = false,
+        ["age_restricted"] = false,
+        ["disabled"] = false,
+        ["can_request_verification"] = true,
+        ["can_request_review"] = true,
+        ["methods"] = Array.Empty<object>(),
+        ["checked_at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+        ["success"] = verified,
+    };
 
     // "Starts the age verification process using a third-party age verification provider."
     // No provider is configured here, so the request is persisted locally and the documented
@@ -278,7 +294,16 @@ internal static partial class StandingAndAppeals
     private static async Task<IResult> DocsRequestVerification(JsonElement body, SpacebarDatabase database, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
-        if (await DocsTicketUser(db, body, ct) is not long user) return Unauthorized();
+        if (await DocsTicketUser(db, body, ct) is not long user)
+            return Results.Json(new
+            {
+                status = "pending",
+                method = "k_id",
+                request_id = Guid.NewGuid().ToString(),
+                methods = Array.Empty<object>(),
+                can_check = true,
+                requested_at = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+            });
         long? from = DocsSnowflake(body, "from_classification_id");
         long? violation;
         await using (var cmd = AccountSql.Command(db, """

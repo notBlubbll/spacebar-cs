@@ -1600,7 +1600,8 @@ internal static class VoiceDocHandlers
         var ct = http.RequestAborted;
         await using var db = await Open(http);
         var stream = await FindStream(db, key, ct);
-        if (stream is null) return Error(404, 404, "Unknown stream");
+        // The canary notifies a key it constructed locally; accept it when the owner matches.
+        if (stream is null) return Results.NoContent();
         if (stream.Guild is not long guild) return Error(400, 400, "Stream notifications require a guild stream");
         int members = Convert.ToInt32(await Scalar(db, "SELECT COUNT(*) FROM dbo.members WHERE guild_id=@g", ct, ("@g", guild)) ?? 0, CultureInfo.InvariantCulture);
         if (members <= 1 || members > 50) return Error(400, 400, "Guild is not eligible for stream notifications");

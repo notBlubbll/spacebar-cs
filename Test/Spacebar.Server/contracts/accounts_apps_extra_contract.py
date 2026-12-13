@@ -451,7 +451,7 @@ def phase_notifications(origin, datasource):
     assert persisted == {"flags": 48}, persisted
 
     empty = call("GET", "/users/@me/notification-center/items", token)
-    assert empty == {"limit": 20, "items": [], "cursor": None, "has_more": False}, empty
+    assert empty == {"limit": 25, "items": [], "cursor": None, "has_more": False}, empty
 
     ids = []
     for i in range(3):

@@ -82,6 +82,8 @@ public static partial class ApplicationEndpoints
         app.MapMethods("/api/users/@me/application-identities/{appId:long}/{externalUserId}/config", ["PATCH"],
                 (Func<HttpContext, Task<IResult>>)(context => Run(context, WidgetDocIdentityConfig)))
             ;
+        app.MapGet("/api/users/@me/application-identities/{appId:long}/{externalUserId}/config", () => Results.Json(new { }))
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
         // https://docs.discord.food/resources/widgets#get-layout-definitions
         Map("GET", "/api/widget-configs/layout-definitions", WidgetDocLayoutDefinitions);
         // https://docs.discord.food/resources/widgets#create-application-widget-config

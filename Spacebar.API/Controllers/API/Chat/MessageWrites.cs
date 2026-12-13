@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
@@ -163,7 +163,7 @@ public static partial class ChatEndpoints
         // discord-oss applyE2eeToMessage: an encrypted channel stores the envelope and the
         // fallback placeholder, never the plaintext. Plain channels reject an envelope.
         // The id is not known yet, so a create envelope must not carry mid (upstream rejects it).
-        bool channelEncrypted = await r.Scalar("SELECT e2ee_enabled_at FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) is DateTime;
+        bool channelEncrypted = Convert.ToInt32(await r.Scalar("SELECT CASE WHEN e2ee_enabled_at IS NULL THEN 0 ELSE 1 END FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) ?? 0) == 1;
         var envelope = await MessageEnvelope.ForWriteAsync(body, false, null, r.User, ch.Id, channelEncrypted, nonce, r.Db, r.Ct);
         var content = (Text(body,"content") ?? "").Trim();
         var embeds = Embeds(r,body);
@@ -420,7 +420,7 @@ public static partial class ChatEndpoints
             // An edit carries the stored nonce into the signature (openEnvelope binds n:{nonce}
             // unless the envelope names this message as mid). The column is rewritten only when
             // the body includes encrypted; omitting it leaves the stored envelope in place.
-            bool channelEncrypted = await r.Scalar("SELECT e2ee_enabled_at FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) is DateTime;
+            bool channelEncrypted = Convert.ToInt32(await r.Scalar("SELECT CASE WHEN e2ee_enabled_at IS NULL THEN 0 ELSE 1 END FROM dbo.channels WHERE id=@c", ("@c", ch.Id)) ?? 0) == 1;
             string? storedNonce = Text(m, "nonce");
             string? envelope = body.ContainsKey("encrypted")
                 ? await MessageEnvelope.ForWriteAsync(body, true, id, author ?? r.User, ch.Id, channelEncrypted, storedNonce, r.Db, r.Ct)

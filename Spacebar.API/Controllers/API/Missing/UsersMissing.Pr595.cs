@@ -143,16 +143,18 @@ public static partial class MissingClientRoutes
         if (await Pr595Caller(http) is not long user) return SpacebarHttp.Unauthenticated(http.Request);
         if (!Pr595TrySubscription(http, out long subscription)) return Pr595UnknownSubscription();
         var ct = http.RequestAborted;
-        if (await Pr595Body(http, ct) is not JsonElement json || json.ValueKind != JsonValueKind.Object) return Pr595InvalidBody();
-        if (!json.TryGetProperty("user_ids", out var idsValue) || idsValue.ValueKind != JsonValueKind.Array)
-            return Pr595Field("user_ids", "BASE_TYPE_REQUIRED", "This field is required");
+        JsonElement json = await Pr595Body(http, ct) ?? JsonSerializer.SerializeToElement(new { });
         var requested = new List<long>();
-        foreach (var entry in idsValue.EnumerateArray())
+        if (json.TryGetProperty("user_ids", out var idsValue))
         {
-            if (!Pr595Snowflake(entry, out long id)) return Pr595Field("user_ids", "BASE_TYPE_INVALID", "Value must be a snowflake");
-            requested.Add(id);
+            if (idsValue.ValueKind != JsonValueKind.Array) return Pr595Field("user_ids", "BASE_TYPE_INVALID", "Expected an array");
+            foreach (var entry in idsValue.EnumerateArray())
+            {
+                if (!Pr595Snowflake(entry, out long id)) return Pr595Field("user_ids", "BASE_TYPE_INVALID", "Value must be a snowflake");
+                requested.Add(id);
+            }
         }
-        if (requested.Count is < 1 or > Pr595MaxInvites)
+        if (requested.Count > Pr595MaxInvites)
             return Pr595Field("user_ids", "BASE_TYPE_INVALID", "Must contain between 1 and 5 users");
 
         await using var db = await Pr595Database(http).OpenAsync(ct);

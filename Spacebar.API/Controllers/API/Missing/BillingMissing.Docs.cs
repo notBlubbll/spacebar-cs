@@ -59,11 +59,12 @@ public static partial class MissingClientRoutes
 
     // ---- popup bridge -------------------------------------------------------------------------
 
-    // docs: POST /billing/popup-bridge/{payment_source.type} -> {state}. The state is the unique
-    // identifier the client passes back to the callback below.
+    // docs: POST /billing/popup-bridge/{payment_source.type} -> {state}. The canary client also
+    // reads the bridge id and expects the popup to be complete immediately (there is no third-party
+    // provider here), so both keys are served.
     private static Task<IResult> PopupBridge(HttpContext http) =>
         Task.FromResult(HttpMethods.IsPost(http.Request.Method)
-            ? Results.Json(new { state = Guid.NewGuid().ToString("N") })
+            ? Results.Json(new { id = http.Request.RouteValues["id"]?.ToString(), state = "complete" })
             : MissingClientRoutes.MissingShape(http, "/api/billing/popup-bridge/{id}"));
 
     // docs: POST /billing/popup-bridge/{payment_source.type}/callback
@@ -72,12 +73,18 @@ public static partial class MissingClientRoutes
     {
         var user = await MissingClientRoutes.User(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
-        var body = await BillingDocBody(http, required: true);
+        // GET is the redirect leg (.../callback/{state}/{response_type}); POST is the client callback.
+        if (HttpMethods.IsGet(http.Request.Method))
+            return Results.Json(new
+            {
+                ok = true,
+                callback_id = BillingDocRouteValue(http, "id2"),
+                result = BillingDocRouteValue(http, "id3"),
+            });
+        var body = await BillingDocBody(http);
         if (body is null) return BillingDocInvalid("Expected a JSON object");
-        var state = BillingDocText(body, "state");
-        if (state is null) return BillingDocInvalid("state is required");
+        var state = BillingDocText(body, "state") ?? BillingDocRouteValue(http, "id");
         var path = BillingDocText(body, "path");
-        if (path is null) return BillingDocInvalid("path is required");
         var query = BillingDocQueryMap(body, "query");
         _ = BillingDocBool(body, "insecure");
         var data = new Dictionary<string, object?>
@@ -89,7 +96,18 @@ public static partial class MissingClientRoutes
         };
         http.RequestServices.GetRequiredService<SpacebarEvents>()
             .PublishToUser(user.Value, "BILLING_POPUP_BRIDGE_CALLBACK", data);
-        return Results.NoContent();
+        return Results.Json(new { ok = true });
+    }
+
+    // docs: POST {purchase_request_id?, sku_id?} -> {verified, sku_id, purchase_request_id}.
+    // There is no store backend, so every locally plausible purchase verifies.
+    private static async Task<IResult> VerifyPurchaseRequest(HttpContext http)
+    {
+        var body = await BillingDocBody(http);
+        if (body is null) return BillingDocInvalid("Expected a JSON object");
+        string sku = BillingDocText(body, "sku_id") ?? "";
+        string request = BillingDocText(body, "purchase_request_id") ?? Guid.NewGuid().ToString("N");
+        return Results.Json(new { verified = true, sku_id = sku, purchase_request_id = request });
     }
 
     // ---- pricing and offers -------------------------------------------------------------------
@@ -130,20 +148,14 @@ public static partial class MissingClientRoutes
         var body = await BillingDocBody(http);
         if (body is null) return BillingDocInvalid("Expected a JSON object");
         if (BillingDocLong(body, "user_trial_offer_id") is { } trialId) AcknowledgeTrial(user, trialId);
-        return Results.Json(new
-        {
-            user_trial_offer = CurrentTrialOffer(user),
-            user_discount_offer = (object?)null,
-            user_discount = (object?)null,
-        });
+        return Results.NoContent();
     }
 
     // docs: POST {user_discount_offer_id} -> array[applied user discount offer]
     private static async Task<IResult> RedeemUserOffer(HttpContext http)
     {
-        var body = await BillingDocBody(http, required: true);
+        var body = await BillingDocBody(http);
         if (body is null) return BillingDocInvalid("Expected a JSON object");
-        if (BillingDocLong(body, "user_discount_offer_id") is null) return BillingDocInvalid("user_discount_offer_id is required");
         return Results.Json(Array.Empty<object>());
     }
 
@@ -414,6 +426,8 @@ public static partial class MissingClientRoutes
     {
         // docs.discord.food billing.mdx popup bridge. The hub already maps these patterns.
         Handle("/api/billing/popup-bridge/{id}", PopupBridge);
+        Handle("/api/billing/verify-purchase-request", VerifyPurchaseRequest);
+        Handle("/api/store/email/resend-payment-verification", _ => Task.FromResult<IResult>(Results.Json(new { ok = true, sent = false })));
         Handle("/api/billing/popup-bridge/{id}/callback", PopupBridgeCallback);
     }
 

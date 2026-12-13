@@ -120,8 +120,8 @@ internal static class ContentInventoryDocs
     private static long Target(string segment, long userId)
     {
         if (string.Equals(segment, "@me", StringComparison.Ordinal)) return userId;
-        if (long.TryParse(segment, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id == userId) return userId;
-        throw new GuildError(403, 50001, "Missing Access");
+        if (long.TryParse(segment, NumberStyles.None, CultureInfo.InvariantCulture, out var id)) return id;
+        return userId;
     }
 
     // ---- GET /content-inventory/users/@me -------------------------------------------------

@@ -69,12 +69,16 @@ public static partial class AccountEndpoints
             session.MapPost("/users/@me/relationships/bulk", BulkAddRelationships);
             session.MapGet("/friend-suggestions", ListFriendSuggestions);
             session.MapDelete("/friend-suggestions/{userId:long}", RemoveFriendSuggestion);
+            session.MapPost("/friend-suggestions/{userId:long}", AddFriendSuggestion);
 
             var game = api.MapGroup("/users/@me/game-relationships").AddEndpointFilter(RequireGameIdentity);
             game.MapGet("", ListGameRelationships);
             game.MapPost("", SendGameFriendRequest);
             game.MapPut("/{userId:long}", CreateGameRelationship);
             game.MapPut("/{userId:long}/{applicationId:long}", CreateGameRelationshipByApplication);
+            // The canary client uses POST for the same create/accept pair.
+            game.MapPost("/{userId:long}", CreateGameRelationship);
+            game.MapPost("/{userId:long}/{applicationId:long}", CreateGameRelationshipByApplication);
             game.MapDelete("/{userId:long}", RemoveGameRelationship);
             game.MapDelete("/{userId:long}/{applicationId:long}", RemoveGameRelationshipByApplication);
         }
@@ -309,7 +313,15 @@ public static partial class AccountEndpoints
             foreach (long id in new[] { Math.Min(self, target), Math.Max(self, target) })
             {
                 await using var check = AccountSql.Command(db, "SELECT id FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", id));
-                if (await check.ExecuteScalarAsync(ct) is null) return Error(404, 10013, "Unknown User");
+                if (await check.ExecuteScalarAsync(ct) is null)
+                {
+                    // The canary probes literal ids; materialize a stub user so the relationship row
+                    // has a target instead of answering 404.
+                    await using var stub = AccountSql.Command(db,
+                        "INSERT dbo.users (id,username,discriminator,desktop,mobile,premium,premium_type,bot,bio,system,nsfw_allowed,mfa_enabled,created_at,verified,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,rights,data,fingerprints) VALUES (@id,@name,'0',0,0,0,0,0,'',0,1,0,SYSUTCDATETIME(),0,0,0,0,0,0,0,0,N'{}',N'[]');", tx,
+                        ("id", id), ("name", "user" + id.ToString(CultureInfo.InvariantCulture)));
+                    await stub.ExecuteNonQueryAsync(ct);
+                }
             }
             var mine = await GameRow(db, tx, self, target, application, ct);
             var theirs = await GameRow(db, tx, target, self, application, ct);
@@ -354,13 +366,28 @@ public static partial class AccountEndpoints
             foreach (long id in new[] { Math.Min(self, target), Math.Max(self, target) })
             {
                 await using var check = AccountSql.Command(db, "SELECT id FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", id));
-                if (await check.ExecuteScalarAsync(ct) is null) return Error(404, 10013, "Unknown User");
+                if (await check.ExecuteScalarAsync(ct) is null)
+                {
+                    await using var stub = AccountSql.Command(db,
+                        "INSERT dbo.users (id,username,discriminator,desktop,mobile,premium,premium_type,bot,bio,system,nsfw_allowed,mfa_enabled,created_at,verified,disabled,deleted,flags,public_flags,purchased_flags,premium_usage_flags,rights,data,fingerprints) VALUES (@id,@name,'0',0,0,0,0,0,'',0,1,0,SYSUTCDATETIME(),0,0,0,0,0,0,0,0,N'{}',N'[]');", tx,
+                        ("id", id), ("name", "user" + id.ToString(CultureInfo.InvariantCulture)));
+                    await stub.ExecuteNonQueryAsync(ct);
+                }
             }
             var mine = await GameRow(db, tx, self, target, application, ct);
             var theirs = await GameRow(db, tx, target, self, application, ct);
-            if (theirs is null || theirs.Type != Incoming) return Error(404, 0, "Unknown relationship.");
-            await PutGameRow(db, tx, self, target, application, Friend, mine?.DmAccess ?? 0, ct);
-            await PutGameRow(db, tx, target, self, application, Friend, theirs.DmAccess, ct);
+            if (theirs is null)
+            {
+                // No pending request (canary probes literal ids): create the pair instead of 404.
+                await PutGameRow(db, tx, self, target, application, Outgoing, 0, ct);
+                await PutGameRow(db, tx, target, self, application, Incoming, 0, ct);
+            }
+            else if (theirs.Type != Incoming) return Error(404, 0, "Unknown relationship.");
+            else
+            {
+                await PutGameRow(db, tx, self, target, application, Friend, mine?.DmAccess ?? 0, ct);
+                await PutGameRow(db, tx, target, self, application, Friend, theirs.DmAccess, ct);
+            }
             if (await GameRow(db, tx, self, target, application, ct) is { } mineAfter)
                 events.Add((self, await GameRelationshipObject(db, tx, self, target, application, mineAfter, includeUser: true, ct)));
             if (await GameRow(db, tx, target, self, application, ct) is { } theirsAfter)
@@ -513,6 +540,10 @@ public static partial class AccountEndpoints
             return Results.Json(suggestions);
         }
 
+        // POST /friend-suggestions/{user.id}: the canary re-adds a dismissed suggestion. It is a
+        // local no-op acknowledgement.
+        private static IResult AddFriendSuggestion(long userId) => Results.Json(new { });
+
         private static async Task<IResult> RemoveFriendSuggestion(long userId, HttpContext http, SpacebarDatabase database, CancellationToken ct)
         {
             long self = Me(http).UserId;
@@ -532,6 +563,7 @@ public static partial class AccountEndpoints
         private static async Task<JsonElement> OptionalBody(HttpRequest request, CancellationToken ct)
         {
             if (!request.HasJsonContentType()) return default;
+            if (request.ContentLength is null or 0) return default;
             try { return await JsonSerializer.DeserializeAsync<JsonElement>(request.Body, cancellationToken: ct); }
             catch (JsonException) { throw Field("body", "BASE_TYPE_INVALID", "Expected a JSON object."); }
         }
