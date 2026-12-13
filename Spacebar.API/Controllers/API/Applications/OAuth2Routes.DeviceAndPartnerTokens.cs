@@ -310,8 +310,10 @@ internal static partial class OAuth2Routes
     {
         app.MapPost("/api/oauth2/device/authorize",
             (Func<HttpContext, SpacebarDatabase, InstanceSettings, CancellationToken, Task<IResult>>)DeviceAuthorize);
-        app.MapPost("/api/oauth2/device/verify", DeviceVerify);
-        app.MapPost("/api/oauth2/device/finish", DeviceFinish);
+        // Explicit delegate cast: the bare method group binds to RequestDelegate, which
+        // discards the Task<IResult> and answers 200 with an empty body (ASP0016).
+        app.MapPost("/api/oauth2/device/verify", (Func<HttpContext, Task<IResult>>)DeviceVerify);
+        app.MapPost("/api/oauth2/device/finish", (Func<HttpContext, Task<IResult>>)DeviceFinish);
         app.MapPost("/api/partner-sdk/child-token",
             (Func<HttpContext, JsonElement, SpacebarDatabase, SpacebarSnowflake, CancellationToken, Task<IResult>>)ChildToken);
         app.MapGet("/api/oauth2/applications/{applicationId:long}/tokens",

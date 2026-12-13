@@ -87,8 +87,8 @@ public static partial class AccountEndpoints
 
     private static Task<IResult> VerifyAddress(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct) =>
         RedeemAction(body, http, database, sessions, config, false, ct);
-    private static Task<IResult> ResetPassword(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct) =>
-        RedeemAction(body, http, database, sessions, config, true, ct);
+    private static Task<IResult> ResetPassword(JsonElement? body, HttpContext http, SpacebarDatabase database, SpacebarSessions sessions, IConfiguration config, CancellationToken ct) =>
+        RedeemAction(body ?? JsonSerializer.SerializeToElement(new { }), http, database, sessions, config, true, ct);
 
     // reset.ts: after the link and the new password are validated, an MFA-enabled account gets a
     // login-style ticket (mfa.ts loginMfaResponse). The reset token is only consumed once the factor

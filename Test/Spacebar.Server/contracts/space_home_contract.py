@@ -168,6 +168,17 @@ def run_contract(origin):
         completed = call("GET", f"/guilds/{gid}/new-member-actions", member)
         assert completed == {"channel_actions": {cid: {"completed": True}}}
 
+        # A non-member (even a DISCOVERABLE lurker) is UNKNOWN_MEMBER (404 10007), not
+        # MISSING_ACCESS: discord-oss getPermission throws EntityNotFound(Member) before the
+        # MANAGE_GUILD check on all three new-member routes.
+        for method, path, body in (
+            ("GET", f"/guilds/{gid}/new-member-welcome", None),
+            ("GET", f"/guilds/{gid}/new-member-actions", None),
+            ("POST", f"/guilds/{gid}/new-member-action/{cid}", None),
+        ):
+            denied = call(method, path, outsider, body, expected=404)
+            assert denied["code"] == 10007, (method, path, denied)
+
         # resource-channels: PUT icon (manager only); clearing the emoji when an icon is set;
         # unregistered channel 404s.
         call("PUT", f"/guilds/{gid}/resource-channels/{cid}", member, {"icon": "\U0001F4CE"}, expected=403)

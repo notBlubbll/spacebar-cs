@@ -94,14 +94,16 @@ public static partial class AccountEndpoints
     private static SpacebarSessions.Identity Me(HttpContext http) => (SpacebarSessions.Identity)http.Items[typeof(SpacebarSessions.Identity)]!;
     private static string? Ip(HttpContext http) => http.Connection.RemoteIpAddress?.ToString();
     private static string? Fingerprint(HttpContext http) => SpacebarSessions.RequestFingerprint(http);
-    private static void Object(JsonElement body)
+    // Nullable on purpose: a bodyless JSON request binds a JsonElement body parameter to null
+    // (RequestDelegateFactory), and the non-nullable unboxing was a 500 before the handler ran.
+    private static void Object(JsonElement? body)
     {
-        if (body.ValueKind != JsonValueKind.Object) throw Field("body", "BASE_TYPE_INVALID", "Expected a JSON object.");
+        if (body is not { ValueKind: JsonValueKind.Object }) throw Field("body", "BASE_TYPE_INVALID", "Expected a JSON object.");
     }
-    private static string? Text(JsonElement body, string key, int max = 256, bool required = false)
+    private static string? Text(JsonElement? body, string key, int max = 256, bool required = false)
     {
         Object(body);
-        if (!body.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null)
+        if (body is not JsonElement json || !json.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null)
         {
             if (required) throw Field(key, "BASE_TYPE_REQUIRED", "This field is required.");
             return null;
@@ -163,10 +165,12 @@ public static partial class AccountEndpoints
         return Results.Json(new { widgets = JsonSerializer.Deserialize<JsonElement>(raw) });
     }
 
-    private static async Task<IResult> PutWidgets(JsonElement body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
+    private static async Task<IResult> PutWidgets(JsonElement? body, HttpContext http, SpacebarDatabase database, SpacebarSnowflake snowflakes, CancellationToken ct)
     {
-        Object(body);
-        if (!body.TryGetProperty("widgets", out var widgets) || widgets.ValueKind != JsonValueKind.Array || widgets.GetArrayLength() > MaxWidgets)
+        // A bodyless call binds null/Undefined: answer the same field error as an empty object.
+        var payload = body ?? JsonSerializer.SerializeToElement(new { });
+        Object(payload);
+        if (!payload.TryGetProperty("widgets", out var widgets) || widgets.ValueKind != JsonValueKind.Array || widgets.GetArrayLength() > MaxWidgets)
             throw Field("widgets", "BASE_TYPE_BAD_LENGTH", $"Must be between 0 and {MaxWidgets} in length.");
         await using var db = await database.OpenAsync(ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(ct);
