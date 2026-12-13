@@ -256,6 +256,32 @@ public static partial class AccountEndpoints
                         }
                         AddJson("Messages/index.json", index);
                     }
+                    if (backends.Contains("Activities"))
+                    {
+                        // Session activity snapshots (presence activity objects the account broadcast).
+                        var sessions = await HarvestRows(db, """
+                            SELECT session_id,status,activities,client_info,CONVERT(varchar(33),last_seen,126)+'Z' AS last_seen
+                            FROM dbo.sessions WHERE user_id=@u ORDER BY last_seen DESC;
+                            """, ct, ("u", userId));
+                        AddJson("Activities/sessions.json", sessions.Select(s => new
+                        {
+                            session_id = s["session_id"], status = s["status"],
+                            activities = s["activities"] is string raw ? JsonSerializer.Deserialize<JsonElement>(raw) : (JsonElement?)null,
+                            client_info = s["client_info"], last_seen = s["last_seen"],
+                        }));
+                    }
+                    if (backends.Contains("Analytics"))
+                    {
+                        var analytics = await HarvestRows(db, """
+                            SELECT
+                              (SELECT COUNT(*) FROM dbo.messages WHERE author_id=@u) AS message_count,
+                              (SELECT COUNT(*) FROM dbo.members WHERE id=@u) AS guild_count,
+                              (SELECT COUNT(*) FROM dbo.relationships WHERE from_id=@u) AS relationship_count,
+                              (SELECT COUNT(*) FROM dbo.attachments a JOIN dbo.messages m ON m.id=a.message_id WHERE m.author_id=@u) AS attachment_count;
+                            """, ct, ("u", userId));
+                        AddJson("Analytics/summary.json", analytics.FirstOrDefault() ?? new Dictionary<string, object?>());
+                    }
+                    if (backends.Contains("Zendesk")) AddJson("Zendesk/tickets.json", Array.Empty<object>());
                 }
                 zip = memory.ToArray();
             }

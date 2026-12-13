@@ -461,9 +461,17 @@ public static class SpaceHomeEndpoints
         return result;
     }
 
+    // discord-oss getPermission throws UNKNOWN_MEMBER (404) for a non-member on these routes.
+    private static async Task RequireMember(GuildRequest r, long gid)
+    {
+        if (await r.Db.Scalar("SELECT 1 FROM dbo.members WHERE guild_id=@g AND id=@u", ("g", gid), ("u", r.User)) is null)
+            throw GuildError.Member();
+    }
+
     private static async Task<IResult> GetNewMemberWelcome(GuildRequest r)
     {
         long gid = r.Guild;
+        await RequireMember(r, gid);
         await r.Authority(gid);
         var home = await HomeRowOrNull(Context(r), gid, r.Http.RequestAborted) ?? DefaultHomeRow(gid);
         return Results.Json(SerializeHome(gid, home));
@@ -509,6 +517,7 @@ public static class SpaceHomeEndpoints
     private static async Task<IResult> GetNewMemberActions(GuildRequest r)
     {
         long gid = r.Guild;
+        await RequireMember(r, gid);
         await r.Authority(gid);
         var ctx = Context(r);
         var home = await HomeRowOrNull(ctx, gid, r.Http.RequestAborted);
@@ -556,6 +565,7 @@ public static class SpaceHomeEndpoints
     private static async Task<IResult> PostNewMemberAction(GuildRequest r)
     {
         long gid = r.Guild, channelId = r.Id("channelId");
+        await RequireMember(r, gid);
         await r.Authority(gid);
         var ct = r.Http.RequestAborted;
         var ctx = Context(r);

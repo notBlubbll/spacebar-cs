@@ -203,7 +203,12 @@ public static class CdnAssetRoutes
     {
         if (!long.TryParse(ctx.Request.Query["revision"], NumberStyles.None, CultureInfo.InvariantCulture, out long revision)
             || !long.TryParse(ctx.Request.Query["targetRevision"], NumberStyles.None, CultureInfo.InvariantCulture, out long targetRevision))
+        {
+            // The web client also calls the route bare; an empty delta is a valid answer.
+            if (!ctx.Request.Query.ContainsKey("revision") && !ctx.Request.Query.ContainsKey("targetRevision"))
+                return Results.Bytes(Encoding.UTF8.GetBytes("{\"ADDED\":[],\"REMOVED\":[]}"), "application/json");
             return Results.Text("Missing revision parameter in URL", "text/plain;charset=UTF-8", statusCode: 500);
+        }
         var served = await BadDomainBody(ctx, "current_revision.txt");
         long servedRevision = served != null && long.TryParse(Encoding.UTF8.GetString(served).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) ? parsed : 0;
         if (revision == targetRevision && targetRevision == servedRevision)

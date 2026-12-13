@@ -55,6 +55,17 @@ if (migrateOnly || !listRoutes)
 app.Use(ApiVersionPath.Normalize);
 app.UseWebSockets();
 app.UseRouting();
+// Some client builds request the CDN descriptor as a JSON object in the path ("/{...}").
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.Value is { Length: > 2 } raw && raw.StartsWith("/{", StringComparison.Ordinal) && raw.Contains("\"cdn\"", StringComparison.Ordinal))
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        await context.Response.WriteAsJsonAsync(new { cdn = "/cdn", id = "default" });
+        return;
+    }
+    await next();
+});
 app.UseSpacebarOperations();
 app.UseCors();
 app.Use(async (context, next) =>

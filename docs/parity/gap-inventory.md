@@ -5,6 +5,20 @@ Read-only sweep of `spacebar-cs-snapshot` against discord-oss `e9d908f3`
 No build was run (read-only mandate), so nothing here is contract-verified; each row cites the
 code that supports it.
 
+## Resolved since the sweep (2026-12-13)
+
+- Harvest now exports real Activities (session activity snapshots) and Analytics (message/guild/
+  relationship/attachment counts) backends; Zendesk is an explicit empty ticket list.
+- Application SKU and entitlement lists are real (`dbo.store_skus` / `dbo.entitlements`), no longer `[]`.
+- Member-verification validates every documented field and supports `with_guild` invite summaries.
+- Join-request bulk action and the self/moderator x create/update event split are implemented.
+- Attachment-file and image-file sweep producers insert their queue rows; workers are no longer idle.
+- Guild widget images composite the guild icon; clan badges use the real renderer.
+- Scam-list refresh has a local fallback list when the live URL is unreachable.
+- Permissions: `ALL` mask is bits 0..52, MFA is enforced on channels/roles/kick/guild PATCH, soundboard
+  uses `CREATE_GUILD_EXPRESSIONS` with the `MANAGE_EMOJIS_AND_STICKERS` + MFA fallback, space-widget
+  hydration applies the publish gate, and the new-member routes answer 404 `10007` for non-members.
+- Also added `/favicon.ico`, a bare `/bad-hash-delta` empty delta, and a JSON-object path descriptor alias.
 ## Summary
 
 Marker sweep of every `.cs` under `Spacebar.API` (excluding `obj/`, `bin/`) for

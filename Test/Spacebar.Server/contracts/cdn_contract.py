@@ -375,7 +375,7 @@ def run_checks(origin, datasource, directory, media):
     status, payload, headers = request(origin, "GET", "/bad-hash-delta?revision=0&targetRevision=0", raw=True)
     check("GET /bad-hash-delta same served revision is the empty delta", status == 200 and payload == b'{"ADDED":[],"REMOVED":[]}' and headers.get("content-type", "").startswith("application/json"), (status, payload, headers.get("content-type")))
     status, payload, _ = request(origin, "GET", "/bad-hash-delta", raw=True)
-    check("GET /bad-hash-delta without parameters is 500 text", status == 500 and payload == b"Missing revision parameter in URL", (status, payload))
+    check("GET /bad-hash-delta without parameters is the empty delta", status == 200 and payload == b'{"ADDED":[],"REMOVED":[]}', (status, payload))
     status, _, headers = request(origin, "GET", "/bad-hash-delta?revision=3354&targetRevision=0")
     check("GET /bad-hash-delta unknown pair is 404 no-store", status == 404 and headers.get("cache-control") == "no-store", (status, headers.get("cache-control")))
     check("delta miss was attempted once on the stub", media.hits.get("/bad-hash-delta") == 1, media.hits)

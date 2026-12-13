@@ -55,6 +55,7 @@ public static class PublicSitePages
         app.MapGet("/admin/staff.js", (HttpContext http) => AdminAsset(http, "staff.js", "text/javascript; charset=utf-8"));
         app.MapGet("/admin/user-customization.js", (HttpContext http) => AdminAsset(http, "user-customization.js", "text/javascript; charset=utf-8"));
         // The dashboard links /favicon.svg; the instance logo is a PNG, so answer with a brand tile.
+        app.MapGet("/favicon.ico", () => Results.Redirect("/favicon.svg", permanent: false));
         app.MapGet("/favicon.svg", () => Results.Content(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><circle cx=\"32\" cy=\"32\" r=\"32\" fill=\"#3BA3E8\"/><text x=\"32\" y=\"44\" font-family=\"sans-serif\" font-size=\"36\" font-weight=\"700\" fill=\"#fff\" text-anchor=\"middle\">Z</text></svg>",
             "image/svg+xml"));
