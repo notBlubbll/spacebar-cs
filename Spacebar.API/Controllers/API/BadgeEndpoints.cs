@@ -535,7 +535,7 @@ public static partial class BadgeEndpoints
                      WHEN badge_ids = '[]' THEN @badge
                      ELSE JSON_MODIFY(badge_ids, 'append $', @badgeId)
                 END
-            WHERE id = @userId AND (badge_ids IS NULL OR badge_ids NOT LIKE '%' + @badgeId + '%');
+            WHERE id = @userId AND NOT EXISTS (SELECT 1 FROM OPENJSON(ISNULL(badge_ids,'[]')) j WHERE j.value = @badgeId);
             """, tx, ("badge", $"[\"{badgeId}\"]"), ("badgeId", badgeId), ("userId", userId));
         await grantCmd.ExecuteNonQueryAsync(ct);
         

@@ -23,9 +23,17 @@
     <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="9.0.4" />
     <EmbeddedResource Include="Resources/Assets/**/*" Link="API/Resources/Assets/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- Bundled badge art is read from the content root's assets folder (BadgeArt.Root). -->
+    <None Include="Resources/Assets/badge-icons/**/*" CopyToOutputDirectory="PreserveNewest" Link="assets/badge-icons/%(Filename)%(Extension)" />
     <Content Remove="Resources/Assets/**/*" />
     <EmbeddedResource Update="Controllers/API/Guilds/GuildAssets.resx" Link="API/Controllers/API/Guilds/GuildAssets.resx" />
   </ItemGroup>
+  <Target Name="CopyBadgeIcons" AfterTargets="Build;Publish">
+    <ItemGroup>
+      <BadgeIcons Include="Resources/Assets/badge-icons/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BadgeIcons)" DestinationFolder="$(OutDir)assets/badge-icons" SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="Gateway/Gateway.props" />
   <Import Project="Controllers/API/Media/Media.props" />
   <Import Project="Util/Validation/Validation.props" />
