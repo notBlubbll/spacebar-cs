@@ -33,6 +33,7 @@ public static partial class MissingClientRoutes
         Handle(ChannelPath + "/directory-entries/counts", http => WithDb(http, DirectoryCounts));
         Handle(ChannelPath + "/directory-entries/list", http => WithDb(http, DirectoryListPartial));
         Handle(ChannelPath + "/directory-entries/search", http => WithDb(http, DirectorySearch));
+        Handle(ChannelPath + "/directory-entries/{id2}", http => WithDb(http, DirectoryCreate));
         Handle(ChannelPath + "/directory-entry/{id2}", http => WithDb(http, DirectoryEntryRoute));
         Handle(ChannelPath + "/follower-message-stats", FollowerMessageStats);
         Handle(ChannelPath + "/icons/{id2}.jpg", ChannelIcon);

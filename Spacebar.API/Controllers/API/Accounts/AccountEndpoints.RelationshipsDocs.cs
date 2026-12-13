@@ -73,6 +73,7 @@ public static partial class AccountEndpoints
 
             var game = api.MapGroup("/users/@me/game-relationships").AddEndpointFilter(RequireGameIdentity);
             game.MapGet("", ListGameRelationships);
+            game.MapGet("/{userId:long}/{applicationId:long}", GetGameRelationshipByApplication);
             game.MapPost("", SendGameFriendRequest);
             game.MapPut("/{userId:long}", CreateGameRelationship);
             game.MapPut("/{userId:long}/{applicationId:long}", CreateGameRelationshipByApplication);
@@ -229,6 +230,17 @@ public static partial class AccountEndpoints
                 result.Add(await GameRelationshipObject(db, null, self, row.To, row.Application, row.Type, row.Since, row.DmAccess,
                     includeUser: application is null, ct));
             return Results.Json(result);
+        }
+
+        private static async Task<IResult> GetGameRelationshipByApplication(long userId, long applicationId, HttpContext http,
+            SpacebarDatabase database, CancellationToken ct)
+        {
+            long self = GameUser(http);
+            await using var db = await database.OpenAsync(ct);
+            if (await GameRow(db, null, self, userId, applicationId, ct) is not { } row)
+                return Error(404, 0, "Unknown game relationship");
+            return Results.Json(await GameRelationshipObject(db, null, self, userId, applicationId, row,
+                includeUser: GameApplication(http) is null, ct));
         }
 
         private static async Task<IResult> SendGameFriendRequest(JsonElement body, HttpContext http, SpacebarDatabase database,
