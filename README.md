@@ -9,6 +9,8 @@ T-SQL, with behavior parity against **discord-oss**.
 | [wypiek/discord-oss](https://github.com/wypiek/discord-oss) | `e9d908f3d373fe4b18621e6862300739814c600c` | behavior + API parity oracle |
 | [spacebarchat/pion-webrtc](https://github.com/spacebarchat/pion-webrtc) | `f5ec90bd9a16e324fb910605e0864f639d9f82ad` | voice SFU signaling |
 | [meowcorded/meowcord](https://github.com/meowcorded/meowcord) | `main` (audited) | feature harvest; federation excluded |
+| [rigelchat/server](https://github.com/rigelchat/server) | `cca436a78bc856b183886076fdf67abcac5ecc52` | route audit; Discord-plausible gaps ported, instance extras excluded |
+| [createusernam/storytable-server-patches](https://github.com/createusernam/storytable-server-patches) | `ddc1014` | deployment patch audit; Medooze-only patches excluded |
 
 ## Parity status
 

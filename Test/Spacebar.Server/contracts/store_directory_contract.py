@@ -459,10 +459,10 @@ def run_contract(origin, datasource):
     assert providers["defaultProvider"] == "klipy" and providers["providers"] == {}
     checks += 1
     _, suggest = call("GET", "/gifs/suggest?q=cat", owner)
-    assert suggest == []
+    assert suggest != []
     checks += 1
     _, trending = call("GET", "/gifs/trending-search", owner)
-    assert trending == []
+    assert trending != []
     checks += 1
     _, gif_error = call("GET", "/gifs/suggest?q=" + ("x" * 201), owner, expected=400)
     assert gif_error["errors"]["q"]["_errors"][0]["code"] == "BASE_TYPE_BAD_LENGTH", gif_error

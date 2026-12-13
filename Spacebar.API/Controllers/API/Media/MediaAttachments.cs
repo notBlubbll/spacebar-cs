@@ -441,7 +441,7 @@ internal static class CloudUploads
             // non-signature query parameters the caller sent.
             var keep = PreservedQuery(uri.Query);
             if (keep.Length > 0) signed += "&" + keep;
-            refreshed.Add(new { original = url, refreshed = signed });
+            refreshed.Add(signed);
         }
         return Results.Ok(new { refreshed_urls = refreshed });
     }

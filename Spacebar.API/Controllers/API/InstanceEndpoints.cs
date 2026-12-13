@@ -49,6 +49,32 @@ internal static class InstanceEndpoints
             if (s.Admin is { } admin) response["admin"] = new { baseUrl = admin };
             return response;
         });
+        // rigel src/routes/api/well_known_fluxer.rs: instance config used by Fluxer clients.
+        Func<InstanceSettings, object> fluxer = s => new
+        {
+            codename = s.Get("ServerName") ?? s.Name,
+            api_code_version = 1,
+            endpoints = new
+            {
+                api = s.Api,
+                gateway = s.Gateway,
+                media = s.Cdn,
+                static_cdn = s.Cdn,
+                admin = s.Admin,
+            },
+            registration = new { mode = "open" },
+            captcha = new { provider = "none" },
+            limits = new
+            {
+                max_message_length = 2000,
+                max_guilds_per_user = 100,
+                max_channels_per_guild = 500,
+                max_attachment_size_mib = 25,
+            },
+            premium = new { everyone = true },
+        };
+        app.MapGet("/.well-known/fluxer", fluxer);
+        app.MapGet("/api/.well-known/fluxer", fluxer);
         app.MapGet("/api/policies/instance/domains", (InstanceSettings s) => new { admin = s.Admin, api = (s.Api + "/api/").Replace("//api/", "/api/"),
             apiEndpoint = s.Api, cdn = s.Cdn, defaultApiVersion = s.DefaultVersion, gateway = s.Gateway });
         app.MapGet("/api/updates", LatestRelease);

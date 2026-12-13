@@ -36,6 +36,9 @@ public static class WebPushDevices
         // discord-oss devices.ts POST / registers the subscription (204). The previous handler here was a no-op.
         devices.MapPost("", Register);
         devices.MapDelete("", Unregister);
+        // rigel mobile push device registration (both legs are 204 acknowledgements).
+        app.MapPost("/api/users/@me/mobile-devices", () => Results.NoContent()).AddEndpointFilter(RequireIdentity);
+        app.MapPost("/api/users/@me/mobile-devices/unregister", () => Results.NoContent()).AddEndpointFilter(RequireIdentity);
     }
 
     private static async ValueTask<object?> RequireIdentity(EndpointFilterInvocationContext context, EndpointFilterDelegate next)

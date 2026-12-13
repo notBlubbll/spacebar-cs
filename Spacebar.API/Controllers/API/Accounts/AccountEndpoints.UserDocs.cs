@@ -83,9 +83,80 @@ public static partial class AccountEndpoints
         private const string AgeVerificationPrefix = "user_doc.age_verification.";
         private const string DevPortalCsatPrefix = "user_doc.dev_portal_csat.";
 
+        private static async Task<IResult> ListOwnedApplications(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+        {
+            long user = ClientCompatibility.UserId(http);
+            await using var db = await database.OpenAsync(ct);
+            var apps = new List<Dictionary<string, object?>>();
+            await using (var cmd = AccountSql.Command(db, """
+                SELECT id,name,icon,description,bot_public,bot_require_code_grant,flags,bot_user_id
+                FROM dbo.applications WHERE owner_id=@u ORDER BY id;
+                """, null, ("u", user)))
+            await using (var reader = await cmd.ExecuteReaderAsync(ct))
+                while (await reader.ReadAsync(ct))
+                    apps.Add(new Dictionary<string, object?>
+                    {
+                        ["id"] = AccountSql.Id(reader.GetInt64(0)),
+                        ["name"] = reader.GetString(1),
+                        ["icon"] = reader.IsDBNull(2) ? null : reader.GetString(2),
+                        ["description"] = reader.IsDBNull(3) ? "" : reader.GetString(3),
+                        ["bot_public"] = !reader.IsDBNull(4) && reader.GetBoolean(4),
+                        ["bot_require_code_grant"] = !reader.IsDBNull(5) && reader.GetBoolean(5),
+                        ["flags"] = reader.IsDBNull(6) ? 0 : reader.GetInt32(6),
+                        ["bot_user_id"] = reader.IsDBNull(7) ? null : AccountSql.Id(reader.GetInt64(7)),
+                    });
+            return Results.Json(apps);
+        }
+
+        private static async Task<IResult> ResolveFavoriteGifs(HttpContext http)
+        {
+            JsonElement body;
+            try { using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted); body = doc.RootElement.Clone(); }
+            catch (JsonException) { return Results.Json(new { entries = Array.Empty<object>() }); }
+            var entries = new List<object>();
+            if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("urls", out var urls) && urls.ValueKind == JsonValueKind.Array)
+                foreach (var url in urls.EnumerateArray().Take(50))
+                    if (url.ValueKind == JsonValueKind.String)
+                        entries.Add(new
+                        {
+                            url = url.GetString(),
+                            proxy_url = url.GetString(),
+                            width = 0,
+                            height = 0,
+                            media = new Dictionary<string, object>(),
+                            content_type = "",
+                            placeholder = (string?)null,
+                        });
+            return Results.Json(new { entries });
+        }
+
+        private static async Task<IResult> SudoMfaMethods(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+        {
+            long user = ClientCompatibility.UserId(http);
+            await using var db = await database.OpenAsync(ct);
+            bool totp = false, backup = false, webauthn = false, hasMfa = false;
+            await using (var cmd = AccountSql.Command(db, "SELECT mfa_enabled,totp_secret,webauthn_enabled FROM dbo.users WHERE id=@id;", null, ("id", user)))
+            await using (var reader = await cmd.ExecuteReaderAsync(ct))
+                if (await reader.ReadAsync(ct))
+                {
+                    hasMfa = reader.GetBoolean(0);
+                    totp = !reader.IsDBNull(1) && reader.GetString(1).Length > 0;
+                    webauthn = !reader.IsDBNull(2) && reader.GetBoolean(2);
+                }
+            await using (var cmd = AccountSql.Command(db, "SELECT TOP 1 1 FROM dbo.backup_codes WHERE user_id=@id;", null, ("id", user)))
+                backup = await cmd.ExecuteScalarAsync(ct) is not null;
+
+            return Results.Json(new { totp, webauthn, backup_codes = backup, has_mfa = hasMfa, email_code = false, password = true });
+        }
+
         internal static void Map(WebApplication app)
         {
             var api = app.MapGroup("/api");
+
+            // rigel me.rs extras: owned applications, favorite GIF URL resolution, sudo MFA methods.
+            api.MapGet("/users/@me/applications", ListOwnedApplications).AddEndpointFilter(InstanceEndpoints.RequireSession);
+            api.MapPost("/users/@me/favorite-gifs/resolve", ResolveFavoriteGifs).AddEndpointFilter(InstanceEndpoints.RequireSession);
+            api.MapGet("/users/@me/sudo/mfa-methods", SudoMfaMethods).AddEndpointFilter(InstanceEndpoints.RequireSession);
 
             // user.mdx Modify Current User Account (OAuth2 account.global_name.update upstream; the
             // native session cookie or bearer token carries the same authority here).

@@ -49,6 +49,21 @@ public static class IntegrationEndpoints
         gifs.MapGet("/trending", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingAsync(manager, request, ct));
         gifs.MapGet("/trending-gifs", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingGifsAsync(manager, request, ct));
         gifs.MapGet("/trending-search", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingSearchAsync(manager, request, ct));
+    // rigel gifs.rs: /featured is an alias of trending; /register-share acknowledges a shared GIF.
+    gifs.MapGet("/featured", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingAsync(manager, request, ct));
+    gifs.MapPost("/register-share", () => Results.NoContent());
+    gifs.MapGet("/local/{file}", () => Results.Bytes(Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"), "image/gif"));
+    // Deprecated vendor aliases (tenor/*, klipy/*) map to the same handlers with the same query.
+    foreach (var vendor in new[] { "/api/tenor", "/api/klipy" })
+    {
+        var alias = app.MapGroup(vendor).AddEndpointFilter(InstanceEndpoints.RequireSession);
+        alias.MapGet("/search", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.SearchAsync(manager, request, ct));
+        alias.MapGet("/featured", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingAsync(manager, request, ct));
+        alias.MapGet("/trending", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingAsync(manager, request, ct));
+        alias.MapGet("/trending-gifs", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.TrendingGifsAsync(manager, request, ct));
+        alias.MapGet("/suggest", (GifProviderManager manager, HttpRequest request, CancellationToken ct) => GifApi.SuggestAsync(manager, request, ct));
+        alias.MapPost("/register-share", () => Results.NoContent());
+    }
         app.MapGet("/_spacebar/api/v1/integrations/gif", (GifProviderManager manager, CancellationToken ct) => GifApi.DiscoveryAsync(manager, ct));
         AdminInstanceIntegrations.Map(app);
     }

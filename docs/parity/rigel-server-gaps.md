@@ -29,6 +29,7 @@ All 42 rows below were implemented on 2026-12-12 (same day as the audit):
 - OAuth2 applications 8 + `users/check-tag`: commit `c230f59`.
 - Thread self-membership 2 + `read-states/ack`: commit `76c2c6a` (`@me` routes already existed and were verified).
 - Legacy boost apply body (`{}`) and unknown-guild 404: commit `8a83068`.
+- Excluded-but-portable extras also landed: `/.well-known/fluxer`, username availability/suggestions, `/gifs/featured`, `/gifs/register-share`, Tenor/Klipy aliases, `/users/@me/applications`, favorite-GIF resolve, mobile-device register/unregister, profile-badge preview, sudo MFA methods.
 
 Contracts: `rigel_guild_routes_contract.py` PASS 40, `discovery_routes_contract.py` PASS 35, `chat_depth_contract.py` PASS 195, `cdn_contract.py` PASS 210, `applications_admission_contract.py` PASS 212, `oldcord_contract.py` PASS 231. The excluded table below stays excluded.
 

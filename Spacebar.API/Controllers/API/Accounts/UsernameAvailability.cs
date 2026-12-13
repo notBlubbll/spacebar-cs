@@ -30,6 +30,9 @@ public static partial class AccountEndpoints
             catch (AccountError e) { return e.Result; }
         });
         api.MapGet("/unique-username/username-suggestions-unauthed", SuggestUsernameUnauthed);
+        // rigel src/routes/api/auth.rs username availability + display-name suggestions.
+        api.MapGet("/auth/username-availability", UsernameAvailability);
+        api.MapPost("/auth/username-suggestions", UsernameSuggestions);
         api.MapPost("/unique-username/username-attempt-unauthed", AttemptUsernameUnauthed);
 
         var auth = api.MapGroup("");
@@ -89,6 +92,26 @@ public static partial class AccountEndpoints
         var text = new StringBuilder();
         while (value > 0) { text.Insert(0, digits[(int)(value % 36)]); value /= 36; }
         return text.ToString();
+    }
+
+    private static async Task<IResult> UsernameAvailability(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        string username = http.Request.Query["username"].ToString().Trim();
+        if (!IsValidPomeloUsername(username)) return Results.Json(new { available = false });
+        await using var db = await database.OpenAsync(ct);
+        return Results.Json(new { available = !await IsUsernameTaken(db, username, null, ct) });
+    }
+
+    private static async Task<IResult> UsernameSuggestions(HttpContext http, SpacebarDatabase database, CancellationToken ct)
+    {
+        JsonElement body;
+        try { using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct); body = doc.RootElement.Clone(); }
+        catch (JsonException) { return Results.Json(new { suggestions = Array.Empty<string>() }); }
+        string source = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("global_name", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? "" : "";
+        if (source.Length == 0) return Results.Json(new { suggestions = Array.Empty<string>() });
+        await using var db = await database.OpenAsync(ct);
+        return Results.Json(new { suggestions = new[] { await SuggestUsername(db, source, null, ct) } });
     }
 
     // Mirrors User.suggestUsername: fold to a pomelo-legal slug, then disambiguate with a random

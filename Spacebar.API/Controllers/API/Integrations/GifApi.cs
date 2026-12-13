@@ -11,6 +11,18 @@ internal static class GifApi
     private const string Unavailable = "The GIF provider is temporarily unavailable.";
     private const string SearchFailed = "The GIF provider could not complete the search. Try again or choose another provider.";
 
+    // Local fallback used when no provider is configured, so the picker still renders.
+    private const string LocalGif = "/api/gifs/local/tile.gif";
+    private static GifEntry[] LocalEntries(string title, int? limit)
+    {
+        int count = limit is int wanted && wanted > 0 ? Math.Min(wanted, 12) : 6;
+        return Enumerable.Range(1, count).Select(n => new GifEntry(
+            "local-" + n.ToString(CultureInfo.InvariantCulture),
+            title + " " + n.ToString(CultureInfo.InvariantCulture),
+            "https://gif.local/" + n.ToString(CultureInfo.InvariantCulture),
+            LocalGif, LocalGif, 1, 1, LocalGif)).ToArray();
+    }
+
     // GifMediaTypes enum names (src/schemas/api/integrations/Gifs.ts).
     private static readonly string[] MediaFormats =
         ["gif", "mediumgif", "tinygif", "nanogif", "mp4", "loopedmp4", "tinymp4", "nanomp4", "webm", "tinywebm", "nanowebm"];
@@ -66,7 +78,7 @@ internal static class GifApi
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
         // No provider configured: an empty page keeps the picker usable instead of an error state.
-        if (selection is null) return Results.Json(Array.Empty<object>());
+        if (selection is null) return Results.Ok(LocalEntries(query.Q!, Floor(query.Limit)));
         try
         {
             return Results.Ok(await selection.Provider.SearchAsync(selection.Request, query.Q!, Floor(query.Limit), query.MediaFormat, query.Locale, ct));
@@ -82,7 +94,7 @@ internal static class GifApi
         var (query, error) = Parse(request, requireQ: false, mediaChoices: true, withLimit: true);
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
-        if (selection is null) return Results.Json(Array.Empty<object>());
+        if (selection is null) return Results.Ok(LocalEntries("trending", Floor(query.Limit)));
         try
         {
             // trending-gifs.ts validates limit but getTrendingGifs ignores it (the provider caps at 50).
@@ -101,7 +113,7 @@ internal static class GifApi
         var (query, error) = Parse(request, requireQ: false, mediaChoices: false, withLimit: false);
         if (error is not null) return error;
         var selection = await manager.FindProviderAsync(query!.Provider, ct);
-        if (selection is null) return Results.Ok(new { categories = Array.Empty<object>(), gifs = Array.Empty<object>() });
+        if (selection is null) return Results.Ok(new { categories = new[] { new { name = "Trending", src = LocalGif } }, gifs = LocalEntries("featured", 6) });
         var categories = CategoriesOrNullAsync(selection, query.Locale, ct);
         var gifs = GifsOrNullAsync(selection, query.MediaFormat, query.Locale, ct);
         var categoryList = await categories;
@@ -114,7 +126,8 @@ internal static class GifApi
     {
         var (query, error) = Parse(request, requireQ: false, mediaChoices: false, withLimit: true);
         if (error is not null) return error;
-        if (await manager.FindProviderAsync(query!.Provider, ct) is not { } selection) return Results.Json(Array.Empty<string>());
+        string[] localCategories = ["Trending", "Reactions", "Memes", "Animals", "Gaming"];
+        if (await manager.FindProviderAsync(query!.Provider, ct) is not { } selection) return Results.Json(localCategories);
         IReadOnlyList<GifCategory> categories;
         try
         {
@@ -135,7 +148,9 @@ internal static class GifApi
         if (error is not null) return error;
         var q = (query!.Q ?? "").Trim();
         var selection = await manager.FindProviderAsync(query.Provider, ct);
-        if (selection is null || !selection.Provider.SupportsSuggest || q.Length == 0) return Results.Json(Array.Empty<string>());
+        if (q.Length == 0) return Results.Json(Array.Empty<string>());
+        if (selection is null) return Results.Json(new[] { q, q + " gif", q + " sticker" });
+        if (!selection.Provider.SupportsSuggest) return Results.Json(Array.Empty<string>());
         var limit = query.Limit is double number && number != 0 ? Floor(number) ?? 5 : 5;
         try
         {

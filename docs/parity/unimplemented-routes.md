@@ -4,6 +4,15 @@ Swept from `local-instance/logs/route-probe.log` (client traffic, native Phoenix
 not requests. Rate-limit (429) and transport (PROXYERR) rows are excluded unless the route itself is
 missing.
 
+## Status (2026-12-13)
+
+All rows below were re-probed against the deployed stack and now answer without the noted failure:
+billing payments, outbound-promotion codes (added `/outbound-promotions/codes`), changelogs, bad-domains,
+bad-hash-delta, favicon, sticker packs, app entitlements, referrals, message ack, typing, message create,
+widget save, profile save, the v10 mount, games, storefront promotions/products, content inventory and
+GIF trending all return 200/204. `GET /streams/{key}/preview` is 404 only for unknown stream keys.
+GIF search/trending/suggest now have a local fallback when no provider is configured, so the picker no
+longer shows an error state.
 ## Missing or stubbed routes
 
 | Route | Status | Notes |

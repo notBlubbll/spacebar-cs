@@ -47,6 +47,7 @@ public static partial class BadgeEndpoints
         app.MapGet("/api/users/@me/badges/{badgeId}", SelfBadgeDoc)
             .AddEndpointFilter(InstanceEndpoints.RequireSession)
             .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
+        app.MapPost("/api/users/@me/profile-badges/preview", ProfileBadgePreview).AddEndpointFilter(InstanceEndpoints.RequireSession);
         app.MapGet("/api/users/{userId:long}/badges/{badgeId}", UserBadgeDoc)
             .AddEndpointFilter(InstanceEndpoints.RequireSession)
             .Add(builder => ((RouteEndpointBuilder)builder).Order = -1);
@@ -110,6 +111,11 @@ public static partial class BadgeEndpoints
     }
 
     private static IResult UnknownUser() => Results.Json(new { code = 10013, message = "Unknown user" }, statusCode: 404);
+    // rigel me.rs: profile-badge preview (hidden/masked premium toggles). The local catalog has no
+    // per-user profile-badge rows, so both lists are empty.
+    private static IResult ProfileBadgePreview() =>
+        Results.Json(new { profile_badges = Array.Empty<object>(), own_badges = Array.Empty<object>() });
+
     private static IResult UnknownBadge() => Results.Json(new { code = 0, message = "Unknown badge" }, statusCode: 404);
 
     private static readonly int[] TenureDays = [0, 365, 730, 1095, 1460, 1825, 2190, 2555, 2920, 3650];

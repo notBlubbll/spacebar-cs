@@ -26,6 +26,7 @@ internal static class StubCosmetics
         // every caller: no quest is issued, no outbound code is minted, and nothing is charged.
         Fixture("/promotions", "[]");
         Fixture("/users/@me/outbound-promotions/codes", "[]");
+        Fixture("/outbound-promotions/codes", "[]");
         // /users/@me/entitlements and /guilds/{guild_id}/entitlements read the native
         // dbo.entitlements table in Community/Entitlements.cs.
         Fixture("/users/@me/program-rewards", """{"rewards":[]}""");
