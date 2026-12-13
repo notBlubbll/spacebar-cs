@@ -576,6 +576,11 @@ public static partial class CommunityEndpoints
         }
     }
 
+    /// <summary>Mirrored (embedded collectibles.json) product by SKU, for lookups of shop items
+    /// that were never materialized as store_items/store_skus rows.</summary>
+    internal static Dictionary<string, object?>? MirroredProduct(IServiceProvider services, string sku) =>
+        MirroredCatalogFor(services.GetService<InstanceSettings>()).Products.GetValueOrDefault(sku);
+
     // CollectiblePurchases resolves grants over the same merged product index the shop uses:
     // mirrored builtin products (hidden packs included, matching Collectibles.product over the
     // full index), then custom packs overriding a colliding sku.

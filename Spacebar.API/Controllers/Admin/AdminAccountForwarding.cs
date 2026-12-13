@@ -101,12 +101,12 @@ public static partial class AccountEndpoints
     }
 
     internal static Task<Forwarded<string?>> AdminDecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct) =>
-        Capture(() => DecorationData(db, tx, user, sku, ct));
+        Capture(() => DecorationData(db, tx, null, user, sku, ct));
 
     internal static Task<Forwarded<string>> AdminNameplate(SqlConnection db, SqlTransaction tx, long userId, string? sku, CancellationToken ct) =>
-        Capture(() => Nameplate(db, tx, userId, sku, ct));
+        Capture(() => Nameplate(db, tx, null, userId, sku, ct));
 
     internal static Task<Forwarded<string>> AdminProfileCollectibles(SqlConnection db, SqlTransaction tx, long userId, bool replace, JsonElement skuIds,
         bool effectChanged, string? effectId, CancellationToken ct) =>
-        Capture(() => ProfileCollectibles(db, tx, userId, replace, skuIds, effectChanged, effectId, ct));
+        Capture(() => ProfileCollectibles(db, tx, null, userId, replace, skuIds, effectChanged, effectId, ct));
 }

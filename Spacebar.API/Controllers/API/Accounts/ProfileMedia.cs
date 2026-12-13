@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 
 namespace Spacebar.Server;
@@ -29,20 +30,43 @@ public static partial class AccountEndpoints
         catch (BadHttpRequestException) { throw invalid; }
     }
 
-    private static async Task<string?> DecorationData(SqlConnection db, SqlTransaction tx, long user, long sku, CancellationToken ct)
+    private static async Task<string?> DecorationData(SqlConnection db, SqlTransaction tx, IServiceProvider? services, long user, long sku, CancellationToken ct)
     {
-        await using var cmd = AccountSql.Command(db, """
+        await using (var cmd = AccountSql.Command(db, """
             SELECT asset,CASE WHEN approved=1 AND (uploader_id=@u OR EXISTS (SELECT 1 FROM OPENJSON(allowed_user_ids) WHERE TRY_CONVERT(bigint,[value])=@u)
               OR EXISTS (SELECT 1 FROM dbo.members m CROSS APPLY OPENJSON(allowed_guild_ids) a WHERE m.id=@u AND m.guild_id=TRY_CONVERT(bigint,a.value))
               OR EXISTS (SELECT 1 FROM dbo.members m JOIN dbo.member_roles mr ON mr.[index]=m.[index] CROSS APPLY OPENJSON(allowed_role_ids) a WHERE m.id=@u AND mr.role_id=TRY_CONVERT(bigint,a.value))) THEN 1 ELSE 0 END
             FROM dbo.avatar_decorations WHERE id=@sku;
-            """, tx, ("u", user), ("sku", sku));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        // A SKU this instance does not know (e.g. one cached by the client from Discord) clears
-        // the decoration instead of failing the whole account update.
-        if (!await reader.ReadAsync(ct)) return null;
-        if (reader.GetInt32(1) != 1) throw Field("avatar_decoration_sku_id", "40018", "You do not have access to this avatar decoration.");
-        return JsonSerializer.Serialize(new { asset = reader.GetString(0), sku_id = AccountSql.Id(sku), expires_at = (string?)null });
+            """, tx, ("u", user), ("sku", sku)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (await reader.ReadAsync(ct))
+            {
+                if (reader.GetInt32(1) != 1) throw Field("avatar_decoration_sku_id", "40018", "You do not have access to this avatar decoration.");
+                return JsonSerializer.Serialize(new { asset = reader.GetString(0), sku_id = AccountSql.Id(sku), expires_at = (string?)null });
+            }
+        }
+        // Shop decorations are mirrored products, not avatar_decorations rows: require ownership and
+        // reuse the product's own asset.
+        if (services is null || CommunityEndpoints.MirroredProduct(services, sku.ToString(CultureInfo.InvariantCulture)) is not { } product
+            || product.GetValueOrDefault("type") is not 0) return null;
+        await using (var owned = AccountSql.Command(db, """
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.user_collectibles WHERE user_id=@u AND sku_id=@sku)
+                OR EXISTS (SELECT 1 FROM dbo.entitlements WHERE user_id=@u AND sku_id=@sku AND deleted=0) THEN 1 ELSE 0 END;
+            """, tx, ("u", user), ("sku", sku.ToString(CultureInfo.InvariantCulture))))
+            if (Convert.ToInt32(await owned.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) != 1)
+                throw Field("avatar_decoration_sku_id", "40018", "You do not have access to this avatar decoration.");
+        if ((product.GetValueOrDefault("items") as object[])?.FirstOrDefault() is not Dictionary<string, object?> item
+            || item.GetValueOrDefault("asset") is not string asset) return null;
+        // users.avatar_decoration_id has an FK to avatar_decorations, so materialize the mirrored
+        // decoration once; it then also answers the approved/access branch above on later saves.
+        await using (var materialize = AccountSql.Command(db, """
+            INSERT INTO dbo.avatar_decorations (id, asset, approved, uploader_id, [public], allowed_user_ids, allowed_guild_ids, allowed_role_ids)
+            SELECT @sku, @asset, 1, NULL, 1, '[]', '[]', '[]'
+            WHERE NOT EXISTS (SELECT 1 FROM dbo.avatar_decorations WITH (UPDLOCK,HOLDLOCK) WHERE id=@sku);
+            """, tx, ("sku", sku), ("asset", asset)))
+            await materialize.ExecuteNonQueryAsync(ct);
+        return JsonSerializer.Serialize(new { asset, sku_id = AccountSql.Id(sku), expires_at = (string?)null });
     }
 
     private static async Task<string?> DisplayStyle(SqlConnection db, SqlTransaction tx, long user, Dictionary<string,JsonElement> fields, CancellationToken ct)

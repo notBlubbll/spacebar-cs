@@ -438,7 +438,7 @@ public static partial class AccountEndpoints
         {
             // The decoration id is a foreign key into avatar_decorations: when the SKU is not
             // known locally both columns clear together instead of failing the update.
-            var decoration = decorationId is long sku ? await DecorationData(db,tx,me.UserId,sku,ct) : null;
+            var decoration = decorationId is long sku ? await DecorationData(db,tx,http.RequestServices,me.UserId,sku,ct) : null;
             changes["avatar_decoration_id"]=decoration is null ? null : decorationId;
             changes["avatar_decoration_data"]=decoration;
         }
@@ -456,8 +456,8 @@ public static partial class AccountEndpoints
             await RecordRecentAvatar(db,tx,me.UserId,avatarHash,avatarDescription,snowflakes.Next(),ct);
         if (requestedFlags is long flagBits) changes["flags"] = flagBits;
         if (typingSet) changes["typing_indicator_style"] = await NormalizeTypingIndicator(db,tx,typingValue,ct);
-        if (nameplateSet) changes["collectibles"] = await Nameplate(db,tx,me.UserId,nameplateSku,ct);
-        if (collectiblesSet || effectSet) changes["profile_collectibles"] = await ProfileCollectibles(db,tx,me.UserId,collectiblesSet,collectiblesValue,effectSet,effectId,ct);
+        if (nameplateSet) changes["collectibles"] = await Nameplate(db,tx,http.RequestServices,me.UserId,nameplateSku,ct);
+        if (collectiblesSet || effectSet) changes["profile_collectibles"] = await ProfileCollectibles(db,tx,http.RequestServices,me.UserId,collectiblesSet,collectiblesValue,effectSet,effectId,ct);
         if (globalNameSet)
         {
             await using var g = AccountSql.Command(db,"UPDATE dbo.users SET data=JSON_MODIFY(data,'$.global_name',@v) WHERE id=@id;",tx,("v",globalName),("id",me.UserId));
@@ -738,29 +738,60 @@ public static partial class AccountEndpoints
 
     // Resolves a SKU from the store catalogue. type is the upstream CollectibleItemType (0 decoration,
     // 1 profile effect, 2 nameplate, 3 profile frame); null accepts any type.
-    private static async Task<(long Id, int Type, string Name, string Label, string? Palette)?> StoreItem(
-        SqlConnection db, SqlTransaction tx, string sku, int? type, CancellationToken ct)
+    // A collectible can be a seeded store_items row, a shop product that only exists as a granted
+    // store_skus row, or a mirrored product that was never materialized. Asset is only set for rows
+    // that carry art (decorations/nameplates); profile effects and frames need just id/type.
+    private static async Task<(long Id, int Type, string Name, string Label, string? Palette, string? Asset)?> StoreItem(
+        SqlConnection db, SqlTransaction tx, IServiceProvider? services, string sku, int? type, CancellationToken ct)
     {
         if (!long.TryParse(sku, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0) return null;
-        await using var cmd = type is int wanted
-            ? AccountSql.Command(db, "SELECT id,type,name,label,JSON_VALUE(data,'$.palette') FROM dbo.store_items WHERE id=@id AND type=@type;", tx, ("id", id), ("type", wanted))
-            : AccountSql.Command(db, "SELECT id,type,name,label,JSON_VALUE(data,'$.palette') FROM dbo.store_items WHERE id=@id;", tx, ("id", id));
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) return null;
-        return (reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4));
+        await using (var cmd = AccountSql.Command(db, """
+            SELECT id,type,name,ISNULL(label,''),JSON_VALUE(data,'$.palette'),
+                   COALESCE(JSON_VALUE(data,'$.assets.animated'),JSON_VALUE(data,'$.assets.static'))
+            FROM dbo.store_items WHERE id=@id;
+            """, tx, ("id", id)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            if (await reader.ReadAsync(ct))
+            {
+                var seeded = (reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5));
+                if (type is null || type == seeded.Item2) return seeded;
+            }
+        // Embedded collectibles mirror: the authoritative art/label source for shop products,
+        // including ones that were also materialized as store_skus rows by the grant path.
+        if (services is not null && CommunityEndpoints.MirroredProduct(services, sku) is { } product)
+        {
+            var productType = product.GetValueOrDefault("type") is int value ? value : -1;
+            if (type is null || type == productType)
+            {
+                var item = product.GetValueOrDefault("items") is object[] { Length: > 0 } items ? items[0] as Dictionary<string, object?> : null;
+                return (id, productType, product.GetValueOrDefault("name") as string ?? sku,
+                    item?.GetValueOrDefault("label") as string ?? "", item?.GetValueOrDefault("palette") as string,
+                    item?.GetValueOrDefault("asset") as string);
+            }
+        }
+        await using (var cmd = AccountSql.Command(db, "SELECT id,type,name FROM dbo.store_skus WHERE id=@id;", tx, ("id", id)))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            if (await reader.ReadAsync(ct))
+            {
+                // store_skus.id is a varchar; store_items.id is bigint.
+                var granted = (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), reader.GetInt32(1), reader.GetString(2), "", (string?)null, (string?)null);
+                if (type is null || type == granted.Item2) return granted;
+            }
+        return null;
     }
 
-    private static async Task<string> Nameplate(SqlConnection db, SqlTransaction tx, long userId, string? sku, CancellationToken ct)
+    private static async Task<string> Nameplate(SqlConnection db, SqlTransaction tx, IServiceProvider? services, long userId, string? sku, CancellationToken ct)
     {
         string? current;
         await using (var read = AccountSql.Command(db, "SELECT collectibles FROM dbo.users WITH (UPDLOCK,HOLDLOCK) WHERE id=@id;", tx, ("id", userId)))
             current = await read.ExecuteScalarAsync(ct) as string;
         var node = current is not null && JsonNode.Parse(current) is JsonObject stored ? stored : new JsonObject();
-        var item = sku is null ? null : await StoreItem(db, tx, sku, 2, ct);
+        var item = sku is null ? null : await StoreItem(db, tx, services, sku, 2, ct);
         // Unknown SKUs from the client's cache clear the nameplate instead of rejecting the update.
         if (item is not { } plate) node["nameplate"] = null;
         else node["nameplate"] = new JsonObject {
-            ["asset"] = "nameplates/custom/" + AccountSql.Id(plate.Id) + "/", ["sku_id"] = AccountSql.Id(plate.Id),
+            ["asset"] = plate.Asset ?? "nameplates/custom/" + AccountSql.Id(plate.Id) + "/", ["sku_id"] = AccountSql.Id(plate.Id),
             ["label"] = plate.Label, ["palette"] = plate.Palette ?? "", ["expires_at"] = null
         };
         return node.ToJsonString();
@@ -773,7 +804,7 @@ public static partial class AccountEndpoints
                 items.RemoveAt(i);
     }
 
-    private static async Task<string> ProfileCollectibles(SqlConnection db, SqlTransaction tx, long userId,
+    private static async Task<string> ProfileCollectibles(SqlConnection db, SqlTransaction tx, IServiceProvider? services, long userId,
         bool replace, JsonElement skuIds, bool effectChanged, string? effectId, CancellationToken ct)
     {
         string? current;
@@ -791,7 +822,8 @@ public static partial class AccountEndpoints
                     if (entry.ValueKind != JsonValueKind.String) throw Field("collectibles_sku_ids", "BASE_TYPE_INVALID", "Expected a list of SKU strings.");
                     var sku = entry.GetString()!;
                     // Unknown SKUs from the client's cache are dropped, not fatal to the save.
-                    var item = await StoreItem(db, tx, sku, 1, ct) ?? await StoreItem(db, tx, sku, 3, ct);
+                    var item = await StoreItem(db, tx, services, sku, 0, ct) ?? await StoreItem(db, tx, services, sku, 1, ct)
+                        ?? await StoreItem(db, tx, services, sku, 2, ct) ?? await StoreItem(db, tx, services, sku, 3, ct);
                     if (item is not { } owned) continue;
                     RemoveCollectibleType(items, owned.Type);
                     items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(owned.Id), ["type"] = owned.Type, ["expires_at"] = null });
@@ -802,7 +834,7 @@ public static partial class AccountEndpoints
         if (effectChanged)
         {
             RemoveCollectibleType(items, 1);
-            if (effectId is not null && await StoreItem(db, tx, effectId, 1, ct) is { } effect)
+            if (effectId is not null && await StoreItem(db, tx, services, effectId, 1, ct) is { } effect)
                 items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(effect.Id), ["type"] = effect.Type, ["expires_at"] = null });
         }
         return items.ToJsonString();
