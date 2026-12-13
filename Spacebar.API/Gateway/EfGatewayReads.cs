@@ -2,10 +2,10 @@
 // EF Core read probes for the Gateway module. Only pure autocommit reads on paths
 // without a transaction use them (READY hydration, guild-op handling): everything the
 // Serializable voice/disconnect transactions touch, every FOR JSON/OPENJSON/OUTER APPLY
-// projection, dbo.read_states/dbo.recipients (no entities) and dbo.user_settings_protos
-// (no entity) stay on the raw layer. Row conversions mirror AccountSql.Row (id/*_id
-// longs to invariant strings, timestamps to UTC DateTimeOffset, named JSON columns to
-// JsonElements) so READY and guild-op payloads stay byte-identical.
+// projection, dbo.recipients and dbo.user_settings_protos (no entity) stay on the raw
+// layer. Row conversions mirror AccountSql.Row (id/*_id longs to invariant strings,
+// timestamps to UTC DateTimeOffset, named JSON columns to JsonElements) so READY and
+// guild-op payloads stay byte-identical.
 using System.Data.Common;
 using System.Globalization;
 using System.Text.Json;
@@ -277,16 +277,29 @@ internal static class EfGatewayReads
             ("name", (object?)c.Name), ("owner_id", (object?)c.OwnerId))).ToList();
     }
 
-    // Read-state entries (was SELECT channel_id id,channel_id,last_message_id,last_pin_timestamp,
-    // mention_count FROM dbo.read_states WHERE user_id=@u). No ordering, matching the raw query.
+    // Read-state entries (READY read_state.entries; read-state.mdx Read State Object). A channel row
+    // carries channel_id; a non-channel row (read_state_type other than 0) keeps its resource in
+    // resource_id and has channel_id NULL (0088_read_state_resources.sql), so the entry's id is the
+    // resource id the client keys it by and channel_id is left out. No ordering, matching the raw query.
     internal static async Task<List<JsonObject>> ReadStates(SpacebarDbContext ctx, CancellationToken ct, long userId)
     {
         var rows = await ctx.ReadStates.AsNoTracking().Where(r => r.UserId == userId)
-            .Select(r => new { r.ChannelId, r.LastMessageId, r.LastPinTimestamp, r.MentionCount }).ToListAsync(ct);
-        return rows.Select(r => Node([],
-            ("id", (object?)r.ChannelId), ("channel_id", (object?)r.ChannelId),
-            ("last_message_id", (object?)r.LastMessageId), ("last_pin_timestamp", (object?)r.LastPinTimestamp),
-            ("mention_count", (object?)r.MentionCount))).ToList();
+            .Select(r => new {
+                r.Id, r.ChannelId, r.ResourceId, r.LastMessageId, r.LastPinTimestamp, r.MentionCount,
+                r.BadgeCount, r.ReadStateType, r.Flags, r.LastAckedId
+            }).ToListAsync(ct);
+        return rows.Select(r =>
+        {
+            List<(string Key, object? Value)> cells =
+            [
+                ("id", r.ChannelId ?? r.ResourceId ?? r.Id),
+                ("last_message_id", r.LastMessageId), ("last_pin_timestamp", r.LastPinTimestamp),
+                ("mention_count", r.MentionCount), ("badge_count", r.BadgeCount),
+                ("read_state_type", r.ReadStateType), ("flags", r.Flags), ("last_acked_id", r.LastAckedId)
+            ];
+            if (r.ChannelId is long channel) cells.Insert(1, ("channel_id", channel));
+            return Node([], cells.ToArray());
+        }).ToList();
     }
 
     // Stored settings proto (was SELECT user_settings FROM dbo.user_settings_protos WHERE user_id=@u).

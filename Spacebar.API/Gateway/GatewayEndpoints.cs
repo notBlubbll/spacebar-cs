@@ -553,9 +553,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         string url = http.RequestServices.GetRequiredService<InstanceSettings>().Gateway;
 
         long traceStart = Stopwatch.GetTimestamp();
-        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("ZZMARKER1 identify: hydrate start user={User}", me.UserId);
         var (db, snapshot) = await HydrateReady(presence, properties, clientStateV2, url, gatewaySessionId);
-        http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: hydrate done user={User}", me.UserId);
         await using (db)
         {
             if (snapshot.Ready is Dictionary<string, object?> ready)
@@ -581,9 +579,7 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
                 };
                 ready["_trace"] = new[] { JsonSerializer.Serialize(traceRoot) };
             }
-            http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: before resume create");
             resumeState = events.CreateResume(sub, gatewaySessionId!, me.DeviceId, deviceLease, CreateCleanup(DateTime.UtcNow, me, deviceLease), this);
-            http.RequestServices.GetRequiredService<ILogger<GatewayConnection>>().LogInformation("identify: before READY dispatch");
             await Dispatch("READY", snapshot.Ready);
             foreach (var guild in snapshot.BotGuilds) await Dispatch("GUILD_CREATE", guild);
             await Dispatch("READY_SUPPLEMENTAL", snapshot.Supplemental);
@@ -637,7 +633,10 @@ internal sealed class GatewayConnection(HttpContext http, WebSocket socket, Gate
         string? token = GatewayInput.Text(data, "token");
         string? session = GatewayInput.Text(data, "session_id");
         int seq = GatewayInput.Int(data, "seq", -1, 0, int.MaxValue);
-        if (token == null || session is not { Length: 32 } || session.Any(c => !char.IsAsciiHexDigit(c)) || seq < 0)
+        // This server's session ids are the 10-character device ids the JWT's "did" claim carries
+        // (SpacebarSessions), not Discord's 32-hex form, so only a bounded non-empty id is checked
+        // here: TryResume below is the authority on whether it names a live session.
+        if (token == null || session is not { Length: >= 1 and <= 128 } || seq < 0)
         { await Send(new { op = 9, d = false }); return; }
 
         // CheckIdentity re-validates the RESUME token live against the DB (SpacebarSessions.LookupAsync
