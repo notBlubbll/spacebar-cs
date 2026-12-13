@@ -42,6 +42,9 @@ public static partial class BadgeEndpoints
     {
         app.MapGet("/api/users/{userId:long}/badges", GetUserBadgesDoc)
             .AddEndpointFilter(InstanceEndpoints.RequireSession);
+        app.MapGet("/api/users/@me/badges", (HttpContext http, SpacebarDatabase database, InstanceSettings settings, CancellationToken ct) =>
+                GetUserBadgesDoc(ClientCompatibility.UserId(http), http, database, settings, ct))
+            .AddEndpointFilter(InstanceEndpoints.RequireSession);
         // Single badge: the legacy handler answers an empty placeholder, these serve the documented
         // User Badge structure (account-age badge id 18 is the tenure badge).
         app.MapGet("/api/users/@me/badges/{badgeId}", SelfBadgeDoc)
