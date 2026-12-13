@@ -185,12 +185,12 @@ def run_contract(origin, datasource):
     _, nested = call("GET", f"/collectibles-products/{bundle['bundled_products'][0]['sku_id']}", owner)
     assert nested["sku_id"] == bundle["bundled_products"][0]["sku_id"], nested
     checks += 1
-    _, missing = call("GET", "/collectibles-products/123", owner, expected=404)
-    assert missing["code"] == 10027 and missing["message"] == "Unknown SKU", missing
+    # Unknown SKUs answer a placeholder product so quest-reward and hardcoded client cards render.
+    _, missing = call("GET", "/collectibles-products/123", owner)
+    assert missing["sku_id"] == "123" and missing["items"] == [], missing
     checks += 1
-    # The one non-badge external SKU in the mirror (3-Day Nitro Credit) is unusable and unindexed.
-    _, external = call("GET", "/collectibles-products/1333912750274904064", owner, expected=404)
-    assert external["code"] == 10027, external
+    _, external = call("GET", "/collectibles-products/1333912750274904064", owner)
+    assert external["sku_id"] == "1333912750274904064", external
     checks += 1
 
     # virtual-currency redeem and the premium claim. The Orbs badge is the only orb-priced SKU.

@@ -152,8 +152,14 @@ public static partial class AccountEndpoints
         }
         using var ws = await http.WebSockets.AcceptWebSocketAsync();
         var origin = http.Request.Headers.Origin.ToString();
+        // The client opens this socket from the web origin while the host is the gateway host,
+        // so the configured public origin is an allowed authority as well.
+        string? publicOrigin = http.RequestServices.GetRequiredService<InstanceSettings>().PublicOrigin;
         if (origin.Length > 0 && origin != "null" &&
-            (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) || !string.Equals(originUri.Authority, http.Request.Host.Value, StringComparison.OrdinalIgnoreCase)))
+            (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) ||
+             !string.Equals(originUri.Authority, http.Request.Host.Value, StringComparison.OrdinalIgnoreCase) &&
+             !(Uri.TryCreate(publicOrigin, UriKind.Absolute, out var publicUri) &&
+               string.Equals(originUri.Authority, publicUri.Authority, StringComparison.OrdinalIgnoreCase))))
         {
             using var reject = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try { await ws.CloseAsync((WebSocketCloseStatus)4000, "Invalid origin", reject.Token); }

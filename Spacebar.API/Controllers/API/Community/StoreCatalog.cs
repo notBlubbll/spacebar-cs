@@ -245,8 +245,28 @@ public static partial class CommunityEndpoints
     {
         var catalog = await PublicCatalog(r);
         var sku = r.Param("sku_id");
-        var product = catalog.Products.FirstOrDefault(row => Equals(row["sku_id"], sku))
-            ?? throw new Failure(404, 10027, "Unknown SKU");
+        var product = catalog.Products.FirstOrDefault(row => Equals(row["sku_id"], sku));
+        if (product is null)
+        {
+            // Quest rewards and hardcoded client SKUs can name products this instance never seeded;
+            // answer a stable placeholder so their cards render instead of an empty slot.
+            product = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["sku_id"] = sku,
+                ["name"] = "Collectible",
+                ["summary"] = " ",
+                ["store_listing_id"] = sku,
+                ["prices"] = new Dictionary<string, object?>(),
+                ["items"] = Array.Empty<object>(),
+                ["type"] = 0,
+                ["premium_type"] = 0,
+                ["category_sku_id"] = null,
+                ["google_sku_ids"] = new Dictionary<string, object?>(),
+                ["is_first_party"] = true,
+                ["unpublished_at"] = null,
+                ["hide_badge"] = false,
+            };
+        }
         return Results.Json(product);
     }
 
