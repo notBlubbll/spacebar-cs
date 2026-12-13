@@ -710,6 +710,11 @@ def main():
                 # decompressor, like the client's streaming decoder.
                 unzstd = zstd.ZstdDecompressor() if compression == "zstd-stream" else None
                 deflater = zlib.compressobj() if compression == "zlib-stream" else None
+                # The gateway keeps one zstd stream per connection and flushes a frame per send
+                # (GatewayCodec: a fresh frame per send breaks the client's streaming decoder), so
+                # the client side has to decode it as a stream too - one-shot decompress rejects
+                # the unterminated frame after the first flush.
+                unzstd = zstd.ZstdDecompressor() if compression == "zstd-stream" else None
 
                 def translate(raw):
                     if compression == "zlib-stream": raw = inflater.decompress(raw)

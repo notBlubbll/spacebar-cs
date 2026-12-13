@@ -163,7 +163,9 @@ def run_contract(origin):
     frame(ws, 2, {"token": resumer, "capabilities": 0, "presence": {"status": "online", "activities": []}})
     ready = recv(ws); assert (ready["t"], ready["s"]) == ("READY", 0), ready
     session_id = ready["d"]["session_id"]
-    assert isinstance(session_id, str) and len(session_id) == 32, session_id
+    # This server's session ids are the JWT "did" device ids: 10 upper-case letters
+    # (SpacebarSessions), not Discord's 32-hex form.
+    assert isinstance(session_id, str) and len(session_id) == 10 and session_id.isalpha() and session_id.isupper(), session_id
     supplemental = recv(ws); assert (supplemental["t"], supplemental["s"]) == ("READY_SUPPLEMENTAL", 1), supplemental
     last_seq = supplemental["s"]
     checks += 1

@@ -356,19 +356,24 @@ public sealed class GuildInsightsRollupService : BackgroundService
             BEGIN
                 MERGE dbo.guild_insights_rollup AS t
                 USING (
-                    SELECT m.guild_id, COUNT_BIG(*) n, 0 AS leaves, 0 AS messages, 0 AS voice_minutes
-                    FROM dbo.members m WHERE m.joined_at>=@start AND m.joined_at<@end GROUP BY m.guild_id
-                    UNION ALL
-                    SELECT TRY_CONVERT(bigint,a.guild_id), 0, COUNT_BIG(*), 0, 0
-                    FROM dbo.audit_logs a
-                    WHERE a.action_type IN (20,22) AND a.id>=@startId AND a.id<@endId
-                      AND TRY_CONVERT(bigint,a.guild_id) IS NOT NULL
-                    GROUP BY TRY_CONVERT(bigint,a.guild_id)
-                    UNION ALL
-                    SELECT msg.guild_id, 0, 0, COUNT_BIG(*), 0
-                    FROM dbo.messages msg
-                    WHERE msg.guild_id IS NOT NULL AND msg.[timestamp]>=@start AND msg.[timestamp]<@end
-                    GROUP BY msg.guild_id
+                    -- One row per guild: a guild with both joins and messages on the same day appears
+                    -- in two union branches, and MERGE rejects (or double-inserts) duplicate source keys.
+                    SELECT guild_id, SUM(joins) joins, SUM(leaves) leaves, SUM(messages) messages, SUM(voice_minutes) voice_minutes
+                    FROM (
+                        SELECT m.guild_id, COUNT_BIG(*) joins, 0 AS leaves, 0 AS messages, 0 AS voice_minutes
+                        FROM dbo.members m WHERE m.joined_at>=@start AND m.joined_at<@end GROUP BY m.guild_id
+                        UNION ALL
+                        SELECT TRY_CONVERT(bigint,a.guild_id), 0, COUNT_BIG(*), 0, 0
+                        FROM dbo.audit_logs a
+                        WHERE a.action_type IN (20,22) AND a.id>=@startId AND a.id<@endId
+                          AND TRY_CONVERT(bigint,a.guild_id) IS NOT NULL
+                        GROUP BY TRY_CONVERT(bigint,a.guild_id)
+                        UNION ALL
+                        SELECT msg.guild_id, 0, 0, COUNT_BIG(*), 0
+                        FROM dbo.messages msg
+                        WHERE msg.guild_id IS NOT NULL AND msg.[timestamp]>=@start AND msg.[timestamp]<@end
+                        GROUP BY msg.guild_id
+                    ) parts GROUP BY guild_id
                 ) AS s (guild_id, joins, leaves, messages, voice_minutes)
                 ON t.guild_id=s.guild_id AND t.day=@day
                 WHEN MATCHED THEN UPDATE SET t.joins=t.joins+s.joins, t.leaves=t.leaves+s.leaves,
