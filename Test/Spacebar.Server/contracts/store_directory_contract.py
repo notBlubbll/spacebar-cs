@@ -358,7 +358,7 @@ def run_contract(origin, datasource):
         assert response.status == 404 and response.headers.get("Content-Type", "").startswith("text/plain")
         assert response.read().decode() == "Not Found"
     _, plans = call("GET", "/store/published-listings/skus/521842865731534868/subscription-plans", owner)
-    assert [row["id"] for row in plans] == ["511651856145973248", "511651860671627264"], plans
+    assert [row["id"] for row in plans["subscription_plans"]] == ["511651856145973248", "511651860671627264"], plans
     _, app_plans = call("GET", "/store/published-listings/applications/not-a-number/subscription-plans", owner)
     assert app_plans[0]["fallback_price"] == 499 and app_plans[0]["currency"] == "eur", app_plans
     checks += 1

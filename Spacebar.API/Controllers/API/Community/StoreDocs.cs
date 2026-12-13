@@ -912,18 +912,44 @@ internal static class StoreDocs
     {
         // subscription-plans.ts answers res.sendStatus(404): Express sends text/plain.
         var sku = await TrySkuRow(r, r.Route("skuId"));
-        if (sku is null && r.Route("skuId") == "521842865731534868") return Results.Json(NitroPlans());
+        string skuId = r.Route("skuId");
+        if (sku is null && NitroPlans(skuId) is { } nitro)
+            return Results.Json(SkuListingJson(skuId, null, nitro.EnumerateArray().Select(node => (object)node.Clone()).ToArray()));
         if (sku is null) return Results.Text("Not Found", statusCode: 404);
-        return Results.Json(PlansFor(r, sku, false).Select(plan => PlanJson(plan, true)).ToArray());
+        return Results.Json(SkuListingJson(skuId, sku, PlansFor(r, sku, false).Select(plan => (object)PlanJson(plan, true)).ToArray()));
     }
 
-    // The legacy free-Nitro SKU only exists in the upstream store fixture.
-    private static JsonElement NitroPlans()
+    // The client decodes one SubscriptionListing (struct field list), not a bare plan array.
+    private static Dictionary<string, object?> SkuListingJson(string skuId, GuildRow? sku, object[] plans) => new(StringComparer.Ordinal)
+    {
+        ["id"] = skuId,
+        ["sku_id"] = skuId,
+        ["application_id"] = sku is null ? null : sku.GetValueOrDefault("application_id"),
+        ["image_asset"] = null,
+        ["cover_image_asset"] = null,
+        ["role_id"] = null,
+        ["published"] = true,
+        ["archived"] = false,
+        ["soft_deleted"] = false,
+        ["subscription_plans"] = plans,
+        ["role_benefits"] = Array.Empty<object>(),
+        ["full_server_gate"] = false,
+        ["store_page_enabled"] = true,
+        ["store_page_primary_color"] = null,
+        ["store_page_trailer_url"] = null,
+        ["store_page_show_subscriber_count"] = false,
+        ["store_page_guild_products_default_sort"] = 0,
+        ["server_shop_tab_order"] = 0,
+        ["store_page_slug"] = null,
+    };
+
+    // The legacy free-Nitro SKUs only exist in the upstream store fixture.
+    private static JsonElement? NitroPlans(string skuId)
     {
         using var stream = typeof(StoreDocs).Assembly.GetManifestResourceStream("Spacebar.Server.API.Resources.Assets.store.json")
             ?? throw new InvalidDataException("Missing upstream store fixtures.");
         using var store = JsonDocument.Parse(stream);
-        return store.RootElement.GetProperty("skuPlans").GetProperty("521842865731534868").Clone();
+        return store.RootElement.GetProperty("skuPlans").TryGetProperty(skuId, out var plans) ? plans.Clone() : null;
     }
 
     private static async Task<IResult> BulkPublishedSkuPlans(GuildRequest r)

@@ -15,7 +15,8 @@ internal static class InstanceEndpoints
         foreach (var path in new[] { "/healthz", "/readyz", "/api/-/healthz", "/api/-/readyz" })
             app.MapGet(path, DatabaseHealth);
 
-        MapAsset(app, "/", "index.html", "text/html; charset=utf-8");
+        foreach (var spa in new[] { "/", "/login", "/register", "/register/phone", "/verify-email-pending" })
+            MapAsset(app, spa, "index.html", "text/html; charset=utf-8");
         MapAsset(app, "/widget", "widget.html", "text/html; charset=utf-8");
         MapAsset(app, "/verify-email", "verify.html", "text/html; charset=utf-8");
         MapAsset(app, "/static/logo.png", "logo.png", "image/png");
