@@ -1552,7 +1552,11 @@ public static class AdminUsersAndConfig
             new object[] { 1201459052L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 1165298734L, 0, 0, 0, 0, -1, 0, 0 },
             new object[] { 2449862875L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 919636605L, 0, 0, 0, 0, -1, 0, 0 },
             new object[] { 2567563569L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3454738111L, 0, 0, 0, 0, -1, 0, 0 },
-            new object[] { 2208670926L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3339844856L, 0, 0, 0, 0, -1, 0, 0 }];
+            new object[] { 2208670926L, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3339844856L, 0, 0, 0, 0, -1, 0, 0 },
+            // Full xxh64 digests: the client's experiment store keys by the 64-bit name hash.
+            new object[] { 5004884769429742444UL, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 3949804747083276507UL, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 14838550155510335793UL, 0, 0, 0, 0, -1, 0, 0 }, new object[] { 14326474849560081102UL, 0, 0, 0, 0, -1, 0, 0 },
+            new object[] { 10672813662031473463UL, 0, 0, 0, 0, -1, 0, 0 }];
 
     internal static Task<Dictionary<string, JsonElement>> GuildExperimentGrants(SqlConnection db, SqlTransaction? tx, CancellationToken ct) =>
         ReadConfigObject(db, tx, "experiments_guilds", ct);
