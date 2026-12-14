@@ -1364,23 +1364,15 @@
     "properties": {
      "allow_list": {
       "type": "array",
-      "items": [
-       {
-        "type": "string"
-       }
-      ],
-      "minItems": 1,
-      "maxItems": 1
+      "items": {
+       "type": "string"
+      }
      },
      "presets": {
       "type": "array",
-      "items": [
-       {
-        "type": "integer"
-       }
-      ],
-      "minItems": 1,
-      "maxItems": 1
+      "items": {
+       "type": "integer"
+      }
      }
     },
     "required": [
@@ -1393,33 +1385,21 @@
     "properties": {
      "allow_list": {
       "type": "array",
-      "items": [
-       {
-        "type": "string"
-       }
-      ],
-      "minItems": 1,
-      "maxItems": 1
+      "items": {
+       "type": "string"
+      }
      },
      "keyword_filter": {
       "type": "array",
-      "items": [
-       {
-        "type": "string"
-       }
-      ],
-      "minItems": 1,
-      "maxItems": 1
+      "items": {
+       "type": "string"
+      }
      },
      "regex_patterns": {
       "type": "array",
-      "items": [
-       {
-        "type": "string"
-       }
-      ],
-      "minItems": 1,
-      "maxItems": 1
+      "items": {
+       "type": "string"
+      }
      }
     },
     "required": [
