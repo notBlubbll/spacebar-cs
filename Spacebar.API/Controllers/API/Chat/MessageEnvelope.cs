@@ -30,6 +30,14 @@ internal static class MessageEnvelope
     private static string? Text(JsonObject value, string name) =>
         value[name] is JsonValue node && node.GetValueKind() == JsonValueKind.String && node.TryGetValue<string>(out var text) ? text : null;
 
+    private static async Task<bool> HasActiveDeviceAsync(SqlConnection db, long userId, CancellationToken ct)
+    {
+        await using var cmd = AccountSql.Command(db,
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.e2ee_devices WHERE user_id=@u AND status='active') OR EXISTS(SELECT 1 FROM dbo.e2ee_identities WHERE user_id=@u) THEN 1 ELSE 0 END;",
+            null, ("u", userId));
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) == 1;
+    }
+
     private static int? Integer(JsonObject value, string name) =>
         value[name] is JsonValue node && node.GetValueKind() == JsonValueKind.Number && node.TryGetValue<int>(out var number) ? number : null;
 
@@ -61,8 +69,11 @@ internal static class MessageEnvelope
         if (!body.ContainsKey("encrypted"))
         {
             // discord-oss applyE2eeToMessage refuses a plaintext create once the channel is encrypted.
+            // Clients without E2EE (Gravecord) register no device and keep sending plaintext, so
+            // only an author with an active device is held to the encrypted envelope.
             if (channelEncrypted && !editing
-                && body["content"] is JsonValue plain && plain.TryGetValue<string>(out var plainText) && !string.IsNullOrWhiteSpace(plainText))
+                && body["content"] is JsonValue plain && plain.TryGetValue<string>(out var plainText) && !string.IsNullOrWhiteSpace(plainText)
+                && await HasActiveDeviceAsync(db, authorId, ct))
                 throw new ChatEndpoints.ChatError(400, 90002, "E2EE_REQUIRED");
             return null;
         }
