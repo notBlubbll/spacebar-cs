@@ -224,7 +224,13 @@ def main(dll):
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-games-") as directory:
         run("sqllocaldb", "create", instance, "-s")
+        for _ in range(40):
+            probe = subprocess.run(("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "SELECT 1;"), capture_output=True)
+            if probe.returncode == 0: break
+            time.sleep(0.5)
         try:
+            account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            subprocess.run(("icacls", str(Path(directory)), "/grant", account + ":(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"), capture_output=True)
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "

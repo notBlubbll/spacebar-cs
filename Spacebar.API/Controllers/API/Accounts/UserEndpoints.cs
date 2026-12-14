@@ -741,6 +741,9 @@ public static partial class AccountEndpoints
     // A collectible can be a seeded store_items row, a shop product that only exists as a granted
     // store_skus row, or a mirrored product that was never materialized. Asset is only set for rows
     // that carry art (decorations/nameplates); profile effects and frames need just id/type.
+    internal static Task<(long Id, int Type, string Name, string Label, string? Palette, string? Asset)?> AdminStoreItem(
+        SqlConnection db, SqlTransaction tx, IServiceProvider services, string sku, CancellationToken ct) => StoreItem(db, tx, services, sku, null, ct);
+
     private static async Task<(long Id, int Type, string Name, string Label, string? Palette, string? Asset)?> StoreItem(
         SqlConnection db, SqlTransaction tx, IServiceProvider? services, string sku, int? type, CancellationToken ct)
     {
@@ -788,7 +791,8 @@ public static partial class AccountEndpoints
             current = await read.ExecuteScalarAsync(ct) as string;
         var node = current is not null && JsonNode.Parse(current) is JsonObject stored ? stored : new JsonObject();
         var item = sku is null ? null : await StoreItem(db, tx, services, sku, 2, ct);
-        // Unknown SKUs from the client's cache clear the nameplate instead of rejecting the update.
+        // A null SKU clears the nameplate; a supplied SKU must exist.
+        if (sku is not null && item is null) throw Field("nameplate_sku_id", "50057", "Invalid SKU.");
         if (item is not { } plate) node["nameplate"] = null;
         else node["nameplate"] = new JsonObject {
             ["asset"] = plate.Asset ?? "nameplates/custom/" + AccountSql.Id(plate.Id) + "/", ["sku_id"] = AccountSql.Id(plate.Id),
@@ -834,8 +838,11 @@ public static partial class AccountEndpoints
         if (effectChanged)
         {
             RemoveCollectibleType(items, 1);
-            if (effectId is not null && await StoreItem(db, tx, services, effectId, 1, ct) is { } effect)
+            if (effectId is not null)
+            {
+                if (await StoreItem(db, tx, services, effectId, 1, ct) is not { } effect) throw Field("profile_effect_id", "50057", "Invalid SKU.");
                 items.Add(new JsonObject { ["sku_id"] = AccountSql.Id(effect.Id), ["type"] = effect.Type, ["expires_at"] = null });
+            }
         }
         return items.ToJsonString();
     }

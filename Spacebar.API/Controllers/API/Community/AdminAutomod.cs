@@ -364,7 +364,8 @@ public static class AdminAutomod
     {
         await using var db = await database.OpenAsync(ct);
         var stored = await LoadSettingsAsync(db, ct);
-        var settings = AutomodUiSettings(stored);
+        // The overview mirrors the engine settings shape (PascalCase), like the PATCH response.
+        var settings = stored;
         var now = DateTime.UtcNow;
         var day = new Dictionary<string, long>();
         var week = new Dictionary<string, long>();

@@ -82,6 +82,8 @@ def unpack(data):
         if tag == b's': return {b'true': True, b'false': False, b'nil': None}[take(integer(1))]
         if tag == b'a': return integer(1)
         if tag == b'b': return struct.unpack('>i', take(4))[0]
+        if tag == b'F': return struct.unpack('>d', take(8))[0]
+        if tag == b'f': return struct.unpack('>f', take(4))[0]
         if tag == b'n':
             n, sign = take(2)
             return int.from_bytes(take(n), 'little') * (-1 if sign else 1)

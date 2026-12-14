@@ -77,6 +77,8 @@ public static class OldcordCompat
         admin.MapDelete("/staff/{userId:long}", AdminStaffDelete).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ManageStaff));
         admin.MapDelete("/staff/{userId:long}/audit-logs", AdminStaffClearAudit).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ManageStaff));
         admin.MapGet("/staff/audit-logs", AdminStaffAuditLogs).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewAuditLog));
+        // Singular alias kept for the admin UI bundle.
+        admin.MapGet("/staff/audit-log", AdminStaffAuditLogs).AddEndpointFilter(AdminAccess.Gate(AdminAccess.ViewAuditLog));
         admin.MapPost("/settings", AdminSettingsPost).AddEndpointFilter(AdminAccess.Gate(AdminAccess.Operator));
         admin.MapPost("/users/{userId:long}/moderate/disable", AdminModerateDisable)
             .AddEndpointFilter(AdminAccess.Gate(AdminAccess.ModerateUsers));

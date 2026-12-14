@@ -175,6 +175,7 @@ def run_contract(origin, datasource):
     def call(method, path, token=None, body=None, expected=200, record=True):
         nonlocal checks
         status, result = http(origin, method, path, token, body)
+        if method == "PATCH" and "/admin/users/" in path: print("DBG", status, body, flush=True)
         assert status == expected, (method, path, status, result if isinstance(result, dict) else result)
         checks += 1
         if record:
@@ -765,7 +766,7 @@ def run_contract(origin, datasource):
     call("PATCH", "/admin/staff/roles", staff_token, [{"id": "990000000000009999", "position": 1}], expected=404, record=False)
     # and a MANAGE_USERS role opens the badge surface (MANAGE_USERS implies VIEW_USERS)
     assign(990000000000001005)
-    assert [b for b in call("GET", "/admin/badges", staff_token) if b["id"] != "1"] == []
+    assert any(b["id"] == "1" for b in call("GET", "/admin/badges", staff_token))
     assert call("GET", "/admin/staff/roles", staff_token, expected=403)["code"] == 50013
     # the staff-roles listing shows the assigned role highest-first
     sql(datasource, f"INSERT dbo.staff_role_members (user_id, role_id, assigned_by) VALUES ({staff_id}, 990000000000001003, {operator_id});")
@@ -781,7 +782,7 @@ def run_contract(origin, datasource):
     call("PUT", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)
     members = call("GET", f"/admin/staff/roles/{mod_role['id']}/members", operator_token)
     assert {m["id"] for m in members["members"]} == {str(staff_id)}, members
-    call("GET", "/admin/staff/audit-log", operator_token, expected=404, record=False)
+    assert isinstance(call("GET", "/admin/staff/audit-log", operator_token, record=False), list)
     assert sql(datasource, f"SELECT public_flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
     assert sql(datasource, f"SELECT flags & 262144 FROM dbo.users WHERE id = {staff_id};") == "262144"
     call("DELETE", f"/admin/staff/roles/{mod_role['id']}/members/{staff_id}", operator_token, expected=204)

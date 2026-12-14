@@ -217,8 +217,8 @@ public static partial class AccountEndpoints
                 await using var reader = await app.ExecuteReaderAsync(ct);
                 if (!await reader.ReadAsync(ct))
                 {
-                    // The client can cache an application (a detected game) this instance never
-                    // imported; keep the widget instead of failing the whole widgets update.
+                    // An application the instance never imported cannot have a profile widget.
+                    throw Field($"widgets.{index}.data", "BASE_TYPE_INVALID", "This application has no profile widget.");
                 }
                 else
                 {

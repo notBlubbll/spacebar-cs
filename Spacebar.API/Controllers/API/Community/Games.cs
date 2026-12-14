@@ -45,6 +45,11 @@ public static partial class CommunityEndpoints
     // twin this never calls Discord directly; externalRequests.discordGames decides the source.
     private static async Task<IResult> DetectableGames(Request r)
     {
+        // The documented route is authenticated even though the catalog itself is public data.
+        // The route is mounted anonymous, so resolve the session from the header directly.
+        if (r.User == 0 && await r.Http.RequestServices.GetRequiredService<SpacebarSessions>()
+                .FindUserAsync(r.Http.Request.Headers.Authorization, r.Http.RequestAborted) is null)
+            return SpacebarHttp.Unauthenticated(r.Http.Request);
         var index = await GameCatalog.LoadAsync(r);
         var remaining = Math.Max(0, (int)((index.Expires - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000));
         r.Http.Response.Headers.CacheControl = $"public, max-age={remaining}, s-maxage={remaining}, immutable";

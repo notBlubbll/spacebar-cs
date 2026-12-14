@@ -777,7 +777,34 @@
     ]
    },
    "primary_guild": {
-    "$ref": "#/definitions/PrimaryGuild"
+    "type": "object",
+    "properties": {
+     "identity_guild_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "identity_enabled": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "tag": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "badge": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "additionalProperties": false
    }
   },
   "additionalProperties": false,
@@ -7607,6 +7634,44 @@
    "push_voip_token": {
     "maxLength": 4096,
     "type": "string"
+   },
+   "theme_colors": {
+    "type": "array",
+    "items": {
+     "type": "integer"
+    },
+    "minItems": 2,
+    "maxItems": 2
+   },
+   "primary_guild": {
+    "type": "object",
+    "properties": {
+     "identity_guild_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "identity_enabled": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "tag": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "badge": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "additionalProperties": false
    }
   },
   "additionalProperties": false,

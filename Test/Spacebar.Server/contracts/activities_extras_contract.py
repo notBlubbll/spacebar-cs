@@ -68,7 +68,8 @@ def contract(origin, datasource):
     assert empty_shelf == {"activities": [], "applications": [], "assets": {}}, empty_shelf
 
     # ---- application directory --------------------------------------------------------------
-    assert call("GET", "/application-directory-static/categories", owner) == []
+    categories = call("GET", "/application-directory-static/categories", owner)
+    assert [category["id"] for category in categories] == list(range(1, 9)) and categories[0]["name"] == "Social", categories
     collections = call("GET", "/application-directory-static/collections", owner)
     assert len(collections) == 1 and collections[0]["title"] == "Apps on this instance", collections
     items = collections[0]["application_directory_collection_items"]

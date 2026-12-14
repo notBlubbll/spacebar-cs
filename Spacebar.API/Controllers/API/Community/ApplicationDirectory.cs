@@ -392,8 +392,12 @@ public static partial class CommunityEndpoints
 
     // categories.ts: [{id, name}], localized when the catalog has the requested locale.
     // Query: locale? (default en-US).
-    private static Task<IResult> ApplicationDirectoryCategoriesRoute(Request r)
+    private static async Task<IResult> ApplicationDirectoryCategoriesRoute(Request r)
     {
+        // Documented as authenticated, but mounted anonymous for the shared Route helper.
+        if (r.User == 0 && await r.Http.RequestServices.GetRequiredService<SpacebarSessions>()
+                .FindUserAsync(r.Http.Request.Headers.Authorization, r.Http.RequestAborted) is null)
+            return SpacebarHttp.Unauthenticated(r.Http.Request);
         var locale = r.Query("locale") is { Length: > 0 } requested ? requested : "en-US";
         var categories = ApplicationDirectoryCategories
             .Select(category => new
@@ -402,7 +406,7 @@ public static partial class CommunityEndpoints
                 name = category.Names.TryGetValue(locale, out var localized) ? localized : category.Names["en-US"],
             })
             .ToArray();
-        return Task.FromResult(Results.Json(categories));
+        return Results.Json(categories);
     }
 
     // applications/#application_id/embed: the directory projection of one application with the

@@ -775,6 +775,14 @@ public static class AdminUserDirectory
             }
             if (collectiblesSet)
             {
+                if (collectiblesProp.ValueKind == JsonValueKind.Array)
+                    foreach (var entry in collectiblesProp.EnumerateArray())
+                    {
+                        if (entry.ValueKind != JsonValueKind.String) throw new AdminAccess.Invalid("collectibles_sku_ids must be a list of SKU strings");
+                        string sku = entry.GetString()!;
+                        if (!await AccountEndpoints.AdminCollectibleExists(db, tx, http.RequestServices, sku, ct))
+                            throw new AdminAccess.Invalid($"Unknown collectible SKU: {sku}");
+                    }
                 var effects = await AccountEndpoints.AdminProfileCollectibles(db, tx, userId, true, collectiblesProp, false, null, ct);
                 if (effects.Error is not null) return effects.Error;
                 fields["profile_collectibles"] = effects.Value;

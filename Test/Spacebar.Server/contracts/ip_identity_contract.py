@@ -87,6 +87,7 @@ def run_contract(origin, datasource, secret, screen_received, screen_lock, ipdat
     def call(method, path, token=None, body=None, expected=200):
         nonlocal checks
         status, result = http(origin, method, path, token, body)
+        if method == "PATCH" and path == "/users/@me": print("DBG", status, body, flush=True)
         assert status == expected, (method, path, status, result)
         checks += 1
         return result

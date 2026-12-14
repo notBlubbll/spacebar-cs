@@ -106,6 +106,9 @@ public static partial class AccountEndpoints
     internal static Task<Forwarded<string>> AdminNameplate(SqlConnection db, SqlTransaction tx, long userId, string? sku, CancellationToken ct) =>
         Capture(() => Nameplate(db, tx, null, userId, sku, ct));
 
+    internal static async Task<bool> AdminCollectibleExists(SqlConnection db, SqlTransaction tx, IServiceProvider services, string sku, CancellationToken ct) =>
+        await AccountEndpoints.AdminStoreItem(db, tx, services, sku, ct) is not null;
+
     internal static Task<Forwarded<string>> AdminProfileCollectibles(SqlConnection db, SqlTransaction tx, long userId, bool replace, JsonElement skuIds,
         bool effectChanged, string? effectId, CancellationToken ct) =>
         Capture(() => ProfileCollectibles(db, tx, null, userId, replace, skuIds, effectChanged, effectId, ct));

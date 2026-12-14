@@ -211,7 +211,7 @@ def run_contract(origin, datasource):
 
     # ---- application directory + widget pickers ------------------------------------------
     categories, _ = call("GET", "/application-directory-static/categories", owner)
-    assert categories == [], categories
+    assert [category["id"] for category in categories] == list(range(1, 9)), categories
     call("GET", "/application-directory-static/categories", expected=400)
     search, _ = call("GET", "/application-directory-static/search?page_size=5", owner)
     assert {"results", "counts_by_category", "result_count", "num_pages", "type", "load_id"} == set(search), search
@@ -228,8 +228,10 @@ def run_contract(origin, datasource):
 
     # ---- fixed client fixtures ----------------------------------------------------------
     inventory, _ = call("GET", "/content-inventory/users/@me", owner)
-    assert inventory == {"request_id": None, "entries": [], "unranked_game_entries": [], "expired_at": None,
-                         "refresh_stale_inbox_after_ms": None, "wait_ms_until_next_fetch": 1800000}, inventory
+    assert inventory["request_id"].isdigit() and isinstance(inventory["entries_hash"], int), inventory
+    assert inventory["entries"] == [] and inventory["unranked_game_entries"] == [] and inventory["expired_at"] is None
+    assert inventory["refresh_stale_inbox_after_ms"] is None and inventory["refresh_token"] is None
+    assert inventory["wait_ms_until_next_fetch"] == 1800000, inventory
     outbox, _ = call("GET", f"/content-inventory/users/{owner_id}/outbox", owner)
     assert outbox == {"entries": []}, outbox
     family, _ = call("GET", "/family-center/@me", owner)

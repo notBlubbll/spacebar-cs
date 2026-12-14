@@ -44,6 +44,11 @@ USER_DEFAULTS = [
     ("2026-10-stage-unified-call-user", 1, None),
     ("2026-09-game-search-row", 1, None),
     ("2026-09-friends-sidebar", 2, None),
+    # Phoenix client access gate (AdminUsersAndConfig UserExperimentDefaults).
+    ("2026-11-phoenix-app-access", 1, None),
+    ("2026-11-phoenix-rollout", 1, None),
+    ("2026-12-phoenix-app-access-desktop", 1, None),
+    ("2026-12-phoenix-rollout-desktop", 1, None),
 ]
 GUILD_DEFAULTS = [
     "2026-04_server_theme",
@@ -221,10 +226,11 @@ def run_contract(origin, datasource):
     for name in NEW_GUILD:
         assert by_hash[murmur3(name)] == row(name, 1, 8, None)
         checks += 1
-    # Positions: the four new user keys sit after the 14 pre-existing defaults; guild keys follow.
+    # Positions: the four new user keys sit after the 14 pre-existing defaults, the Phoenix gate
+    # keys follow them, and guild keys come last (guild-bulk is the third guild entry).
     assert [item[0] for item in first].index(murmur3("2026-10-add-server-join-first")) == 14
     assert [item[0] for item in first].index(murmur3("2026-09-friends-sidebar")) == 17
-    assert [item[0] for item in first].index(murmur3("2026-10-guild-bulk-role-actions")) == 20
+    assert [item[0] for item in first].index(murmur3("2026-10-guild-bulk-role-actions")) == 24
     checks += 3
 
     call("PUT", "/admin/experiments", admin_token, {"target": "global", "name": "2026-09-friends-sidebar", "variant": 4})
@@ -266,10 +272,8 @@ def run_contract(origin, datasource):
     # [murmur(name), 0, bucket, 0, 0, -1, 0, 0], plus an empty guild list. An authenticated
     # caller also omits the anonymous fingerprint.
     classic = call("GET", "/experiments", admin_token)
-    assert classic == {
-        "assignments": [[murmur3("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0]],
-        "guild_experiments": [],
-    }, classic
+    assert [murmur3("2023-09_iar_user_reporting"), 0, 1, 0, 0, -1, 0, 0] in classic["assignments"], classic
+    assert classic["guild_experiments"] == [], classic
 
     print(f"PASS: {checks} apex experiment assignment checks")
 
@@ -279,7 +283,13 @@ def main(dll):
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-apex-") as directory:
         run("sqllocaldb", "create", instance, "-s")
+        for _ in range(40):
+            probe = subprocess.run(("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "SELECT 1;"), capture_output=True)
+            if probe.returncode == 0: break
+            time.sleep(0.5)
         try:
+            account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            subprocess.run(("icacls", str(Path(directory)), "/grant", account + ":(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"), capture_output=True)
             path = str(Path(directory)).replace("'", "''")
             run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "

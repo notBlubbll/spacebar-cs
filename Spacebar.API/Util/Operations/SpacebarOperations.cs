@@ -278,7 +278,7 @@ public static class RateLimitHeaders
                     && json["retry_after"] is not null
                     && SecondsLeft(response) is double after)
                 {
-                    json["retry_after"] = JsonValue.Create(Math.Round(after, 3));
+                    json["retry_after"] = JsonValue.Create(Math.Ceiling(after));
                     return Encoding.UTF8.GetBytes(json.ToJsonString());
                 }
             }
