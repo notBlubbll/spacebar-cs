@@ -52,7 +52,9 @@ public static partial class CommunityEndpoints
         // Upstream rules.ts sets position from the body when it is an integer, else the current
         // rule count on create. position is stored, not part of the validated rule body.
         int? requestedPosition = null;
-        var editable = new HashSet<string> {"name","enabled","event_type","trigger_type","trigger_metadata","actions","exempt_roles","exempt_channels"};
+        // id/creator_id/guild_id are read-only but part of the documented rule object the client
+        // echoes back; position is stored but handled separately below.
+        var editable = new HashSet<string> {"id","creator_id","guild_id","name","enabled","event_type","trigger_type","trigger_metadata","actions","exempt_roles","exempt_channels"};
         var merged = previous==null ? new JsonObject() : JsonSerializer.SerializeToNode(previous)!.AsObject();
         foreach (var prop in input.EnumerateObject())
         {

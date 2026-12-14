@@ -180,6 +180,7 @@ def run_contract(origin):
         checks += 1
 
     owner = register("Owner")
+    owner_id = call("GET", "/auth/whoami", owner)["id"]
     member = register("Member")
     guild = call("POST", "/guilds", owner, {"name": "Automod-" + uuid4().hex[:8]}, expected=201)
     gid = guild["id"]
@@ -207,6 +208,14 @@ def run_contract(origin):
         "trigger_metadata": {"application_id": app_id}, "actions": [{"type": 1, "metadata": {}}],
     }, content_type="text/plain")
     assert status == 400 and "AUTO_MODERATION_INVALID_ACTION_TYPE" in second["message"], (status, second)
+    checks += 1
+    # The client sends no trigger_metadata for suspected spam and empty exemption arrays.
+    spam = call("POST", f"/guilds/{gid}/auto-moderation/rules", owner, {
+        "name": "suspected-spam", "enabled": True, "event_type": 1, "trigger_type": 3,
+        "actions": [{"type": 1, "metadata": {}}], "exempt_roles": [], "exempt_channels": [],
+        "creator_id": str(owner_id), "guild_id": str(gid), "position": 0,
+    })
+    assert spam["trigger_metadata"] is None and spam["exempt_roles"] == [], spam
     checks += 1
     status, duplicate = http(origin, "POST", f"/guilds/{gid}/auto-moderation/rules", owner, {
         "name": "application-2", "enabled": True, "event_type": 1, "trigger_type": 8,

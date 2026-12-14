@@ -50,6 +50,9 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 - Widget application entries for apps the instance never imported were silently kept; they now
   answer "This application has no profile widget."
 - `/admin/staff/audit-log` (singular) was dropped; restored as an alias of `/audit-logs`.
+- The automod rule schema required `trigger_metadata` (the client omits it for suspected spam),
+  capped exempt role/channel arrays at one item, and lacked `id`/`actions`; the rule handler now
+  accepts the read-only `id`/`creator_id`/`guild_id` the client echoes back.
 - `PATCH /guilds/{id}` rejected the guild's own immutable features echoed by the community
   onboarding (`BANNER`, `ANIMATED_ICON`, ...); they are now accepted and preserved, and the
   `rules_channel_id: "1"` create-channel sentinel works end-to-end.
