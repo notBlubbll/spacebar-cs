@@ -77,7 +77,7 @@ def totp(secret, step=30):
     number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
     return f"{number % 1_000_000:06d}"
 
-PROJECT = Path(__file__).resolve().parents[3] / "Server" / "Spacebar.Server"
+PROJECT = Path(__file__).resolve().parents[3] / "Spacebar.API"
 
 
 def run(*args, **kwargs):

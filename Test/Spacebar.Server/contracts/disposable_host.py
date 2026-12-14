@@ -63,7 +63,17 @@ def disposable_host(dll, *, prefix="spacebar-contract-", extra_env=None):
     with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         # Python's private DACL hides TemporaryDirectory from LocalDB's service account.
         subprocess.run(["icacls", directory, "/inheritance:e"], check=False, capture_output=True)
+        account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+        subprocess.run(["icacls", directory, "/grant", account + ":(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+                       check=False, capture_output=True)
         subprocess.run(["sqllocaldb", "create", instance, "-s"], check=True)
+        # Wait until the instance actually accepts a connection before creating the database.
+        for _ in range(60):
+            probe = subprocess.run(["sqlcmd", "-S", datasource, "-E", "-C", "-l", "5", "-Q", "SELECT 1;"],
+                                   capture_output=True, text=True)
+            if probe.returncode == 0:
+                break
+            time.sleep(0.5)
         try:
             path = str(Path(directory)).replace("'", "''")
             _sqlcmd(["sqlcmd", "-S", datasource, "-E", "-C", "-b", "-l", "60", "-Q",

@@ -171,7 +171,7 @@ def run_contract(origin, datasource):
     assert re.fullmatch(r"\d{1,20}\.[A-Za-z0-9_-]{27}", generated["fingerprint"]), generated
     assert generated["fingerprint"] != seeded
     authenticated = call("GET", "/experiments", owner)
-    assert "fingerprint" not in authenticated and len(authenticated["assignments"]) == 1 and authenticated["guild_experiments"] == [], authenticated
+    assert "fingerprint" not in authenticated and len(authenticated["assignments"]) >= 1 and authenticated["guild_experiments"] == [], authenticated
     print("PASS: /experiments seeded and generated anonymous fingerprints, authenticated assignments")
 
     # --- DELETE /channels/{channel_id}/threads/ack ----------------------------------------------

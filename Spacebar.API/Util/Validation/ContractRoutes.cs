@@ -67,6 +67,10 @@ internal sealed class ContractRoutes
         // PasswordResetSchema does not declare. The handler validates token/password itself.
         var reset = ("POST", "/api/auth/reset");
         if (contracts.TryGetValue(reset, out var resetContract)) contracts[reset] = resetContract with { Schema = null };
+        // The pinned UserModifySchema omits theme_colors and the primary_guild object that the
+        // native UpdateUser accepts on both routes (it validates every field itself).
+        foreach (var self in new[] { ("PATCH", "/api/users/@me"), ("PATCH", "/api/users/@me/profile") })
+            if (contracts.TryGetValue(self, out var selfContract)) contracts[self] = selfContract with { Schema = null };
         // The pinned OpenAPI document describes only GET member-verification (the generator drops
         // operations when a route file exports more than one router). The mounted PATCH validates
         // its body with GuildMemberVerificationModifySchema

@@ -374,6 +374,36 @@ public static partial class MissingClientRoutes
         var user = await ExtrasUser(http);
         if (user is null) return SpacebarHttp.Unauthenticated(http.Request);
         await using var db = await ExtrasDb(http);
+        if (HttpMethods.IsPost(http.Request.Method))
+        {
+            var body = await ExtrasBody(http);
+            string? name = null, region = null, application = null;
+            if (body is JsonElement element && element.ValueKind == JsonValueKind.Object)
+            {
+                if (element.TryGetProperty("game_server_name", out var n) && n.ValueKind == JsonValueKind.String) name = n.GetString();
+                else if (element.TryGetProperty("name", out var n2) && n2.ValueKind == JsonValueKind.String) name = n2.GetString();
+                if (element.TryGetProperty("game_server_region", out var r) && r.ValueKind == JsonValueKind.String) region = r.GetString();
+                else if (element.TryGetProperty("region", out var r2) && r2.ValueKind == JsonValueKind.String) region = r2.GetString();
+                if (element.TryGetProperty("application_id", out var a))
+                    application = a.ValueKind == JsonValueKind.String ? a.GetString() : a.TryGetInt64(out var aid) ? AccountSql.Id(aid) : null;
+            }
+            name = string.IsNullOrWhiteSpace(name) ? "Game Server" : name.Trim();
+            region ??= GameServerRegions[0];
+            string id = http.RequestServices.GetRequiredService<SpacebarSnowflake>().Next().ToString(CultureInfo.InvariantCulture);
+            await using var insert = AccountSql.Command(db, """
+                INSERT INTO dbo.game_servers (id, user_id, application_id, name, region, status)
+                VALUES (@id, @user, @app, @name, @region, N'offline');
+                """, null, ("id", long.Parse(id, CultureInfo.InvariantCulture)), ("user", user.Value),
+                ("app", application is null ? null : long.Parse(application, CultureInfo.InvariantCulture)), ("name", name), ("region", region));
+            await insert.ExecuteNonQueryAsync(http.RequestAborted);
+            await using var read = AccountSql.Command(db, """
+                SELECT id, application_id, name, region, status, last_woken_at, created_at
+                FROM dbo.game_servers WHERE id=@id;
+                """, null, ("id", long.Parse(id, CultureInfo.InvariantCulture)));
+            await using var reader = await read.ExecuteReaderAsync(http.RequestAborted);
+            await reader.ReadAsync(http.RequestAborted);
+            return Results.Json(GameServerJson(reader));
+        }
         var servers = new List<Dictionary<string, object?>>();
         await using (var cmd = AccountSql.Command(db, """
             SELECT id, application_id, name, region, status, last_woken_at, created_at
@@ -457,7 +487,7 @@ public static partial class MissingClientRoutes
             while (await reader.ReadAsync(http.RequestAborted))
                 payments.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
-                    ["id"] = reader.GetString(0),
+                    ["id"] = AccountSql.Id(reader.GetInt64(0)),
                     ["sku_id"] = reader.GetString(1),
                     ["description"] = reader.IsDBNull(2) ? reader.GetString(1) : reader.GetString(2),
                     ["currency"] = "usd",

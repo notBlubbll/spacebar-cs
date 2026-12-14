@@ -375,12 +375,12 @@ public static partial class AccountEndpoints
                     else if (Color(p.Value,out var color)) changes[p.Name]=color;
                     else throw Field(p.Name,"BASE_TYPE_INVALID","Expected an RGB color.");
                     break;
-                case "theme_colors" when profile:
+                case "theme_colors":
                     if (p.Value.ValueKind==JsonValueKind.Null) changes[p.Name]=null;
                     else if (p.Value.ValueKind==JsonValueKind.Array && p.Value.GetArrayLength()==2 && p.Value.EnumerateArray().All(v=>Color(v,out _))) changes[p.Name]=p.Value.GetRawText();
                     else throw Field(p.Name,"BASE_TYPE_INVALID","Expected two RGB colors.");
                     break;
-                case "primary_guild" when profile:
+                case "primary_guild":
                     if (p.Value.ValueKind==JsonValueKind.Null) changes[p.Name]=null;
                     else if (p.Value.ValueKind==JsonValueKind.Object)
                     {

@@ -235,7 +235,7 @@ internal sealed class RateWindows : IDisposable
     private RateHeader Header(string name, int limit, int remaining, long ticks, bool global)
     {
         long seconds = ticks > 0 ? 1 + (ticks - 1) / TimeSpan.TicksPerSecond : 0;
-        double reset = clock.GetUtcNow().ToUnixTimeMilliseconds() / 1000.0 + ticks / (double)TimeSpan.TicksPerMillisecond;
+        double reset = clock.GetUtcNow().ToUnixTimeMilliseconds() / 1000.0 + ticks / (double)TimeSpan.TicksPerSecond;
         return new(name, limit, remaining, reset, seconds, global);
     }
 

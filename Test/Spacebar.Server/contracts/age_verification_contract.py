@@ -276,11 +276,24 @@ def main(dll):
     datasource = "(localdb)\\" + instance
     with tempfile.TemporaryDirectory(prefix="spacebar-age-") as directory:
         run("sqllocaldb", "create", instance, "-s")
+        # The instance is not always accepting connections the moment create returns.
+        for _ in range(40):
+            probe = subprocess.run(("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q", "SELECT 1;"),
+                                   capture_output=True)
+            if probe.returncode == 0: break
+            time.sleep(0.5)
         try:
+            # Directories created by Python lack the inherited account ACEs the LocalDB
+            # service needs; grant the current account and Administrators explicitly.
+            account = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            subprocess.run(("icacls", str(Path(directory)), "/grant", account + ":(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"),
+                           capture_output=True)
             path = str(Path(directory)).replace("'", "''")
-            run("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
+            created = subprocess.run(("sqlcmd", "-S", datasource, "-E", "-C", "-b", "-Q",
                 f"CREATE DATABASE [SpacebarTest] ON (NAME=N'SpacebarTest', FILENAME=N'{path}\\data.mdf') "
-                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');")
+                f"LOG ON (NAME=N'SpacebarTest_log', FILENAME=N'{path}\\log.ldf');"), capture_output=True, text=True)
+            if created.returncode != 0:
+                raise SystemExit("CREATE failed: " + created.stdout + created.stderr)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]

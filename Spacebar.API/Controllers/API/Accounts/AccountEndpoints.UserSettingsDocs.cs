@@ -208,8 +208,8 @@ public static partial class AccountEndpoints
                 var databaseRead = http.RequestServices.GetRequiredService<SpacebarDatabase>();
                 await using var readDb = await databaseRead.OpenAsync(http.RequestAborted);
                 var current = await ReadPreferences(readDb, null, user, http.RequestAborted);
-                var asset = FindAsset(current, id);
-                return asset is null ? Error(404, 0, "Unknown Video Filter Asset") : Results.Json(AssetObject(asset));
+                var snapshot = FindSnapshot(current, id);
+                return snapshot is null ? Error(404, 0, "Unknown Snapshot") : Results.Json(snapshot.DeepClone());
             }
             if (!HttpMethods.IsDelete(http.Request.Method)) return Results.NoContent();
             var database = http.RequestServices.GetRequiredService<SpacebarDatabase>();

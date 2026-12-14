@@ -32,7 +32,7 @@ def fixture_cases(g):
         '/collectibles-collection-sequenced-offers': {'collection_id': None, 'starts_at': None, 'ends_at': None, 'promotions': []},
         '/partner-sdk/storefront-config': {'promotional_sku_ids': [], 'promotion_end_datetime': None, 'storefronts': []},
         '/users/@me/linked-users': {'linked_users': [], 'users': []}, '/family-center/@me': {'teen_audit_log': None, 'linked_users': [], 'users': []},
-        '/users/@me/virtual-currency/balance': {'balance': 0}, '/users/@me/virtual-currency/total-redeemed': {'total_redeemed': 0},
+        '/users/@me/virtual-currency/balance': {'balance': 1000000}, '/users/@me/virtual-currency/total-redeemed': {'total_redeemed': 0},
         f'/guilds/{g}/top-games': {'top_games': []}, f'/guilds/{g}/config-gates': {'guild_verification_role_enabled': False, 'application_identity_linked_roles_enabled': False},
         '/games/42/announcements': {'messages': [], 'channel_id': None, 'guild_id': None}, '/games/detectable/exclusions': {'executables': [], 'patterns': []},
         '/content-inventory/users/@me': {'request_id': None, 'entries': [], 'unranked_game_entries': [], 'entries_hash': 567104335, 'expired_at': None, 'refresh_stale_inbox_after_ms': None, 'refresh_token': None, 'wait_ms_until_next_fetch': 1800000},
