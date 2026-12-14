@@ -50,6 +50,9 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 - Widget application entries for apps the instance never imported were silently kept; they now
   answer "This application has no profile widget."
 - `/admin/staff/audit-log` (singular) was dropped; restored as an alias of `/audit-logs`.
+- `PATCH /guilds/{id}` rejected the guild's own immutable features echoed by the community
+  onboarding (`BANNER`, `ANIMATED_ICON`, ...); they are now accepted and preserved, and the
+  `rules_channel_id: "1"` create-channel sentinel works end-to-end.
 
 ## Contract harness fixes
 
