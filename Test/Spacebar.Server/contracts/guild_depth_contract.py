@@ -225,6 +225,9 @@ def run_contract(origin, datasource):
     channel = call("POST", f"/guilds/{gid}/channels", owner, {"name": "general", "type": 0}, expected=201)
     cid = channel["id"]
     try:
+        # The community onboarding echoes the guild's stored features back, immutable ones included.
+        call("PATCH", f"/guilds/{gid}", owner, {"features": ["COMMUNITY", "BANNER", "ANIMATED_ICON", "ROLE_ICONS"]})
+        assert "COMMUNITY" in call("GET", f"/guilds/{gid}", owner)["features"]
         # Non-members hit the permission gate before any id lookup: discord-oss getPermission
         # throws EntityNotFound(Member) -> 404 UNKNOWN_MEMBER (10007), not 403 MISSING_ACCESS,
         # for every member-scoped route (Route.ts permission middleware).

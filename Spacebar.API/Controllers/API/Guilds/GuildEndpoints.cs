@@ -409,7 +409,8 @@ public static partial class GuildEndpoints
                         "GUILD_SERVER_GUIDE", "ACTIVITY_FEED_DISABLED_BY_USER", "ACTIVITY_FEED_ENABLED_BY_USER", "SUMMARIES_ENABLED_BY_USER",
                         "SUMMARIES_DISABLED_BY_USER", "ENABLED_MODERATION_EXPERIENCE_FOR_NON_COMMUNITY", "PRUNE_REQUIRES_ADMIN", "GUILD_TAGS_DISABLED"
                     };
-                    if (requested.Any(f => !mutable.Contains(f))) throw GuildError.Invalid("immutable guild feature");
+                    // The community onboarding sends the guild's stored features back, including
+                    // immutable ones (BANNER, ANIMATED_ICON, ...): keep them instead of rejecting.
                     // Keep every non-mutable stored feature, then apply the requested mutable ones; COMMUNITY implies NEWS.
                     var merged = current.Where(f => !mutable.Contains(f)).Concat(requested).ToHashSet(StringComparer.Ordinal);
                     if (merged.Contains("COMMUNITY")) merged.Add("NEWS");
