@@ -433,8 +433,11 @@ public static partial class CommunityEndpoints
     // The entity's toJSON is the columns plus the ordered stickers (pack_upload is not a native column).
     private static async Task<IResult> StickerPack(Request r)
     {
-        // The documented route is authenticated even though the list is anonymous.
-        if (r.User == 0) return SpacebarHttp.Unauthenticated(r.Http.Request);
+        // The documented route is authenticated even though the list is anonymous; the route is
+        // mounted anonymous, so resolve the session from the header directly.
+        if (r.User == 0 && await r.Http.RequestServices.GetRequiredService<SpacebarSessions>()
+                .FindUserAsync(r.Http.Request.Headers.Authorization, r.Http.RequestAborted) is null)
+            return SpacebarHttp.Unauthenticated(r.Http.Request);
         await EnsureStandardStickerPacks(r);
         var raw = r.Param("pack_id");
         if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0 || Id(id) != raw)
