@@ -66,6 +66,8 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 
 - `python Test/Spacebar.Server/route_coverage.py` and the four reference flags stay green
   (250/250 spec, 356/356 default, 359/359 mounted, 849/849 discord-oss, 186/186 oldcord).
-- The full contract directory passes; the hub runtime sweep reports zero 5xx.
+- The full contract directory (85 scripts) passes in one sequential run; the two scripts that print
+  no PASS banner (`chat_contract`, `rate_limit_contract`) exit 0. The hub runtime sweep reports
+  zero 5xx.
 - Phoenix and Gravecord signed in with no decode failures or 4xx on the exercised surfaces; the
   remote-auth socket stays open with the web origin.
