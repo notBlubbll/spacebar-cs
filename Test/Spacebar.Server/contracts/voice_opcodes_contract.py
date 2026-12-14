@@ -166,13 +166,14 @@ def wait_for(ws, event_name, timeout=15):
     raise AssertionError(f"timed out waiting for gateway dispatch {event_name}")
 
 
-def join_voice(origin, gateway_ws, token, guild_id, channel_id, seen):
+def join_voice(origin, gateway_ws, token, guild_id, channel_id, seen, expected_user=None):
     frame(gateway_ws, 4, {"guild_id": guild_id, "channel_id": channel_id, "self_mute": False, "self_deaf": False})
     state = None
     deadline = time.monotonic() + 10
     while state is None and time.monotonic() < deadline:
         candidate = wait_for(gateway_ws, "VOICE_STATE_UPDATE", timeout=max(0.5, deadline - time.monotonic()))
-        if candidate.get("channel_id") == channel_id:
+        # Other members' updates share this channel; only the joining user's state is ours.
+        if candidate.get("channel_id") == channel_id and (expected_user is None or candidate.get("user_id") == str(expected_user)):
             state = candidate
     assert state is not None, "no VOICE_STATE_UPDATE for the joined channel"
     server = seen.get("server")
@@ -208,7 +209,7 @@ def build_key_package(user_id, cipher_suite=2, identity_user=None, marker=b"\\x0
     credential = struct.pack("!H", 1) + tls_opaque(identity)
     capabilities = b"".join(tls_opaque(bytes([i + 2]) * 16) for i in range(5))
     leaf_node = (tls_opaque(b"\\x00" * 32) + tls_opaque(marker) + credential + capabilities
-                 + b"\\x01" + struct.pack("!QQ", not_before, not_after)
+                 + b"\x01" + struct.pack("!QQ", not_before, not_after)
                  + tls_opaque(b"\\x04" * 32) + tls_opaque(b"\\x07" * 32))
     return (struct.pack("!HH", 1, cipher_suite) + tls_opaque(b"\\x05" * 8) + leaf_node
             + tls_opaque(b"\\x06" * 8) + tls_opaque(b"\\x07" * 8))
@@ -299,7 +300,8 @@ def run_contract(origin, datasource, audit):
 
         def ticket(who="alice", token=None, channel=cid):
             gateway, key = {"alice": (alice_gw, "alice"), "bob": (bob_gw, "bob"), "carol": (carol_gw, "carol")}[who]
-            return join_voice(origin, gateway, token or {"alice": alice, "bob": bob, "carol": carol}[who], gid, channel, seen[key])
+            expected = {"alice": alice_id, "bob": bob_id, "carol": carol_id}[who]
+            return join_voice(origin, gateway, token or {"alice": alice, "bob": bob, "carol": carol}[who], gid, channel, seen[key], expected_user=expected)
 
         def fresh_channel():
             # A channel nothing older is connected to, so Announce sees only this check's peers.

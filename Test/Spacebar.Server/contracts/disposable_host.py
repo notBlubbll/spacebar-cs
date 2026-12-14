@@ -102,7 +102,7 @@ def disposable_host(dll, *, prefix="spacebar-contract-", extra_env=None):
             })
             env.update(extra_env or {})
             subprocess.run(["dotnet", str(dll), "--migrate"], check=True, env=env, cwd=directory)
-            with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
+            with open(Path(directory) / "server.log", mode="w+") as log, subprocess.Popen(
                     ["dotnet", str(dll)], env=env, cwd=directory, stdout=log, stderr=log) as server:
                 try:
                     deadline = time.monotonic() + 90
