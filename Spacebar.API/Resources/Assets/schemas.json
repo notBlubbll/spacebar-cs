@@ -1978,6 +1978,32 @@
      "null",
      "string"
     ]
+   },
+   "linked_lobby": {
+    "anyOf": [
+     {
+      "type": "object",
+      "properties": {
+       "application_id": {
+        "type": [
+         "string",
+         "integer"
+        ]
+       }
+      },
+      "additionalProperties": true
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "game_id": {
+    "type": [
+     "string",
+     "integer",
+     "null"
+    ]
    }
   },
   "additionalProperties": false,
@@ -8681,6 +8707,32 @@
     "type": [
      "null",
      "string"
+    ]
+   },
+   "linked_lobby": {
+    "anyOf": [
+     {
+      "type": "object",
+      "properties": {
+       "application_id": {
+        "type": [
+         "string",
+         "integer"
+        ]
+       }
+      },
+      "additionalProperties": true
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "game_id": {
+    "type": [
+     "string",
+     "integer",
+     "null"
     ]
    }
   },

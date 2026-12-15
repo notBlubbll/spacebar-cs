@@ -31,7 +31,7 @@ public static partial class GuildEndpoints
             c.flags,c.bitrate,c.user_limit,c.rate_limit_per_user,c.default_thread_rate_limit_per_user,c.permission_overwrites,
             c.default_auto_archive_duration,c.video_quality_mode,c.rtc_region,c.thread_metadata,c.applied_tags,c.member_count,c.message_count,c.total_message_sent,c.status,c.application_id,
             COALESCE(c.default_sort_order,0) default_sort_order,COALESCE(c.default_forum_layout,0) default_forum_layout,
-            JSON_QUERY(c.default_reaction_emoji) default_reaction_emoji,
+            JSON_QUERY(c.default_reaction_emoji) default_reaction_emoji,JSON_QUERY(c.linked_lobby) linked_lobby,c.game_id,
             CASE WHEN c.type IN (15,16) THEN COALESCE((SELECT t.id,t.name,t.moderated,t.emoji_id,t.emoji_name FROM dbo.tags t WHERE t.channel_id=c.id ORDER BY t.id FOR JSON PATH),N'[]') ELSE NULL END AS available_tags,
             ISNULL(o.position,-1) AS position
         """;
@@ -54,6 +54,8 @@ public static partial class GuildEndpoints
         if (row.Int("type") != 21) row.Remove("application_id");
         // GuildStore leaves unknown JSON columns as text: decode the reaction emoji for the response.
         if (row["default_reaction_emoji"] is string reaction) row["default_reaction_emoji"] = JsonNode.Parse(reaction);
+        if (row["linked_lobby"] is string lobbyJson && lobbyJson.Length > 0) row["linked_lobby"] = JsonNode.Parse(lobbyJson);
+        if (row["game_id"] is long gameIdValue) row["game_id"] = AccountSql.Id(gameIdValue);
         // Forum/media channels carry their tags as a list; other channel types omit the key (upstream toJSON).
         if (row.Int("type") is 15 or 16)
         {
@@ -104,6 +106,10 @@ public static partial class GuildEndpoints
                 foreach (var key in allowed)
                     if (channel.TryGetValue(key, out var allowedValue) && allowedValue is not null) filtered[key] = allowedValue;
                     else if (defaults.TryGetValue(key, out var fallback) && fallback is not null) filtered[key] = fallback;
+                if (filtered.TryGetValue("linked_lobby", out var filteredLobby) && filteredLobby is string filteredLobbyJson && filteredLobbyJson.Length > 0)
+                    filtered["linked_lobby"] = JsonNode.Parse(filteredLobbyJson);
+                if (filtered.TryGetValue("game_id", out var filteredGame) && filteredGame is long filteredGameId)
+                    filtered["game_id"] = AccountSql.Id(filteredGameId);
                 visible.Add(filtered);
             }
         return visible;
@@ -189,7 +195,8 @@ public static partial class GuildEndpoints
     private static async Task<Dictionary<string, object?>> ChannelFields(GuildRequest r, long gid, long id, int type, JsonElement body, ulong bits, bool creating)
     {
         Only(body, "name", "type", "topic", "nsfw", "bitrate", "user_limit", "rtc_region", "rate_limit_per_user", "default_thread_rate_limit_per_user", "parent_id",
-            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags", "application_id", "icon");
+            "position", "permission_overwrites", "default_auto_archive_duration", "video_quality_mode", "flags", "default_reaction_emoji", "available_tags", "application_id", "icon",
+            "linked_lobby", "game_id");
         var fields = new Dictionary<string, object?>();
         if (body.TryGetProperty("default_reaction_emoji", out var reaction))
         {
@@ -290,6 +297,20 @@ public static partial class GuildEndpoints
                     if (creating) throw GuildError.Invalid("icon");
                     fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null
                         : await AccountEndpoints.SaveGuildImage(r.Http, "channel-icons", id, v, r.Http.RequestAborted);
+                    break;
+                case "linked_lobby":
+                    // Linked game lobby: { "application_id": "<snowflake>" } or null to unlink.
+                    if (v.ValueKind == JsonValueKind.Null) fields[prop.Name] = null;
+                    else if (v.ValueKind == JsonValueKind.Object)
+                    {
+                        if (v.TryGetProperty("application_id", out var lobbyApp) && lobbyApp.ValueKind != JsonValueKind.Null)
+                            _ = Id(lobbyApp, "linked_lobby.application_id");
+                        fields[prop.Name] = v.GetRawText();
+                    }
+                    else throw GuildError.Invalid("linked_lobby");
+                    break;
+                case "game_id":
+                    fields[prop.Name] = v.ValueKind == JsonValueKind.Null ? null : Id(v, "game_id");
                     break;
                 case "rtc_region":
                     // Voice region override; null clears it. Only voice/stage channels keep it.

@@ -52,7 +52,10 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 - `/admin/staff/audit-log` (singular) was dropped; restored as an alias of `/audit-logs`.
 - The gateway channel projection defaulted `linked_lobby`/`voice_hangout`/`most_recent_message` to
   `{}` and `game_id` to `"0"`, so the client showed every channel as "Text (Linked to Game)";
-  the neutral defaults are now null (key omitted).
+  the neutral defaults are now null (key omitted). Real links come from the channel row:
+  `dbo.channels.linked_lobby` (JSON) and `game_id` (migration 0095), settable via
+  `PATCH /channels/{id}` or `POST/PATCH/PUT /channels/{id}/linked-lobby` and surfaced on the
+  REST and gateway channel shapes.
 - READY hardcoded `flags`/`public_flags` to 2147483647 for every user, which set the
   client's PROVISIONAL_ACCOUNT and HAS_UNREAD_URGENT_MESSAGES bits (provisional banner and
   Urgent Message modal); READY now sends the stored flags. The public-user projection used by

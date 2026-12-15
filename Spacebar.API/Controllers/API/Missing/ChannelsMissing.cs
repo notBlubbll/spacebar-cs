@@ -561,9 +561,26 @@ public static partial class MissingClientRoutes
             throw new MissingError(403, 50001, "Missing Access");
         if (HttpMethods.IsDelete(c.Http.Request.Method))
         {
+            await c.Execute("UPDATE dbo.channels SET linked_lobby=NULL, game_id=NULL WHERE id=@c", ("@c", channel.Id));
             await c.Execute("UPDATE dbo.lobbies SET linked_channel_id=NULL,updated_at=SYSUTCDATETIME() WHERE linked_channel_id=@c", ("@c", channel.Id));
             return Results.NoContent();
         }
+        if (HttpMethods.IsPost(c.Http.Request.Method) || HttpMethods.IsPut(c.Http.Request.Method) || HttpMethods.IsPatch(c.Http.Request.Method))
+        {
+            var body = await c.Body();
+            string? lobbyJson = null;
+            if (body["linked_lobby"] is JsonObject lobby) lobbyJson = lobby.ToJsonString();
+            else if (body["linked_lobby"] is null && body.ContainsKey("linked_lobby")) lobbyJson = null;
+            else if (body["application_id"] is { } application) lobbyJson = new JsonObject { ["application_id"] = application.ToString() }.ToJsonString();
+            long? gameId = null;
+            if (body["game_id"] is { } gameValue && long.TryParse(gameValue.ToString(), out var parsedGame) && parsedGame > 0) gameId = parsedGame;
+            await c.Execute("UPDATE dbo.channels SET linked_lobby=@lobby, game_id=COALESCE(@game, game_id) WHERE id=@c",
+                ("@lobby", lobbyJson), ("@game", gameId), ("@c", channel.Id));
+        }
+        var channelRow = (await c.Rows("SELECT JSON_QUERY(linked_lobby) linked_lobby, game_id FROM dbo.channels WHERE id=@c",
+            row => new { Lobby = row.IsDBNull(0) ? null : row.GetString(0), Game = row.IsDBNull(1) ? (long?)null : row.GetInt64(1) }, ("@c", channel.Id))).FirstOrDefault();
+        JsonNode? linkedLobby = null;
+        if (channelRow?.Lobby is { Length: > 0 } storedLobby) linkedLobby = JsonNode.Parse(storedLobby);
         var rows = await c.Rows("""
             SELECT l.id,l.application_id,l.owner_id,l.name,l.linked_channel_id,l.created_at,l.updated_at
             FROM dbo.lobbies l WHERE l.linked_channel_id=@c ORDER BY l.id
@@ -573,7 +590,14 @@ public static partial class MissingClientRoutes
                 ["owner_id"] = Str(row, 2), ["name"] = Str(row, 3), ["channel_id"] = Str(row, 4),
                 ["created_at"] = Utc(row, 5), ["updated_at"] = Utc(row, 6)
             }, ("@c", channel.Id));
-        return Results.Json(new { channel_id = Id(channel.Id), linked = rows.Count > 0, lobbies = rows });
+        return Results.Json(new
+        {
+            channel_id = Id(channel.Id),
+            linked = linkedLobby is not null || rows.Count > 0,
+            lobbies = rows,
+            linked_lobby = linkedLobby,
+            game_id = channelRow?.Game is long game ? Id(game) : null,
+        });
     });
 
     // ---- media / store / logs / reports / voice keys ----------------------------------------

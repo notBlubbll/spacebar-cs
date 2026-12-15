@@ -306,6 +306,12 @@ def run_contract(origin, datasource):
 
         # ---- part 5: channel PATCH default_reaction_emoji + forum tag reconciliation --------------
         forum = call("POST", f"/guilds/{gid}/channels", owner, {"name": "forum", "type": 15}, expected=201)
+        # A channel linked to a game lobby exposes linked_lobby/game_id on the REST and gateway shapes.
+        linked = call("PATCH", f"/channels/{forum['id']}", owner, {"linked_lobby": {"application_id": "1"}, "game_id": "1"})
+        assert linked["linked_lobby"] == {"application_id": "1"} and linked["game_id"] == "1", linked
+        assert call("GET", f"/channels/{forum['id']}", owner)["linked_lobby"] == {"application_id": "1"}
+        cleared_lobby = call("PATCH", f"/channels/{forum['id']}", owner, {"linked_lobby": None, "game_id": None})
+        assert cleared_lobby["linked_lobby"] is None and cleared_lobby["game_id"] is None, cleared_lobby
         with_reaction = call("PATCH", f"/channels/{forum['id']}", owner, {"default_reaction_emoji": {"emoji_name": "🔥"}})
         assert with_reaction["default_reaction_emoji"] == {"emoji_id": None, "emoji_name": "🔥"}, with_reaction["default_reaction_emoji"]
         with_tags = call("PATCH", f"/channels/{forum['id']}", owner, {"available_tags": [{"name": "news"}, {"name": "help", "moderated": True}]})

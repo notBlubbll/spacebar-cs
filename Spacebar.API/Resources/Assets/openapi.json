@@ -1934,6 +1934,32 @@
        "string"
       ],
       "nullable": true
+     },
+     "linked_lobby": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "application_id": {
+          "type": [
+           "string",
+           "integer"
+          ]
+         }
+        },
+        "additionalProperties": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "game_id": {
+      "type": [
+       "string",
+       "integer",
+       "null"
+      ]
      }
     }
    },
@@ -8439,6 +8465,32 @@
        "string"
       ],
       "nullable": true
+     },
+     "linked_lobby": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "application_id": {
+          "type": [
+           "string",
+           "integer"
+          ]
+         }
+        },
+        "additionalProperties": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "game_id": {
+      "type": [
+       "string",
+       "integer",
+       "null"
+      ]
      }
     }
    },
