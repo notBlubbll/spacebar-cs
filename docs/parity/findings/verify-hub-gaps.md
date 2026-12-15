@@ -50,6 +50,9 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 - Widget application entries for apps the instance never imported were silently kept; they now
   answer "This application has no profile widget."
 - `/admin/staff/audit-log` (singular) was dropped; restored as an alias of `/audit-logs`.
+- The gateway channel projection defaulted `linked_lobby`/`voice_hangout`/`most_recent_message` to
+  `{}` and `game_id` to `"0"`, so the client showed every channel as "Text (Linked to Game)";
+  the neutral defaults are now null (key omitted).
 - READY hardcoded `flags`/`public_flags` to 2147483647 for every user, which set the
   client's PROVISIONAL_ACCOUNT and HAS_UNREAD_URGENT_MESSAGES bits (provisional banner and
   Urgent Message modal); READY now sends the stored flags. The public-user projection used by
