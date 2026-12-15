@@ -25,7 +25,7 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
 
     // Explicit public projection. Used inside correlated queries; never serialize entire users or sessions rows.
     private const string PublicUser = """
-        (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags,u.accent_color,u.banner,u.bio,u.bot,
+        (SELECT CONVERT(varchar(20),u.id) id,u.username,u.discriminator,u.avatar,u.public_flags,u.accent_color,u.banner,u.bio,u.bot,u.[system],
           u.premium_since,u.premium_type,JSON_QUERY(u.theme_colors) theme_colors,u.pronouns,JSON_QUERY(u.badge_ids) badge_ids,
           JSON_QUERY(u.avatar_decoration_data) avatar_decoration_data,JSON_QUERY(u.display_name_styles) display_name_styles,
           JSON_QUERY(u.collectibles) collectibles,JSON_QUERY(u.primary_guild) primary_guild FOR JSON PATH,INCLUDE_NULL_VALUES,WITHOUT_ARRAY_WRAPPER)
@@ -183,7 +183,6 @@ internal sealed partial class GatewayState(SqlConnection db, SqlTransaction? tx,
         settings = new Dictionary<string, object?> { ["phoenix_client"] = true };
         user["settings"] = settings;
         user["grants"] = new[] { "phoenix" };
-        user["flags"] = 2147483647; user["public_flags"] = 2147483647;
         // Identify.ts:790-820 account-derived READY fields, read through the account module without
         // editing its handlers (GatewayAccountAccess.cs).
         var accountPreferences = await AccountEndpoints.GatewayAccountPreferences(db: db, tx: tx, id: User, ct: ct);

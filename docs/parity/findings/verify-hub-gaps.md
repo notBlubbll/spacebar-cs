@@ -50,6 +50,10 @@ behaviour, then swept the contract suite for regressions the default had hidden.
 - Widget application entries for apps the instance never imported were silently kept; they now
   answer "This application has no profile widget."
 - `/admin/staff/audit-log` (singular) was dropped; restored as an alias of `/audit-logs`.
+- READY hardcoded `flags`/`public_flags` to 2147483647 for every user, which set the
+  client's PROVISIONAL_ACCOUNT and HAS_UNREAD_URGENT_MESSAGES bits (provisional banner and
+  Urgent Message modal); READY now sends the stored flags. The public-user projection used by
+  READY recipients also omitted `system`, so system accounts were not recognised as system DMs.
 - Plaintext sends in an E2EE channel were refused even for clients without E2EE support
   (Gravecord); the author's active-device check now gates the 90002, so E2EE clients stay strict.
 - The automod rule schema required `trigger_metadata` (the client omits it for suspected spam),
